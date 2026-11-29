@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The phone's way back from a page. `history.length` does not say whether
 // there is a page behind this one: it counts the pages ahead too, and a page

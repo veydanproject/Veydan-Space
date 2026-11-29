@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Войти с другого устройства» (cloud-recovery.md §6, §11): the QR code, the 8 words and the 4 words to compare; the account comes from the other device and, when the lock of this device asks, its password opens it. -->
 <script lang="ts">

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Профиль и ключ» alone, behind my avatar in Space: the chat's other settings are in the app's settings (ROO-558). -->
 <script lang="ts">

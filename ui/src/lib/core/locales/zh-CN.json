@@ -138,7 +138,7 @@
     "settings_about_version": "版本",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "许可证",
-    "settings_about_license_note": "源代码可用（source-available）：可以自由阅读、构建、运行、修改和再分发 — 但不得用于构建与 {app} 竞争的产品。这不是 OSI 定义的开源软件。",
+    "settings_about_license_note": "{app} 是自由开源软件：您可以自由使用、阅读、修改和分享。分发修改后的版本，或通过网络向他人提供修改后的版本时，必须以相同的许可证公开其源代码。",
     "settings_about_link_license": "阅读完整许可证",
     "settings_about_link_summary": "许可证摘要（5 种语言）",
     "settings_about_link_thirdparty": "第三方许可证",

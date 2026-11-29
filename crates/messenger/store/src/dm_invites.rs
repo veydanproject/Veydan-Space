@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! `msg_dm_invites` and `msg_dm_invite_uses`: the invitations to write to
 //! me and who used each (migration 030). Whether one admits somebody is

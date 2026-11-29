@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! `flat-v1`: one secret per member per epoch, for the small closed scopes
 //! inside a community. No tree, no bundle, no shard: an epoch is the event

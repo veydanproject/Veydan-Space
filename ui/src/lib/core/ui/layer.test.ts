@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // A modal layer holds the keyboard (layer.ts): the body under it is inert, Tab goes
 // round inside it, focus comes back to its opener; a layer over a layer holds it

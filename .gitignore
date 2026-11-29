@@ -72,3 +72,7 @@ messenger-cli-data/
 
 # User manuals (docs/manual/): drafts until the owner publishes them
 docs/manual/
+
+# The file Finder leaves in a folder it has shown, on a Mac: it comes back by
+# itself, and scripts/publish.sh refuses a tree that is not clean.
+.DS_Store

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!--
   My profile as a form. The avatar is set at once (it has commands of its

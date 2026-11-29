@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- What the owner of the key keeps, on the page «Account»: the profile, the servers, the copy of the key. The rows are the owner's (core/account): this page shows them and knows nothing of where they lead. -->
 <script lang="ts">

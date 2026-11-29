@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! GF(2^8) with the polynomial of SLIP-39, x^8 + x^4 + x^3 + x + 1 (0x11b,
 //! the field of Rijndael too): exp and log tables built at compile time

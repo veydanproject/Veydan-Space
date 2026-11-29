@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The build script of the vendored webrtc-sys fails closed: without
 // VEYDAN_WEBRTC_DIR (or LK_CUSTOM_WEBRTC) it refuses to build rather than

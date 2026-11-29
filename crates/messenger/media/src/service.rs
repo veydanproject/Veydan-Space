@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Servers, transfers and scheduling on top of `upload`/`download`.
 //!
@@ -410,6 +411,13 @@ pub struct MediaService {
     others: Arc<AtomicBool>,
     /// Chunks being removed in the background (`remove_chunks`).
     removals: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// The service has let the data folder go for good (`release`): the
+    /// app coming back takes it no more (`follow_the_app`).
+    released: Arc<AtomicBool>,
+    /// Transfers the end of the time an iPhone gave off the screen stopped
+    /// (`follow_the_app`), for the runtime to take up again on the screen
+    /// (`take_stopped_away`).
+    stopped_away: Arc<AtomicBool>,
     /// Tests: a run waits here before it decides its end.
     #[cfg(test)]
     ending_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
@@ -438,6 +446,8 @@ impl MediaService {
             folder: Arc::default(),
             others: Arc::default(),
             removals: Arc::default(),
+            released: Arc::default(),
+            stopped_away: Arc::default(),
             #[cfg(test)]
             ending_gate: Arc::default(),
         })
@@ -465,6 +475,10 @@ impl MediaService {
     /// open, its transfers may be running: only those no run holds are
     /// paused, and where that cannot be told a row is left as it is.
     pub async fn recover(&self) -> Result<Recovered> {
+        self.follow_the_app();
+        // Started off the screen of an iPhone: not frozen with the lock
+        // taken here before the listener lets it go.
+        let _awake = sqlite_gate::awake();
         if !self.hold_folder().await {
             self.others.store(true, Ordering::SeqCst);
             return Ok(Recovered::Beside(self.pause_unheld().await?));
@@ -529,10 +543,76 @@ impl MediaService {
     /// restart leaves it, and starts again by itself; a pause the user
     /// asked for before stays the user's (`Control::ask`).
     pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
         for c in self.controls.lock().unwrap().values() {
             c.ask(INTERRUPT);
         }
         self.folder.lock().unwrap().take();
+    }
+
+    /// An iPhone kills an app it freezes with a file lock in the container
+    /// of the app group (`0xdead10cc`), where the data folder lies
+    /// (`crates/shell/src/ios_group.rs`). So, as the gate tells
+    /// (`sqlite_gate::Moment`): the lock of the data folder is let go
+    /// before the app is frozen and taken again on the screen; a run holds
+    /// the app awake with its own lock (`runs::RunLock`), and the end of the
+    /// time off the screen stops the runs as the end of the service does
+    /// (`err.interrupted`), for the runtime to take them up again
+    /// (`take_stopped_away`). Nothing where the gate is off. Only weak
+    /// handles: a service gone hears nothing.
+    fn follow_the_app(&self) {
+        let folder = Arc::downgrade(&self.folder);
+        let controls = Arc::downgrade(&self.controls);
+        let released = self.released.clone();
+        let stopped = self.stopped_away.clone();
+        let path = self.cache_dir.join(LOCK_FILE);
+        sqlite_gate::listen(move |moment| match moment {
+            sqlite_gate::Moment::Sleep => {
+                if let Some(folder) = folder.upgrade() {
+                    folder.lock().unwrap().take();
+                }
+            }
+            sqlite_gate::Moment::Expired => {
+                let Some(controls) = controls.upgrade() else { return };
+                for c in controls.lock().unwrap().values() {
+                    if c.ask(INTERRUPT) {
+                        stopped.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            sqlite_gate::Moment::Back => {
+                let Some(folder) = folder.upgrade() else { return };
+                if released.load(Ordering::SeqCst) || folder.lock().unwrap().is_some() {
+                    return;
+                }
+                // Off the thread of the platform: another process may hold
+                // the lock alone for a moment while it looks (`hold_folder`).
+                let (path, released) = (path.clone(), released.clone());
+                std::thread::spawn(move || {
+                    let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+                    else {
+                        return;
+                    };
+                    for _ in 0..50 {
+                        if file.try_lock_shared().is_ok() {
+                            let mut held = folder.lock().unwrap();
+                            if held.is_none() && !released.load(Ordering::SeqCst) {
+                                *held = Some(file);
+                            }
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
+        });
+    }
+
+    /// Whether the end of the time off the screen stopped transfers since
+    /// the last ask (`follow_the_app`): the runtime takes them up again on
+    /// the screen.
+    pub fn take_stopped_away(&self) -> bool {
+        self.stopped_away.swap(false, Ordering::SeqCst)
     }
 
     // ─── Servers ────────────────────────────────────────────────────────────

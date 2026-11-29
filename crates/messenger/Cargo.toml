@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # Messenger workspace. Every member is Tauri-free and must not depend on the
 # Veydan Space application crate; see internal/messenger-spec.md §4.2 for the
@@ -113,6 +114,10 @@ messenger-testkit = { path = "testkit" }
 messenger-rtc = { path = "rtc" }
 messenger-evidence = { path = "evidence" }
 messenger-archive = { path = "archive" }
+# The connections of SQLite an iPhone must find closed when it freezes the
+# app (crates/sqlite-gate): a crate of the platform, the store takes it by
+# path, as the scopes take crates/keydist.
+sqlite-gate = { path = "../sqlite-gate" }
 
 [patch.crates-io]
 sqlx-sqlite = { path = "../../vendor/sqlx-sqlite" }

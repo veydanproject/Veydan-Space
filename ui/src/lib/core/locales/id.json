@@ -138,7 +138,7 @@
     "settings_about_version": "Versi",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "Lisensi",
-    "settings_about_license_note": "Source-available: bebas dibaca, dibangun, dijalankan, diubah, dan didistribusikan ulang — tetapi tidak boleh dipakai untuk membuat produk yang bersaing dengan {app}. Ini bukan open source OSI.",
+    "settings_about_license_note": "{app} adalah perangkat lunak bebas dan sumber terbuka: Anda boleh menggunakan, mempelajari, mengubah, dan membagikannya. Versi yang diubah dan didistribusikan, atau ditawarkan kepada orang lain melalui jaringan, harus diterbitkan dengan lisensi yang sama.",
     "settings_about_link_license": "Baca lisensi lengkap",
     "settings_about_link_summary": "Ringkasan lisensi (5 bahasa)",
     "settings_about_link_thirdparty": "Lisensi pihak ketiga",

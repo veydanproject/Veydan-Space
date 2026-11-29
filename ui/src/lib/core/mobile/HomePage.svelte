@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import { goto } from '$app/navigation';
@@ -9,6 +10,8 @@
   import { page } from '$app/state';
   import { loadDefaultApp, registry } from '$lib/core/registry';
   import { product } from '$lib/core/product';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOfProduct } from '$lib/core/brand/marks';
   import SetupCard from '$lib/core/onboarding/SetupCard.svelte';
 
   type Greeting = 'home_morning' | 'home_day' | 'home_evening' | 'home_night';
@@ -60,7 +63,7 @@
 {#if ready}
   <div class="m-page home">
     <header class="brand">
-      <img src="/logo.png" alt="" class="logo" />
+      <span class="logo mark"><BrandMark module={brandModuleOfProduct(product.id)} height={64} /></span>
       <h1>{product.name}</h1>
       <p>{$t(greeting)}</p>
     </header>
@@ -101,6 +104,7 @@
     margin-bottom: var(--sp-6);
   }
   .logo { width: 64px; height: 64px; object-fit: contain; margin-bottom: var(--sp-2); }
+  .logo.mark { display: flex; justify-content: center; color: var(--text); }
   h1 { margin: 0; font-size: var(--fs-xl); font-weight: var(--fw-bold); letter-spacing: var(--ls-tight); line-height: var(--lh-tight); }
   p { margin: 0; color: var(--text-2); font-size: var(--fs-body); }
   .search {

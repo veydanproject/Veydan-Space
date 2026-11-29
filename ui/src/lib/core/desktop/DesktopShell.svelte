@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import '@fontsource-variable/manrope/index.css';
@@ -40,6 +41,8 @@
   import { matches, stockHistoryChord } from '$lib/core/keybindings';
   import { product } from '$lib/core/product';
   import WindowFrame from '$lib/core/desktop/WindowFrame.svelte';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOf, brandWidest } from '$lib/core/brand/marks';
   import { isCsd } from '$lib/core/desktop/csd';
   import { registerShellCommands } from '$lib/core/desktop/shell-commands';
 
@@ -72,6 +75,17 @@
   /** The screen is outside the module (Settings): the chrome shows the way back. */
   const away = $derived(single && $page.url.pathname.startsWith('/settings'));
   const homeTitle = $derived(only ? $t(only.title as TranslationKey) : '');
+
+  // The mark of the brand (core/brand/marks.ts): the matte symbol of the
+  // module the user is in (Space: Chat in the messenger, Notes in the
+  // notes...; every other product its own). Space's bar shows the symbol
+  // alone, larger (the owner, 2026-11-29); the slim bar of one module keeps
+  // the product's name beside it.
+  const brandModule = $derived(brandModuleOf($page.url.pathname));
+  const brandH = $derived(single ? 30 : 36);
+  // Every symbol is the same size (marks.ts), so the navigation beside it
+  // does not move when the user goes to another module.
+  const brandW = $derived(Math.ceil(brandH * brandWidest('symbol')));
 
   /** Settings is a place to return from: its button closes it when it is open. */
   function toggleSettings() {
@@ -261,8 +275,9 @@
     const badges = links.map((a) => a.querySelector<HTMLElement>('.nav-badge')?.offsetWidth ?? 0);
     const navGap = navEl ? parseFloat(getComputedStyle(navEl).columnGap) || 0 : 0;
     const brand = el.querySelector<HTMLElement>('.topbar-brand');
-    const logo = brand?.querySelector<HTMLElement>('.brand-tile')?.offsetWidth ?? 0;
-    const name = brand ? (parseFloat(getComputedStyle(brand).columnGap) || 0) + textWidth(brand.querySelector('.brand-name')) : 0;
+    const logo = brandW;
+    // Space's bar has the symbol alone: no name to give up.
+    const name = brand && single ? (parseFloat(getComputedStyle(brand).columnGap) || 0) + textWidth(brand.querySelector('.brand-name')) : 0;
     // Without the tail a scrolled bar gives its buttons (.topbar-right.scrolls).
     const right = el.querySelector<HTMLElement>('.topbar-right');
     const fixed =
@@ -410,11 +425,11 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <header class="topbar" class:slim={single} class:csd={isCsd}>
      <div class="topbar-inner" class:fit-tight={navFit >= 1} class:scrolls={navScrolls} bind:this={topbarInner}>
-      <a href="/" class="topbar-brand">
-        <span class="brand-tile">
-          <img src="/logo.png" alt={product.name} class="brand-logo" />
-        </span>
-        <span class="brand-name" class:hidden={navFit >= 3}>{product.name}</span>
+      <a href="/" class="topbar-brand" aria-label={product.name}>
+        <span class="brand-mark-tile" style:width="{brandW}px"><BrandMark module={brandModule} height={brandH} /></span>
+        {#if single}
+          <span class="brand-name" class:hidden={navFit >= 3}>{product.name}</span>
+        {/if}
       </a>
 
       {#if single}
@@ -559,8 +574,6 @@
 
   /* One module: the bar holds the name and the tools only. */
   .topbar.slim { height: 52px; }
-  .topbar.slim .brand-tile,
-  .topbar.slim .brand-logo { width: 26px; height: 26px; }
   .topbar.slim .brand-name { font-size: var(--fs-base); }
   .topbar.slim .nav-link,
   .topbar.slim .theme-toggle { height: 34px; }
@@ -583,19 +596,11 @@
     flex-shrink: 0;
   }
 
-  .brand-tile {
+  .brand-mark-tile {
     display: flex;
     align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
     flex-shrink: 0;
-  }
-
-  .brand-logo {
-    width: 32px;
-    height: 32px;
-    object-fit: contain;
+    color: var(--text);
   }
 
   .brand-name {

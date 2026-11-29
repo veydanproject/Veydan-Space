@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The call wrapper and the commands of the shell (lock, sync, settings, system,
 // demo, start, the switches of the modules). A module's commands live in its own `api.ts`, which

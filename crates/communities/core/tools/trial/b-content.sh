@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # (b) 50 posts by the admin, 500 comments by the readers; every reader
 # holds all of them (a comment of a new reader waits for the snapshot

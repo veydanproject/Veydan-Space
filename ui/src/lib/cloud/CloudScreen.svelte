@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The frame of a screen of the cloud that opens from another one (a device, the recovery, the trusted people): a header with the way back and one card of content, the same on a computer and a phone. -->
 <script lang="ts">

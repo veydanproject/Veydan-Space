@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! A paste with nobody owning the clipboard closes the window on Linux
 //! (ROO-1835): WebKitGTK 2.54.x asks for the targets of the clipboard with

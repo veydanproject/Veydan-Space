@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # (d) The keeper is off for ${OFF_MINUTES:-10} minutes: posts and a ban
 # keep working by the journal; 20 newcomers wait and get their keys

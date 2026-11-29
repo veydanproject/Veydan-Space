@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The Recovery Key (`internal/cloud-recovery.md` §3): 16 random bytes shown
 //! once as 12 English BIP-39 words, and the keys derived from them. Every

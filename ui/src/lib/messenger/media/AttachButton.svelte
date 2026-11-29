@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- Pick one or more local files. Shared by every composer. On a phone the button opens the sheet of what can be attached (attach/AttachSheet, the items from seams/attach). -->
 <script lang="ts" module>

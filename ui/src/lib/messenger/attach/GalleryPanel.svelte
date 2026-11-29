@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The tab «Галерея». What it offers follows what the source of media can do (`capabilities`), not which source it is: a grid of the newest photos and videos with the tile of the camera first, or the invitation to the system's chooser. -->
 <script lang="ts">

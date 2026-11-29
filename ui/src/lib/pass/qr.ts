@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 /** The text of the QR code in an image file (a screenshot of a service's 2FA page); null when none is found. */
 export async function readQr(file: File): Promise<string | null> {

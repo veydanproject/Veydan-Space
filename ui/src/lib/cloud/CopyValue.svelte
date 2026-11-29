@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- A value shown large — a code of a sign-in, a key of activation — and, when `copy` is given, the button that puts it on the clipboard. Text alone: what it shows was held to its shape before it came here. -->
 <script lang="ts">

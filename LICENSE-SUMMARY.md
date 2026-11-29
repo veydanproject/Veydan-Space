@@ -1,9 +1,9 @@
 # License Summary · Lizenz-Zusammenfassung · Résumé de la licence · 许可证摘要 · Краткое описание лицензии
 
 > ⚠️ **This is a plain-language summary, not the license itself.** It is provided
-> only to help you understand the terms. The single legally binding document is
-> the English text in [`LICENSE`](LICENSE) (PolyForm Perimeter License 1.0.1).
-> In any conflict, the [`LICENSE`](LICENSE) file controls.
+> only to help you understand the terms. The legally binding documents are the
+> English text in [`LICENSE`](LICENSE) (GNU Affero General Public License,
+> version 3) and the notice in [`NOTICE.md`](NOTICE.md). In any conflict, they control.
 
 **Copyright © 2026 Veydan Project**
 
@@ -11,69 +11,74 @@
 
 ## 🇬🇧 English
 
-This software is **source-available**, licensed under the
-[PolyForm Perimeter License 1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1).
+This software is **free and open-source software**, licensed under the
+[GNU Affero General Public License, version 3](https://www.gnu.org/licenses/agpl-3.0.html) (`AGPL-3.0-only`).
 
-- ✅ **Free** to read, build, run, modify and redistribute — for almost any purpose.
-- ✅ You may fork it, patch it, and use it privately or at work.
-- ❌ You may **not** use it to provide a product that **competes** with this software
-  (including via services, libraries or plug-ins, ports to other platforms, or even free of charge).
-- ℹ️ This is **not** OSI "open source" — it is open and free, with a no-compete boundary.
+- ✅ **Free** to use, read, build, run, modify and redistribute, for any purpose, commercial use included.
+- ✅ You may fork it and run your own servers.
+- 🔁 If you distribute a modified version, or let other people use it over a network,
+  you must give them its source code under the same license.
+- ™️ The name "Veydan" and the logos are not part of the license: a modified version
+  needs its own name and logo.
+- 💼 You would rather keep your source private? A commercial license is available:
+  write to <hello@veydan.net>.
 
 ---
 
 ## 🇩🇪 Deutsch
 
-Diese Software ist **quelloffen einsehbar** (source-available) unter der
-[PolyForm Perimeter License 1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1).
+Diese Software ist **freie Open-Source-Software** unter der
+[GNU Affero General Public License, Version 3](https://www.gnu.org/licenses/agpl-3.0.html) (`AGPL-3.0-only`).
 
-- ✅ **Kostenlos** lesen, kompilieren, ausführen, ändern und weitergeben — für nahezu jeden Zweck.
-- ✅ Sie dürfen sie forken, anpassen und privat oder beruflich nutzen.
-- ❌ Sie dürfen sie **nicht** verwenden, um ein Produkt bereitzustellen, das mit dieser
-  Software **konkurriert** (auch nicht über Dienste, Bibliotheken oder Plug-ins, Portierungen auf andere
-  Plattformen oder selbst kostenlos).
-- ℹ️ Dies ist **keine** OSI-„Open-Source"-Lizenz — die Software ist offen und kostenlos, jedoch
-  mit einem Wettbewerbsverbot.
+- ✅ **Kostenlos** nutzen, lesen, kompilieren, ausführen, ändern und weitergeben, zu jedem Zweck, auch kommerziell.
+- ✅ Sie dürfen sie forken und eigene Server betreiben.
+- 🔁 Wenn Sie eine geänderte Version weitergeben oder anderen über ein Netzwerk zur Nutzung
+  bereitstellen, müssen Sie deren Quellcode unter derselben Lizenz zugänglich machen.
+- ™️ Der Name „Veydan" und die Logos sind nicht Teil der Lizenz: Eine geänderte Version
+  braucht einen eigenen Namen und ein eigenes Logo.
+- 💼 Sie möchten Ihren Quellcode nicht offenlegen? Eine kommerzielle Lizenz ist erhältlich:
+  Schreiben Sie an <hello@veydan.net>.
 
 ---
 
 ## 🇫🇷 Français
 
-Ce logiciel est **à source ouverte** (source-available), sous licence
-[PolyForm Perimeter License 1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1).
+Ce logiciel est un **logiciel libre et open source**, sous licence
+[GNU Affero General Public License, version 3](https://www.gnu.org/licenses/agpl-3.0.html) (`AGPL-3.0-only`).
 
-- ✅ **Libre** de le lire, compiler, exécuter, modifier et redistribuer — à presque toutes fins.
-- ✅ Vous pouvez le forker, le corriger et l'utiliser à titre privé ou professionnel.
-- ❌ Vous ne pouvez **pas** l'utiliser pour fournir un produit qui **concurrence** ce logiciel
-  (y compris via des services, des bibliothèques ou des plug-ins, un portage vers d'autres
-  plateformes, ou même gratuitement).
-- ℹ️ Ce n'est **pas** une licence « open source » au sens de l'OSI — le logiciel est ouvert et
-  gratuit, mais avec une clause de non-concurrence.
+- ✅ **Libre** de l'utiliser, le lire, le compiler, l'exécuter, le modifier et le redistribuer, à toutes fins, y compris commerciales.
+- ✅ Vous pouvez le forker et faire tourner vos propres serveurs.
+- 🔁 Si vous distribuez une version modifiée, ou si vous la mettez à la disposition d'autres
+  personnes via un réseau, vous devez leur fournir son code source sous la même licence.
+- ™️ Le nom « Veydan » et les logos ne font pas partie de la licence : une version modifiée
+  doit porter son propre nom et son propre logo.
+- 💼 Vous préférez garder votre code source privé ? Une licence commerciale est disponible :
+  écrivez à <hello@veydan.net>.
 
 ---
 
 ## 🇨🇳 中文（简体）
 
-本软件是采用
-[PolyForm Perimeter License 1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1)
-的**源代码可见（source-available）**软件。
+本软件是**自由开源软件**，采用
+[GNU Affero 通用公共许可证第 3 版](https://www.gnu.org/licenses/agpl-3.0.html)（`AGPL-3.0-only`）。
 
-- ✅ 可**免费**阅读、编译、运行、修改和再分发，几乎适用于任何用途。
-- ✅ 您可以对其进行复刻（fork）、修改，并用于个人或工作场景。
-- ❌ **不得**将其用于提供与本软件相**竞争**的产品（包括通过服务、库或插件的形式，
-  移植到其他平台，甚至是免费提供）。
-- ℹ️ 这**不是** OSI 定义的"开源"许可证——软件是开放且免费的，但附带禁止竞争的限制。
+- ✅ 可**免费**使用、阅读、编译、运行、修改和再分发，适用于任何用途，包括商业用途。
+- ✅ 您可以对其进行复刻（fork），并运行自己的服务器。
+- 🔁 如果您分发修改后的版本，或通过网络向他人提供其服务，
+  则必须以相同的许可证向他们提供其源代码。
+- ™️ "Veydan"名称和标志不属于许可范围：修改后的版本需要使用自己的名称和标志。
+- 💼 希望不公开您的源代码？可以购买商业许可：请致信 <hello@veydan.net>。
 
 ---
 
 ## 🇷🇺 Русский
 
-Эта программа — с **открытым исходным кодом** (source-available) и
-распространяется по лицензии
-[PolyForm Perimeter License 1.0.1](https://polyformproject.org/licenses/perimeter/1.0.1).
+Эта программа — **свободное программное обеспечение с открытым исходным кодом** под лицензией
+[GNU Affero General Public License версии 3](https://www.gnu.org/licenses/agpl-3.0.html) (`AGPL-3.0-only`).
 
-- ✅ **Бесплатно** читать, собирать, запускать, изменять и распространять — почти для любых целей.
-- ✅ Можно форкать, править и использовать лично или на работе.
-- ❌ **Нельзя** использовать её для предоставления продукта, **конкурирующего** с ней
-  (в том числе через сервисы, библиотеки или плагины, порты на другие платформы или даже бесплатно).
-- ℹ️ Это **не** OSI «open source» — код открыт и бесплатен, но с границей «нельзя конкурировать».
+- ✅ **Бесплатно** использовать, читать, собирать, запускать, изменять и распространять — для любых целей, включая коммерческие.
+- ✅ Можно делать форки и запускать свои серверы.
+- 🔁 Если вы распространяете изменённую версию или даёте другим людям пользоваться ею по сети,
+  вы обязаны предоставить им её исходный код под той же лицензией.
+- ™️ Название «Veydan» и логотипы в лицензию не входят: изменённой версии нужны своё название и свой логотип.
+- 💼 Не хотите открывать свой код? Есть коммерческая лицензия: напишите на <hello@veydan.net>.

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! `cm_outbox` (`025_outbox`): what a command or a keeper left to send,
 //! one row an event, sent by the worker (`outbox.rs`) off the lock of the

@@ -18,7 +18,7 @@
     "android:test": "../scripts/android/apk.sh space test",
     "android:release": "../scripts/android/apk.sh space release"
   },
-  "license": "LicenseRef-PolyForm-Perimeter-1.0.1",
+  "license": "AGPL-3.0-only",
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
     "@fontsource-variable/manrope": "^5.2.8",

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # Shared by the scenarios of the trial (internal/communities-stage1.md §7,
 # row 1.6; the stand of ROO-397, D4): the binary, the network, the keeper

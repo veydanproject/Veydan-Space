@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Messenger persistence.
 //!
@@ -78,11 +79,12 @@ impl Store {
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+        // Closed before an iPhone freezes the app (sqlite-gate).
+        let pool = sqlite_gate::guard(SqlitePoolOptions::new().max_connections(4))
             .connect_with(options)
             .await
             .map_err(storage)?;
+        sqlite_gate::watch(&pool);
         sqlx::migrate!("./migrations").run(&pool).await.map_err(storage)?;
         Ok(Self { pool })
     }
@@ -97,8 +99,9 @@ impl Store {
             .read_only(true)
             .create_if_missing(false)
             .busy_timeout(std::time::Duration::from_secs(2));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
+        // Its connection closes off the screen of an iPhone, as the app's do;
+        // not watched: the reader of a push lives a moment.
+        let pool = sqlite_gate::guard(SqlitePoolOptions::new().max_connections(1))
             .connect_with(options)
             .await
             .map_err(storage)?;

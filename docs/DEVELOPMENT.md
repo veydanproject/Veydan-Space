@@ -135,7 +135,8 @@ free of Tauri, with its own lock file; the app takes its crates by path.
 
 ## License
 
-Veydan Space is source-available under the
-[PolyForm Perimeter License 1.0.1](../LICENSE) — a summary is in
+Veydan Space is free and open-source software under the
+[GNU Affero General Public License, version 3](../LICENSE) (`AGPL-3.0-only`, the
+notice of the project in [NOTICE.md](../NOTICE.md)) — a summary is in
 [LICENSE-SUMMARY.md](../LICENSE-SUMMARY.md), and the licences of everything
 it is built from are in [THIRD-PARTY-LICENSES.md](../THIRD-PARTY-LICENSES.md).

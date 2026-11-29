@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! `cm_epochs`, `cm_bundles`: what a member keeps of the keys of a scope
 //! (internal/communities-wire.md §6). An epoch is a row from the moment

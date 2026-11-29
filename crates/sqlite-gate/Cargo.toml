@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Veydan Project
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
+
+[package]
+name = "sqlite-gate"
+description = "The connections of SQLite an iPhone must find closed when it freezes the app: closed in the background, a background task held while one is open"
+version = "0.1.0"
+edition = "2021"
+authors = ["Veydan Project"]
+license-file = "../../LICENSE"
+publish = false
+
+# A crate of the platform with no crate of the repository and no Tauri
+# (internal/platform-spec.md 6.1): the store of the messenger, the engine of
+# the channels and the data file of the app take the same hooks, and the
+# shell of an iPhone drives them.
+[dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }

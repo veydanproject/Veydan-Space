@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The dictionaries split by owner (platform-spec 11.5) merge back into the
 // dictionary of platform-stage-7, key for key, in both locales and in the
@@ -4642,6 +4643,9 @@ const TEMPLATED = [
  * or nothing product-specific now, and are not compared with stage 7.
  */
 const REWORDED = new Set([
+  // The licence is the AGPL since 2026-11-28: the note of About says what
+  // free software asks, no longer the no-compete rule of stage 7.
+  'settings_about_license_note',
   'settings_demo_confirm',
   'settings_clear_confirm',
   'settings_lock_hint',
@@ -4833,8 +4837,8 @@ describe(`About in ${product}`, () => {
     for (const lang of ['en', 'ru'] as const) {
       locale.set(lang);
       const note = (get(t) as (key: string) => string)('settings_about_license_note');
-      const competesWith = { en: 'competes with', ru: 'конкурирующего с' }[lang];
-      expect(note, lang).toContain(`${competesWith} ${built.name}.`);
+      const opens = { en: `${built.name} is free and open-source software`, ru: `${built.name} — свободная программа` }[lang];
+      expect(note.startsWith(opens), `${lang}: ${note}`).toBe(true);
       if (!whole) expect(note, lang).not.toContain(SPACE.app);
     }
   });

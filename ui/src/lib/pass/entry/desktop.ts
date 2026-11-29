@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The pass module as the desktop shell sees it (platform-spec 11.1): the
 // Pass page (passwords, TOTP, the generator; 11.7) in the navigation, and in

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 
 [package]
 name = "veydan-core"
@@ -19,6 +20,8 @@ serde_json = "1"
 sqlx = { version = "0.9", features = ["sqlite", "runtime-tokio"] }
 thiserror = "2"
 anyhow = "1"
+# The connections of the data file closed before an iPhone freezes the app.
+sqlite-gate = { path = "../sqlite-gate" }
 # The error type of the lock, turned into the error of the commands.
 veydan-lock = { path = "../lock" }
 # Only the entity directory needs it: a provider is called with the app handle.

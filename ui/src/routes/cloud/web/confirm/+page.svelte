@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The confirmation of an action of the web cabinet (/cloud/web/confirm, cloud-api.md §16.3): opened by the card `web.confirm` in the chat with the bot; back leads there. -->
 <script lang="ts">

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # The iOS app of a product (internal/platform-spec.md 13.6):
 #   scripts/ios/build.sh [product] simulator         # a debug .app for the simulator of Apple silicon
@@ -94,9 +95,70 @@ case "$MODE" in
       echo ">> a signed build needs APPLE_API_ISSUER, APPLE_API_KEY and APPLE_API_KEY_PATH (automatic signing) or IOS_CERTIFICATE, IOS_CERTIFICATE_PASSWORD and IOS_MOBILE_PROVISION (13.6)"
       exit 1
     fi
-    "$TAURI_CLI" ios build --target aarch64 --export-method "${EXPORT_METHOD:-release-testing}" "$@"
-    ipa="$(find "$GEN_APPLE/build" -type f -name "*.ipa" -print -quit)"
-    [ -n "$ipa" ] || { echo ">> no .ipa under $GEN_APPLE/build"; find "$GEN_APPLE/build" -maxdepth 3 | head -n 40; exit 1; }
+    # The build archives and signs, then exports through Apple. When the
+    # export alone fails on a lost network (scripts/ios/apple-net.sh), it is
+    # done again from the archive just made — the build is not — at most
+    # NET_TRIES times in all; any other failure stops here, as before.
+    source "$IOS_SCRIPTS_DIR/apple-net.sh"
+    build_log="$(mktemp)"
+    started="$(mktemp)"
+    status=0
+    "$TAURI_CLI" ios build --target aarch64 --export-method "${EXPORT_METHOD:-release-testing}" "$@" 2>&1 | tee "$build_log" || status=$?
+    if [ "$status" -ne 0 ]; then
+      archive="$(find "$GEN_APPLE/build" -maxdepth 1 -type d -name "*.xcarchive" -newer "$started" -print -quit)"
+      if [ -z "$archive" ] || ! apple_net_failure "$build_log"; then
+        rm -f "$build_log" "$started"
+        exit "$status"
+      fi
+      if [ -z "${APPLE_API_KEY_PATH:-}" ] || [ -z "${APPLE_API_KEY:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+        echo ">> the export failed on a lost network, and it is tried again only with the key of App Store Connect (APPLE_API_KEY_PATH, APPLE_API_KEY, APPLE_API_ISSUER)"
+        rm -f "$build_log" "$started"
+        exit "$status"
+      fi
+      # The options tauri wrote are gone with its run: the same ones again,
+      # and the build number of the archive kept as it is.
+      options="$(mktemp).plist"
+      cat > "$options" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>${EXPORT_METHOD:-release-testing}</string>
+  <key>teamID</key><string>${APPLE_DEVELOPMENT_TEAM}</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>destination</key><string>export</string>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+PLIST
+      export_dir="$GEN_APPLE/build/export-again"
+      pause="$NET_PAUSE"
+      try=2
+      while :; do
+        echo ">> the export failed on a lost network: again from $(basename "$archive") in ${pause}s (try $try of $NET_TRIES)"
+        sleep "$pause"
+        rm -rf "$export_dir"
+        status=0
+        xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export_dir" -exportOptionsPlist "$options" \
+          -allowProvisioningUpdates -authenticationKeyPath "$APPLE_API_KEY_PATH" \
+          -authenticationKeyID "$APPLE_API_KEY" -authenticationKeyIssuerID "$APPLE_API_ISSUER" \
+          2>&1 | tee "$build_log" || status=$?
+        [ "$status" -eq 0 ] && break
+        if [ "$try" -ge "$NET_TRIES" ] || ! apple_net_failure "$build_log"; then
+          rm -f "$build_log" "$started" "$options"
+          exit "$status"
+        fi
+        try=$((try + 1))
+        pause=$((pause * 2))
+      done
+      rm -f "$options"
+      ipa_dir="$export_dir"
+    else
+      ipa_dir="$GEN_APPLE/build"
+    fi
+    rm -f "$build_log" "$started"
+    ipa="$(find "$ipa_dir" -type f -name "*.ipa" -print -quit)"
+    [ -n "$ipa" ] || { echo ">> no .ipa under $ipa_dir"; find "$GEN_APPLE/build" -maxdepth 3 | head -n 40; exit 1; }
     cp "$ipa" "$OUT/${ASSET_NAME}_${PRODUCT_VERSION}_ios-arm64.ipa"
     echo ">> signed ipa: $OUT/${ASSET_NAME}_${PRODUCT_VERSION}_ios-arm64.ipa"
     ;;

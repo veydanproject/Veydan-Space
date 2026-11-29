@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The app of a product, built from its modules.
 
@@ -416,6 +417,10 @@ pub fn run(context: tauri::Context, product: Product, modules: Vec<Module>) {
             // the share extension reads it too (`crate::ios_group`).
             #[cfg(target_os = "ios")]
             let app_data_dir = crate::ios_group::data_root(app.path().app_data_dir()?);
+            // Before the data file opens: its pools close off the screen
+            // (`crate::ios_away`).
+            #[cfg(target_os = "ios")]
+            crate::ios_away::setup();
             let started = start.run(app, data_dir(&app_data_dir))?;
             // Made by now, when it could be.
             #[cfg(target_os = "ios")]
@@ -473,26 +478,29 @@ pub fn run(context: tauri::Context, product: Product, modules: Vec<Module>) {
             #[cfg(target_os = "ios")]
             if let tauri::RunEvent::Opened { urls } = &run_event {
                 crate::links::opened(_app, urls);
-                return;
             }
-            let tauri::RunEvent::WindowEvent { event, .. } = run_event else {
-                return;
-            };
-            match event {
-                // Back in front: a link clicked outside (`crate::links`) or
-                // a share from another app (`crate::shares`) may wait, and
-                // what the other devices wrote meanwhile comes in.
-                tauri::WindowEvent::Resumed => {
-                    #[cfg(target_os = "android")]
-                    {
+            // An iPhone sends neither `Resumed` nor `Suspended`: on the scene
+            // path of tao only `Focused` comes (seen on the simulator,
+            // 2026-11-29), and UIKit's notifications say it there
+            // (`crate::ios_away`).
+            #[cfg(target_os = "android")]
+            {
+                let tauri::RunEvent::WindowEvent { event, .. } = run_event else {
+                    return;
+                };
+                match event {
+                    // Back in front: a link clicked outside (`crate::links`) or
+                    // a share from another app (`crate::shares`) may wait, and
+                    // what the other devices wrote meanwhile comes in.
+                    tauri::WindowEvent::Resumed => {
                         crate::links::resumed(_app);
                         crate::shares::resumed(_app);
+                        veydan_sync_host::edits::app_moved(true);
                     }
-                    veydan_sync_host::edits::app_moved(true);
+                    // What was just written leaves before the system stops the app.
+                    tauri::WindowEvent::Suspended => veydan_sync_host::edits::app_moved(false),
+                    _ => {}
                 }
-                // What was just written leaves before the system stops the app.
-                tauri::WindowEvent::Suspended => veydan_sync_host::edits::app_moved(false),
-                _ => {}
             }
         });
 }

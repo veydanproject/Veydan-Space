@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! A channel on the owner's own server (internal/communities-wire.md §9.1):
 //! a host of the kit with `MEDIA_UPLOAD_KEY=required` takes a write only with

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Runs seen from another process with the same data folder (the CLI
 //! beside the app).
@@ -51,10 +52,14 @@ impl Word {
 pub struct Held;
 
 /// The lock of one run. Dropped, its files go and the lock is given up.
+/// While it lives, an iPhone off the screen keeps the app running
+/// (`sqlite_gate::awake`): a lock in the container of the app group held
+/// when the app is frozen gets it killed (`0xdead10cc`).
 pub struct RunLock {
     dir: PathBuf,
     id: String,
     _file: File,
+    _awake: sqlite_gate::Awake,
 }
 
 impl Drop for RunLock {
@@ -120,7 +125,7 @@ pub async fn take(cache: &Path, id: &str) -> Result<Option<RunLock>, Held> {
                 for ext in ["ask", "ask.tmp", "json"] {
                     let _ = std::fs::remove_file(file_of(cache, id, ext));
                 }
-                return Ok(Some(RunLock { dir: dir(cache), id: id.to_string(), _file: file }));
+                return Ok(Some(RunLock { dir: dir(cache), id: id.to_string(), _file: file, _awake: sqlite_gate::awake() }));
             }
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(10)).await,

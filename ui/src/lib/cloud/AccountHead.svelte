@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The head of the page «Account»: who the account is — the name of the profile and the address of the key, a tap away from the clipboard — in one line with what the page puts at its end (the refresh), or, on a device without one, the way to make it. The owner of the key answers (core/account). -->
 <script lang="ts">

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 // Copied from ui/src/lib/messenger/content/timeline.ts at 30def66d (mediaFamily, albumKey, the gathering of an album), then changed for channels.
 
 // Files picked together and sent as one (`batch` of their descriptors, as

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import { goto } from '$app/navigation';
@@ -9,6 +10,8 @@
   import { registry } from '$lib/core/registry';
   import type { NavItem } from '$lib/core/module';
   import { product } from '$lib/core/product';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOf } from '$lib/core/brand/marks';
   import BottomSheet from './BottomSheet.svelte';
 
   let { open, onclose }: { open: boolean; onclose: () => void } = $props();
@@ -35,7 +38,7 @@
 
 <BottomSheet {open} {onclose}>
   <div class="head">
-    <img src="/logo.png" alt="" />
+    <span class="mark"><BrandMark module={brandModuleOf(page.url.pathname)} height={40} /></span>
     <h2>{product.name}</h2>
     <p>{$t('hub_sub')}</p>
   </div>
@@ -57,7 +60,7 @@
     gap: 2px;
     padding-bottom: var(--sp-2);
   }
-  .head img { width: 40px; height: 40px; object-fit: contain; margin-bottom: var(--sp-1); }
+  .head .mark { display: flex; height: 40px; margin-bottom: var(--sp-1); color: var(--text); }
   h2 { margin: 0; font-size: var(--fs-xl); font-weight: var(--fw-bold); letter-spacing: var(--ls-tight); line-height: var(--lh-tight); }
   p { margin: 0; color: var(--text-2); font-size: var(--fs-sm); }
   .m-grid { padding-bottom: var(--sp-2); }

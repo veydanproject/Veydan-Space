@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 
 [package]
 name = "communities-core"
@@ -12,6 +13,8 @@ publish = false
 
 [dependencies]
 keydist = { path = "../../keydist" }
+# The connections of communities.db closed before an iPhone freezes the app.
+sqlite-gate = { path = "../../sqlite-gate" }
 # The network of Veydan, by path into the messenger's own workspace
 # (internal/communities-spec.md §14): relays, blobs, identity, rich text.
 messenger-core = { path = "../../messenger/core" }

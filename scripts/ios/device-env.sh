@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # What a build for the iPhone plugged into this Mac needs, shared by
 # scripts/ios/device.sh (a build of its own) and scripts/ios/dev.sh (hot
@@ -93,6 +94,15 @@ ios_identifier() {
     done
     echo ">> the app group of this build: group.$IOS_BUNDLE_ID"
   fi
+  # The share extension is a target of its own, which the tauri CLI does not
+  # sign: it gets the team here, and an identifier under the app's
+  # (<identifier>.share, as an embedded extension must have).
+  local pbx
+  for pbx in "$IOS_APPLE_DIR"/*.xcodeproj/project.pbxproj; do
+    [ -f "$pbx" ] && IOS_SHARE_FROM="$PRODUCT_IOS_IDENTIFIER.share" IOS_SHARE_TO="$IOS_BUNDLE_ID.share" \
+      IOS_TEAM="$APPLE_DEVELOPMENT_TEAM" perl -pi -e \
+      's{^(\s*)PRODUCT_BUNDLE_IDENTIFIER = \Q$ENV{IOS_SHARE_FROM}\E;}{${1}DEVELOPMENT_TEAM = $ENV{IOS_TEAM};\n${1}PRODUCT_BUNDLE_IDENTIFIER = $ENV{IOS_SHARE_TO};}' "$pbx"
+  done
 }
 
 # The tauri CLI writes the team and the identifier of a run into the Xcode

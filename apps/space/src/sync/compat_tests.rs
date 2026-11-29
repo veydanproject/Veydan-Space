@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The vault's format is frozen at what 4.0.7 writes and reads, and a vault
 //! may be shared with 4.0.7 clients (spec 9.3–9.5). These tests read what

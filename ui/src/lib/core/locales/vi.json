@@ -138,7 +138,7 @@
     "settings_about_version": "Phiên bản",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "Giấy phép",
-    "settings_about_license_note": "Source-available: được tự do đọc, biên dịch, chạy, sửa đổi và phân phối lại — nhưng không được dùng để xây dựng sản phẩm cạnh tranh với {app}. Đây không phải mã nguồn mở theo OSI.",
+    "settings_about_license_note": "{app} là phần mềm tự do nguồn mở: bạn được tự do sử dụng, nghiên cứu, sửa đổi và chia sẻ. Phiên bản đã sửa đổi được phân phối, hoặc cung cấp cho người khác qua mạng, phải được công bố theo cùng giấy phép.",
     "settings_about_link_license": "Đọc toàn văn giấy phép",
     "settings_about_link_summary": "Tóm tắt giấy phép (5 ngôn ngữ)",
     "settings_about_link_thirdparty": "Giấy phép của bên thứ ba",

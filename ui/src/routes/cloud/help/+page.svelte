@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- Social Recovery (cloud-recovery.md §11): /cloud/help; back leads to the page it was opened from (a chat, through the card of a request), /cloud when there is none. -->
 <script lang="ts">

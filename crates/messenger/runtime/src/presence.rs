@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Presence in motion (internal/messenger-wire.md, "Присутствие"). Every few
 //! seconds of a session the driver watches the presence keys of my
@@ -561,6 +562,15 @@ impl MessengerRuntime {
     pub async fn presence_foreground(&self, visible: bool) -> Result<()> {
         let now = SystemClock.now().secs();
         self.presence.set_foreground(visible, now);
+        // In sight again after the time an iPhone gave off the screen ran
+        // out on transfers (`MediaService::take_stopped_away`): they go on.
+        if visible && self.config.resume_transfers && self.media.take_stopped_away() {
+            match self.resume_interrupted().await {
+                Ok(0) => {}
+                Ok(n) => eprintln!("messenger media: {n} transfers stopped off the screen go on"),
+                Err(e) => eprintln!("messenger media: transfers stopped off the screen not taken up: {e}"),
+            }
+        }
         let Ok(keys) = self.session_keys().await else { return Ok(()) };
         let pool = self.relays.pool().await;
         if visible && self.presence.enabled().await? {

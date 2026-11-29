@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Notes between me and a peer: a rumor of `KIND_PEER_NOTE_RUMOR` that is
 //! not a message of the chat (internal/messenger-wire.md §3, "Записки

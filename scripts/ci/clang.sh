@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # clang of one major version from apt.llvm.org, for the C++ bridge of the
 # engine of calls (crates/messenger/rtc/vendor/webrtc-sys needs clang >= 21

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 import { writable, derived, get, type Readable } from 'svelte/store';
 import { translations as moduleTranslations, locales as moduleLocales } from 'virtual:veydan-modules/i18n';
@@ -179,7 +180,7 @@ const translations = {
     settings_about_copyright: 'Copyright © 2026 Veydan Project',
     settings_about_license: 'License',
     settings_about_license_note:
-      'Source-available: free to read, build, run, modify and redistribute — but you may not use it to build a product that competes with {app}. This is not OSI open source.',
+      '{app} is free and open-source software: you may use, study, change and share it. A changed version that is distributed, or offered to others over a network, must be published under the same license.',
     settings_about_link_license: 'Read the full license',
     settings_about_link_summary: 'License summary (5 languages)',
     settings_about_link_thirdparty: 'Third-party licenses',
@@ -740,7 +741,7 @@ const translations = {
     settings_about_copyright: 'Copyright © 2026 Veydan Project',
     settings_about_license: 'Лицензия',
     settings_about_license_note:
-      'Открытый исходный код (source-available): можно свободно читать, собирать, запускать, изменять и распространять — но нельзя использовать для создания продукта, конкурирующего с {app}. Это не OSI open source.',
+      '{app} — свободная программа с открытым исходным кодом: её можно использовать, изучать, изменять и распространять. Изменённую версию, которую распространяют или дают использовать по сети, нужно публиковать под той же лицензией.',
     settings_about_link_license: 'Полный текст лицензии',
     settings_about_link_summary: 'Краткое описание (5 языков)',
     settings_about_link_thirdparty: 'Лицензии зависимостей',

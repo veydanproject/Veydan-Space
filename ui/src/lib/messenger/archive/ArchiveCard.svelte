@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Архив переписки» in the settings of the chats (messenger-archive-plan.md section 5): what the archive holds, for what period, and what it does now. No buttons in this version. -->
 <script lang="ts">

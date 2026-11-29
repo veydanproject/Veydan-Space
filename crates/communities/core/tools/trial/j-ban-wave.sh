@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # (j) A wave of bans (ROO-397 §2, 2): the owner bans $WAVE synthetic
 # readers over $WAVE_MINUTES minutes (2000 in an hour by default), spread

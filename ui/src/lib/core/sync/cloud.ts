@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // «Veydan Cloud» in the sync settings (internal/vcloud-plan.md 4.5, 4.7):
 // the backend `cloud` is offered where the module cloud is on and the

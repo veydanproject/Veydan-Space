@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!--
   The window of a desktop product. With client-side decorations (Linux) the
@@ -20,6 +21,9 @@
   import { FRAME, isCsd } from '$lib/core/desktop/csd';
   import WindowControls from '$lib/core/desktop/WindowControls.svelte';
   import ResizeHandles from '$lib/core/desktop/ResizeHandles.svelte';
+  import { page } from '$app/stores';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOf } from '$lib/core/brand/marks';
 
   interface Props {
     /** The name in the title bar. */
@@ -99,7 +103,7 @@
     {#if isCsd}
       <div class="titlebar">
         <div class="titlebar-title">
-          <img src="/logo.png" alt="" class="titlebar-logo" />
+          <span class="titlebar-mark"><BrandMark module={brandModuleOf($page.url.pathname)} kind="symbol" height={16} /></span>
           <span>{title}</span>
         </div>
         {@render lead?.()}
@@ -174,10 +178,9 @@
     -webkit-user-select: none;
     user-select: none;
   }
-  .titlebar-logo {
-    width: 16px;
-    height: 16px;
-    object-fit: contain;
+  .titlebar-mark {
+    display: flex;
+    color: var(--text);
   }
   /* Empty flexible middle — the primary drag area. */
   .titlebar-drag {

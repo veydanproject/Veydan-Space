@@ -138,7 +138,7 @@
     "settings_about_version": "Версія",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "Ліцензія",
-    "settings_about_license_note": "Source-available: код можна вільно читати, збирати, запускати, змінювати й поширювати, але не можна використовувати для створення продукту, що конкурує з {app}. Це не OSI open source.",
+    "settings_about_license_note": "{app} — вільна програма з відкритим кодом: її можна використовувати, вивчати, змінювати й поширювати. Змінену версію, яку поширюють або надають іншим для користування через мережу, потрібно публікувати під тією самою ліцензією.",
     "settings_about_link_license": "Повний текст ліцензії",
     "settings_about_link_summary": "Короткий виклад ліцензії (5 мов)",
     "settings_about_link_thirdparty": "Ліцензії сторонніх компонентів",

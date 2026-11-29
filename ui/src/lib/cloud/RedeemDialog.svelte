@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Ввести ключ активации» (vcloud-plan.md 4.3, cloud-api.md 4.2): 20 characters of Crockford base32, grouped as they are typed and read the way the server reads them, so a key dictated with O and I still goes. A dialog on a computer, a sheet on a phone. A key bought in the web cabinet comes filled in (`initialKey`, the card «Покупка Veydan Cloud»); it is still applied by a press. -->
 <script lang="ts">

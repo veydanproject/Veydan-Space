@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 // Copied from ui/src/lib/messenger/groups/groupStore.svelte.ts at 8ce09c39, then changed for channels.
 
 // Channels as the module's runtime sees them: the rows of the list of

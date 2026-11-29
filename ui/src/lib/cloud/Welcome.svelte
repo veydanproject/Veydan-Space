@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- Veydan Cloud for an identity that has no account yet (vcloud-plan.md 4.3, 4.5): what the free plan gives and its activation. The proof of work runs on the device for a few seconds, and the line under the button shows it moving. -->
 <script lang="ts">

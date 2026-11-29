@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The free plan and the keys of activation (cloud-api.md 3, 4.1, 4.2;
 //! vcloud-plan.md 4.3, 4.5): a challenge, the work of the proof in a thread

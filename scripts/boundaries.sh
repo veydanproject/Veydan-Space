@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 #
 # Dependency boundaries of the platform (internal/platform-spec.md, section 6;
 # for the messenger also internal/messenger-spec.md §4.2). Fails when a crate
@@ -219,10 +220,11 @@ crates/sync                      veydan-sync               lib      no
 crates/recovery                  veydan-recovery           lib      no
 crates/desktop-notify            desktop-notify            lib      no
 crates/keydist                   keydist                   lib      no
-crates/communities/core          communities-core          lib      no   crates/keydist crates/messenger/avatar crates/messenger/core crates/messenger/links crates/messenger/media crates/messenger/richtext
-crates/core                      veydan-core               lib      yes  crates/build-cfg crates/lock
+crates/sqlite-gate               sqlite-gate               lib      no
+crates/communities/core          communities-core          lib      no   crates/keydist crates/sqlite-gate crates/messenger/avatar crates/messenger/core crates/messenger/links crates/messenger/media crates/messenger/richtext
+crates/core                      veydan-core               lib      yes  crates/build-cfg crates/lock crates/sqlite-gate
 crates/sync-host                 veydan-sync-host          lib      yes  crates/build-cfg crates/core crates/lock crates/sync
-crates/shell                     veydan-shell              lib      yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host
+crates/shell                     veydan-shell              lib      yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/sqlite-gate
 crates/pass                      veydan-pass               module   yes  crates/build-cfg crates/core crates/lock crates/sync-host crates/shell
 crates/notes                     veydan-notes              module   yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/shell
 crates/messenger-app             veydan-messenger-app      module   yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/shell crates/messenger/core crates/messenger/archive crates/messenger/runtime crates/messenger/notify crates/messenger/http crates/messenger/store crates/messenger/media crates/desktop-notify crates/tauri-plugin-veydan-push crates/tauri-plugin-veydan-call crates/tauri-plugin-veydan-media
@@ -478,8 +480,10 @@ scan_tables
 #    (services/common/crates/veydan-node, registry-proto), and the crates
 #    that hand out the keys of a scope (groups, communities, runtime) take
 #    the key distribution of the platform, crates/keydist (platform-spec.md 6.1,
-#    communities-keydist.md). Nothing else of VLink, and no other crate,
-#    may follow.
+#    communities-keydist.md); the store and the media take the gate that
+#    closes their connections and lets their file locks go before an
+#    iPhone freezes the app, crates/sqlite-gate.
+#    Nothing else of VLink, and no other crate, may follow.
 #    The crate in crates/messenger/<x> is the package messenger-<x>.
 #    Per-crate allow-list of dependencies inside the messenger:
 allowed() {
@@ -548,6 +552,11 @@ allowed() {
     crates/keydist)
       case "$crate" in
         groups|communities|runtime) ;;
+        *) say "$crate: path dependency outside crates/messenger ('$path')" ;;
+      esac ;;
+    crates/sqlite-gate)
+      case "$crate" in
+        store|media) ;;
         *) say "$crate: path dependency outside crates/messenger ('$path')" ;;
       esac ;;
     *) say "$crate: path dependency outside crates/messenger ('$path')" ;;

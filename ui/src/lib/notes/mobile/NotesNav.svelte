@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import { ask } from '$lib/core/ui/confirm.svelte';
@@ -16,6 +17,7 @@
   import NavEditSheet from './NavEditSheet.svelte';
   import SmartViewSheet from './SmartViewSheet.svelte';
   import BottomSheet from '$lib/core/mobile/BottomSheet.svelte';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
 
   interface Props {
     open: boolean;
@@ -330,7 +332,7 @@
         </section>
 
         <div class="brand">
-          <img src="/logo.png" alt="" />
+          <span class="brand-mark"><BrandMark module="notes" height={28} /></span>
           <div class="brand-text">
             <span class="brand-name">{$t('app_name')}</span>
             {#if version}<span class="brand-ver">v{version}</span>{/if}
@@ -593,12 +595,7 @@
     padding: var(--sp-3) var(--sp-2) 0;
     border-top: 1px solid var(--border);
   }
-  .brand img {
-    width: 28px;
-    height: 28px;
-    object-fit: contain;
-    flex-shrink: 0;
-  }
+  .brand-mark { display: flex; flex-shrink: 0; color: var(--text); }
   .brand-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .brand-name {
     font-size: var(--fs-sm);

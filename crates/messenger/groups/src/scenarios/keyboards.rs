@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The buttons of a bot in a group (platform-spec §9.7,
 //! the rules of the buttons (sdk/docs/bridge.md, «Buttons under a message»)): the press goes into the group,

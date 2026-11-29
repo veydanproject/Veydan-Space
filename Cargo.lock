@@ -1145,6 +1145,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "sqlx",
  "tempfile",
  "tokio",
@@ -4371,6 +4372,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "tokio",
  "ts-rs",
 ]
@@ -4519,6 +4521,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -6137,8 +6140,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "registry-proto"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 dependencies = [
  "ring",
  "rustls",
@@ -7262,6 +7265,14 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+
+[[package]]
+name = "sqlite-gate"
+version = "0.1.0"
+dependencies = [
+ "sqlx",
+ "tokio",
+]
 
 [[package]]
 name = "sqlite-wasm-rs"
@@ -8996,6 +9007,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "sqlite-gate",
  "sqlx",
  "tauri",
  "tempfile",
@@ -9007,8 +9019,8 @@ dependencies = [
 
 [[package]]
 name = "veydan-denied"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 
 [[package]]
 name = "veydan-lock"
@@ -9080,8 +9092,8 @@ dependencies = [
 
 [[package]]
 name = "veydan-node"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 dependencies = [
  "bytes",
  "h2",
@@ -9192,6 +9204,7 @@ name = "veydan-shell"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "block2",
  "getrandom 0.3.4",
  "jni 0.21.1",
  "ksni",
@@ -9203,6 +9216,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "sqlx",
  "tauri",
  "tauri-plugin-dialog",
@@ -9353,8 +9367,8 @@ dependencies = [
 
 [[package]]
 name = "vlink-client"
-version = "0.4.1"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.1#66144b60b7873a6921994c3a0634972f28cded79"
+version = "0.4.2"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
 dependencies = [
  "bytes",
  "h2",
@@ -9368,8 +9382,8 @@ dependencies = [
 
 [[package]]
 name = "vlink-proto"
-version = "0.4.1"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.1#66144b60b7873a6921994c3a0634972f28cded79"
+version = "0.4.2"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
 dependencies = [
  "bytes",
  "h2",

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The shell: what starts a product assembled from modules.
 //!
@@ -21,6 +22,8 @@ pub mod demo;
 pub mod links;
 pub mod shares;
 mod distribution;
+#[cfg(target_os = "ios")]
+mod ios_away;
 #[cfg(target_os = "ios")]
 mod ios_group;
 mod lock;

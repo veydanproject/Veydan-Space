@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The space of the account by its pools (vcloud-plan.md 4.5, 4.7): the files of the vault first and large, since that is the pool that fills; the text of the vault and the media of chats under it; what takes the room by category when the storage tells. A pool nearly full says so and leads to more room. A plan with a shared storage (`storage.total_bytes`) leads with it instead: one large line for everything, the files, the text and the media under it as figures, with a line of their own only where the plan holds a category to less than the whole. -->
 <script lang="ts">

@@ -138,7 +138,7 @@
     "settings_about_version": "버전",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "라이선스",
-    "settings_about_license_note": "소스 공개(source-available): 자유롭게 읽고, 빌드하고, 실행하고, 수정하고, 재배포할 수 있지만 {app}과(와) 경쟁하는 제품을 만드는 데 사용할 수는 없습니다. OSI 오픈 소스가 아닙니다.",
+    "settings_about_license_note": "{app}은(는) 자유 오픈 소스 프로그램입니다. 자유롭게 사용하고, 읽고, 수정하고, 공유할 수 있습니다. 수정한 버전을 배포하거나 네트워크를 통해 다른 사람에게 제공하는 경우 동일한 라이선스로 공개해야 합니다.",
     "settings_about_link_license": "라이선스 전문 읽기",
     "settings_about_link_summary": "라이선스 요약(5개 언어)",
     "settings_about_link_thirdparty": "서드파티 라이선스",

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- What the cloud has to say over any page: the alerts of a recovery first, then the room that runs out. One column in one corner, so two of them never lie on each other; on a phone it stands above the bar of the navigation. -->
 <script lang="ts">

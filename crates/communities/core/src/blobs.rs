@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The blob hosts of a channel (internal/communities-wire.md §9): every
 //! host of `storage[]` keeps a blob at `<host>/<sha256>`; whoever reads it

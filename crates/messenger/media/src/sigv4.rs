@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! AWS Signature Version 4 for S3-compatible storage (MinIO, Ceph, AWS).
 //! Header-based signing of single requests; no SDK, no chunked signing.

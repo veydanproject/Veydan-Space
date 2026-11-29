@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! «Save as» on iOS (platform-spec 13.6), for every module through
 //! `ui/src/lib/core/ui/saveAs.ts`. iOS has no place outside the app to write

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Scenarios of sub-stages 1.2 and 1.3 (internal/communities-stage1.md
 //! §7): the keeper and the members over the fakes of `testkit`, a relay,

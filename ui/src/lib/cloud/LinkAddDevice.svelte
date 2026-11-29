@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Добавить устройство» (cloud-recovery.md §6, §11): the QR code or the 8 words of the new device, then its 4 words to compare and the lock's password; «Совпадает» sends the account, «Не совпадает» sends nothing. -->
 <script lang="ts">

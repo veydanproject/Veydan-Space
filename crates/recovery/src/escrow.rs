@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Escrow v1 (`internal/cloud-recovery.md` §4): what the owner's device
 //! puts into vstore at `escrow/<hex sha256(auth_pub)>` so that the Recovery

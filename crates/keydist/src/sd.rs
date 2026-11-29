@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Subset Difference (`sd-v1`, Naor–Naor–Lotspiech 2001): the labels, the
 //! generator that walks them down the tree, and the subsets they key.

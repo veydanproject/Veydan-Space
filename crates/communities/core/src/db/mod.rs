@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! `communities.db`: the module's own database, opened and migrated the
 //! way the messenger opens `messenger.db` (crates/messenger/store): one
@@ -73,7 +74,12 @@ impl Db {
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new().max_connections(4).connect_with(options).await.map_err(storage)?;
+        // Closed before an iPhone freezes the app (sqlite-gate).
+        let pool = sqlite_gate::guard(SqlitePoolOptions::new().max_connections(4))
+            .connect_with(options)
+            .await
+            .map_err(storage)?;
+        sqlite_gate::watch(&pool);
         schema::migrations().run(&pool).await.map_err(storage)?;
         Ok(Self { pool, mirrors: Default::default(), retired: Default::default() })
     }

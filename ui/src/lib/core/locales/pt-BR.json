@@ -138,7 +138,7 @@
     "settings_about_version": "Versão",
     "settings_about_copyright": "Copyright © 2026 Veydan Project",
     "settings_about_license": "Licença",
-    "settings_about_license_note": "Código-fonte disponível (source-available): livre para ler, compilar, executar, modificar e redistribuir — mas você não pode usá-lo para criar um produto que concorra com o {app}. Isto não é open source segundo a OSI.",
+    "settings_about_license_note": "{app} é software livre e de código aberto: você pode usá-lo, estudá-lo, modificá-lo e compartilhá-lo. Uma versão modificada que seja distribuída, ou oferecida a outras pessoas por uma rede, deve ser publicada sob a mesma licença.",
     "settings_about_link_license": "Ler a licença completa",
     "settings_about_link_summary": "Resumo da licença (5 idiomas)",
     "settings_about_link_thirdparty": "Licenças de terceiros",

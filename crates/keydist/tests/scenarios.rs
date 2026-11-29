@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The mandatory scenarios of stage 1 (internal/communities-keydist.md,
 //! 11), each for both tree schemes (`cs-v1`, `sd-v1`) and, where it

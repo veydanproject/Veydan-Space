@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import { onMount, onDestroy, untrack } from 'svelte';
@@ -18,6 +19,8 @@
   import Notice from '$lib/core/ui/Notice.svelte';
   import { inspectorApp } from '$lib/core/inspector/inspector.svelte';
   import Icon from '$lib/core/Icon.svelte';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOfProduct } from '$lib/core/brand/marks';
   import { api } from '$lib/core/api';
   import { formatError } from '$lib/core/utils';
   import { updaterStore } from '$lib/core/store/updater.svelte';
@@ -165,7 +168,7 @@
   // The product's own repository (products.json `repo`): releases, licence files.
   const REPO_URL: string = product.repo;
   const RELEASES_URL = `${REPO_URL}/releases/latest`;
-  const LICENSE_URL = 'https://polyformproject.org/licenses/perimeter/1.0.1';
+  const LICENSE_URL = 'https://www.gnu.org/licenses/agpl-3.0.html';
   // What the product's modules are built on (the browser's Camoufox): their links of About.
   const aboutLinks = $derived(registry.active.flatMap((m) => m.about ?? []));
   const summaryUrl = REPO_URL ? `${REPO_URL}/blob/main/LICENSE-SUMMARY.md` : '';
@@ -607,11 +610,9 @@
   <div class="bare" id="about">
     <div class="card about-card">
       <div class="about-head">
-        <span class="about-logo">
-          <img src="/logo.png" alt="" />
-        </span>
+        <!-- The logo with its tagline (core/brand/marks.ts): the name is in it. -->
         <div class="about-head-text">
-          <div class="about-app">{product.name}</div>
+          <span class="about-brand" role="img" aria-label={product.name}><BrandMark module={brandModuleOfProduct(product.id)} kind="tagline" height={56} /></span>
           <div class="about-tagline">{taglineOf($locale)}</div>
         </div>
       </div>
@@ -623,7 +624,7 @@
         </div>
         <div class="about-fact">
           <span class="about-key">{$t('settings_about_license')}</span>
-          <span class="about-value mono">PolyForm Perimeter 1.0.1</span>
+          <span class="about-value mono">AGPL-3.0</span>
         </div>
       </div>
 
@@ -839,14 +840,8 @@
   /* About section */
   .card.about-card { padding: var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4); }
   .about-head { display: flex; align-items: center; gap: var(--sp-3); }
-  .about-head-text { display: flex; flex-direction: column; gap: 2px; }
-  .about-logo {
-    display: flex; align-items: center; justify-content: center;
-    width: var(--sp-12); height: var(--sp-12);
-    flex-shrink: 0;
-  }
-  .about-logo img { width: var(--sp-12); height: var(--sp-12); object-fit: contain; }
-  .about-app { font-size: var(--fs-lg); font-weight: var(--fw-extrabold); color: var(--text); }
+  .about-head-text { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+  .about-brand { display: flex; max-width: 100%; }
   .about-tagline { font-size: var(--fs-sm); color: var(--text-3); }
   /* The facts across the card, a line over and under them. */
   .about-facts { margin: 0 calc(-1 * var(--sp-5)); padding: var(--sp-1) 0; border-top: 1px solid var(--divider); border-bottom: 1px solid var(--divider); }

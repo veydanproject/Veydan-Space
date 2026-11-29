@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -28,6 +29,8 @@
   import { isWrongSecret } from '$lib/core/lock/secret';
   import DataConfirmFields from '$lib/core/DataConfirmFields.svelte';
   import { product } from '$lib/core/product';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOfProduct } from '$lib/core/brand/marks';
   import { ABUSE_MAIL, LEGAL, openLegal } from '$lib/core/legal';
   import { updateCheck } from '$lib/core/store/update-check.svelte';
 
@@ -319,7 +322,7 @@
   <div class="m-section set-h"><Icon name="info" size={16} />{$t('settings_about')}</div>
   <div class="m-list">
     <div class="m-row about-head">
-      <img src="/logo.png" alt="" class="about-logo" />
+      <span class="about-logo about-mark"><BrandMark module={brandModuleOfProduct(product.id)} height={40} /></span>
       <div class="about-text">
         <span class="m-row-label">{product.name}</span>
         <span class="m-row-value mono">{info ? `${info.version} · ${info.os}/${info.arch}` : ''}</span>
@@ -491,6 +494,7 @@
   .update-err { margin-top: var(--sp-2); }
   .about-head { gap: var(--sp-3); }
   .about-logo { width: 40px; height: 40px; object-fit: contain; flex-shrink: 0; }
+  .about-mark { display: flex; justify-content: center; color: var(--text); }
   .about-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .mono { font-size: var(--fs-xs); }
   .under-list { margin-top: var(--sp-2); padding: 0 var(--sp-1); }

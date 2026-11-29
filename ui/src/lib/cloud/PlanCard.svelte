@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- The plan of the account (vcloud-plan.md 4.2, 4.5): its name and state, the day it is paid until, the plan that waits for that day, the three numbers a person feels (room, a file of a chat, how long media stay), and the two ways to change it: the plans and a key. How old the numbers are is said when the server could not be asked. -->
 <script lang="ts">

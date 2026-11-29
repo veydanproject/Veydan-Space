@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Whose profiles and inbox relays this device follows (`SUB_PROFILES`,
 //! `SUB_DM_RELAYS`), and the loop that keeps that list up to date while a

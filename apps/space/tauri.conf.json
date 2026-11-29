@@ -58,7 +58,7 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "publisher": "Veydan Project",
-    "license": "LicenseRef-PolyForm-Perimeter-1.0.1",
+    "license": "AGPL-3.0-only",
     "copyright": "Copyright 2026 Veydan Project",
     "category": "Productivity",
     "longDescription": "Veydan Space is a local-first workspace for multi-account work: isolated browser profiles, proxies, an SSH console with a file manager, notes, passwords with one-time codes, and end-to-end encrypted chat.",

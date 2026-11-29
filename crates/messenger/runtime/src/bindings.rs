@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! TypeScript types of what the runtime hands to the UI, written from the
 //! Rust types themselves so the two cannot drift apart.
@@ -54,7 +55,8 @@ pub const SEARCH_FILE: &str = "../../../ui/src/lib/messenger/generated/search.ts
 pub const BUG_FILE: &str = "../../../ui/src/lib/messenger/generated/bug.ts";
 
 const HEADER: &str = "// SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // Generated from Rust (messenger-runtime/src/bindings.rs). Do not edit:
 // run `make msg-types` after changing the Rust types.

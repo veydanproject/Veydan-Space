@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Deleting the account (vcloud-plan.md 4.6, cloud-api.md 4.4): the word
 //! DELETE and the lock on the screen, `DELETE /cloud/v1/account?confirm=

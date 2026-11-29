@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!--
   The first start over a new data file (platform-spec 12): the frame of the
@@ -14,6 +15,8 @@
   import './onboarding.css';
   import { page } from '$app/state';
   import Icon from '$lib/core/Icon.svelte';
+  import BrandMark from '$lib/core/brand/BrandMark.svelte';
+  import { brandModuleOfProduct } from '$lib/core/brand/marks';
   import { t, type TranslationKey } from '$lib/core/i18n';
   import type { OnboardingStep } from '$lib/core/module';
   import { isMobile } from '$lib/core/platform';
@@ -95,7 +98,9 @@
     <div class="ob" use:portal role="presentation">
       <div class="ob-win" role="dialog" aria-modal="true" aria-label={product.name}>
         <aside class="ob-side">
-          <div class="ob-brand"><img src="/logo.png" alt="" />{product.name}</div>
+          <div class="ob-brand">
+            <BrandMark module={brandModuleOfProduct(product.id)} height={32} />{product.name}
+          </div>
           <ol class="ob-steps">
             {#each steps as s, i (s.id)}
               <li class:on={i === at} class:done={i < at} aria-current={i === at ? 'step' : undefined}>

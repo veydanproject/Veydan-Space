@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Veydan Project
-# SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
 
 [package]
 name = "messenger-store"
@@ -14,6 +15,7 @@ publish.workspace = true
 messenger-core.workspace = true
 messenger-richtext.workspace = true
 sqlx.workspace = true
+sqlite-gate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

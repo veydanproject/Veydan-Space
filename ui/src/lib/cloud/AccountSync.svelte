@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- Sync on the page «Account»: where the data of this device goes and whether it does, and the devices the storage knows. The row leads to the settings of sync, where the storage is chosen and connected: this page only says how it stands. -->
 <script lang="ts">

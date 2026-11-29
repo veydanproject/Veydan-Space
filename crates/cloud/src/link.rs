@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Linking a device (internal/cloud-recovery.md §6, internal/vcloud-plan.md
 //! 5.3, internal/messenger-wire.md §3): the nsec goes from the old device A

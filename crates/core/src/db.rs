@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! The data file `<data dir>/app.db`: one SQLite database carrying the app's
 //! marker in `PRAGMA application_id` and, in the table `schema_modules`, the
@@ -295,17 +296,26 @@ pub async fn settled(pool: &Pool<Sqlite>) -> sqlx::Result<()> {
 }
 
 async fn connect(db_path: &Path) -> Result<Pool<Sqlite>> {
-    Ok(SqlitePoolOptions::new()
+    let pool = SqlitePoolOptions::new()
         .max_connections(5)
-        .after_connect(|conn, _| Box::pin(listen(conn)))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                // Off the screen of an iPhone it holds the app awake (sqlite-gate).
+                sqlite_gate::connected();
+                listen(conn).await
+            })
+        })
         .before_acquire(|conn, _| {
             Box::pin(async move {
                 listen(conn).await?;
                 Ok(true)
             })
         })
+        .after_release(|_, _| Box::pin(async { Ok(sqlite_gate::keep()) }))
         .connect_with(options(db_path).create_if_missing(true))
-        .await?)
+        .await?;
+    sqlite_gate::watch(&pool);
+    Ok(pool)
 }
 
 /// The file at `path` as SQLite gets it: the path itself, not a URL, which

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- «Delete account» (vcloud-plan.md 4.6): always in sight, what goes away said first, then the lock, the word DELETE and the choice of the identity and data of this device; the shares of the trusted people once they exist (stage C5, `SHARES_REVOCABLE`). -->
 <script lang="ts">

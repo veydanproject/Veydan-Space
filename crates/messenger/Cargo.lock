@@ -2166,6 +2166,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "tempfile",
  "tokio",
  "ts-rs",
@@ -2344,6 +2345,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sqlite-gate",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
@@ -3066,8 +3068,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "registry-proto"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 dependencies = [
  "ring",
  "rustls",
@@ -3560,6 +3562,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
+]
+
+[[package]]
+name = "sqlite-gate"
+version = "0.1.0"
+dependencies = [
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]
@@ -4224,13 +4234,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veydan-denied"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 
 [[package]]
 name = "veydan-node"
-version = "0.1.1"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.1#4560b035f743fd6c02202f14b35fa574da104e2f"
+version = "0.1.2"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
 dependencies = [
  "bytes",
  "h2",
@@ -4246,8 +4256,8 @@ dependencies = [
 
 [[package]]
 name = "vlink-client"
-version = "0.4.1"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.1#66144b60b7873a6921994c3a0634972f28cded79"
+version = "0.4.2"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
 dependencies = [
  "bytes",
  "h2",
@@ -4261,8 +4271,8 @@ dependencies = [
 
 [[package]]
 name = "vlink-proto"
-version = "0.4.1"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.1#66144b60b7873a6921994c3a0634972f28cded79"
+version = "0.4.2"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
 dependencies = [
  "bytes",
  "h2",

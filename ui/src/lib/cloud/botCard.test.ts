@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 // The cards of the bot of Veydan Cloud in its chat (cloud-recovery.md §10,
 // messenger-wire.md §3): fixed words by the type, the values of the table

@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- Under the oldest restored message of an open chat, while the older months of this chat's scope come back from the archive (messenger-archive-plan.md section 5). The row of "loading" the chat already has, with the same icon. -->
 <script lang="ts">

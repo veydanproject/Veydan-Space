@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Veydan Project
-// SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
 
 //! Tauri adapter for the messenger module.
 //!
@@ -1239,12 +1240,18 @@ pub async fn messenger_presence_foreground(
     messenger: tauri::State<'_, MessengerState>,
     app: tauri::AppHandle,
 ) -> CmdResult<()> {
-    let rt = if visible { messenger.runtime_unlocked().await? } else { messenger.runtime()? };
-    if !visible {
-        // Out of sight: the open months of the archive with news are written.
-        crate::sync::background(&app);
-    }
-    rt.presence_foreground(visible).await.map_err(map_err)
+    // Boxed: the bridge thread of Android carries only the box
+    // (`command_futures`; back on the screen the transfers stopped away are
+    // taken up again, a large future).
+    Box::pin(async move {
+        let rt = if visible { messenger.runtime_unlocked().await? } else { messenger.runtime()? };
+        if !visible {
+            // Out of sight: the open months of the archive with news are written.
+            crate::sync::background(&app);
+        }
+        rt.presence_foreground(visible).await.map_err(map_err)
+    })
+    .await
 }
 
 /// The page reads this chat now (said again while the user does something

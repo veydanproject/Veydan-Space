@@ -1,5 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Veydan Project -->
-<!-- SPDX-License-Identifier: LicenseRef-PolyForm-Perimeter-1.0.1 -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <!-- A request of recovery through the trusted people (`veydan://recover/…`, cloud-recovery.md §8.5): who asks, and the way to «Подтвердить восстановление» of the module cloud, where the code is compared and the talk by voice is confirmed. -->
 <script lang="ts">
