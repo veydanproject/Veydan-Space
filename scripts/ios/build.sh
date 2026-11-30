@@ -95,17 +95,11 @@ case "$MODE" in
       echo ">> a signed build needs APPLE_API_ISSUER, APPLE_API_KEY and APPLE_API_KEY_PATH (automatic signing) or IOS_CERTIFICATE, IOS_CERTIFICATE_PASSWORD and IOS_MOBILE_PROVISION (13.6)"
       exit 1
     fi
-    # The share extension (<identifier>.share, Space and Chat) is a target of
-    # its own, and the tauri CLI writes the team into the app's target alone:
-    # without one the extension reached TestFlight signed without its
-    # entitlements — no app group, «no app group» on the phone (the rc of
-    # Space and Chat, 2026-11-30). It gets the team here, as
-    # scripts/ios/device-env.sh gives it for a build on the phone; a team
-    # line already in front of it is replaced, so a second run adds none.
-    for pbx in "$GEN_APPLE"/*.xcodeproj/project.pbxproj; do
-      IOS_SHARE_ID="$PRODUCT_IOS_IDENTIFIER.share" IOS_TEAM="$APPLE_DEVELOPMENT_TEAM" perl -0pi -e \
-        's{^([ \t]*)(?:DEVELOPMENT_TEAM = [^;\n]*;\n[ \t]*)?PRODUCT_BUNDLE_IDENTIFIER = \Q$ENV{IOS_SHARE_ID}\E;}{${1}DEVELOPMENT_TEAM = $ENV{IOS_TEAM};\n${1}PRODUCT_BUNDLE_IDENTIFIER = $ENV{IOS_SHARE_ID};}mg' "$pbx"
-    done
+    # The tauri CLI archives every target unsigned and signs the app alone;
+    # the app signs its share extension (Space, Chat) ad hoc with the
+    # extension's entitlements in that archive (the phase "Sign The Share
+    # Extension" of gen/apple/project.yml), so the export keeps its app group;
+    # check-ipa.sh below refuses an .ipa where it did not.
     # The build archives and signs, then exports through Apple. When the
     # export alone fails on a lost network (scripts/ios/apple-net.sh), it is
     # done again from the archive just made — the build is not — at most

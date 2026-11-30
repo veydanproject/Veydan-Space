@@ -10,8 +10,8 @@
 # provisioning profile grants app groups must carry them in its own
 # signature: a bundle signed without them cannot open the container of the
 # group, and the share extension then says «no app group» (the rc of Space
-# and Chat, 2026-11-30: the extension had no team, and its signature no
-# entitlements). Prints what each bundle carries; fails on the first that
+# and Chat, 2026-11-30: the tauri CLI archived the extension unsigned, and
+# the export gave its signature no entitlements). Prints what each bundle carries; fails on the first that
 # lacks a group its profile grants. macOS only (codesign, security, plutil).
 set -euo pipefail
 IPA="${1:?usage: check-ipa.sh <file.ipa>}"

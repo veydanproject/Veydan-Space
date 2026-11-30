@@ -117,6 +117,26 @@ targets:
         outputFiles:
           - $(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a
           - $(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a
+    # The tauri CLI archives with the signing off for every target
+    # (CODE_SIGNING_ALLOWED=NO, CODE_SIGN_ENTITLEMENTS="") and then signs
+    # the app alone: the share extension reached the export unsigned, and
+    # the export, which keeps the entitlements of each signature it finds,
+    # gave it none — no app group, «no app group» on the phone (the rc of
+    # Space and Chat, 2026-11-30). Whenever the build does not sign, the
+    # extension embedded here is signed ad hoc with its own entitlements
+    # (here, not in its target, which strips its binary after its phases);
+    # the export signs it again with the profile and keeps the group. A
+    # build that signs (a phone, the simulator) is left to Xcode.
+    postBuildScripts:
+      - script: |
+          [ "${CODE_SIGNING_ALLOWED:-YES}" = NO ] || exit 0
+          ext="$TARGET_BUILD_DIR/$WRAPPER_NAME/PlugIns/VeydanShare.appex"
+          [ -d "$ext" ] || { echo "error: $ext is not embedded"; exit 1; }
+          /usr/bin/codesign --force --sign - --timestamp=none --generate-entitlement-der \
+            --entitlements "$SRCROOT/ShareExtension/ShareExtension.entitlements" "$ext"
+          echo "share extension: signed ad hoc with its entitlements (the build signs nothing)"
+        name: Sign The Share Extension
+        basedOnDependencyAnalysis: false
   # The share extension («Поделиться» into Veydan from another app,
   # internal/messenger-wire.md §5): a process of its own that opens the
   # app's data in the container of the app group and sends by itself. Its

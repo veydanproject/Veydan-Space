@@ -530,6 +530,7 @@
 				A2DA9097A28CD60785F445A7 /* Resources */,
 				5D2A73EE4BA1C10BE865A59F /* Frameworks */,
 				D07894D9C09079A95BE56E6F /* Embed Foundation Extensions */,
+				F1A94B0FBFC61ECE7DD5F298 /* Sign The Share Extension */,
 			);
 			buildRules = (
 			);
@@ -693,6 +694,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "PATH=/opt/homebrew/bin:$PATH bash $SRCROOT/../../../../scripts/ios/share-ext.sh space ${PLATFORM_NAME:?} ${CONFIGURATION:?} $SRCROOT/Externals/share/${PLATFORM_NAME:?}/${CONFIGURATION:?}";
+		};
+		F1A94B0FBFC61ECE7DD5F298 /* Sign The Share Extension */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign The Share Extension";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "[ \"${CODE_SIGNING_ALLOWED:-YES}\" = NO ] || exit 0\next=\"$TARGET_BUILD_DIR/$WRAPPER_NAME/PlugIns/VeydanShare.appex\"\n[ -d \"$ext\" ] || { echo \"error: $ext is not embedded\"; exit 1; }\n/usr/bin/codesign --force --sign - --timestamp=none --generate-entitlement-der \\\n  --entitlements \"$SRCROOT/ShareExtension/ShareExtension.entitlements\" \"$ext\"\necho \"share extension: signed ad hoc with its entitlements (the build signs nothing)\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
