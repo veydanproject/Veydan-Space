@@ -85,9 +85,17 @@
         }
       }
     },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
+    },
     "macOS": {
       "signingIdentity": "-",
-      "entitlements": "Entitlements.plist"
+      "entitlements": "Entitlements.plist",
+      "files": {
+        "Resources/English.lproj/InfoPlist.strings": "macos/English.lproj/InfoPlist.strings"
+      }
     },
     "icon": [
       "icons/32x32.png",

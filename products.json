@@ -112,6 +112,8 @@
     "space": {
       "kind": "product",
       "app": "apps/space",
+      "label": "vSpace",
+      "phoneName": "Veydan",
       "tagline": {
         "en": "A workspace for multi-accounting.",
         "ru": "Рабочее пространство для мультиаккаунтинга.",

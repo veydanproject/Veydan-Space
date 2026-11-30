@@ -913,7 +913,7 @@
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = "$(inherited) -force_load $(SRCROOT)/../../../../data/toolchains/webrtc/webrtc-89d790b/ios-device-arm64-release/lib/libwebrtc-objc.a";
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = "$(inherited) -force_load $(SRCROOT)/../../../../data/toolchains/webrtc/webrtc-89d790b/ios-simulator-arm64-release/lib/libwebrtc-objc.a";
 				PRODUCT_BUNDLE_IDENTIFIER = net.veydan.mobile;
-				PRODUCT_NAME = Veydan;
+				PRODUCT_NAME = vSpace;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 				VALID_ARCHS = arm64;
@@ -946,7 +946,7 @@
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = "$(inherited) -force_load $(SRCROOT)/../../../../data/toolchains/webrtc/webrtc-89d790b/ios-device-arm64-release/lib/libwebrtc-objc.a";
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = "$(inherited) -force_load $(SRCROOT)/../../../../data/toolchains/webrtc/webrtc-89d790b/ios-simulator-arm64-release/lib/libwebrtc-objc.a";
 				PRODUCT_BUNDLE_IDENTIFIER = net.veydan.mobile;
-				PRODUCT_NAME = Veydan;
+				PRODUCT_NAME = vSpace;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 				VALID_ARCHS = arm64;

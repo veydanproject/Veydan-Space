@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg width="100%" height="100%" viewBox="0 0 1024 1024" version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:space="preserve" xmlns:affinity="https://www.affinity.studio/" style="fill-rule:evenodd;clip-rule:evenodd;stroke-linejoin:round;stroke-miterlimit:2;">
+    <g transform="matrix(1,0,0,1,-2500,-24934)">
+        <g id="A8---Android-монохром--monochrome-" affinity:id="A8 — Android монохром (monochrome)">
+            <rect id="холст-1024--прозрачный-" affinity:id="холст 1024 (прозрачный)" x="2500" y="24934" width="1024" height="1024" style="fill:white;fill-opacity:0;"/>
+            <g id="знак" transform="matrix(2.18745,0,0,2.18745,-1335.581506,19138.16)">
+                <g id="низ" transform="matrix(0.223138,0,0,0.223138,1847.715343,2752.110129)">
+                    <path id="bottom-left---белая-подложка" affinity:id="bottom-left — белая подложка" d="M202.8,280.8L626.5,1001L626.5,1093C385.9,975 179.2,766.5 191,503.5C194.4,427.1 191.7,359.4 202.8,280.8Z" style="fill:white;"/>
+                    <path id="bottom-left" d="M202.8,280.8L626.5,1001L626.5,1093C385.9,975 179.2,766.5 191,503.5C194.4,427.1 191.7,359.4 202.8,280.8Z" style="fill:white;"/>
+                    <path id="bottom-right---белая-подложка" affinity:id="bottom-right — белая подложка" d="M1050.2,280.8C1061.3,359.4 1058.6,427.1 1062,503.5C1073.8,766.5 867.1,975 626.5,1093L626.5,1001L1050.2,280.8Z" style="fill:white;"/>
+                    <path id="bottom-right" d="M1050.2,280.8C1061.3,359.4 1058.6,427.1 1062,503.5C1073.8,766.5 867.1,975 626.5,1093L626.5,1001L1050.2,280.8Z" style="fill:white;"/>
+                </g>
+                <g id="верх" transform="matrix(0.223138,0,0,0.223138,1847.715343,2752.110129)">
+                    <path id="top-left---белая-подложка" affinity:id="top-left — белая подложка" d="M462,330L232.5,266.5L626.5,86L626.5,605.164L462,330Z" style="fill:white;"/>
+                    <path id="top-left" d="M462,330L232.5,266.5L626.5,86L626.5,605.164L462,330Z" style="fill:white;"/>
+                    <path id="top-right---белая-подложка" affinity:id="top-right — белая подложка" d="M626.5,605.164L626.5,86L1020.5,266.5L791,330L626.809,605.681L626.5,605.164Z" style="fill:white;"/>
+                    <path id="top-right" d="M626.5,605.164L626.5,86L1020.5,266.5L791,330L626.809,605.681L626.5,605.164Z" style="fill:white;"/>
+                </g>
+            </g>
+        </g>
+    </g>
+</svg>

@@ -164,14 +164,17 @@ export function productFromEnv(env = process.env, manifest = readManifest()) {
   if (typeof port !== 'number') {
     throw new Error(`product ${name}: no dev port for ${platform} in products.json (devPort, androidDevPort, iosDevPort; 11.4)`);
   }
-  // The name the user reads: productName of the product's Tauri config (13.1),
-  // the phone config's (tauri.android.conf.json, tauri.ios.conf.json) where it
-  // has one (Space is "Veydan" on a phone).
-  const productName = (/** @type {string} */ file) => {
-    const conf = path.resolve(ROOT, target.app, file);
-    return fs.existsSync(conf) ? JSON.parse(fs.readFileSync(conf, 'utf8')).productName : undefined;
-  };
-  const title = (platform !== 'desktop' && productName(`tauri.${platform}.conf.json`)) || productName('tauri.conf.json');
+  // The name the user reads: productName of the product's Tauri config (13.1).
+  // Never the productName of a phone's config (tauri.android.conf.json,
+  // tauri.ios.conf.json): that one is the label under the icon (13.7). A
+  // product called otherwise on a phone says so in products.json, "phoneName"
+  // (Space is "Veydan" there).
+  const conf = path.resolve(ROOT, target.app, 'tauri.conf.json');
+  const productName = fs.existsSync(conf) ? JSON.parse(fs.readFileSync(conf, 'utf8')).productName : undefined;
+  if (target.phoneName !== undefined && (typeof target.phoneName !== 'string' || !target.phoneName)) {
+    throw new Error(`product ${name}: "phoneName" in ${rel(MANIFEST)} is not a name (13.7)`);
+  }
+  const title = (platform !== 'desktop' && target.phoneName) || productName;
   if (typeof title !== 'string' || !title) {
     throw new Error(`product ${name}: no productName in ${target.app}/tauri.conf.json; the UI names the product by it (13.5)`);
   }

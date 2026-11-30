@@ -10,7 +10,7 @@ configs:
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: Veydan
+      PRODUCT_NAME: vSpace
       PRODUCT_BUNDLE_IDENTIFIER: net.veydan.mobile
 targetTemplates:
   app:
@@ -154,7 +154,7 @@ targets:
     info:
       path: ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: Veydan
+        CFBundleDisplayName: vSpace
         CFBundleShortVersionString: 5.2.3
         CFBundleVersion: "5.2.3"
         NSExtension:

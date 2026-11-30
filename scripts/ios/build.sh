@@ -14,7 +14,7 @@
 #                                                    # with the Apple variables the CLI reads (13.6)
 # The product is space when none is given. Arguments after the mode go to
 # `tauri ios build`. What is built lands in release-assets/ios/, named for
-# a release (Veydan_5.2.0_ios-arm64-unsigned.ipa).
+# a release (vSpace_5.2.0_ios-arm64-unsigned.ipa).
 #
 # Each product builds into data/target-ios/<product>, as Android does
 # (scripts/android/apk.sh). gen/apple/build is removed first: the CLI of

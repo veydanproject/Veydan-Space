@@ -1,0 +1,11 @@
+/* SPDX-FileCopyrightText: 2026 Veydan Project */
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Additional terms of the licence (its section 7): NOTICE.md */
+
+/* The name Finder, the Dock and Launchpad show for the app: the label of the
+   product (products.json "label"), while the bundle stays "<productName>.app".
+   macOS shows it as long as CFBundleDisplayName of Info.plist is the file
+   name of the bundle, which the bundler makes of productName; a bundle the
+   user renamed shows the name it was given. English.lproj and not en.lproj: a
+   bundle without any localization is "English" to macOS, and so it stays. */
+"CFBundleDisplayName" = "vSpace";

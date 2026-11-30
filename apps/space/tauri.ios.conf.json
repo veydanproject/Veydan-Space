@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Veydan",
+  "productName": "vSpace",
   "identifier": "net.veydan.mobile",
   "build": {
     "devUrl": "http://localhost:1432",
@@ -9,7 +9,7 @@
   "app": {
     "windows": [
       {
-        "title": "Veydan",
+        "title": "vSpace",
         "width": 420,
         "height": 860,
         "allowLinkPreview": false,

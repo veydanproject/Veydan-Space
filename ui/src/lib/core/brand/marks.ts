@@ -3,27 +3,32 @@
 // Additional terms of the licence (its section 7): NOTICE.md
 
 // The marks of the brand inside the apps, from the owner's brand pack
-// (2026-11-29). The rule of the owner: the icon of an app (the launcher, the
+// (2026-11-29; the marks of the modules from its sea pack of 2026-11-30, Space
+// with the shield of Veydan). The rule of the owner: the icon of an app (the launcher, the
 // dock, the store) is the glossy shield (apps/<product>/app-icon.png); inside
 // the apps the matte one is shown; the full logo with the tagline where it
 // fits (the first screen, About).
 //
-// Every mark is drawn twice: `-light` for the light theme (a dark V, dark
-// letters), `-dark` for the dark theme (light ones); BrandMark shows the one
-// of the current theme. The files are the pack's own, cut to their inked box
-// (their viewBox), without the XML prologue:
-//   symbol   the matte shield alone (05 icons, matte), inline;
-//   logo     the matte shield and the name (03 small logo, matte), inline;
+// A mark is drawn twice: `-light` for the light theme (dark letters),
+// `-dark` for the dark theme (light ones); BrandMark shows the one of the
+// current theme. A symbol drawn alike in both themes has one file without the
+// suffix (Chat's bubbles, Notes' coral, Pass's shell, Cloud's cloud). The
+// files are the pack's own, the text of the ™ and the taglines turned into
+// curves (Veydan Sans), made smaller by svgo, cut to their inked box (their
+// viewBox), without the XML prologue:
+//   symbol   the matte mark alone (05 icons, matte; the full drawing of a
+//            module, not its simplified small form: the owner, 2026-11-30 —
+//            the screens of today show it whole even at 30 px), inline;
+//   logo     the matte mark and the name (03 small logo, matte), inline;
 //   tagline  the glossy logo with the tagline (02), as an image: ten times
-//            the weight of the others, loaded only where it is shown; Cloud
-//            has none yet (the owner, 2026-11-29).
+//            the weight of the others, loaded only where it is shown.
 //
 // Space shows the mark of the module the user is in (Chat in the messenger,
 // Notes in the notes...); every other product its own.
 
 import { product } from '$lib/core/product';
 
-const raw = import.meta.glob('./svg/*-{symbol,logo}-{light,dark}.svg', {
+const raw = import.meta.glob(['./svg/*-symbol.svg', './svg/*-{symbol,logo}-{light,dark}.svg'], {
   query: '?raw',
   import: 'default',
   eager: true,
@@ -64,27 +69,31 @@ export function brandModuleOfProduct(id: string): BrandModule {
   return (MODULES as string[]).includes(id) ? (id as BrandModule) : 'space';
 }
 
-/** Whether a module has a mark of this kind (Cloud has no tagline). */
+/** Whether a mark is drawn apart for each theme (else one file serves both). */
+export function brandThemed(module: BrandModule, kind: Exclude<BrandKind, 'tagline'>): boolean {
+  return `./svg/${module}-${kind}-light.svg` in raw;
+}
+
+/** Whether a module has a mark of this kind. */
 export function brandHas(module: BrandModule, kind: BrandKind): boolean {
   return kind === 'tagline' ? `./svg/${module}-tagline-light.svg` in urls : true;
 }
 
 function source(module: BrandModule, kind: BrandKind, theme: BrandTheme): string {
   const file = `./svg/${module}-${kind}-${theme}.svg`;
-  const found = kind === 'tagline' ? urls[file] : raw[file];
+  const found = kind === 'tagline' ? urls[file] : (raw[file] ?? raw[`./svg/${module}-${kind}.svg`]);
   if (!found) throw new Error(`no mark ${file}`);
   return found;
 }
 
-// The shields are one shape at one scale in every file (872 units wide), but
-// Chat's box is lower: the slit takes the tip off, its inked top stands 16
-// units under the others'. Every symbol is shown in the box of the tallest,
-// its bottom on the bottom: at one height all the shields are the same size.
-const SYMBOL_H = Math.max(...MODULES.map((m) => viewBox(source(m, 'symbol', 'light'))[3]));
-
+// The symbols are of every shape (the shield is taller than wide, Notes'
+// coral wider than tall): each is shown in a square around its centre, its
+// longer side the side of the square, so every symbol takes one box and a
+// switch of the module in Space does not move the bar.
 function symbolBox(module: BrandModule): number[] {
   const [x, y, w, h] = viewBox(source(module, 'symbol', 'light'));
-  return [x, y + h - SYMBOL_H, w, SYMBOL_H];
+  const side = Math.max(w, h);
+  return [x - (side - w) / 2, y - (side - h) / 2, side, side];
 }
 
 function box(module: BrandModule, kind: BrandKind): number[] {
@@ -111,9 +120,10 @@ function viewBox(svg: string): number[] {
 // The boxes of the tagline files (they are loaded by URL, not read here).
 const ASPECT_TAGLINE: Partial<Record<BrandModule, number[]>> = {
   space: [0, 0, 1160.4, 294.9],
-  chat: [0, 0, 940.5, 290.3],
-  notes: [0, 0, 1118.4, 275.3],
-  pass: [0, 0, 965.5, 305.7],
+  chat: [0, 0, 981.5, 290.5],
+  notes: [0, 0, 1271.4, 275.4],
+  pass: [0, 0, 1052, 305.6],
+  cloud: [0, 0, 1109, 297.2],
 };
 
 let serial = 0;

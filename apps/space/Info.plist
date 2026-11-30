@@ -6,5 +6,7 @@
   <string>Record audio notes</string>
   <key>NSCameraUsageDescription</key>
   <string>Record video notes</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
 </dict>
 </plist>

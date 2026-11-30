@@ -53,8 +53,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::ipc::{Channel, Response};
+use tauri::Manager;
 use tokio::sync::watch;
 use veydan_core::CmdResult;
+use veydan_shell::Shell;
 
 /// The header before the planes of a frame on the channel, little-endian:
 /// `width: u32`, `height: u32`, `rotation: u32` (0, 90, 180, 270 degrees
@@ -505,9 +507,14 @@ pub async fn messenger_call_set_nodes(
 // ─── The call nodes of the settings ─────────────────────────────────────────
 
 /// What this device calls itself in the list of devices of a private
-/// node it is invited to: the product and the platform.
+/// node it is invited to: the product and the platform. The product by its
+/// name, not by `productName` of the config, which on a phone is the label
+/// under the icon (`vChat`).
 fn device_name(app: &tauri::AppHandle) -> String {
-    let product = app.config().product_name.clone().unwrap_or_else(|| app.package_info().name.clone());
+    let product = match app.try_state::<Shell>() {
+        Some(shell) => shell.product().name.to_string(),
+        None => app.package_info().name.clone(),
+    };
     let platform = match std::env::consts::OS {
         "android" => "Android",
         "linux" => "Linux",

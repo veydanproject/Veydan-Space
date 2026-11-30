@@ -26,7 +26,12 @@ if [ "$(uname -s)" = Darwin ]; then
   tauri_cli_ready
   cd "$ROOT_DIR"
   "$TAURI_CLI" build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
-  app="$(ls -d "$ROOT_DIR/data/target/release/bundle/macos/"*.app | head -n 1)"
+  # The bundle of this product: the folder keeps those of the others built before.
+  app="$ROOT_DIR/data/target/release/bundle/macos/$PRODUCT_NAME.app"
+  if [ ! -d "$app" ]; then
+    echo ">> $app is missing after the build" >&2
+    exit 1
+  fi
   dest="$HOME/Applications"
   mkdir -p "$dest"
   rm -rf "$dest/$(basename "$app")"
