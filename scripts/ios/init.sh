@@ -58,9 +58,12 @@ grep -qF 'ui/node_modules/.bin/tauri ios xcode-script' "$spec" || { echo ">> $sp
 # The Objective-C layer of libwebrtc, force-loaded (env.sh, webrtc_objc_layer:
 # why not -ObjC), for the phone and for the simulator each, by a path of the
 # checkout: the archives lie under data/toolchains/webrtc of the root, four
-# levels above the project. A product without the engine (no archive) gets
-# no flag. The frameworks come from bundle.iOS.frameworks of the config.
-if [ -f "$WEBRTC_DIR/$WEBRTC_TAG/ios-device-arm64-release/lib/libwebrtc-objc.a" ]; then
+# levels above the project. A product without the engine (no archive, or
+# no messenger: Notes, Pass) gets no flag — the layer names libwebrtc's C++,
+# which only the messenger's libapp.a carries, and the link would fail on
+# it. The frameworks come from bundle.iOS.frameworks of the config.
+if [ -f "$WEBRTC_DIR/$WEBRTC_TAG/ios-device-arm64-release/lib/libwebrtc-objc.a" ] \
+  && grep -q 'veydan-messenger-app' "$APP_DIR/Cargo.toml"; then
   OBJC_LAYER="\$(SRCROOT)/../../../../data/toolchains/webrtc/$WEBRTC_TAG" perl -pi -e 's|^(\s*)ENABLE_BITCODE: false$|$1ENABLE_BITCODE: false\n$1OTHER_LDFLAGS[sdk=iphoneos*]: \$(inherited) -force_load $ENV{OBJC_LAYER}/ios-device-arm64-release/lib/libwebrtc-objc.a\n$1OTHER_LDFLAGS[sdk=iphonesimulator*]: \$(inherited) -force_load $ENV{OBJC_LAYER}/ios-simulator-arm64-release/lib/libwebrtc-objc.a|' "$spec"
   grep -qF 'libwebrtc-objc.a' "$spec" || { echo ">> $spec: OTHER_LDFLAGS could not be set (no ENABLE_BITCODE line)"; exit 1; }
 fi

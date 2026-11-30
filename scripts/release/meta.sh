@@ -118,8 +118,9 @@ esac
 
 APP="$(jq -r --arg p "$PRODUCT" '.targets[$p].app' products.json)"
 # iOS is built for an rc and a release of a product whose folder holds its
-# Xcode project (gen/apple, what scripts/ios/build.sh builds from): Space
-# today. A product without one has no iOS app, and its release no .ipa.
+# Xcode project (gen/apple, what scripts/ios/build.sh builds from): Space,
+# Notes and Chat. A product without one (Pass) has no iOS app, and its
+# release no .ipa.
 if [ "$KIND" != "dev" ] && [ -d "$APP/gen/apple" ]; then
   PLATFORMS="$PLATFORMS ios"
 fi

@@ -256,7 +256,7 @@ Thank you to the authors of the following Cargo crates:
 | ctr | 0.10.1 | MIT OR Apache-2.0 |
 | ctutils | 0.4.8 | Apache-2.0 OR MIT |
 | curve25519-dalek | 4.1.3 | BSD-3-Clause |
-| curve25519-dalek | 5.0.0 | BSD-3-Clause |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause |
 | curve25519-dalek-derive | 0.1.1 | MIT OR Apache-2.0 |
 | cxx | 1.0.202 | MIT OR Apache-2.0 |
 | cxx-build | 1.0.202 | MIT OR Apache-2.0 |
