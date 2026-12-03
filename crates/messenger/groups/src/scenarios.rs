@@ -165,6 +165,28 @@ impl World {
             guard += 1;
             assert!(guard < 2_000, "the world does not settle");
             self.notes.append(&mut outcome.notes);
+            // Told to listen anew, the runtime asks the relay for the
+            // history of a group I am getting into: its journal lives there
+            // (a welcome without the journal brings the keys alone).
+            if outcome.resubscribe && self.devices[origin].online {
+                let mut joining = vec![];
+                for g in self.devices[origin].svc.list(&self.pk(origin)).await.unwrap() {
+                    if g.membership == "joining" {
+                        joining.push(g.id);
+                    }
+                }
+                if !joining.is_empty() {
+                    let mut all = self.relay.clone();
+                    all.reverse();
+                    for e in all {
+                        let h = e.json["tags"].as_array().and_then(|t| t.iter().find(|t| t[0] == "h")).and_then(|t| t[1].as_str()).unwrap_or("");
+                        if joining.iter().any(|g| g == h) {
+                            let o = self.deliver(origin, &Wire::Group(e), true).await;
+                            queue.push_back((origin, o));
+                        }
+                    }
+                }
+            }
             for g in std::mem::take(&mut outcome.maintain) {
                 self.tick();
                 let d = &self.devices[origin];
@@ -219,7 +241,7 @@ impl World {
                     group_id: tag("h").unwrap(),
                     sender: PubKey::parse(&ev.pubkey.to_hex()).unwrap(),
                     created_at: Timestamp(ev.created_at.as_secs() as i64),
-                    kind: 9,
+                    kind: ev.kind.as_u16(),
                     key_id: tag("k"),
                     ciphertext: ev.content.clone(),
                     reply_to: None,
@@ -3725,5 +3747,365 @@ async fn a_typing_in_a_group_is_a_word_for_the_screen_alone() {
     assert!(o.events.iter().all(|e| e.name != UI_EVENT_GROUP_TYPING), "my own says nothing");
 }
 
+// ─── The journal outlives the relay's term (2026-12-02) ─────────────────────
+
+const DAY: i64 = 86_400;
+
+impl World {
+    /// The relay's term: what is older goes, but for the words of the
+    /// journal (`KIND_GROUP_JOURNAL` is not among the kinds a relay deletes
+    /// by its term, as `RETENTION_KINDS` of vrelay and the retention of
+    /// strfry name 1059 and 9 only).
+    fn relay_forgets_older_than(&mut self, secs: i64) {
+        let floor = self.clock.now().secs() - secs;
+        self.relay.retain(|e| {
+            e.json["kind"].as_u64() == Some(u64::from(crate::wire::KIND_GROUP_JOURNAL)) || e.json["created_at"].as_i64().unwrap_or(0) >= floor
+        });
+    }
+
+    fn relay_count(&self, kind: u16) -> usize {
+        self.relay.iter().filter(|e| e.json["kind"].as_u64() == Some(u64::from(kind))).count()
+    }
+}
+
+/// The bug of 2026-12-02: the relay deletes group events after its term
+/// (7 days on production), and the journal of the group was among them,
+/// so whoever opened the link of a group older than a week found no
+/// `create` and stayed «joining» for ever. The journal has its own kind
+/// now, which the relay keeps: the newcomer builds it, joins, and reads
+/// what the relay still holds.
+#[tokio::test]
+async fn a_public_group_older_than_the_relay_keeps_lets_newcomers_in() {
+    let mut w = World::new();
+    let alice = w.person().await;
+    let bob = w.person().await;
+    let carol = w.person().await;
+    let g = w.create(alice, GroupKind::Public, "Town square", true).await;
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(bob, &link).await;
+    w.catch_up(bob).await;
+    w.say(alice, &g, "day 0").await;
+    w.clock.0.fetch_add(8 * DAY, Ordering::SeqCst);
+    w.say(alice, &g, "day 8").await;
+    w.say(bob, &g, "day 8 bob").await;
+    let before = w.relay.len();
+    w.relay_forgets_older_than(7 * DAY);
+    assert!(w.relay.len() < before, "the relay forgot the first day");
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_JOURNAL), 2, "create and join, kept whatever their age");
+
+    w.open_link(carol, &link).await;
+    w.catch_up(carol).await;
+    let v = w.devices[carol].group(&g).await.expect("the group");
+    assert_eq!(v.membership, "joined");
+    assert_eq!(w.devices[carol].texts(&g).await, vec!["day 8", "day 8 bob"], "what the relay still holds");
+    assert_eq!(w.devices[alice].group(&g).await.unwrap().members.len(), 3);
+    assert!(w.notes.is_empty(), "{:?}", w.notes);
+}
+
+/// A build of before the journal's kind published the journal under kind 9;
+/// this one reads it there too (`OPS_ALSO_AS_KIND_9` is off: it publishes
+/// the journal's kind alone). A device that hears an operation under both
+/// kinds ends with one journal: an operation counts once, whatever kind
+/// brought it.
+#[tokio::test]
+async fn an_operation_under_kind_9_too_counts_once() {
+    let mut w = World::new();
+    let alice = w.person().await;
+    let bob = w.person().await;
+    let carol = w.person().await;
+    let g = w.create(alice, GroupKind::Public, "Town square", true).await;
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(bob, &link).await;
+    w.catch_up(bob).await;
+    w.say(alice, &g, "one").await;
+    w.act(alice, &g, OpBody::RotateLink { link_epoch: 1 }).await.unwrap();
+    // create, join, rotate_link, and the chain of the older key; the message.
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_JOURNAL), 4);
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_EVENT), 1, "the journal leaves under its kind alone");
+
+    // As a build of before would have published them: the same operations under kind 9.
+    let copies = {
+        let d = &w.devices[alice];
+        let log = d.svc.need_log(&g).await.unwrap();
+        let key = d.svc.key(&g, log.state().current_key.as_ref().unwrap()).await.unwrap().unwrap();
+        let mut out = vec![];
+        for signed in d.svc.signed_ops(&g).await.unwrap() {
+            let event: Event = serde_json::from_value(signed).unwrap();
+            out.push(GroupService::scoped(&g, crate::wire::seal_op_as_kind_9(&g, &key, &event, &d.keys).unwrap()));
+        }
+        out
+    };
+    assert_eq!(copies.len(), 3);
+    w.tick();
+    w.run(alice, Outcome { publish: copies, ..Default::default() }).await;
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_EVENT), 1 + 3);
+
+    let ops = w.devices[alice].svc.need_log(&g).await.unwrap().len();
+    assert_eq!(ops, 3, "the copies added no operation");
+    // Bob heard the copies as they came; he reads the relay whole too.
+    w.catch_up(bob).await;
+    let log = w.devices[bob].svc.need_log(&g).await.unwrap();
+    assert_eq!(log.len(), ops, "one journal");
+    assert_eq!(w.devices[bob].texts(&g).await, vec!["one"]);
+    // A third reads it whole from the start, by the new link.
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(carol, &link).await;
+    w.catch_up(carol).await;
+    assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joined");
+    assert_eq!(w.devices[carol].svc.need_log(&g).await.unwrap().len(), ops + 1);
+    assert_eq!(w.devices[carol].texts(&g).await, vec!["one"], "the chain gave the older key");
+    assert!(w.notes.is_empty(), "{:?}", w.notes);
+}
+
+/// The kind of the journal carries the journal. A message under it would
+/// be one the relay never deletes; a reader drops it.
+#[tokio::test]
+async fn a_message_under_the_kind_of_the_journal_is_dropped() {
+    let mut w = World::new();
+    let alice = w.person().await;
+    let bob = w.person().await;
+    let g = w.create(alice, GroupKind::Public, "Town square", true).await;
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(bob, &link).await;
+    w.catch_up(bob).await;
+    w.tick();
+    let sealed = {
+        let d = &w.devices[alice];
+        let log = d.svc.need_log(&g).await.unwrap();
+        let key = d.svc.key(&g, log.state().current_key.as_ref().unwrap()).await.unwrap().unwrap();
+        let content = messenger_core::Envelope::text("for ever").encode();
+        let signed = crate::wire::sign_message(&d.keys, &g, &content, w.clock.now().secs(), None).unwrap();
+        crate::wire::seal_message_as_journal(&g, &key, &signed, &d.keys).unwrap()
+    };
+    w.run(alice, Outcome { publish: vec![GroupService::scoped(&g, sealed)], ..Default::default() }).await;
+    assert!(w.devices[bob].texts(&g).await.is_empty());
+    assert!(w.notes.iter().any(|n| n.contains("kind of the journal")), "{:?}", w.notes);
+    w.notes.clear();
+    w.say(alice, &g, "as usual").await;
+    assert_eq!(w.devices[bob].texts(&g).await, vec!["as usual"]);
+}
+
+/// A group made before the journal had its own kind: the relay holds its
+/// journal as kind 9 only and deletes it by its term. A manager publishes
+/// the whole journal anew under the journal's kind (`journal_events`),
+/// sealed with the current key; a member who is no manager has nothing to
+/// publish. After that a newcomer by the link gets in.
+#[tokio::test]
+async fn a_manager_publishes_the_journal_anew_for_a_group_made_before_it_had_a_kind() {
+    let mut w = World::new();
+    let alice = w.person().await;
+    let bob = w.person().await;
+    let carol = w.person().await;
+    let g = w.create(alice, GroupKind::Public, "Town square", true).await;
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(bob, &link).await;
+    w.catch_up(bob).await;
+    w.say(alice, &g, "day 0").await;
+    // A new link, a new key: the words of before are sealed with the older one.
+    w.act(alice, &g, OpBody::RotateLink { link_epoch: 1 }).await.unwrap();
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    // As the build before this one published: no word of the journal under its kind.
+    w.relay.retain(|e| e.json["kind"].as_u64() != Some(u64::from(crate::wire::KIND_GROUP_JOURNAL)));
+    w.clock.0.fetch_add(8 * DAY, Ordering::SeqCst);
+    w.say(alice, &g, "day 8").await;
+    w.relay_forgets_older_than(7 * DAY);
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_JOURNAL), 0);
+
+    // The premise: without the journal a newcomer waits for ever.
+    w.open_link(carol, &link).await;
+    w.catch_up(carol).await;
+    assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joining");
+
+    let none = {
+        let d = &w.devices[bob];
+        d.svc.journal_events(&d.keys, &g).await.unwrap()
+    };
+    assert!(none.is_empty(), "a member who is no manager publishes nothing");
+    let events = {
+        let d = &w.devices[alice];
+        d.svc.journal_events(&d.keys, &g).await.unwrap()
+    };
+    assert_eq!(events.len(), 3 + 1, "create, join, rotate_link, and the chain of the older key");
+    for e in &events {
+        let Outbound::PublishScoped { event, .. } = e else { panic!("{e:?}") };
+        assert_eq!(event.json["kind"], u64::from(crate::wire::KIND_GROUP_JOURNAL));
+    }
+    w.tick();
+    w.run(alice, Outcome { publish: events, ..Default::default() }).await;
+    // Carol was listening: the journal came, the chain gave the key of
+    // Bob's join, she joined, and her join is the fifth word.
+    assert_eq!(w.relay_count(crate::wire::KIND_GROUP_JOURNAL), 5);
+    assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joined");
+    assert_eq!(w.devices[alice].svc.need_log(&g).await.unwrap().len(), 4, "the copies added no operation");
+    w.say(carol, &g, "made it").await;
+    assert_eq!(w.devices[alice].texts(&g).await, vec!["day 0", "day 8", "made it"]);
+    assert!(w.notes.is_empty(), "{:?}", w.notes);
+}
+
+/// The journal of a group reaches a newcomer in any order, and the chain
+/// of its older keys may come last: with the create alone the journal
+/// names an epoch whose link I never held, and the row says the link is
+/// stale. Such a row listens on; when the rest of the journal and the
+/// chain come, the epoch it ends with is mine, and I join.
+#[tokio::test]
+async fn a_link_held_for_stale_while_the_journal_came_is_taken_up_again() {
+    let mut w = World::new();
+    let alice = w.person().await;
+    let bob = w.person().await;
+    let carol = w.person().await;
+    let g = w.create(alice, GroupKind::Public, "Town square", true).await;
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    w.open_link(bob, &link).await;
+    w.catch_up(bob).await;
+    w.act(alice, &g, OpBody::RotateLink { link_epoch: 1 }).await.unwrap();
+    let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+    // The relay as the build of before left it: nothing under the journal's kind.
+    w.relay.retain(|e| e.json["kind"].as_u64() != Some(u64::from(crate::wire::KIND_GROUP_JOURNAL)));
+    w.clock.0.fetch_add(8 * DAY, Ordering::SeqCst);
+    w.relay_forgets_older_than(7 * DAY);
+    w.open_link(carol, &link).await;
+    assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joining");
+
+    // The journal anew, the chain last: create, join, rotate_link, chain.
+    let mut events = {
+        let d = &w.devices[alice];
+        d.svc.journal_events(&d.keys, &g).await.unwrap()
+    };
+    assert_eq!(events.len(), 4);
+    events.rotate_left(1);
+    let chain = events.pop().unwrap();
+    w.tick();
+    for e in events {
+        w.run(alice, Outcome { publish: vec![e], ..Default::default() }).await;
+    }
+    // The create came first and alone, and the journal as it stood ended
+    // with epoch 0: the link looked stale. Bob's join waits for the key of
+    // its link, rotate_link for its parent.
+    let v = w.devices[carol].group(&g).await.unwrap();
+    assert_eq!(v.membership, "stale_link");
+    w.run(alice, Outcome { publish: vec![chain], ..Default::default() }).await;
+    assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joined");
+    assert_eq!(w.devices[alice].group(&g).await.unwrap().members.len(), 3);
+    w.say(carol, &g, "made it").await;
+    assert_eq!(w.devices[alice].texts(&g).await, vec!["made it"]);
+    assert!(w.notes.is_empty(), "{:?}", w.notes);
+}
+
+/// A welcome without the journal (after the transition): the keys and the
+/// link come by the welcome, the journal from the relay, where it lives for
+/// ever. The second device of a member gets in by it, in a public group
+/// and in a private one, and reads what the relay holds.
+#[tokio::test]
+async fn a_welcome_without_the_journal_brings_the_group_by_the_relay() {
+    for kind in [GroupKind::Public, GroupKind::Private] {
+        let mut w = World::new();
+        let alice = w.person().await;
+        let bob = w.person().await;
+        let g = w.create(alice, kind, "Town square", true).await;
+        match kind {
+            GroupKind::Public => {
+                let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+                w.open_link(bob, &link).await;
+                w.catch_up(bob).await;
+            }
+            GroupKind::Private => w.bring(alice, &g, bob).await,
+        }
+        w.say(alice, &g, "one").await;
+        let bob2 = w.device(w.devices[bob].keys.clone()).await;
+        w.tick();
+        let out = {
+            let d = &w.devices[bob];
+            let body = d.svc.welcome_body(&g, false).await.unwrap();
+            assert!(body.ops.is_empty() && body.journal_on_relay, "{kind:?}");
+            assert_eq!(body.link.is_some(), kind == GroupKind::Public);
+            d.svc.dm(&d.keys, &g, &d.pk(), crate::wire::dm_envelope(crate::wire::T_WELCOME, &body).unwrap(), false, messenger_dm::wrap::Wake::Peer).await.unwrap()
+        };
+        w.run(bob, Outcome { publish: out, ..Default::default() }).await;
+        // The row was made as one I am getting into, and the world, told to
+        // listen anew, read the journal from the relay at once.
+        let v = w.devices[bob2].group(&g).await.expect("the group is here");
+        assert_eq!((v.membership.as_str(), v.name.as_str()), ("joined", "Town square"), "{kind:?}");
+        assert_eq!(w.devices[bob2].texts(&g).await, vec!["one"], "{kind:?}");
+        if kind == GroupKind::Public {
+            assert!(v.link.is_some(), "the link came with the welcome");
+        }
+        w.say(bob2, &g, "two").await;
+        assert_eq!(w.devices[alice].texts(&g).await, vec!["one", "two"], "{kind:?}");
+        assert!(w.notes.is_empty(), "{kind:?}: {:?}", w.notes);
+    }
+}
+
+/// A new device of mine, the welcome to myself gone with the relay's term:
+/// the snapshot of my relations names the group (`await_journal` from the
+/// runtime), the archive brings the key as `messenger_secret`
+/// (`key_arrived`), the journal comes from the relay. The device is in and
+/// reads what the relay holds. The same for a public group, whose link the
+/// archive brings too.
+#[tokio::test]
+async fn a_group_of_my_snapshot_comes_back_by_the_relay_and_the_archive() {
+    for kind in [GroupKind::Private, GroupKind::Public] {
+        let mut w = World::new();
+        let alice = w.person().await;
+        let bob = w.person().await;
+        let g = w.create(alice, kind, "Town square", true).await;
+        match kind {
+            GroupKind::Public => {
+                let link = w.devices[alice].group(&g).await.unwrap().link.unwrap();
+                w.open_link(bob, &link).await;
+                w.catch_up(bob).await;
+            }
+            GroupKind::Private => w.bring(alice, &g, bob).await,
+        }
+        w.say(alice, &g, "one").await;
+        w.clock.0.fetch_add(8 * DAY, Ordering::SeqCst);
+        w.say(alice, &g, "later").await;
+        w.relay_forgets_older_than(7 * DAY);
+
+        let bob2 = w.device(w.devices[bob].keys.clone()).await;
+        // The snapshot named the group; nothing more is known of it here.
+        let o = w.devices[bob2].svc.await_journal(&w.pk(bob2), &g, RELAY, vec![], None, None).await.unwrap();
+        assert!(o.resubscribe);
+        assert_eq!(w.devices[bob2].group(&g).await.unwrap().membership, "joining");
+        // The journal from the relay: without a key it waits.
+        w.catch_up(bob2).await;
+        assert_eq!(w.devices[bob2].group(&g).await.unwrap().membership, "joining", "{kind:?}: no key yet");
+        // The archive brings the secrets of the group as it holds them.
+        let names: Vec<String> = {
+            let from = &w.devices[bob].svc;
+            let mut names = Vec::new();
+            for id in messenger_store::groups::key_ids(&from.store, &g).await.unwrap() {
+                names.push(key_ref(&g, &KeyId(id)));
+            }
+            if kind == GroupKind::Public {
+                names.push(link_ref(&g, 0));
+            }
+            names
+        };
+        for name in &names {
+            let bytes = w.devices[bob].svc.secrets.get(name).await.unwrap().expect("the secret of a member");
+            w.devices[bob2].svc.secrets.put(name, &bytes).await.unwrap();
+        }
+        for name in &names {
+            if let Some(kid) = name.strip_prefix(&format!("group.{g}.key.")) {
+                let d = &w.devices[bob2];
+                let o = d.svc.key_arrived(&d.keys, &g, kid).await.unwrap();
+                w.run(bob2, o).await;
+            }
+        }
+        let v = w.devices[bob2].group(&g).await.unwrap();
+        assert_eq!((v.membership.as_str(), v.name.as_str()), ("joined", "Town square"), "{kind:?}");
+        assert_eq!(w.devices[bob2].texts(&g).await, vec!["later"], "{kind:?}: what the relay still holds");
+        w.say(bob2, &g, "back").await;
+        assert_eq!(w.devices[alice].texts(&g).await, vec!["one", "later", "back"], "{kind:?}");
+        // The same snapshot again changes nothing.
+        let again = w.devices[bob2].svc.await_journal(&w.pk(bob2), &g, RELAY, vec![], None, None).await.unwrap();
+        assert!(!again.resubscribe);
+        assert_eq!(w.devices[bob2].group(&g).await.unwrap().membership, "joined");
+    }
+}
+
 /// The buttons of a bot in a group (platform-spec §9.7).
 mod keyboards;
+
+/// The journal against the faults of the backend audit of 2026-12.
+mod journal;

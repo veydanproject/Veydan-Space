@@ -10,7 +10,7 @@
 
 [workspace]
 resolver = "2"
-members = ["core", "vlink", "http", "links", "richtext", "preview", "store", "identity", "transport", "ingress", "contacts", "dm", "media", "avatar", "groups", "push", "presence", "notify", "calls", "rtc", "runtime", "testkit", "evidence", "archive"]
+members = ["core", "vlink", "http", "links", "richtext", "preview", "store", "identity", "transport", "ingress", "contacts", "dm", "media", "avatar", "groups", "push", "presence", "notify", "calls", "rtc", "runtime", "testkit", "evidence", "archive", "stand"]
 # The vendored C++ bridge of the engine (crates/messenger/rtc/vendor/webrtc-sys,
 # the [patch] below) is a dependency, not a member: it is built as the
 # registry crate would be, and neither tested nor linted as ours.

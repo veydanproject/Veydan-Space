@@ -19,6 +19,8 @@
 #   RELEASE_NAME   the title
 #   ASSET_PREFIX   every file of ASSETS_DIR starts with it (Veydan.Notes)
 #   VERSION        X.Y.Z, the version of latest.json
+#   ASSET_VERSION  the version in the names of the files (X.Y.Z-rc.N of an
+#                  rc, assets.mjs relabel); VERSION when unset
 #   UPDATER_KEYS   the platforms of latest.json (linux-x86_64 …); empty: none
 #   ASSETS_DIR     the bundles and their signatures
 #   NOTES_FILE     the text of the release (scripts/release/notes.mjs body):
@@ -46,6 +48,7 @@ case "$MODE" in channel|release) ;; *) fail "MODE=$MODE: channel or release" ;; 
 [ -n "${GH_TOKEN:-}" ] || fail "No token to publish $RELEASE_TAG in $REPO with"
 [ -d "$ASSETS_DIR" ] || fail "$ASSETS_DIR: no assets to publish"
 
+ASSET_VERSION="${ASSET_VERSION:-$VERSION}"
 # A bundle of another product never goes into this release.
 shopt -s nullglob
 FILES=()
@@ -53,11 +56,11 @@ for file in "$ASSETS_DIR"/*; do
   name="$(basename "$file")"
   case "$name" in latest.json|SHA256SUMS|latest.published.json) continue ;; esac
   case "$name" in
-    "${ASSET_PREFIX}_${VERSION}_"*|"${ASSET_PREFIX}-${VERSION}-"*) FILES+=("$file") ;;
-    *) fail "$name is not a bundle of ${ASSET_PREFIX} ${VERSION}" ;;
+    "${ASSET_PREFIX}_${ASSET_VERSION}_"*|"${ASSET_PREFIX}-${ASSET_VERSION}-"*) FILES+=("$file") ;;
+    *) fail "$name is not a bundle of ${ASSET_PREFIX} ${ASSET_VERSION}" ;;
   esac
 done
-[ "${#FILES[@]}" -gt 0 ] || fail "$ASSETS_DIR holds no bundle of ${ASSET_PREFIX} ${VERSION}"
+[ "${#FILES[@]}" -gt 0 ] || fail "$ASSETS_DIR holds no bundle of ${ASSET_PREFIX} ${ASSET_VERSION}"
 
 NOTES_FILE="${NOTES_FILE:-}"
 if [ -n "$UPDATER_KEYS" ]; then

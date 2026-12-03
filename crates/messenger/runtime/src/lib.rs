@@ -723,8 +723,11 @@ impl MessengerRuntime {
         // A request: the accept goes out after the text, and the peer
         // joins the address book.
         if !p.followups_first {
+            // With the text's deadline: the request's text and its accept
+            // give up together, so the peer never gets a bare accept. The
+            // invitation's accept above keeps none on purpose.
             for out in p.followups {
-                self.outbox.enqueue(out).await?;
+                self.enqueue_copy(out, p.expiring).await?;
             }
         }
         if p.became_contact {
@@ -2163,18 +2166,18 @@ mod tests {
         wrote.push(stranger_wrote(&relay, &friend, &me, "hi", t + 10).await);
         wrote.push(stranger_wrote(&relay, &friend, &me, "it's me", t + 11).await);
 
-        // The first device: no list on the relay yet, so it publishes its
-        // own (empty) one; then it blocks the stranger and adds the friend
-        // quietly, which is a second revision.
+        // The first device: no list on the relay yet, which the relay said
+        // (EOSE), and nothing to say, so it publishes none; then it blocks
+        // the stranger and adds the friend quietly.
         let (dir1, rt1, mut ui1) = device_on(&relay, &nsec, None).await;
         let told = list_read(&mut ui1, 30).await;
         assert_eq!((told["rev"].as_u64(), told["complete"].as_bool()), (None, Some(false)), "nothing on the relay");
         assert_eq!(rt1.dm().relations_known(), messenger_dm::RelationsKnown::No);
+        assert!(rt1.dm().relations_heard(), "the relay answered");
         event_named(&mut ui1, session::UI_EVENT_HISTORY_SYNCED, 30).await;
-        published(&rt1, "1").await;
         rt1.dm_act(spammer_pk.as_hex(), Action::Block).await.unwrap();
         rt1.dm_act(friend_pk.as_hex(), Action::Request).await.unwrap();
-        let rev = published_at_least(&rt1, 2).await;
+        let rev = published_at_least(&rt1, 1).await;
         rt1.shutdown().await;
 
         // A fresh device of the same key: the list comes before the history,
@@ -2283,26 +2286,24 @@ mod tests {
         let keys = Keys::generate();
         let nsec = keys.secret_key().to_bech32().unwrap();
         let (friend_pk, gone_pk) = (pk_of(&Keys::generate()), pk_of(&Keys::generate()));
-        // Two revisions, each fitting its header: the relay is told of no
-        // page by either.
+        // A revision fitting its header: the relay is told of no page.
         let (_dir1, rt1, mut ui1) = device_on(&relay, &nsec, None).await;
         list_read(&mut ui1, 30).await;
-        published(&rt1, "1").await;
         rt1.dm_act(friend_pk.as_hex(), Action::Request).await.unwrap();
-        published(&rt1, "2").await;
+        let rev = published_at_least(&rt1, 1).await;
         rt1.shutdown().await;
 
         // A fresh device fetches the header (one event) and then follows
-        // the list live. A page `.1` of revision 1 — what a relay still
+        // the list live. A page `.1` of the revision before — what a relay still
         // holds from when a list was long, here put there after the start
         // so that the first device never saw it — comes alone through that
         // subscription: it is older than the revision just taken, so the
         // one it names stays nobody.
         let (_dir2, rt2, mut ui2) = device_on(&relay, &nsec, None).await;
         let told = list_read(&mut ui2, 30).await;
-        assert_eq!((told["rev"].as_u64(), told["complete"].as_bool()), (Some(2), Some(true)));
+        assert_eq!((told["rev"].as_u64(), told["complete"].as_bool()), (Some(rev), Some(true)));
         event_named(&mut ui2, session::UI_EVENT_HISTORY_SYNCED, 30).await;
-        let stale = stale_page_on(&relay, &keys, 1, &gone_pk, SystemClock.now().secs() - 1_000).await;
+        let stale = stale_page_on(&relay, &keys, rev - 1, &gone_pk, SystemClock.now().secs() - 1_000).await;
         for _ in 0..300 {
             if messenger_store::events_raw::contains(rt2.store(), &stale).await.unwrap() {
                 break;
@@ -2313,7 +2314,7 @@ mod tests {
         assert_eq!(rt2.dm_relation(friend_pk.as_hex()).await.unwrap().my_contact, "approved");
         assert_eq!(rt2.dm_relation(gone_pk.as_hex()).await.unwrap().my_contact, "none", "the old page is not the list");
         assert!(!rt2.contacts().is_contact(&gone_pk).await.unwrap());
-        assert_eq!(settings::get(rt2.store(), messenger_dm::snapshot::KEY_REV).await.unwrap().as_deref(), Some("2"));
+        assert_eq!(settings::get(rt2.store(), messenger_dm::snapshot::KEY_REV).await.unwrap(), Some(rev.to_string()));
         rt2.shutdown().await;
     }
 
@@ -2324,7 +2325,8 @@ mod tests {
         let nsec = keys.secret_key().to_bech32().unwrap();
         let (dir, rt, mut ui) = device_on(&relay, &nsec, None).await;
         list_read(&mut ui, 20).await;
-        published(&rt, "1").await;
+        rt.dm_act(pk_of(&Keys::generate()).as_hex(), Action::Request).await.unwrap();
+        let rev = published_at_least(&rt, 1).await;
         // The app closed with a decision taken and not yet published: the
         // relay holds the same revision as this device (nothing behind by
         // its number), and the mark alone says that the list there is.
@@ -2332,7 +2334,7 @@ mod tests {
         rt.shutdown().await;
 
         let (_dir, rt, _ui) = device_on(&relay, &nsec, Some(dir)).await;
-        published(&rt, "2").await;
+        published(&rt, &(rev + 1).to_string()).await;
         rt.shutdown().await;
     }
 

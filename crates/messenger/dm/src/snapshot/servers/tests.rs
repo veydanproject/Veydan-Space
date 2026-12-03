@@ -671,6 +671,9 @@ async fn the_device_whose_revision_the_relay_dropped_publishes_the_union() {
     let me = keys.public_key();
     let (a, b) = (device(&keys).await, device(&keys).await);
     let at = now();
+    // Something to say on each, or neither builds a list.
+    let friend = DmPeer::home(peer(1));
+    decided(&a, &friend, MyContact::Approved, false, at - 10).await;
     let (rev_a, ev_a) = a.build_relations_snapshot(&keys, at).await.unwrap();
     let id = servers::put_private(b.store(), &server("wss://s1.example"))
         .await

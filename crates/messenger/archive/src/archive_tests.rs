@@ -551,7 +551,8 @@ async fn an_interrupted_replay_resumes_from_what_is_held_without_the_file() {
 
 /// A group the device has no row for stops the segment where it is, to
 /// be parked; a file of a later format is refused as such; a record the
-/// handler refuses is left behind and the rest of the month comes.
+/// handler refuses for good (another identity's) is left behind and the
+/// rest of the month comes.
 #[tokio::test]
 async fn refusals_are_told_apart() {
     let (a, _) = archive().await;
@@ -576,7 +577,7 @@ async fn refusals_are_told_apart() {
     impl Replayer for Refuser {
         async fn replay(&self, event: ArchivedEvent) -> messenger_core::Result<Replayed> {
             if event.id.as_hex() == hex(12) {
-                return Err(MessengerError::Other("the handler refused the event".into()));
+                return Err(MessengerError::Invalid("not_mine".into()));
             }
             Ok(Replayed::Applied)
         }
@@ -625,6 +626,8 @@ async fn a_handler_that_could_not_run_leaves_the_rest_unreplayed() {
     assert!(!stops_replay(&MessengerError::Invalid("bad".into())) && !stops_replay(&MessengerError::Other("no".into())));
     assert!(stops_replay(&MessengerError::SecretsLocked) && stops_replay(&MessengerError::NotLoggedIn));
     assert_eq!(b.enqueue(&seg.entity_id(), &file.meta).await.unwrap(), Enqueued::Held { unreplayed: true }, "the second and the third wait");
+    let waiting: Vec<String> = messenger_store::archive::unreplayed(&b.store, "dm", "2026-11").await.unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(waiting, [hex(22), hex(23)], "the one the store failed on is not marked");
 
     // The next try: from what is held, the two that were not taken.
     let fine = FakeReplayer::default();
@@ -632,6 +635,103 @@ async fn a_handler_that_could_not_run_leaves_the_rest_unreplayed() {
     assert_eq!((report.applied, report.failed), (2, 0));
     assert_eq!(fine.seen(), [hex(22), hex(23)]);
     assert_eq!(b.enqueue(&seg.entity_id(), &file.meta).await.unwrap(), Enqueued::Held { unreplayed: false });
+}
+
+/// A replayer that fails on the events of `ids` with `error` for their
+/// first `fails` calls each, and takes everything else.
+struct FailsOn {
+    ids: Vec<String>,
+    fails: usize,
+    error: fn() -> MessengerError,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FailsOn {
+    fn new(ids: &[u64], fails: usize, error: fn() -> MessengerError) -> Self {
+        Self { ids: ids.iter().map(|n| hex(*n)).collect(), fails, error, calls: Mutex::new(Vec::new()) }
+    }
+
+    fn calls_of(&self, n: u64) -> usize {
+        self.calls.lock().unwrap().iter().filter(|id| **id == hex(n)).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl Replayer for FailsOn {
+    async fn replay(&self, event: ArchivedEvent) -> messenger_core::Result<Replayed> {
+        let id = event.id.as_hex().to_string();
+        let mut calls = self.calls.lock().unwrap();
+        let before = calls.iter().filter(|c| **c == id).count();
+        calls.push(id.clone());
+        if self.ids.contains(&id) && before < self.fails {
+            return Err((self.error)());
+        }
+        Ok(Replayed::Applied)
+    }
+}
+
+/// A queued segment of three personal messages, read from a file of
+/// another device: the archive of the reader and its item.
+async fn three_to_replay(first: u64) -> (Archive, QueueItem, Vec<u8>) {
+    let (a, _) = archive().await;
+    let (b, _) = archive().await;
+    let seg = nov(ArchiveScope::Dm);
+    for n in first..first + 3 {
+        a.record(dm(n, NOV_1 + n as i64)).await.unwrap();
+    }
+    let file = a.build(&seg).await.unwrap();
+    b.enqueue(&seg.entity_id(), &file.meta).await.unwrap();
+    let item = b.dequeue(None).await.unwrap().unwrap();
+    (b, item, file.bytes)
+}
+
+/// A handler that fails once for a reason that may pass (a failure
+/// without a class, as the runtime reports a bare `Processed::Failed`):
+/// the rest of the month comes, the event is not marked, the item is not
+/// done, and the next try takes it from what is held and marks it.
+#[tokio::test]
+async fn a_handler_that_failed_once_is_tried_again_and_then_marked() {
+    let (b, item, bytes) = three_to_replay(31).await;
+    let r = FailsOn::new(&[32], 1, || MessengerError::Other("the handler refused the event".into()));
+
+    let err = b.replay_segment(&item, &bytes, &r).await.unwrap_err();
+    assert!(is_left_for_another_try(&err), "{err}");
+    assert!(!stops_replay(&err) && !is_parked_reason(&err) && !is_format_error(&err), "the handler fails the item");
+    assert_eq!((r.calls_of(31), r.calls_of(32), r.calls_of(33)), (1, 1, 1), "the rest of the month came");
+    let waiting: Vec<String> = messenger_store::archive::unreplayed(&b.store, "dm", "2026-11").await.unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(waiting, [hex(32)], "not marked");
+    assert_eq!(b.enqueue(&item.entity_id, &meta_of(&bytes)).await.unwrap(), Enqueued::Held { unreplayed: true });
+
+    // The next drain: from what is held, the one event, taken and marked.
+    let report = b.replay_held_of(&item, &r).await.unwrap().expect("held");
+    assert_eq!((report.applied, report.failed), (1, 0));
+    assert_eq!(r.calls_of(32), 2);
+    assert_eq!(b.enqueue(&item.entity_id, &meta_of(&bytes)).await.unwrap(), Enqueued::Held { unreplayed: false });
+}
+
+/// An event its handler fails on every time is given up after
+/// `MAX_REPLAY_TRIES`: marked replayed, counted `failed`, and the item
+/// ends; the tries are counted in the store, across restarts.
+#[tokio::test]
+async fn a_poison_event_is_given_up_after_the_tries() {
+    let (b, item, bytes) = three_to_replay(41).await;
+    let r = FailsOn::new(&[42], usize::MAX, || MessengerError::Transport("the relay of the media is down".into()));
+
+    assert!(is_left_for_another_try(&b.replay_segment(&item, &bytes, &r).await.unwrap_err()));
+    for _ in 2..MAX_REPLAY_TRIES {
+        let err = b.replay_held_of(&item, &r).await.unwrap_err();
+        assert!(is_left_for_another_try(&err), "{err}");
+    }
+    let report = b.replay_held_of(&item, &r).await.unwrap().expect("held");
+    assert_eq!((report.applied, report.failed), (0, 1), "given up");
+    assert_eq!(r.calls_of(42), MAX_REPLAY_TRIES as usize);
+    assert_eq!((r.calls_of(41), r.calls_of(43)), (1, 1), "the others once");
+    assert_eq!(b.enqueue(&item.entity_id, &meta_of(&bytes)).await.unwrap(), Enqueued::Held { unreplayed: false }, "nothing left");
+    assert!(b.replay_held_of(&item, &r).await.unwrap().is_some_and(|rep| rep == ReplayReport::default()), "not tried again");
+}
+
+fn meta_of(bytes: &[u8]) -> SegmentMeta {
+    meta(&segment::hash(bytes))
 }
 
 #[tokio::test]

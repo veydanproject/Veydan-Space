@@ -114,11 +114,19 @@ impl WebSocketTransport for BridgedTransport {
         proxy: Option<SocketAddr>,
     ) -> Pin<Box<dyn Future<Output = Connected> + Send + 'a>> {
         Box::pin(async move {
-            let halves = match url.host_str() {
-                Some(host) if self.net.route(host) == Route::Bridge => self.through_bridge(url, host).await?,
-                _ => DefaultWebsocketTransport.connect(url, proxy).await?,
+            let relay = base_of(url.as_str());
+            self.sockets.wait_turn(&relay).await;
+            let made = async {
+                match url.host_str() {
+                    Some(host) if self.net.route(host) == Route::Bridge => self.through_bridge(url, host).await,
+                    _ => DefaultWebsocketTransport.connect(url, proxy).await,
+                }
             };
-            Ok(self.sockets.keep(base_of(url.as_str()), halves))
+            let halves = tokio::time::timeout(CONNECT_PATIENCE, made)
+                .await
+                .map_err(|_| Error::transport("the relay was not reached in time"))??;
+            self.sockets.opened(&relay);
+            Ok(self.sockets.keep(relay, halves))
         })
     }
 }
@@ -127,10 +135,91 @@ impl WebSocketTransport for BridgedTransport {
 /// `nostr-sdk`, which takes a pong it did not ask for as an error.
 const PROBE: &[u8] = b"veydan-alive?";
 
+/// What is told of a connection made to a relay that had one before.
+pub type Reconnected = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Whether the attempts to connect a relay are spaced out (`Sockets::governs`).
+pub type Governs = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// How long the connection itself may take, once its turn came: what
+/// nostr-sdk waited before the turns were kept here.
+pub const CONNECT_PATIENCE: Duration = Duration::from_secs(15);
+
+/// The interval nostr-sdk keeps between two attempts of a relay (the
+/// pool's `retry_interval`), fixed: it would stretch it from the failures
+/// counted over the whole life of the pool, and a night of a sleeping
+/// phone held every reconnect back a minute for good.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
+/// The intervals between the attempts of one outage of a relay, nostr-sdk's
+/// own included, each with a jitter of a fifth (at least a second): a relay
+/// deployed anew, or one that closes with 1013, is not met by every client
+/// in step every three seconds, each with all its REQs and its sign-in
+/// (audit §4.5).
+const OUTAGE_STEPS: [Duration; 5] = [
+    Duration::from_secs(3),
+    Duration::from_secs(6),
+    Duration::from_secs(12),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// The most a turn is held past nostr-sdk's interval: what its timeout of
+/// a connection must cover, with `CONNECT_PATIENCE`.
+pub const MAX_HOLD: Duration = Duration::from_secs(60 + 12);
+
+/// A connection that lived this long ended an outage: the next one starts
+/// again from the first step.
+const LIVED_LONG: Duration = Duration::from_secs(60);
+
+/// The attempts of one relay in its current outage.
+struct Outage {
+    /// Attempts since the last connection that lived long, or since the
+    /// connections were made anew on purpose.
+    tries: u32,
+    /// When the last connection was made, while no attempt followed it.
+    opened_at: Option<std::time::Instant>,
+    /// The `quick` generation it last saw.
+    quick: u64,
+}
+
+/// How long the attempt `tries` of an outage waits past nostr-sdk's own
+/// interval; `jitter` in [-1, 1].
+fn hold_for(tries: u32, jitter: f64) -> Duration {
+    if tries == 0 {
+        return Duration::ZERO;
+    }
+    let step = OUTAGE_STEPS[(tries as usize - 1).min(OUTAGE_STEPS.len() - 1)];
+    let spread = (step.as_secs_f64() / 5.0).max(1.0);
+    let total = (step.as_secs_f64() + spread * jitter.clamp(-1.0, 1.0)).max(0.0);
+    Duration::from_secs_f64(total).saturating_sub(RETRY_INTERVAL).min(MAX_HOLD)
+}
+
+/// A number in [-1, 1] that differs from one device and one moment to the
+/// next, which is all a jitter needs.
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    (h.finish() % 2001) as f64 / 1000.0 - 1.0
+}
+
 /// The connections open now.
 #[derive(Default)]
 pub struct Sockets {
     open: Mutex<Vec<Weak<Socket>>>,
+    /// Every relay a connection was made to, so that the next one to it is
+    /// told as a connection made again (`on_reconnect`).
+    ever: Mutex<std::collections::HashSet<String>>,
+    reconnected: Mutex<Option<Reconnected>>,
+    /// The relays whose attempts are spaced out (`on_reconnect`'s pool),
+    /// and the outage of each.
+    governs: Mutex<Option<Governs>>,
+    outages: Mutex<std::collections::HashMap<String, Outage>>,
+    /// Bumped when the connections are made anew on purpose (a wake, a
+    /// change of the way): the next attempt of every relay goes at once.
+    quick: AtomicU64,
+    quick_now: Notify,
 }
 
 struct Socket {
@@ -172,9 +261,90 @@ impl Sockets {
         open.iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// `hook` is told the relay (`wss://host[:port][/path]`, as `base_of`
+    /// writes it) of every connection made to a relay that had one before:
+    /// what the relay said while the link was down, and the stored answers
+    /// of the subscriptions sent again, are a catch-up's to bring.
+    pub fn on_reconnect(&self, hook: Reconnected) {
+        *self.reconnected.lock().expect("sockets hook") = Some(hook);
+    }
+
+    /// `governs` says which relays have their attempts spaced out
+    /// (`OUTAGE_STEPS`): those of the pool, not a peer's inbox relay held for
+    /// one message, whose first attempt is never held anyway.
+    pub fn space_out(&self, governs: Governs) {
+        *self.governs.lock().expect("sockets governs") = Some(governs);
+    }
+
+    /// How long the next attempt of `relay` waits past nostr-sdk's own
+    /// interval: nothing for the first connection, after a connection that
+    /// lived long, or after the connections were made anew on purpose;
+    /// else the next step of its outage.
+    fn hold_of(&self, relay: &str) -> Duration {
+        let governs = self.governs.lock().expect("sockets governs").clone();
+        if !governs.is_some_and(|g| g(relay)) {
+            return Duration::ZERO;
+        }
+        let quick = self.quick.load(Ordering::SeqCst);
+        let mut outages = self.outages.lock().expect("sockets outages");
+        let Some(o) = outages.get_mut(relay) else {
+            outages.insert(relay.to_string(), Outage { tries: 0, opened_at: None, quick });
+            return Duration::ZERO;
+        };
+        if o.quick != quick {
+            *o = Outage { tries: 0, opened_at: None, quick };
+            return Duration::ZERO;
+        }
+        if o.opened_at.take().is_some_and(|at| at.elapsed() >= LIVED_LONG) {
+            o.tries = 0;
+        }
+        o.tries = o.tries.saturating_add(1);
+        hold_for(o.tries, jitter())
+    }
+
+    /// Waits the turn of `relay` (`hold_of`), cut short when the
+    /// connections are made anew on purpose.
+    async fn wait_turn(&self, relay: &str) {
+        let hold = self.hold_of(relay);
+        if hold.is_zero() {
+            return;
+        }
+        let quick = self.quick.load(Ordering::SeqCst);
+        let woken = self.quick_now.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if self.quick.load(Ordering::SeqCst) != quick {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(hold) => {}
+            _ = woken => {}
+        }
+    }
+
+    /// A connection to `relay` was made.
+    fn opened(&self, relay: &str) {
+        if let Some(o) = self.outages.lock().expect("sockets outages").get_mut(relay) {
+            o.opened_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// The connections are made anew on purpose: no attempt waits.
+    fn go_quick(&self) {
+        self.quick.fetch_add(1, Ordering::SeqCst);
+        self.quick_now.notify_waiters();
+    }
+
     /// Puts a new connection on the list and gives back its halves, which
     /// end when the connection is closed from here.
     fn keep(&self, relay: String, (sink, stream): (WebSocketSink, WebSocketStream)) -> (WebSocketSink, WebSocketStream) {
+        let again = !self.ever.lock().expect("sockets seen").insert(relay.clone());
+        if again {
+            let hook = self.reconnected.lock().expect("sockets hook").clone();
+            if let Some(hook) = hook {
+                hook(&relay);
+            }
+        }
         let socket = Arc::new(Socket {
             relay,
             sink: Mutex::new(sink),
@@ -215,6 +385,8 @@ impl Sockets {
     /// Asks every open connection for a sign of life and closes the ones
     /// that give none within `patience`. Returns how many were closed.
     pub async fn probe(&self, patience: Duration) -> usize {
+        // A wake: a relay that waits its turn in an outage is tried at once.
+        self.go_quick();
         let checks = self.live().into_iter().map(|socket| async move {
             let before = socket.heard.load(Ordering::SeqCst);
             let deadline = tokio::time::Instant::now() + patience;
@@ -236,6 +408,7 @@ impl Sockets {
     /// Closes every open connection: they are made anew, each the way the
     /// rule says now.
     pub fn close_all(&self) {
+        self.go_quick();
         for socket in self.live() {
             socket.shut();
         }
@@ -246,6 +419,7 @@ impl Sockets {
     /// again. How many were closed.
     pub fn close_of(&self, relay: &str) -> usize {
         let relay = base_of(relay);
+        self.go_quick();
         let mut closed = 0;
         for socket in self.live() {
             if socket.relay == relay {
@@ -263,7 +437,7 @@ impl Sockets {
 
 /// A relay's address as sockets are compared by: without the query (the
 /// app key), the fragment and a trailing slash, lower case.
-fn base_of(url: &str) -> String {
+pub(crate) fn base_of(url: &str) -> String {
     let base = url.split(['?', '#']).next().unwrap_or(url);
     base.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -479,5 +653,46 @@ mod tests {
         let config = limits();
         assert_eq!(config.max_message_size, Some(MAX_BRIDGED_READ_BYTES));
         assert_eq!(config.max_frame_size, Some(MAX_BRIDGED_READ_BYTES));
+    }
+
+    /// The attempts of one outage wait longer each time, with a jitter;
+    /// the first never waits past nostr-sdk's own interval by more than a
+    /// second, and none past the bound.
+    #[test]
+    fn the_attempts_of_an_outage_are_spaced_out() {
+        assert_eq!(hold_for(0, 1.0), Duration::ZERO);
+        assert_eq!(hold_for(1, -1.0), Duration::ZERO);
+        assert_eq!(hold_for(1, 1.0), Duration::from_secs(1));
+        assert_eq!(hold_for(2, 0.0), Duration::from_secs(3));
+        assert_eq!(hold_for(3, 0.0), Duration::from_secs(9));
+        assert_eq!(hold_for(4, 0.0), Duration::from_secs(27));
+        assert_eq!(hold_for(5, 0.0), Duration::from_secs(57));
+        assert_eq!(hold_for(40, 1.0), Duration::from_secs(69));
+        assert_eq!(hold_for(40, -1.0), Duration::from_secs(45));
+        assert!(hold_for(40, 1.0) <= MAX_HOLD);
+        let spread: std::collections::HashSet<u128> = (0..50).map(|_| hold_for(5, jitter()).as_millis()).collect();
+        assert!(spread.len() > 1, "the jitter differs");
+    }
+
+    /// A relay's first connection is not held; the attempts after a short
+    /// one are, more each time; a connection that lived long starts the
+    /// steps again, and so do the connections made anew on purpose (a wake).
+    #[test]
+    fn an_outage_is_counted_per_relay_and_reset() {
+        let sockets = Sockets::default();
+        let relay = "ws://r.example";
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "not governed");
+        sockets.space_out(Arc::new(|r: &str| r == "ws://r.example"));
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "the first connection");
+        sockets.opened(relay);
+        assert!(sockets.hold_of(relay) <= Duration::from_secs(1), "the first retry");
+        assert!(sockets.hold_of(relay) >= Duration::from_secs(1), "the second");
+        assert!(sockets.hold_of(relay) >= Duration::from_secs(6), "the third");
+        sockets.go_quick();
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "made anew on purpose");
+        sockets.outages.lock().unwrap().get_mut(relay).unwrap().opened_at =
+            Some(std::time::Instant::now() - LIVED_LONG - Duration::from_secs(1));
+        assert!(sockets.hold_of(relay) <= Duration::from_secs(1), "after a connection that lived long");
+        assert_eq!(sockets.hold_of("ws://other.example"), Duration::ZERO, "another relay is not governed");
     }
 }

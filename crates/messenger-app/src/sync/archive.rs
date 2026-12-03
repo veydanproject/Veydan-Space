@@ -1117,12 +1117,21 @@ pub(crate) async fn drain(arch: &ArchiveSync, engine: &Engine, core: &Core, sync
         store.retry_parked().await.map_err(err)?;
     }
     // The queue follows the table: what is not replayed is in it, also
-    // after a restart or ops taken while the messenger did not run.
-    let pending: Vec<SegmentState> = load_of(db, &owner).await?.into_iter().filter(|st| st.unreplayed().is_some()).collect();
-    for st in &pending {
+    // after a restart or ops taken while the messenger did not run. A
+    // version the archive holds replayed whole is marked so here, as by
+    // `apply_segments`: a process killed between the two databases (the
+    // item done in the messenger's, below, the row not yet marked in this
+    // one) would else leave the row waiting for an item no queue holds,
+    // and the restore never over.
+    let mut pending: Vec<SegmentState> = Vec::new();
+    for st in load_of(db, &owner).await?.into_iter().filter(|st| st.unreplayed().is_some()) {
         if let Some(meta) = &st.meta {
-            store.enqueue(&st.entity_id, meta).await.map_err(err)?;
+            if store.enqueue(&st.entity_id, meta).await.map_err(err)? == (Enqueued::Held { unreplayed: false }) {
+                mark(db, &st.entity_id, &st.hash, "replayed_hash").await?;
+                continue;
+            }
         }
+        pending.push(st);
     }
     let mut replayed = false;
     if !pending.is_empty() {

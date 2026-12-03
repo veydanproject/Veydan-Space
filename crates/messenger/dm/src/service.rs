@@ -1071,6 +1071,29 @@ impl DmService {
         .await?;
 
         if !inserted {
+            // A copy of a row whose landing never happened (the process was
+            // killed between the two writes): the row is there, the chat
+            // has no word of it. This copy lands it, once: after it the
+            // chat is at the row or past it.
+            if let Some(row) = repo::get(&self.store, &id).await?.filter(|r| r.chat_id == chat_id) {
+                if self.landing_lost(&row).await? {
+                    return self
+                        .land(Landing {
+                            chat_id: &chat_id,
+                            peer: &peer,
+                            id: &id,
+                            envelope: &envelope,
+                            content_type: &row.content_type,
+                            text: row.text.as_deref(),
+                            card_line,
+                            sender: &msg.sender,
+                            at: row.created_at,
+                            from_me,
+                            historical,
+                        })
+                        .await;
+                }
+            }
             // Another copy of something we already hold. Our own self-copy
             // coming back proves a relay stored it, but not that the peer's
             // copy left: a message the outbox tracks follows the outbox.
@@ -1140,7 +1163,31 @@ impl DmService {
         if regate {
             effects.extend(self.regate(&chat_id, &peer, !historical).await?);
         }
+        // Their text owed my accept (it came over my quiet add): it goes
+        // now that the text is stored, so it is dated after it.
+        if !from_me && !historical {
+            effects.extend(self.pay_confirm(&peer).await?);
+        }
         Ok(effects)
+    }
+
+    /// Whether a stored visible row was never landed: its chat is not there,
+    /// or is behind it. A row the chat counts (shown, not taken back) moves
+    /// the chat to its time when it lands (`land`), so only an interrupted
+    /// landing leaves it so.
+    async fn landing_lost(&self, row: &MessageRow) -> Result<bool> {
+        let shown = !row.is_hidden
+            && row.deleted_at.is_none()
+            && row.mod_state.is_empty()
+            && row.review != "pending"
+            && !matches!(row.content_type.as_str(), repo::CT_CONTROL | repo::CT_EDIT | repo::CT_DELETE | repo::CT_SYSTEM);
+        if !shown {
+            return Ok(false);
+        }
+        Ok(match chats::get(&self.store, &row.chat_id).await? {
+            None => true,
+            Some(c) => c.last_message_at.is_none_or(|at| at < row.created_at),
+        })
     }
 
     /// Show a stored visible row: what overtook it, the chat row and its
@@ -2044,6 +2091,173 @@ mod tests {
             .collect()
     }
 
+    /// How many times `line` is in what `p` shows of the chat with `peer`.
+    async fn lines(p: &Party, peer: &Party, line: &str) -> usize {
+        visible(p, peer).await.iter().filter(|l| *l == line).count()
+    }
+
+    /// Bob added Alice quietly; then she asks, the text first and her
+    /// accept after it. The text makes them mutual on his side, so her
+    /// accept changes nothing there: his accept still goes back (once),
+    /// she leaves "request sent", and nobody sees a line twice.
+    #[tokio::test]
+    async fn a_silently_added_contacts_request_gets_a_confirm_back() {
+        let alice = gated().await;
+        let bob = gated().await;
+        assert!(bob.dm.act(&bob.keys, &alice.pk(), Action::Request).await.unwrap().outbounds.is_empty(), "a quiet add");
+
+        let p = alice.dm.prepare_text(&alice.keys, &bob.pk(), "hi, it is Alice", None).await.unwrap();
+        let fx = bob.receive(&peer_event(&p)).await;
+        let back = for_peer(&sends(&fx));
+        assert_eq!(back.len(), 1, "her text owed my accept: {:?}", names(&fx));
+        assert_eq!(mode(&bob, &alice).await, "full_chat");
+        assert!(sends(&bob.receive(&for_peer(&p.followups)[0]).await).is_empty(), "her accept owes nothing more");
+
+        // Alice hears it: the chat is open, she may write on.
+        let fx = alice.receive(&back[0]).await;
+        assert_eq!(mode(&alice, &bob).await, "full_chat");
+        alice.dm.prepare_text(&alice.keys, &bob.pk(), "great", None).await.unwrap();
+        // Her confirm-back ends there.
+        for w in for_peer(&sends(&fx)) {
+            assert!(sends(&bob.receive(&w).await).is_empty(), "no ping-pong");
+        }
+        assert!(sends(&bob.dm.sweep_requests(1_000_100).await.unwrap()).is_empty(), "nothing is left owed");
+        assert_eq!(lines(&bob, &alice, "[request_accepted]").await, 1);
+        assert_eq!(lines(&alice, &bob, "[request_accepted]").await, 1);
+    }
+
+    /// An accept heard while the session is locked cannot be answered
+    /// then: the answer waits on disk and goes when the keys are back,
+    /// with the sweep, once.
+    #[tokio::test]
+    async fn an_accept_heard_without_a_signer_is_confirmed_when_the_signer_returns() {
+        let alice = gated().await;
+        let bob = gated().await;
+        bob.dm.act(&bob.keys, &alice.pk(), Action::Request).await.unwrap();
+        bob.dm.set_signer(None);
+        let p = alice.dm.prepare_text(&alice.keys, &bob.pk(), "hi, it is Alice", None).await.unwrap();
+        assert!(sends(&bob.receive(&peer_event(&p)).await).is_empty());
+        assert!(sends(&bob.receive(&for_peer(&p.followups)[0]).await).is_empty());
+        assert!(sends(&bob.dm.sweep_requests(1_000_100).await.unwrap()).is_empty(), "still locked");
+        assert_eq!(mode(&bob, &alice).await, "full_chat");
+
+        bob.dm.set_signer(Some(bob.keys.clone()));
+        let back = for_peer(&sends(&bob.dm.sweep_requests(1_000_200).await.unwrap()));
+        assert_eq!(back.len(), 1, "paid when the keys are back");
+        assert!(sends(&bob.dm.sweep_requests(1_000_300).await.unwrap()).is_empty(), "once");
+        alice.receive(&back[0]).await;
+        assert_eq!(mode(&alice, &bob).await, "full_chat");
+        alice.dm.prepare_text(&alice.keys, &bob.pk(), "great", None).await.unwrap();
+
+        // The same with an invitation: admitted while locked, answered later.
+        let carol = gated().await;
+        let dave = gated().await;
+        invite_of(&dave, "123456", None, None).await;
+        dave.dm.set_signer(None);
+        let ask = carol.dm.request_by_invite(&carol.keys, &dave.pk(), "123456").await.unwrap();
+        assert!(sends(&dave.receive(&for_peer(&ask.outbounds)[0]).await).is_empty());
+        assert_eq!(mode(&dave, &carol).await, "full_chat", "let in by the invitation");
+        dave.dm.set_signer(Some(dave.keys.clone()));
+        let back = for_peer(&sends(&dave.dm.sweep_requests(1_000_100).await.unwrap()));
+        assert_eq!(back.len(), 1);
+        carol.receive(&back[0]).await;
+        assert_eq!(mode(&carol, &dave).await, "full_chat");
+    }
+
+    /// An accept that came as history (by a sync, or dated before the
+    /// session) is not answered as it comes, but once the history caught
+    /// up (the sweep), unless the history brought my newer answer too.
+    #[tokio::test]
+    async fn an_accept_that_came_as_history_is_still_confirmed() {
+        let carol = gated().await;
+        let mut dave = gated().await;
+        dave.session_started_at = 2_000_000;
+        dave.dm.act(&dave.keys, &carol.pk(), Action::Request).await.unwrap();
+        let p = carol.dm.prepare_text(&carol.keys, &dave.pk(), "hi, it is Carol", None).await.unwrap();
+        assert!(sends(&dave.receive_from(&peer_event(&p), true).await).is_empty());
+        assert!(sends(&dave.receive_from(&for_peer(&p.followups)[0], true).await).is_empty(), "not as it comes");
+        let decided = dave.dm.load_relation(&carol.pk()).await.unwrap().decided_at;
+        let owed = |p: &Party| {
+            let dm = p.dm.clone();
+            async move { dm.relations_owed().await.unwrap() }
+        };
+        dave.dm.relations_settled().await.unwrap();
+        // The accept goes a while after the decision: it is dated as its
+        // copy dates it on my other devices, and the list tells the date.
+        dave.clock.0.store(1_000_050, Ordering::SeqCst);
+        let paid = sends(&dave.dm.sweep_requests(1_000_100).await.unwrap());
+        let back = for_peer(&paid);
+        assert_eq!(back.len(), 1, "after the history");
+        let here = dave.dm.load_relation(&carol.pk()).await.unwrap().decided_at;
+        assert!(here > decided, "{here} > {decided}");
+        let phone = gated_with(dave.keys.clone()).await;
+        phone.dm.act(&phone.keys, &carol.pk(), Action::Request).await.unwrap();
+        phone.receive_from(&own_copy(&paid), true).await;
+        assert_eq!(phone.dm.load_relation(&carol.pk()).await.unwrap().decided_at, here, "one date on both devices");
+        assert!(owed(&dave).await, "the new date is owed to the list");
+        carol.receive(&back[0]).await;
+        assert_eq!(mode(&carol, &dave).await, "full_chat");
+
+        // A device of mine that answered already: its copy, in the same
+        // history, says so, and nothing is sent twice.
+        let erin = gated().await;
+        let frank = gated().await;
+        frank.dm.act(&frank.keys, &erin.pk(), Action::Request).await.unwrap();
+        let accept = wrap(&erin.keys, frank.pk(), &Envelope::control("dm_accept").encode(), 1_000_001, None).unwrap();
+        let answer = frank.receive(&accept.to_peer).await;
+        assert_eq!(for_peer(&sends(&answer)).len(), 1, "answered live");
+        let mut desk = gated_with(frank.keys.clone()).await;
+        desk.session_started_at = 2_000_000;
+        desk.receive_from(&own_copy(&sends(&answer)), true).await;
+        assert!(sends(&desk.receive_from(&accept.to_peer, true).await).is_empty());
+        assert_eq!(mode(&desk, &erin).await, "full_chat");
+        assert!(sends(&desk.dm.sweep_requests(1_000_100).await.unwrap()).is_empty(), "my other device answered");
+    }
+
+    /// A row stored and then the process killed before it landed: no chat,
+    /// nothing unread. The next copy of it lands it, once.
+    #[tokio::test]
+    async fn a_copy_of_a_message_whose_landing_was_cut_lands_it() {
+        let alice = Party::new().await;
+        let bob = Party::new().await;
+        let p = alice.dm.prepare_text(&alice.keys, &bob.pk(), "are you there?", None).await.unwrap();
+        let chat_id = chats::dm_chat_id(alice.pk().as_hex(), None);
+        // What `apply_inbound` writes first, alone.
+        let event = peer_event(&p);
+        let inserted = repo::insert(
+            bob.dm.store(),
+            &NewMessage {
+                id: p.message.id.clone(),
+                chat_id: chat_id.clone(),
+                wire_id: Some(event.id.as_hex().to_string()),
+                direction: repo::DIR_IN.into(),
+                status: repo::STATUS_RECEIVED.into(),
+                content_type: repo::CT_TEXT.into(),
+                text: Some("are you there?".into()),
+                envelope_json: Envelope::text("are you there?").encode(),
+                sender_pubkey: alice.pk().as_hex().to_string(),
+                reply_to_id: None,
+                target_id: None,
+                created_at: p.message.created_at,
+                is_hidden: false,
+                outbox_local_id: None,
+                media_json: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inserted);
+        assert!(bob.dm.chat(&chat_id).await.unwrap().is_none(), "cut before the landing");
+
+        let fx = bob.receive(&event).await;
+        assert!(names(&fx).contains(&UI_EVENT_DM_MESSAGE.to_string()), "{:?}", names(&fx));
+        let chat = bob.dm.chat(&chat_id).await.unwrap().expect("the chat is there now");
+        assert_eq!((chat.last_message_at, chat.unread), (Some(p.message.created_at), 1));
+        assert_eq!(chat.last_preview.as_deref(), Some("are you there?"));
+        assert!(bob.receive(&event).await.is_empty(), "the next copy is a copy");
+        assert_eq!(bob.dm.chat(&chat_id).await.unwrap().unwrap().unread, 1, "counted once");
+    }
+
     #[tokio::test]
     async fn accept_overtaking_the_request_text_does_not_lose_it() {
         let alice = gated().await;
@@ -2793,7 +3007,14 @@ mod tests {
     /// `MAX_REQUESTS` requests of made-up keys, the `i`th active at
     /// `900_000 + i`: the queue is full, nothing over.
     async fn fill_queue(bob: &Party) {
-        for i in 1..=MAX_REQUESTS {
+        add_requests(bob, 1..=MAX_REQUESTS, 900_000).await;
+        assert_eq!(bob.dm.requests_count().await.unwrap() as i64, MAX_REQUESTS);
+        assert!(bob.dm.sweep_requests(1_000_000).await.unwrap().is_empty(), "full, not over");
+    }
+
+    /// Requests of made-up keys, the `i`th active at `base + i`.
+    async fn add_requests(bob: &Party, keys: std::ops::RangeInclusive<i64>, base: i64) {
+        for i in keys {
             let peer = format!("{i:064x}");
             dm_relations::put(
                 bob.dm.store(),
@@ -2815,21 +3036,21 @@ mod tests {
             .await
             .unwrap();
             chats::ensure_dm(bob.dm.store(), &peer, None).await.unwrap();
-            chats::touch(bob.dm.store(), &chats::dm_chat_id(&peer, None), 900_000 + i, Some("hi"), true).await.unwrap();
+            chats::touch(bob.dm.store(), &chats::dm_chat_id(&peer, None), base + i, Some("hi"), true).await.unwrap();
         }
-        assert_eq!(bob.dm.requests_count().await.unwrap() as i64, MAX_REQUESTS);
-        assert!(bob.dm.sweep_requests(1_000_000).await.unwrap().is_empty(), "full, not over");
     }
 
-    /// Whether the `i`th made-up request of `fill_queue` was pushed out.
+    /// Whether the `i`th made-up request of `fill_queue` was pushed out:
+    /// its chat gone, its request forgotten, the key not shut.
     async fn pushed_out(bob: &Party, i: i64) -> bool {
         let peer = format!("{i:064x}");
         let r = dm_relations::get(bob.dm.store(), &peer, None).await.unwrap().unwrap();
-        bob.dm.chat(&chats::dm_chat_id(&peer, None)).await.unwrap().is_none() && r.my_contact == "expired"
+        bob.dm.chat(&chats::dm_chat_id(&peer, None)).await.unwrap().is_none() && r.my_contact == "none" && r.peer_signal == "none"
     }
 
     /// The queue holds `MAX_REQUESTS`: the one past it pushes the request
-    /// with the oldest activity out, as it lands.
+    /// with the oldest activity out, as it lands. Pushed out is no decision
+    /// of mine: nothing is dated, nothing is owed to my other devices.
     #[tokio::test]
     async fn the_request_past_the_size_of_the_queue_pushes_the_oldest_out() {
         let bob = gated().await;
@@ -2838,10 +3059,45 @@ mod tests {
         let fx = bare_text(&alice, &bob, "one more", 1_000_001).await;
         assert_eq!(bob.dm.requests_count().await.unwrap() as i64, MAX_REQUESTS);
         assert!(pushed_out(&bob, 1).await, "the oldest is gone");
-        assert_eq!(dm_relations::get(bob.dm.store(), &format!("{:064x}", 1), None).await.unwrap().unwrap().decided_at, 1_000_000);
+        assert_eq!(dm_relations::get(bob.dm.store(), &format!("{:064x}", 1), None).await.unwrap().unwrap().decided_at, 0);
         assert_eq!(request_events(&fx).len(), 2, "told as it lands and as the oldest goes: {:?}", names(&fx));
         assert_eq!(request_events(&fx).last().unwrap()["pending"], MAX_REQUESTS);
         assert_eq!(mode(&bob, &alice).await, "request_received", "the new one stays");
+    }
+
+    /// A wave of throwaway keys pushes an honest stranger out of the queue:
+    /// her chat goes, but her key is not shut, and her next text is a new
+    /// request, while what she wrote before stays out.
+    #[tokio::test]
+    async fn a_stranger_pushed_out_by_the_cap_can_write_again() {
+        let bob = gated().await;
+        let alice = gated().await;
+        let chat_id = chats::dm_chat_id(alice.pk().as_hex(), None);
+        bare_text(&alice, &bob, "hello, it is Alice", 1_000_001).await;
+        assert_eq!(mode(&bob, &alice).await, "request_received");
+        // The wave: more requests than the queue holds, all newer.
+        add_requests(&bob, 1..=MAX_REQUESTS, 1_000_100).await;
+        let fx = bob.dm.sweep_requests(1_000_100).await.unwrap();
+        assert!(sends(&fx).is_empty(), "she is told nothing");
+        assert_eq!(bob.dm.requests_count().await.unwrap() as i64, MAX_REQUESTS);
+        assert!(bob.dm.chat(&chat_id).await.unwrap().is_none(), "her chat went");
+        let r = bob.dm.load_relation(&alice.pk()).await.unwrap();
+        assert_eq!((r.my_contact, r.peer_signal), (crate::relationship::MyContact::None, crate::relationship::PeerSignal::None));
+        assert_eq!(mode(&bob, &alice).await, "first_contact", "not shut");
+        assert!(!bob.dm.relations_owed().await.unwrap(), "no decision of mine");
+
+        // Her old text again (another relay): it stays out.
+        assert!(bare_text(&alice, &bob, "hello, it is Alice", 1_000_001).await.is_empty());
+        assert!(bob.dm.chat(&chat_id).await.unwrap().is_none());
+        // Her new text is a new request, with the signals as a request has.
+        alice.clock.0.store(1_000_500, Ordering::SeqCst);
+        let p = alice.dm.prepare_text(&alice.keys, &bob.pk(), "hello again", None).await.unwrap();
+        bob.receive(&peer_event(&p)).await;
+        bob.receive(&for_peer(&p.followups)[0]).await;
+        assert_eq!(mode(&bob, &alice).await, "request_received");
+        assert_eq!(visible(&bob, &alice).await, vec!["[request_received]", "hello again"]);
+        assert!(bob.dm.requests(None, 500).await.unwrap().iter().any(|q| q.peer == alice.pk().as_hex() && q.text == "hello again"));
+        assert!(pushed_out(&bob, 1).await, "the oldest of the wave made room for her");
     }
 
     /// A request that comes back by a signal, not by a text (the peer's

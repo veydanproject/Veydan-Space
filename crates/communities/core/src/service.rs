@@ -96,8 +96,25 @@ pub const MAX_REQUESTS: usize = 20;
 
 /// Operations of a channel kept while they wait for their parents (or,
 /// before its `create` is here, at all): a bound on what anybody can
-/// make every member keep.
-pub const MAX_WAITING_OPS: usize = 1024;
+/// make every member keep. Above the journal of a busy channel: a relay
+/// hands the newest first, so a newcomer keeps the whole journal before
+/// its `create` comes, and at 1024 one of 1500 operations stalled every
+/// newcomer for good (the audit of 2026-12, 8.4).
+pub const MAX_WAITING_OPS: usize = 16_384;
+
+/// The parents an operation waits for are asked of the relays
+/// (`missing_ask`): each at most once in this long, twice as long after
+/// every ask that did not bring it (up to 128 times: one that no relay
+/// holds is not asked for every few minutes for ever), and, of one heard
+/// in a catch-up (whose page brings most parents right after it), only
+/// once it waited this long.
+pub const MISSING_EVERY_SECS: i64 = 600;
+pub const MISSING_AFTER_SECS: i64 = 30;
+
+/// The events whose handler failed once, kept to be read again once
+/// (`on_event_failed`), at most.
+const MAX_FAILED_ONCE: usize = 1024;
+
 
 fn invalid(what: &str) -> MessengerError {
     MessengerError::Invalid(format!("channel: {what}"))
@@ -233,7 +250,7 @@ pub struct KeeperStatus {
 /// - `keepers`, `locks`, `logs`, `fetches` are tokio mutexes held only to
 ///   look something up. `statuses`, `troubles`, `walls`, `uploading`,
 ///   `rotate_asked`, `keeper_pks`, `transfers`, `foreign_wraps`, `admits_joined`,
-///   `notes_caught`, `pages_asked`, `page_seen` are leaves: std mutexes, never held
+///   `notes_caught`, `pages_asked`, `page_seen`, `failed_once`, `missing_asked`, `uncreated` are leaves: std mutexes, never held
 ///   across an await.
 /// - `flushing` (the outbox worker) is taken by nobody who holds a
 ///   channel's lock or a keeper.
@@ -343,6 +360,17 @@ pub struct ChannelService {
     /// channel followed held the loop 26–56 s after every channel made
     /// (живой запуск 2026-10-23).
     pub(crate) asks: Arc<std::sync::Mutex<Vec<Outbound>>>,
+    /// The ids of the events whose handler failed once: read again once by
+    /// the host (`on_event_failed`), given up on the second time.
+    pub(crate) failed_once: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The channels whose operations kept here hold no `create` (a relay
+    /// hands the newest first): each operation of a catch-up before its
+    /// `create` built the journal from every row again, signatures and
+    /// all, O(n²) down to the `create` (`log`, `store_op`).
+    pub(crate) uncreated: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// When each parent an operation waits for was last asked of the
+    /// relays, and how many times (`missing_ask`).
+    pub(crate) missing_asked: Arc<std::sync::Mutex<HashMap<String, (i64, u32)>>>,
 }
 
 /// When the notes to a key on a set of relays were paged last, by them.
@@ -356,6 +384,9 @@ pub struct Turned {
     pub wake: Option<u64>,
     pub jobs: Vec<Job>,
     pub fetches: Vec<FetchJob>,
+    /// What the epochs and snapshots dated ahead, read at their date now
+    /// (`take_early`), led to, for the host as an event's outcome.
+    pub outcome: Outcome,
 }
 
 fn word<T: Serialize>(v: &T) -> String {
@@ -412,6 +443,9 @@ impl ChannelService {
             pages_asked: Arc::default(),
             page_seen: Arc::default(),
             asks: Arc::default(),
+            failed_once: Arc::default(),
+            missing_asked: Arc::default(),
+            uncreated: Arc::default(),
         }
     }
 
@@ -505,11 +539,33 @@ impl ChannelService {
         if let Some(l) = logs.get(community_id) {
             return Ok(Some(l.clone()));
         }
+        if self.uncreated(community_id) {
+            return Ok(None);
+        }
         let built = self.build_log(community_id).await?;
-        if let Some(l) = &built {
-            logs.insert(community_id.to_string(), l.clone());
+        match &built {
+            Some(l) => {
+                logs.insert(community_id.to_string(), l.clone());
+            }
+            None => self.set_uncreated(community_id, true),
         }
         Ok(built)
+    }
+
+    /// Whether the operations kept of a channel are known to hold no
+    /// `create` (`uncreated`): its journal is not built again from them.
+    fn uncreated(&self, community_id: &str) -> bool {
+        self.uncreated.lock().is_ok_and(|u| u.contains(community_id))
+    }
+
+    fn set_uncreated(&self, community_id: &str, on: bool) {
+        if let Ok(mut u) = self.uncreated.lock() {
+            if on {
+                u.insert(community_id.to_string());
+            } else {
+                u.remove(community_id);
+            }
+        }
     }
 
     pub(crate) async fn build_log(&self, community_id: &str) -> Result<Option<OpLog>> {
@@ -535,6 +591,7 @@ impl ChannelService {
     /// Forgets the journal held in memory (its rows went).
     pub(crate) async fn drop_log(&self, community_id: &str) {
         self.logs.lock().await.remove(community_id);
+        self.set_uncreated(community_id, false);
     }
 
     /// Keeps a signed operation (verified by the caller) and the journal
@@ -545,9 +602,12 @@ impl ChannelService {
     /// would grow every member's disk and work for good.
     pub(crate) async fn store_op(&self, community_id: &str, op: &Op, signed: &serde_json::Value) -> Result<bool> {
         let mut logs = self.logs.lock().await;
-        if !logs.contains_key(community_id) {
-            if let Some(l) = self.build_log(community_id).await? {
-                logs.insert(community_id.to_string(), l);
+        if !logs.contains_key(community_id) && !self.uncreated(community_id) {
+            match self.build_log(community_id).await? {
+                Some(l) => {
+                    logs.insert(community_id.to_string(), l);
+                }
+                None => self.set_uncreated(community_id, true),
             }
         }
         let log = logs.get_mut(community_id);
@@ -580,6 +640,10 @@ impl ChannelService {
         let stored = db::channels::insert_op(&self.env.db, community_id, &op.id().0, &serde_json::to_string(signed)?).await?;
         if let (true, Some(l)) = (stored, log) {
             l.insert(op.clone());
+        }
+        // The journal is built from its rows at the next `log`.
+        if stored && matches!(op.body, OpBody::Create { .. }) {
+            self.set_uncreated(community_id, false);
         }
         Ok(stored)
     }
@@ -837,6 +901,139 @@ impl ChannelService {
                 asks.push(out);
             }
         }
+    }
+
+    /// The ask of the relays for the parents the journal of a channel
+    /// waits for (`OpLog::missing_dated`), none when none is due (each at
+    /// most once in `MISSING_EVERY_SECS`, backing off). An id of an
+    /// operation is no id of its event (the hash of the operation, not of
+    /// the event that carries it), so a relay is asked for the journal up
+    /// to the newest child that waits — a parent is dated no later than
+    /// its child (`act` dates an operation at the head or later) — as a
+    /// reconciliation against what is held here: with Negentropy the relay
+    /// hands exactly what is lacking of it, whatever its age; without, the
+    /// page just before the children, and the next ask, for the parents
+    /// that page lacked in turn, the page before it. An operation whose
+    /// parent never came stayed aside for good: its author's outbox gave
+    /// up on one relay, and nobody asked for it (the audit of 2026-12, 8.4).
+    pub(crate) async fn missing_ask(&self, community_id: &str, log: &OpLog) -> Result<Option<Outbound>> {
+        let missing = log.missing_dated();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let now = self.now();
+        let every = |n: u32| MISSING_EVERY_SECS << n.min(7);
+        let until = {
+            let Ok(mut asked) = self.missing_asked.lock() else { return Ok(None) };
+            asked.retain(|_, (at, n)| now - *at < every(*n) * 2 && *at <= now);
+            let due: Vec<&(crate::op::OpId, i64)> = missing.iter().filter(|(id, _)| asked.get(&id.0).is_none_or(|(at, n)| now - at >= every(*n))).collect();
+            let Some(until) = due.iter().map(|(_, child)| *child).max() else { return Ok(None) };
+            for (id, _) in due {
+                let n = asked.get(&id.0).map_or(0, |(_, n)| n + 1);
+                asked.insert(id.0.clone(), (now, n));
+            }
+            until
+        };
+        Ok(Some(self.journal_until(community_id, until).await?))
+    }
+
+    /// A reconciliation of the journal of a channel up to `until` against
+    /// the operations held here, a page of the catch-up at most.
+    pub(crate) async fn journal_until(&self, community_id: &str, until: i64) -> Result<Outbound> {
+        let local = db::channels::op_items(&self.env.db, community_id)
+            .await?
+            .into_iter()
+            .filter_map(|(id, at)| Some(messenger_core::SyncItem { id: messenger_core::EventId::parse(&id)?, created_at: messenger_core::Timestamp(at) }))
+            .collect();
+        let filter = serde_json::json!({ "kinds": [wire::KIND_JOURNAL], "#h": [community_id], "until": until, "limit": crate::transport::catch_up_limit() });
+        Ok(Outbound::Sync { scope: Scope::Channel { id: community_id.to_string() }, filter: messenger_core::outbound::Filter(filter), local })
+    }
+
+    /// `missing_ask` of every journal held in memory that waits for
+    /// parents, noted as asks (`ask_later`).
+    async fn ask_all_missing(&self) {
+        let waiting: Vec<(String, OpLog)> = self.logs.lock().await.iter().filter(|(_, l)| l.waiting_len() > 0).map(|(cid, l)| (cid.clone(), l.clone())).collect();
+        for (cid, log) in waiting {
+            match self.missing_ask(&cid, &log).await {
+                Ok(Some(ask)) => self.ask_later(ask),
+                Ok(None) => {}
+                Err(e) => tracing::debug!(community = %cid, error = %e, "the parents the journal waits for were not asked for"),
+            }
+        }
+    }
+
+    /// An event whose handler failed (a storage error: SQLITE_BUSY_SNAPSHOT
+    /// was seen there), which `on_event` did not count as heard: `true` the
+    /// first time, and the host reads it again, once; the second time it is
+    /// given up on, said, and the cursor of its part is held before it
+    /// (`db::channels::hold`), so that the next catch-up asks for it again
+    /// rather than from past it (the audit of 2026-12, 8.3: an operation of
+    /// the journal, an epoch or a snapshot lost on the device for good).
+    pub async fn on_event_failed(&self, signed: &serde_json::Value, live: bool) -> bool {
+        let Some(id) = signed["id"].as_str().filter(|id| !id.is_empty()).map(str::to_string) else { return false };
+        let first = match self.failed_once.lock() {
+            Ok(mut f) if !f.contains(&id) => {
+                if f.len() >= MAX_FAILED_ONCE {
+                    f.clear();
+                }
+                f.insert(id.clone());
+                true
+            }
+            Ok(mut f) => {
+                f.remove(&id);
+                false
+            }
+            Err(_) => false,
+        };
+        if first {
+            return true;
+        }
+        self.say(&format!("the event {} failed twice: given up on, the next catch-up asks for it again", id.get(..8).unwrap_or(&id)));
+        // Counted in its page (a full page still asks for the one before
+        // it), but the cursor stays before it.
+        if let Err(e) = self.heard(signed, live).await {
+            tracing::debug!(error = %e, "an event given up on was not counted in its page");
+        }
+        if let Err(e) = self.hold_heard(signed).await {
+            tracing::warn!(error = %e, "the cursor was not held before an event given up on");
+        }
+        false
+    }
+
+    /// Whether `signed` failed once and is read again now: what its first
+    /// reading kept (an operation stored) does not make the second stop
+    /// short of what the first did not get to.
+    pub(crate) fn retrying(&self, signed: &serde_json::Value) -> bool {
+        signed["id"].as_str().is_some_and(|id| self.failed_once.lock().is_ok_and(|f| f.contains(id)))
+    }
+
+    /// An event read to its end: no longer one that failed.
+    pub(crate) fn read_through(&self, signed: &serde_json::Value) {
+        if let Some(id) = signed["id"].as_str() {
+            if let Ok(mut f) = self.failed_once.lock() {
+                f.remove(id);
+            }
+        }
+    }
+
+    /// The epochs and snapshots dated ahead of my clock (`EARLY_MARKER`)
+    /// whose date came, read again as from a catch-up, each under its
+    /// channel's lock; one whose reading fails waits again.
+    pub(crate) async fn read_early(&self, keys: &Keys) -> Result<Outcome> {
+        let mut out = Outcome::default();
+        for row in db::channels::take_early(&self.env.db, self.now() + wire::SKEW_SECS).await? {
+            let value: serde_json::Value = serde_json::from_str(&row.event_json)?;
+            let lock = self.lock_of(&row.community_id).await;
+            let _guard = lock.lock().await;
+            match self.on_event(keys, &value, false).await {
+                Ok(o) => out.merge(o),
+                Err(e) => {
+                    tracing::warn!(community = %row.community_id, error = %e, "an event dated ahead was not read at its date: it waits again");
+                    db::channels::add_pending(&self.env.db, &row).await?;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The requests to the relays the events wanted since the last call:
@@ -1189,12 +1386,34 @@ impl ChannelService {
                 }
             }
         }
+        // The parents the journals here wait for, asked of the relays by
+        // their ids (each once in `MISSING_EVERY_SECS`).
+        self.mark(Some("the parents the journals wait for".into()));
+        self.ask_all_missing().await;
+        // The epochs and snapshots dated ahead whose date came, read now.
+        let mut outcome = Outcome::default();
+        if let Some(keys) = self.signer() {
+            self.mark(Some("what was dated ahead of my clock".into()));
+            match self.read_early(&keys).await {
+                Ok(o) => outcome = o,
+                Err(e) => {
+                    self.env.say.state("dated ahead", Some(&format!("not read again: {e}")), "read again");
+                    wake = merge(wake, Some(retry));
+                }
+            }
+        }
+        // One due and still here (no identity at work, a reading that
+        // failed): at the next retry, not at once again and again.
+        if let Some(at) = db::channels::next_early(&self.env.db).await? {
+            let due = u64::try_from(at - wire::SKEW_SECS).unwrap_or(0);
+            wake = merge(wake, Some(if due <= u64::try_from(self.now()).unwrap_or(0) { retry } else { due }));
+        }
         self.mark(None);
         // The fetches of the member's side due now (one that failed, at its
         // time): handed out with the jobs, run off every lock by the caller.
         let fetches = if self.signer().is_some() { self.take_fetches() } else { Vec::new() };
         wake = merge(wake, self.env.fetches.wake());
-        Ok(Turned { wake, jobs, fetches })
+        Ok(Turned { wake, jobs, fetches, outcome })
     }
 
     /// The keys of every channel I am in to my other devices again, once

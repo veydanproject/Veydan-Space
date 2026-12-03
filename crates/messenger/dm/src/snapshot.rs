@@ -88,6 +88,8 @@ pub enum Known {
 pub struct Shared {
     owed: AtomicBool,
     known: AtomicU8,
+    /// A relay answered the read of my list in this session.
+    heard: AtomicBool,
     hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Rumor ids of accepts whose secret was refused lately
     /// (`crate::invites::REFUSED_REMEMBERED`), oldest first.
@@ -96,7 +98,13 @@ pub struct Shared {
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { owed: AtomicBool::new(false), known: AtomicU8::new(0), hook: RwLock::new(None), refused: Mutex::new(VecDeque::new()) }
+        Self {
+            owed: AtomicBool::new(false),
+            known: AtomicU8::new(0),
+            heard: AtomicBool::new(false),
+            hook: RwLock::new(None),
+            refused: Mutex::new(VecDeque::new()),
+        }
     }
 }
 
@@ -321,6 +329,14 @@ struct Header {
     /// id (`GroupWanted`); `server_id` empty for the home set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<serde_json::Value>,
+    /// Who made each group of `groups`, `[group_id, creator]`: the author
+    /// of its `create` (hex), not its owner of now. A device that gets the
+    /// group by its journal on the relay takes the `create` of this author
+    /// alone, so that a holder of a key of the group cannot forge one in
+    /// their own name (audit 2026-12 §3.6). Beside `groups`, not inside
+    /// its entries: a build of before reads an entry of three exactly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    group_creators: Vec<(String, String)>,
     /// The groups I forgot, `[group_id, forgotten_at]`
     /// (`groups::forgotten`), the latest first: a welcome of before brings
     /// one back nowhere, and a device that still has it lets it go.
@@ -333,6 +349,13 @@ struct Header {
 /// (`Applied::groups_forgotten`), `{"ids": [...]}`; the group driver lets
 /// go of what it holds of them.
 pub const UI_EVENT_GROUPS_FORGOTTEN: &str = "groups.forgotten";
+/// UI event: groups another device of mine is in and this one has not got
+/// (`Applied::groups_wanted`), `{"groups": [{"id", "server"}]}`, beside the
+/// fetch of their welcomes by id; with an archive of the conversation the
+/// group driver makes each a group I am getting into, so that its journal
+/// comes from the relay (`KIND_GROUP_JOURNAL`) and its keys from the
+/// archive when the welcome is gone with the relay's term (2026-12-02).
+pub const UI_EVENT_GROUPS_WANTED: &str = "groups.wanted";
 
 /// The groups the header names at most, the latest touched first.
 pub const GROUPS_MAX: usize = 200;
@@ -345,6 +368,8 @@ pub struct GroupWanted {
     pub group_id: String,
     pub wrap_id: EventId,
     pub server: Option<String>,
+    /// Who made the group (hex), when the header said (`group_creators`).
+    pub creator: Option<String>,
 }
 
 /// `messenger_groups::service::MEMBERSHIP_JOINED` and `MEMBERSHIP_JOINING`,
@@ -533,6 +558,27 @@ fn paginate(home: Vec<Entry>, private: Vec<serde_json::Value>) -> (Vec<PageEntri
 /// the choices of chats —
 /// a deletion or a choice left out stays undone on my other devices,
 /// where a server left out is only not brought. What was cut is logged.
+/// The author of the group's `create` in the journal stored here (hex),
+/// read from the signed operations as they are kept: this crate does not
+/// see the groups crate.
+async fn creator_of(store: &messenger_store::Store, group_id: &str) -> Result<Option<String>> {
+    for json in messenger_store::groups::ops(store, group_id).await? {
+        let Ok(signed) = serde_json::from_str::<serde_json::Value>(&json) else { continue };
+        let Some(content) = signed["content"].as_str() else { continue };
+        let Ok(op) = serde_json::from_str::<serde_json::Value>(content) else { continue };
+        if op["op"] == "create" && op["group_id"] == group_id {
+            if let Some(author) = op["author"].as_str().filter(|a| is_hex64(a)) {
+                return Ok(Some(author.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn fit_header(header: &mut Header) -> Result<String> {
     let mut plain = serde_json::to_string(&*header)?;
     let mut cut = [0usize; 9];
@@ -541,7 +587,7 @@ fn fit_header(header: &mut Header) -> Result<String> {
             0
         } else if header.wills.pop().is_some() {
             6
-        } else if header.groups.pop().is_some() {
+        } else if header.group_creators.pop().is_some() || header.groups.pop().is_some() {
             7
         } else if header.servers.as_mut().and_then(Vec::pop).is_some() {
             1
@@ -598,6 +644,19 @@ impl DmService {
         self.relations.known.store(v, Ordering::SeqCst);
     }
 
+    /// Whether a relay answered the read of my list in this session
+    /// (set by the runtime), with the list or with nothing. Until one has,
+    /// what the relays hold is not known: a read that met silence, a
+    /// dropped REQ or the end of its patience found nothing, and that is
+    /// no word that the relays hold nothing.
+    pub fn relations_heard(&self) -> bool {
+        self.relations.heard.load(Ordering::SeqCst)
+    }
+
+    pub fn set_relations_heard(&self, heard: bool) {
+        self.relations.heard.store(heard, Ordering::SeqCst);
+    }
+
     /// What the runtime wants called when a decision is taken here.
     pub fn set_relations_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.relations.hook.write().unwrap() = hook;
@@ -639,11 +698,35 @@ impl DmService {
         settings::delete(&self.store, KEY_OWED).await
     }
 
+    /// The next revision of my list to publish, the mark cleared first
+    /// (`relations_settled`) and set again if the build fails. `None`
+    /// while no relay was heard on my list (`relations_heard`): a revision
+    /// built then is one more than nothing read, and the relay, the list
+    /// being addressable, would put it in place of a newer list it holds.
+    /// The mark stays, and the read that hears a relay rings again.
+    pub async fn relations_publication(&self, keys: &Keys, now: i64) -> Result<Option<(u64, Vec<WireEvent>)>> {
+        if !self.relations_heard() {
+            return Ok(None);
+        }
+        self.relations_settled().await?;
+        match self.build_relations_snapshot(keys, now).await {
+            Ok(built) => Ok(Some(built)),
+            Err(e) => {
+                let _ = self.mark_relations_owed().await;
+                Err(e)
+            }
+        }
+    }
+
     /// The events of a new revision of the snapshot, from this device's
     /// rows and settings: the header first, then the pages, every one
     /// dated after whatever this device saw (`KEY_SEEN_CREATED_AT`), so the
     /// relays take them over the last. Returns the revision with them; the
-    /// next one continues from it.
+    /// next one continues from it. A device that never published nor took
+    /// a list (revision 0) and has nothing to say builds nothing and
+    /// returns `(0, [])`: an empty list says nothing another device lacks,
+    /// and on a relay that holds a list unseen here it would only replace
+    /// it.
     pub async fn build_relations_snapshot(&self, keys: &Keys, now: i64) -> Result<(u64, Vec<WireEvent>)> {
         let rev = (get_i64(&self.store, KEY_REV).await?.max(0) as u64).saturating_add(1);
         let created_at = now.max(get_i64(&self.store, KEY_SEEN_CREATED_AT).await?.saturating_add(1));
@@ -661,8 +744,21 @@ impl DmService {
         let chats = chat_entries(&chats::prefs(&self.store).await?, now);
         let deleted = chats::tombstones(&self.store).await?;
         let (my_servers, servers_removed) = servers::entries(&self.store).await?;
-        let groups = self.group_entries().await?;
+        let (groups, group_creators) = self.group_entries().await?;
         let groups_forgotten = messenger_store::groups::forgotten(&self.store).await?;
+        let nothing_to_say = rows.is_empty()
+            && private_rows.is_empty()
+            && settings_at == 0
+            && invites.is_empty()
+            && chats.is_empty()
+            && deleted.is_empty()
+            && my_servers.is_empty()
+            && servers_removed.is_empty()
+            && groups.is_empty()
+            && groups_forgotten.is_empty();
+        if rev == 1 && nothing_to_say {
+            return Ok((0, vec![]));
+        }
         let mut events = Vec::with_capacity(pages.len());
         let count = pages.len();
         for (n, (peers, private_peers)) in pages.into_iter().enumerate() {
@@ -685,6 +781,7 @@ impl DmService {
                     private_peers,
                     wills: piece_wills,
                     groups: groups.clone(),
+                    group_creators: group_creators.clone(),
                     groups_forgotten: groups_forgotten.clone(),
                     peers,
                 };
@@ -752,28 +849,34 @@ impl DmService {
     }
 
     /// The groups I am in whose welcome to myself this device knows, the
-    /// latest touched first, `GROUPS_MAX` at most.
-    async fn group_entries(&self) -> Result<Vec<serde_json::Value>> {
+    /// latest touched first, `GROUPS_MAX` at most; and who made each of
+    /// them, as far as the journal here says (`group_creators`).
+    async fn group_entries(&self) -> Result<(Vec<serde_json::Value>, Vec<(String, String)>)> {
         let mut out = Vec::new();
+        let mut creators = Vec::new();
         for g in messenger_store::groups::list(&self.store).await? {
             if g.membership != JOINED {
                 continue;
             }
             let Some(wrap) = messenger_store::groups::self_welcome(&self.store, &g.id).await? else { continue };
             let server = messenger_store::servers::of_group(&self.store, &g.id).await?.unwrap_or_default();
+            if let Some(creator) = creator_of(&self.store, &g.id).await? {
+                creators.push((g.id.clone(), creator));
+            }
             out.push(serde_json::json!([g.id, wrap, server]));
             if out.len() == GROUPS_MAX {
                 break;
             }
         }
-        Ok(out)
+        Ok((out, creators))
     }
 
     /// The groups of a header this device is not in, each read on its own:
     /// one of a private server this device lacks is left out (its welcome
     /// would be held anyway), as is one this build cannot read.
-    async fn groups_wanted(&self, entries: &[serde_json::Value]) -> Result<Vec<GroupWanted>> {
+    async fn groups_wanted(&self, entries: &[serde_json::Value], creators: &[(String, String)]) -> Result<Vec<GroupWanted>> {
         let mine: HashSet<String> = messenger_store::servers::private(&self.store).await?.into_iter().map(|s| s.id).collect();
+        let creator = |id: &str| creators.iter().find(|(g, _)| g == id).map(|(_, c)| c.clone()).filter(|c| is_hex64(c));
         let mut out = Vec::new();
         for v in entries {
             let Ok((group_id, wrap, server)) = serde_json::from_value::<(String, String, String)>(v.clone()) else { continue };
@@ -785,7 +888,8 @@ impl DmService {
             if here.is_some_and(|g| g.membership == JOINED) {
                 continue;
             }
-            out.push(GroupWanted { group_id, wrap_id, server: Some(server).filter(|s| !s.is_empty()) });
+            let creator = creator(&group_id);
+            out.push(GroupWanted { group_id, wrap_id, server: Some(server).filter(|s| !s.is_empty()), creator });
         }
         Ok(out)
     }
@@ -895,7 +999,7 @@ impl DmService {
             chats_changed |= s.chats_gone;
             // After the servers: a group of a server that just came is
             // wanted too.
-            groups_wanted = self.groups_wanted(&h.groups).await?;
+            groups_wanted = self.groups_wanted(&h.groups, &h.group_creators).await?;
             // A group forgotten there: the mark here, and the group goes
             // unless this device came in again after it.
             for (group_id, at) in &h.groups_forgotten {
@@ -1026,6 +1130,54 @@ mod tests {
     async fn relation(dm: &DmService, p: &PubKey) -> (MyContact, bool, i64) {
         let r = dm.load_relation(p).await.unwrap();
         (r.my_contact, r.blocked, r.decided_at)
+    }
+
+    /// A new device with nothing decided has no list to give: it builds
+    /// nothing and keeps no revision, so its first decision is revision 1.
+    #[tokio::test]
+    async fn an_empty_list_of_a_new_device_is_not_built() {
+        let keys = Keys::generate();
+        let a = device(&keys).await;
+        let (rev, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!((rev, events.len()), (0, 0));
+        for key in [KEY_REV, KEY_PUBLISHED, KEY_SEEN_CREATED_AT] {
+            assert_eq!(settings::get(a.store(), key).await.unwrap(), None, "{key}");
+        }
+        a.act(&keys, &peer(1), Action::Block).await.unwrap();
+        let (rev, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!((rev, events.len()), (1, 1));
+        // Once a revision is out, an emptied list is a word of its own.
+        decided(&a, &peer(1), MyContact::None, false, 0).await;
+        let (rev, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!((rev, events.len()), (2, 1));
+    }
+
+    /// A decision taken before any relay answered the read of my list is
+    /// not published: the list there is unknown, and one built on nothing
+    /// would replace it. It waits, owed, for a relay to be heard.
+    #[tokio::test]
+    async fn a_decision_waits_until_a_relay_was_heard_on_my_list() {
+        let keys = Keys::generate();
+        let a = device(&keys).await;
+        assert!(!a.relations_heard());
+        a.act(&keys, &peer(1), Action::Block).await.unwrap();
+        assert!(a.relations_owed().await.unwrap());
+        assert!(a.relations_publication(&keys, now()).await.unwrap().is_none(), "nothing read, nothing published");
+        assert!(a.relations_owed().await.unwrap(), "the mark stays for the read that hears a relay");
+        assert_eq!(settings::get(a.store(), KEY_REV).await.unwrap(), None);
+
+        a.set_relations_heard(true);
+        let (rev, events) = a.relations_publication(&keys, now()).await.unwrap().expect("heard");
+        assert_eq!((rev, events.len()), (1, 1));
+        assert!(!a.relations_owed().await.unwrap(), "published");
+
+        // Heard, and nothing to say: nothing goes, and nothing is owed.
+        let b = device(&keys).await;
+        b.set_relations_heard(true);
+        b.mark_relations_owed().await.unwrap();
+        let (rev, events) = b.relations_publication(&keys, now()).await.unwrap().expect("heard");
+        assert_eq!((rev, events.len()), (0, 0));
+        assert!(!b.relations_owed().await.unwrap());
     }
 
     #[tokio::test]
@@ -1345,6 +1497,7 @@ mod tests {
         let keys = Keys::generate();
         let a = device(&keys).await;
         let me = keys.public_key();
+        decided(&a, &peer(1), MyContact::Approved, false, 1_700_000_000).await;
         let ahead = now() + 3600;
         let (_, events) = a.build_relations_snapshot(&keys, ahead).await.unwrap();
         let at = |e: &WireEvent| serde_json::from_value::<Event>(e.json.clone()).unwrap().created_at.as_secs() as i64;
@@ -1574,12 +1727,17 @@ mod tests {
         for (g, n) in [(&g1, 1), (&g2, 2), (&g3, 3)] {
             messenger_store::groups::set_self_welcome(a.store(), g, &wrap(n)).await.unwrap();
         }
+        // Who made g1, as its journal here says: the author of its `create`.
+        let maker = "c".repeat(64);
+        let create = serde_json::json!({ "op": "create", "group_id": g1, "author": maker, "parents": [] }).to_string();
+        messenger_store::groups::insert_op(a.store(), &g1, &"d".repeat(64), &serde_json::json!({ "content": create }).to_string()).await.unwrap();
         let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
         let ev: Event = serde_json::from_value(events[0].json.clone()).unwrap();
         let h: Header = serde_json::from_str(&nip44::decrypt(keys.secret_key(), &me, &ev.content).unwrap()).unwrap();
         let named: HashSet<String> = h.groups.iter().map(|e| e[0].as_str().unwrap().to_string()).collect();
         assert_eq!(named, HashSet::from([g1.clone(), g2.clone()]), "joined, with a welcome: {:?}", h.groups);
         assert!(h.groups.contains(&serde_json::json!([g1, wrap(1), ""])));
+        assert_eq!(h.group_creators, vec![(g1.clone(), maker.clone())], "beside the entries, which stay of three");
         let _ = (g3, g4);
 
         // The other device is in g2 already.
@@ -1587,7 +1745,7 @@ mod tests {
         let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
         assert_eq!(
             applied.groups_wanted,
-            vec![GroupWanted { group_id: g1.clone(), wrap_id: EventId::parse(&wrap(1)).unwrap(), server: None }]
+            vec![GroupWanted { group_id: g1.clone(), wrap_id: EventId::parse(&wrap(1)).unwrap(), server: None, creator: Some(maker.clone()) }]
         );
         assert!(!b.relations_owed().await.unwrap(), "a copy is no decision");
     }
@@ -1646,6 +1804,7 @@ mod tests {
             private_peers: Vec::new(),
             wills: Vec::new(),
             groups: Vec::new(),
+            group_creators: Vec::new(),
             groups_forgotten: Vec::new(),
             peers: home(2),
         };
@@ -1691,6 +1850,7 @@ mod tests {
             private_peers: private(private_peers),
             wills: Vec::new(),
             groups: Vec::new(),
+            group_creators: Vec::new(),
             groups_forgotten: Vec::new(),
             peers: home(HEADER_ENTRIES),
         };

@@ -3002,7 +3002,10 @@ async fn the_copies_of_a_page_of_the_notes_ask_for_the_page_before_once() {
 
 /// The heads of the journal a snapshot names that are not here are asked
 /// for off the way of the event too (`take_asks`): the event sends
-/// nothing, and the operation comes once the ask is sent.
+/// nothing, and the operation comes once the ask is sent. Asked as the
+/// journal up to the snapshot's date, not by `ids`: the id of an
+/// operation is no id of an event, and no relay matched one (the audit of
+/// 2026-12, 8.4).
 #[tokio::test]
 async fn the_heads_a_snapshot_names_are_asked_for_off_the_event() {
     let w = World::new();
@@ -3025,13 +3028,13 @@ async fn the_heads_a_snapshot_names_are_asked_for_off_the_event() {
     reader.svc.on_event(&reader.keys, &snap, true).await.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(lock(&reader.net.syncs).len(), syncs, "no request to the relays on the way of the event");
     let asks = reader.svc.take_asks();
-    assert!(
-        asks.iter().any(|a| matches!(a, messenger_core::Outbound::Sync { filter, .. } if filter.0["ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(missing[0].as_str()))))),
-        "the heads are wanted: {asks:?}"
-    );
+    let journal_up_to_it = |f: &serde_json::Value| f["kinds"] == serde_json::json!([wire::KIND_JOURNAL]) && f["#h"] == serde_json::json!([cid]) && f["until"].as_i64().is_some_and(|u| u >= s.at);
+    assert!(asks.iter().any(|a| matches!(a, messenger_core::Outbound::Sync { filter, .. } if journal_up_to_it(&filter.0))), "the heads are wanted: {asks:?}");
     reader.svc.send_asks(asks).await;
-    let asked = lock(&reader.net.syncs)[syncs..].iter().any(|f| f["ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(missing[0].as_str()))));
-    assert!(asked, "sent by whoever runs the service");
+    assert!(lock(&reader.net.syncs)[syncs..].iter().any(journal_up_to_it), "sent by whoever runs the service");
+    w.pump(&[&reader]).await;
+    let log = reader.svc.log(&cid).await.ok().flatten().unwrap_or_else(|| panic!("journal"));
+    assert!(s.heads.iter().all(|h| log.contains(h)), "the heads came");
 }
 
 #[tokio::test]

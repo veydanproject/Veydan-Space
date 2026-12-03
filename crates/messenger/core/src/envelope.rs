@@ -207,6 +207,12 @@ pub const KIND_TYPING_WRAP: u16 = 21059;
 /// The ephemeral twin of a group event (kind 9): a `typing` sealed under
 /// the key of the group, with its `h`, never kept by a relay.
 pub const KIND_GROUP_TYPING: u16 = 20009;
+/// The journal of a group (its operations and the chain of its older
+/// keys), sealed as a group event is, under a kind the relays keep for ever:
+/// a relay deletes group events (kind 9) by its term, and a newcomer who
+/// opens the link of a group older than that term found no `create` to
+/// build the journal on (2026-12-02). Messages stay kind 9.
+pub const KIND_GROUP_JOURNAL: u16 = 1009;
 /// `{"t":"device.link","blob":"<base64>"}` — the nsec of the old device in
 /// its inner wrap, to the temporary key T of a new one: a note to a key
 /// that is not a contact (internal/messenger-wire.md §3, "Восстановление

@@ -97,6 +97,8 @@ if [[ "$FULL" =~ $DEV_RE ]]; then
 elif [[ "$FULL" =~ $RC_RE ]]; then
   PRODUCT="${BASH_REMATCH[1]}"
   VERSION="${BASH_REMATCH[2]}"
+  # The files of an rc carry its number: X.Y.Z-rc.N (the owner, 2026-12-03).
+  ASSET_VERSION="$VERSION-rc.${BASH_REMATCH[3]}"
   CHANNEL="rc"
   KIND="rc"
   PRERELEASE="true"
@@ -111,6 +113,8 @@ elif [[ "$FULL" =~ $RELEASE_RE ]]; then
 else
   fail "Tag $FULL does not match <product>-vX.Y.Z, <product>-vX.Y.Z-rc.N or <product>-vX.Y.Z-dev.N[-linux|-android]"
 fi
+# The version in the names of the files: X.Y.Z-rc.N of an rc, X.Y.Z otherwise.
+ASSET_VERSION="${ASSET_VERSION:-$VERSION}"
 case " $PRODUCTS " in
   *" $PRODUCT "*) ;;
   *) fail "$FULL: '$PRODUCT' is not a product of products.json ($PRODUCTS)" ;;
@@ -148,6 +152,9 @@ UPDATER_PUBKEY="$(jq -r '.plugins.updater.pubkey // empty' "$APP/tauri.conf.json
 ASSET_PREFIX="${PRODUCT_NAME// /.}"
 LIB_NAME="$(sed -n '/^\[lib\]/,/^\[/s/^name = "\(.*\)"/\1/p' "$APP/Cargo.toml" | head -n1)"
 MESSENGER="$(jq -r --arg p "$PRODUCT" '.targets[$p].modules | index("messenger") != null' products.json)"
+# The package of the Android app, the application of Google Play
+# (scripts/release/play.mjs).
+ANDROID_ID="$(jq -r --arg p "$PRODUCT" '.targets[$p] | .androidIdentifier // .identifier' products.json)"
 
 # A dev build is published on Gitea under the tag of the monorepo; an rc
 # and a release in the product's repository on GitHub, under the tag
@@ -221,6 +228,7 @@ echo "product=$PRODUCT  version=$VERSION  kind=$KIND  channel=$CHANNEL  platform
 {
   echo "product=$PRODUCT"
   echo "version=$VERSION"
+  echo "asset_version=$ASSET_VERSION"
   echo "kind=$KIND"
   echo "channel=$CHANNEL"
   echo "own=$OWN"
@@ -231,6 +239,7 @@ echo "product=$PRODUCT  version=$VERSION  kind=$KIND  channel=$CHANNEL  platform
   echo "product_name=$PRODUCT_NAME"
   echo "asset_prefix=$ASSET_PREFIX"
   echo "messenger=$MESSENGER"
+  echo "android_id=$ANDROID_ID"
   echo "lib_name=$LIB_NAME"
   echo "prerelease=$PRERELEASE"
   echo "matrix=$MATRIX"

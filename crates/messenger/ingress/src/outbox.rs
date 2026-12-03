@@ -12,6 +12,8 @@
 //! given up; a relay that refuses it outright gives it up sooner. A network
 //! that is down is no refusal: it only runs the hour out. A receipt
 //! (`enqueue_for`) is given up the same way after a time of its own.
+//! A relay that holds a newer event of the same address, or the author's
+//! deletion of it, settles any row at once, as an acceptance does.
 //! Everything else (`enqueue`) is tried until it leaves.
 
 use messenger_core::{Ack, Clock, Outbound, Result, Scope, Transport};
@@ -35,6 +37,11 @@ pub const REFUSALS_BEFORE_FAILED: i64 = 3;
 /// The answers of NIP-01 that mean "no, and asking again will not help".
 /// Rate limits, auth and anything unknown are not among them.
 const REFUSALS: [&str; 5] = ["blocked:", "invalid:", "restricted:", "pow:", "mute:"];
+/// The answers that say there is nothing left to send: the relay holds a
+/// newer event of the same address (`replaced:`), or a deletion by its
+/// author came first (`deleted:`). Asking again gets the same word, and the
+/// event is no failure of the user's: the row is done, as if accepted.
+const SETTLED: [&str; 2] = ["replaced:", "deleted:"];
 
 pub fn retry_delay(attempts: i64) -> i64 {
     let i = attempts.clamp(0, BACKOFF_SECS.len() as i64 - 1) as usize;
@@ -63,6 +70,9 @@ pub struct PumpReport {
 /// What one try came to.
 enum Outcome {
     Published,
+    /// A relay said no, but what the event stood for is there already, or
+    /// moot ([`SETTLED`]): done, without a word to the user.
+    Settled,
     /// A relay said no; asking again will not help.
     Refused(String),
     /// No relay was reached, or none answered: the network.
@@ -165,7 +175,7 @@ impl Outbox {
         // The deadline is looked at after a try: one past it gets its last.
         let expired = row.expires_at.is_some_and(|at| now >= at.max(self.hold_until.load(Ordering::Relaxed)));
         let (why, refused) = match outcome {
-            Outcome::Published => {
+            Outcome::Published | Outcome::Settled => {
                 repo::mark_published(&self.store, &row.local_id).await?;
                 return Ok(Some(true));
             }
@@ -203,6 +213,9 @@ impl Outbox {
 
 /// What the relays' answers say when none accepted.
 fn verdict(ack: &Ack) -> Outcome {
+    if ack.rejected_by.iter().any(|(_, why)| is_settled(why)) {
+        return Outcome::Settled;
+    }
     match ack.rejected_by.iter().find(|(_, why)| is_refusal(why)) {
         Some((url, why)) => Outcome::Refused(format!("rejected by {}: {why}", url.as_str())),
         None => Outcome::Unreached(format!("no relay accepted ({} failed)", ack.rejected_by.len())),
@@ -212,6 +225,11 @@ fn verdict(ack: &Ack) -> Outcome {
 fn is_refusal(why: &str) -> bool {
     let why = why.to_ascii_lowercase();
     REFUSALS.iter().any(|p| why.contains(p))
+}
+
+fn is_settled(why: &str) -> bool {
+    let why = why.to_ascii_lowercase();
+    SETTLED.iter().any(|p| why.contains(p))
 }
 
 /// Subscribe/unsubscribe/sync requests have no relay acks; the transport
@@ -342,6 +360,56 @@ mod tests {
         for why in ["rate-limited: slow down", "auth-required: who are you", "timeout", "not connected", "premature exit", ""] {
             assert!(!is_refusal(why), "{why}");
         }
+    }
+
+    #[test]
+    fn a_newer_event_or_a_deletion_settles_the_row() {
+        for why in ["replaced: have newer event", "deleted: user requested deletion", "rejected by wss://x: Replaced: have newer event"] {
+            assert!(is_settled(why), "{why}");
+            assert!(!is_refusal(why), "{why}");
+        }
+        for why in ["duplicate: have this event", "invalid: older than this relay keeps", "rate-limited: slow down", ""] {
+            assert!(!is_settled(why), "{why}");
+        }
+    }
+
+    /// `replaced:` and `deleted:` are final, and no failure: the row is
+    /// done at the first answer, a message among them, and never tried again.
+    #[tokio::test]
+    async fn a_replaced_or_deleted_answer_is_done_at_once() {
+        for why in ["replaced: have newer event", "deleted: user requested deletion"] {
+            let (clock, made) = setup();
+            let (store, outbox) = made.await;
+            let message = outbox.enqueue_message(publish()).await.unwrap();
+            let other = outbox.enqueue(publish()).await.unwrap();
+            let t = Scripted::new(vec![answered(why)]);
+            let report = outbox.pump(&t).await.unwrap();
+            assert_eq!(report, PumpReport { published: 2, ..Default::default() }, "{why}");
+            for id in [&message, &other] {
+                let r = row(&store, id).await;
+                assert_eq!((r.state.as_str(), r.rejections), ("published", 0), "{why}");
+            }
+            assert_eq!(outbox.pending().await.unwrap(), 0);
+            *clock.0.lock().unwrap() += MESSAGE_TTL_SECS;
+            outbox.pump(&t).await.unwrap();
+            assert_eq!(*t.calls.lock().unwrap(), 2, "{why}: not sent again");
+        }
+    }
+
+    /// The relay's word for an event past its term of keeping (an outbox
+    /// that waited days offline) is final: a message is given up as refused.
+    #[tokio::test]
+    async fn an_event_older_than_the_relay_keeps_is_a_refusal() {
+        let (clock, made) = setup();
+        let (store, outbox) = made.await;
+        let id = outbox.enqueue_message(publish()).await.unwrap();
+        let t = Scripted::new(vec![answered("invalid: older than this relay keeps")]);
+        for _ in 0..REFUSALS_BEFORE_FAILED - 1 {
+            assert_eq!(outbox.pump(&t).await.unwrap().failed, 1);
+            *clock.0.lock().unwrap() += 200;
+        }
+        assert_eq!(outbox.pump(&t).await.unwrap().abandoned, 1);
+        assert_eq!(row(&store, &id).await.state, repo::STATE_ABANDONED);
     }
 
     /// What was queued for a group before the network closed it is given

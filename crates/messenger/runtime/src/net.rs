@@ -332,6 +332,9 @@ pub struct NetService {
     /// How many times a registry or a bridge was asked. Kept for the tests
     /// that say nothing is asked with the user's own servers.
     asked: std::sync::atomic::AtomicUsize,
+    /// The pool's calls for a catch-up seen by the beat (`resync_is_due`),
+    /// with the pool they are of: a pool made anew starts over.
+    resync_seen: std::sync::Mutex<Option<(usize, tokio::sync::watch::Receiver<u64>)>>,
 }
 
 impl NetService {
@@ -353,7 +356,28 @@ impl NetService {
             relays_down_since: std::sync::Mutex::new(None),
             last_beat: std::sync::Mutex::new(None),
             asked: std::sync::atomic::AtomicUsize::new(0),
+            resync_seen: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Whether the session ran its catch-ups again since the last look
+    /// (`RelayPool::resync_due`). The first look at a pool sees nothing.
+    fn resync_is_due(&self, pool: &std::sync::Arc<messenger_transport::RelayPool>) -> bool {
+        let key = std::sync::Arc::as_ptr(pool) as usize;
+        let mut seen = self.resync_seen.lock().unwrap_or_else(|p| p.into_inner());
+        match seen.as_mut() {
+            Some((of, due)) if *of == key => {
+                let changed = due.has_changed().unwrap_or(false);
+                if changed {
+                    due.borrow_and_update();
+                }
+                changed
+            }
+            _ => {
+                *seen = Some((key, pool.resync_due()));
+                false
+            }
+        }
     }
 
     /// The runtime stops: the door of the bridges closes with it, so a
@@ -971,6 +995,12 @@ impl MessengerRuntime {
             self.outbox.kick();
             self.media_network_back().await;
         }
+        // The groups follow the session's catch-ups again (a relay that
+        // connected again, a silence that ended): their own catch-up
+        // moves its cursor only on an answer and has no tries of its own.
+        if self.net.resync_is_due(&pool) {
+            self.group_driver.resync().await;
+        }
     }
 
     /// The housekeeping of an hour: a list that grew old, a hold that ran out.
@@ -1115,6 +1145,7 @@ mod tests {
             relays_down_since: std::sync::Mutex::new(None),
             last_beat: std::sync::Mutex::new(None),
             asked: std::sync::atomic::AtomicUsize::new(0),
+            resync_seen: std::sync::Mutex::new(None),
         }
     }
 

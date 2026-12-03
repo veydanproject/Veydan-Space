@@ -5,6 +5,7 @@
 //! Wire event → `Inbound`. Pure with respect to storage; the only input
 //! besides the event is the optional signer needed to open gift wraps.
 
+pub use messenger_core::envelope::KIND_GROUP_JOURNAL;
 use messenger_core::envelope::{KIND_GROUP_TYPING, KIND_OWN_RUMOR, KIND_PEER_NOTE_RUMOR, KIND_TYPING_WRAP, TAG_SERVER};
 use messenger_core::inbound::Envelope as WireEnvelope;
 /// Re-exported: ingress filters and skips beats by these, the presence
@@ -41,6 +42,7 @@ pub fn classify(raw: &RawEvent, keys: Option<&Keys>) -> Inbound {
         KIND_GIFT_WRAP => classify_gift_wrap(&event, envelope, keys),
         KIND_TYPING_WRAP => classify_typing_wrap(&event, envelope, keys),
         KIND_GROUP_MESSAGE => classify_group(&event, envelope, KIND_GROUP_MESSAGE),
+        KIND_GROUP_JOURNAL => classify_group(&event, envelope, KIND_GROUP_JOURNAL),
         KIND_GROUP_TYPING => classify_group(&event, envelope, KIND_GROUP_TYPING),
         KIND_PROFILE => Inbound::Meta(MetaInbound::Profile {
             author: pk(&event.pubkey),
@@ -205,7 +207,8 @@ fn classify_typing_wrap(event: &Event, envelope: WireEnvelope, keys: Option<&Key
     })
 }
 
-/// A group event (kind 9), or its ephemeral twin (`KIND_GROUP_TYPING`):
+/// A group event (kind 9), a word of the journal of a group
+/// (`KIND_GROUP_JOURNAL`), or its ephemeral twin (`KIND_GROUP_TYPING`):
 /// the same shape, told apart by `kind`.
 fn classify_group(event: &Event, envelope: WireEnvelope, kind: u16) -> Inbound {
     let group_id = event

@@ -27,7 +27,7 @@ use nostr::key::Keys;
 use nostr::prelude::Event;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -85,6 +85,10 @@ pub struct Outcome {
     pub maintain: Vec<String>,
     /// For the log of whoever runs the service.
     pub notes: Vec<String>,
+    /// Groups whose journal here names operations that never came (a
+    /// parent of an operation that waits for it): the runtime asks the
+    /// relay for the journal again (`GroupService::journal_missing`).
+    pub gaps: Vec<String>,
 }
 
 impl Outcome {
@@ -99,7 +103,24 @@ impl Outcome {
                 self.maintain.push(g);
             }
         }
+        for g in other.gaps {
+            if !self.gaps.contains(&g) {
+                self.gaps.push(g);
+            }
+        }
     }
+}
+
+/// What `GroupService::journal_heal` found.
+#[derive(Debug, Default)]
+pub struct JournalHeal {
+    /// The operations of my journal as stored: what the device saw, kept
+    /// beside the latch so that a journal grown since is looked at again.
+    pub ops: usize,
+    /// How many of them no event of `KIND_GROUP_JOURNAL` stored here carries.
+    pub missing: usize,
+    /// The journal anew (`journal_events`) when any is missing.
+    pub publish: Vec<Outbound>,
 }
 
 /// A request to join that waits for a manager.
@@ -387,11 +408,11 @@ pub(crate) fn note_of(payload_json: &str) -> String {
         .unwrap_or_default()
 }
 
-fn key_ref(group_id: &str, key_id: &KeyId) -> String {
+pub(crate) fn key_ref(group_id: &str, key_id: &KeyId) -> String {
     format!("group.{group_id}.key.{}", key_id.0)
 }
 
-fn link_ref(group_id: &str, epoch: u32) -> String {
+pub(crate) fn link_ref(group_id: &str, epoch: u32) -> String {
     format!("group.{group_id}.link.{epoch}")
 }
 
@@ -1119,7 +1140,9 @@ impl GroupService {
     pub async fn watched(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for g in repo::list(&self.store).await? {
-            if matches!(g.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING)
+            // A link held for stale listens on: the journal still coming
+            // may end with an epoch I hold (`settle`).
+            if matches!(g.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING | MEMBERSHIP_STALE)
                 && !self.is_group_banned(&g.id).await?
                 && !servers::group_closed(&self.store, &g.id).await?
             {
@@ -1230,6 +1253,129 @@ impl GroupService {
         Outbound::PublishScoped { scope: Scope::Group { id: group_id.to_string() }, event }
     }
 
+    pub(crate) fn scoped_all(group_id: &str, events: Vec<messenger_core::outbound::WireEvent>) -> Vec<Outbound> {
+        events.into_iter().map(|e| Self::scoped(group_id, e)).collect()
+    }
+
+    /// Forget what came of the group over the relays, under every kind of
+    /// a group event.
+    async fn forget_raw(&self, group_id: &str) -> Result<()> {
+        for kind in [wire::KIND_GROUP_EVENT, wire::KIND_GROUP_JOURNAL] {
+            messenger_store::events_raw::forget_tagged(&self.store, kind, group_id).await?;
+        }
+        Ok(())
+    }
+
+    /// The whole journal of the group as events of `KIND_GROUP_JOURNAL`,
+    /// sealed with the current key and without secrets: for a group made
+    /// before the journal had its own kind, whose journal the relay holds
+    /// as kind 9 only and deletes by its term (2026-12-02). A manager
+    /// publishes it once (the runtime decides when: nothing of the journal
+    /// under its kind has come from the relay); whoever holds the current
+    /// key reads it, a newcomer by the link among them. Empty when I am no
+    /// manager of the group, or it has no key here.
+    pub async fn journal_events(&self, keys: &Keys, group_id: &str) -> Result<Vec<Outbound>> {
+        let me = me_of(keys);
+        let Some(row) = repo::get(&self.store, group_id).await? else { return Ok(vec![]) };
+        if row.membership != MEMBERSHIP_JOINED {
+            return Ok(vec![]);
+        }
+        let Some(log) = self.log(group_id).await? else { return Ok(vec![]) };
+        let s = log.state();
+        if !s.role_of(&me).is_some_and(Role::is_manager) || s.disbanded {
+            return Ok(vec![]);
+        }
+        let key = match &s.current_key {
+            Some(id) => self.key(group_id, id).await?,
+            None => None,
+        };
+        let Some(key) = key else { return Ok(vec![]) };
+        let mut out = Vec::new();
+        // The words of before are sealed with the keys of their day: the
+        // chain gives them to whoever comes by the current link, as a
+        // rotation of the link does. It goes first, and the operations in
+        // the order of the journal: a reader hearing them live reads each
+        // as it comes (a relay serves them newest first, the chain among
+        // them, and holds what waits for a key).
+        let mut older: Vec<GroupKey> = self.all_keys(group_id).await?.into_iter().filter(|k| k.id() != key.id()).collect();
+        if !older.is_empty() {
+            let skip = older.len().saturating_sub(wire::MAX_CHAIN_KEYS);
+            older.drain(..skip);
+            out.push(Self::scoped(group_id, wire::seal_chain(group_id, &key, &older, self.now(), keys)?));
+        }
+        let order: std::collections::HashMap<String, usize> = log.ordered().enumerate().map(|(i, o)| (o.id().0, i)).collect();
+        let mut ops: Vec<(usize, Event)> = Vec::new();
+        for signed in self.signed_ops(group_id).await? {
+            let Ok(event) = serde_json::from_value::<Event>(signed) else { continue };
+            let Ok(op) = wire::verify_op(&serde_json::to_value(&event)?, group_id) else { continue };
+            ops.push((order.get(&op.id().0).copied().unwrap_or(usize::MAX), event));
+        }
+        ops.sort_by_key(|(i, _)| *i);
+        for (_, event) in ops {
+            out.push(Self::scoped(group_id, wire::seal_op(group_id, &key, &event, vec![], keys)?));
+        }
+        Ok(out)
+    }
+
+    /// Whether this device sees the journal of the group on the relay under
+    /// `KIND_GROUP_JOURNAL`, and what to publish when it does not: the
+    /// heal of a group made before the journal had its own kind
+    /// (`journal_events`), decided by the journal itself. Every operation
+    /// of my journal has to be inside some event of that kind stored here
+    /// (from the relay, or my own echo); one event alone proves nothing,
+    /// for a Leave of today is one while the `create` went with the term
+    /// of the relay (audit §3.1). `None` when this device cannot decide:
+    /// I am no manager of the group, or it has no key here.
+    pub async fn journal_heal(&self, keys: &Keys, group_id: &str) -> Result<Option<JournalHeal>> {
+        let me = me_of(keys);
+        let Some(row) = repo::get(&self.store, group_id).await? else { return Ok(None) };
+        if row.membership != MEMBERSHIP_JOINED {
+            return Ok(None);
+        }
+        let Some(log) = self.log(group_id).await? else { return Ok(None) };
+        let s = log.state();
+        if !s.role_of(&me).is_some_and(Role::is_manager) || s.disbanded || s.current_key.is_none() {
+            return Ok(None);
+        }
+        // Every stored operation counts for the latch; those this build
+        // reads are looked for (one of a newer version is published by
+        // whoever reads it).
+        let signed = self.signed_ops(group_id).await?;
+        let mine: Vec<String> = signed.iter().filter_map(|signed| wire::verify_op(signed, group_id).ok()).map(|op| op.id().0).collect();
+        let on_relay = self.journal_seen(group_id).await?;
+        let missing = mine.iter().filter(|id| !on_relay.contains(*id)).count();
+        let publish = if missing == 0 { vec![] } else { self.journal_events(keys, group_id).await? };
+        Ok(Some(JournalHeal { ops: signed.len(), missing, publish }))
+    }
+
+    /// The ids of the operations inside the events of the group under
+    /// `KIND_GROUP_JOURNAL` stored here, each opened with its key. One
+    /// sealed with a key this device lacks counts as nothing.
+    async fn journal_seen(&self, group_id: &str) -> Result<HashSet<String>> {
+        let mut keys: HashMap<String, Option<GroupKey>> = HashMap::new();
+        let mut seen = HashSet::new();
+        for (id, _) in messenger_store::events_raw::items_tagged_since(&self.store, wire::KIND_GROUP_JOURNAL, group_id, 0).await? {
+            let Some(json) = messenger_store::events_raw::raw_json(&self.store, id.as_hex()).await? else { continue };
+            let Ok(event) = serde_json::from_str::<Event>(&json) else { continue };
+            let Some(key_id) = event.tags.iter().find(|t| t.kind() == "k").and_then(|t| t.as_slice().get(1)).cloned() else { continue };
+            if !keys.contains_key(&key_id) {
+                let key = self.key(group_id, &KeyId(key_id.clone())).await?;
+                keys.insert(key_id.clone(), key);
+            }
+            let Some(Some(key)) = keys.get(&key_id) else { continue };
+            if let Ok(wire::Opened::Op { op, .. }) = wire::open(group_id, key, &event.content) {
+                seen.insert(op.id().0);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// The operations my journal of the group names as parents and has
+    /// not got: what the relay is asked for again.
+    pub async fn journal_missing(&self, group_id: &str) -> Result<Vec<String>> {
+        Ok(self.log(group_id).await?.map(|l| l.missing().into_iter().map(|id| id.0).collect()).unwrap_or_default())
+    }
+
     /// A line in the chat about something that happened to the group.
     pub(crate) async fn system_line(&self, group_id: &str, op: &Op) -> Result<Option<UiEvent>> {
         let (what, target): (&str, Option<&PubKey>) = match &op.body {
@@ -1329,7 +1475,11 @@ impl GroupService {
         }
         .ok_or_else(|| MessengerError::Invalid("group_no_key".into()))?;
 
-        let mut op = log.next(&me, self.now().max(before_time(&log) + 1), body);
+        // After the newest operation, so that people see them in order, but
+        // never further ahead of my clock than another's would be taken
+        // (`wire::OP_SKEW_SECS`): one member's clock does not drag mine.
+        let now = self.now();
+        let mut op = log.next(&me, now.max((before_time(&log) + 1).min(now + wire::OP_SKEW_SECS)), body);
         if op.body == OpBody::Join {
             let epoch = before.link_epoch;
             let link = self.link_secret(group_id, epoch).await?.ok_or_else(|| MessengerError::Invalid("group_stale_link".into()))?;
@@ -1373,19 +1523,19 @@ impl GroupService {
             }
         }
         let signed = wire::sign_op(keys, &op)?;
-        let sealed = wire::seal_op(group_id, &sealing, &signed, envelopes, keys)?;
+        let sealed = wire::seal_op_all(group_id, &sealing, &signed, envelopes, keys)?;
         if let Some(k) = &new_key {
             self.keep_key(group_id, k).await?;
         }
         self.keep_op(&op, &serde_json::to_value(&signed)?).await?;
 
-        let mut outcome = Outcome { publish: vec![Self::scoped(group_id, sealed)], ..Default::default() };
+        let mut outcome = Outcome { publish: Self::scoped_all(group_id, sealed), ..Default::default() };
         if let (OpBody::RotateLink { .. }, Some(new)) = (&op.body, &new_key) {
             // Whoever comes by the new link reads the group from its start.
             let mut older: Vec<GroupKey> = self.all_keys(group_id).await?.into_iter().filter(|k| k.id() != new.id()).collect();
             let skip = older.len().saturating_sub(wire::MAX_CHAIN_KEYS);
             older.drain(..skip);
-            outcome.publish.push(Self::scoped(group_id, wire::seal_chain(group_id, new, &older, op.created_at, keys)?));
+            outcome.publish.extend(Self::scoped_all(group_id, wire::seal_chain_all(group_id, new, &older, op.created_at, keys)?));
         }
         let membership = match &op.body {
             OpBody::Leave => Some(MEMBERSHIP_LEFT),
@@ -1416,12 +1566,21 @@ impl GroupService {
 
     /// The welcome for someone who was just admitted.
     pub(crate) async fn welcome(&self, keys: &Keys, group_id: &str, to: &PubKey) -> Result<Vec<Outbound>> {
+        let body = self.welcome_body(group_id, wire::WELCOME_CARRIES_JOURNAL).await?;
+        self.dm(keys, group_id, to, wire::dm_envelope(wire::T_WELCOME, &body)?, false, Wake::Peer).await
+    }
+
+    /// What a welcome says: the keys, the link of a public group, and the
+    /// journal — or, without `carries_journal`, the word that the journal
+    /// is on the relay (`KIND_GROUP_JOURNAL`) and the epoch of the link.
+    pub(crate) async fn welcome_body(&self, group_id: &str, carries_journal: bool) -> Result<wire::Welcome> {
         // A welcome hands over the journal and the keys: nobody is brought
         // into a group the network closes.
         self.refuse_banned(group_id).await?;
         let row = repo::get(&self.store, group_id).await?.ok_or_else(|| MessengerError::Invalid("group_unknown".into()))?;
         let log = self.need_log(group_id).await?;
         let s = log.state();
+        let creator = log.ordered().find(|o| matches!(o.body, OpBody::Create { .. })).map(|c| c.author.as_hex().to_string());
         let held = if s.history_for_new {
             self.all_keys(group_id).await?
         } else {
@@ -1430,17 +1589,88 @@ impl GroupService {
                 None => vec![],
             }
         };
-        let body = wire::Welcome {
+        Ok(wire::Welcome {
             group_id: group_id.to_string(),
             relay: row.relay_url,
-            ops: self.signed_ops(group_id).await?,
+            ops: if carries_journal { self.signed_ops(group_id).await? } else { vec![] },
             keys: wire::encode_keys(&held),
             link: match s.kind {
                 GroupKind::Public => self.link_secret(group_id, s.link_epoch).await?.map(|l| wire::encode_secret(l.as_bytes())),
                 GroupKind::Private => None,
             },
-        };
-        self.dm(keys, group_id, to, wire::dm_envelope(wire::T_WELCOME, &body)?, false, Wake::Peer).await
+            journal_on_relay: !carries_journal,
+            link_epoch: (!carries_journal).then_some(s.link_epoch),
+            creator,
+        })
+    }
+
+    /// A group of mine whose journal is to come from the relay
+    /// (`KIND_GROUP_JOURNAL`): a welcome without the journal, or the
+    /// snapshot of my relations naming a group this device has not got
+    /// (its welcome to myself gone with the relay's term; the archive
+    /// brings the keys). The row is made as one I am getting into, so that
+    /// the session listens to the group and asks its history; `keys` and
+    /// `link` are kept. Once the journal says I am a member, `try_join`
+    /// (from `settle`) makes me joined. A group that is here already as one
+    /// I am in or getting into is left as it is; one I stood outside of
+    /// (asked to join, left, removed, banned) is one I am getting into
+    /// again, as a welcome with the journal would make me a member again.
+    /// `creator`, when the welcome names it, is whose `create` the row
+    /// takes (`on_op`); a row without it takes the first that comes.
+    pub async fn await_journal(
+        &self,
+        me: &PubKey,
+        group_id: &str,
+        relay: &str,
+        keys: Vec<GroupKey>,
+        link: Option<(u32, LinkSecret)>,
+        creator: Option<&PubKey>,
+    ) -> Result<Outcome> {
+        if let Some(row) = repo::get(&self.store, group_id).await? {
+            // A row still without its journal learns whose group it is.
+            if let (Some(creator), true) = (creator, row.owner.is_empty()) {
+                repo::upsert(&self.store, &GroupRow { owner: creator.as_hex().to_string(), ..row.clone() }).await?;
+            }
+            if matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING | MEMBERSHIP_DISBANDED) {
+                return Ok(Outcome::default());
+            }
+            for key in &keys {
+                self.store_key(group_id, key).await?;
+            }
+            if let Some((epoch, secret)) = &link {
+                self.keep_link_secret(group_id, *epoch, secret).await?;
+            }
+            self.refresh_row(group_id, me, Some(MEMBERSHIP_JOINING)).await?;
+            return Ok(Outcome { resubscribe: true, events: vec![Self::updated(group_id)], ..Default::default() });
+        }
+        repo::upsert(
+            &self.store,
+            &GroupRow {
+                id: group_id.to_string(),
+                kind: "private".into(),
+                name: String::new(),
+                about: String::new(),
+                picture: String::new(),
+                relay_url: relay.to_string(),
+                owner: creator.map(|c| c.as_hex().to_string()).unwrap_or_default(),
+                membership: MEMBERSHIP_JOINING.into(),
+                my_role: None,
+                members: 0,
+                link_epoch: link.as_ref().map(|(e, _)| i64::from(*e)).unwrap_or(0),
+                created_at: 0,
+                updated_at: 0,
+                needs_update: false,
+            },
+        )
+        .await?;
+        self.forget_log(group_id).await;
+        for key in &keys {
+            self.store_key(group_id, key).await?;
+        }
+        if let Some((epoch, secret)) = &link {
+            self.keep_link_secret(group_id, *epoch, secret).await?;
+        }
+        Ok(Outcome { resubscribe: true, events: vec![Self::updated(group_id)], ..Default::default() })
     }
 
     /// The welcome to myself: how my other devices get the group, now and
@@ -1540,10 +1770,10 @@ impl GroupService {
             GroupKind::Private => vec![wire::envelope_for(keys, &me, key.as_bytes())?],
             GroupKind::Public => vec![],
         };
-        let sealed = wire::seal_op(&group_id, &key, &signed, envelopes, keys)?;
+        let sealed = wire::seal_op_all(&group_id, &key, &signed, envelopes, keys)?;
         self.keep_op(&op, &serde_json::to_value(&signed)?).await?;
 
-        let mut outcome = Outcome { publish: vec![Self::scoped(&group_id, sealed)], resubscribe: true, ..Default::default() };
+        let mut outcome = Outcome { publish: Self::scoped_all(&group_id, sealed), resubscribe: true, ..Default::default() };
         // The welcome to myself is how my other devices get the group.
         outcome.publish.extend(self.welcome_myself(keys, &group_id).await?);
         if let Some(ev) = self.system_line(&group_id, &op).await? {
@@ -1758,6 +1988,13 @@ impl GroupService {
         }
         let Some(log) = self.log(group_id).await? else { return Ok(Outcome::default()) };
         let s = log.state();
+        if s.is_member(&me) && !s.disbanded {
+            // The journal says I am in: by my join from another device, by
+            // an admission, or as the journal of a group I am getting back
+            // (`await_journal`) tells it, public or private.
+            self.refresh_row(group_id, &me, Some(MEMBERSHIP_JOINED)).await?;
+            return Ok(Outcome { events: vec![Self::updated(group_id)], resubscribe: true, ..Default::default() });
+        }
         if s.kind != GroupKind::Public || s.disbanded {
             self.refresh_row(group_id, &me, None).await?;
             return Ok(Outcome { events: vec![Self::updated(group_id)], ..Default::default() });
@@ -1767,11 +2004,13 @@ impl GroupService {
             // `maintain` gives the answer once it is here.
             return Ok(Outcome::default());
         }
-        if s.is_member(&me) {
-            self.refresh_row(group_id, &me, Some(MEMBERSHIP_JOINED)).await?;
-            return Ok(Outcome { events: vec![Self::updated(group_id)], ..Default::default() });
-        }
         if self.link_secret(group_id, s.link_epoch).await?.is_none() {
+            // Words of the journal still wait for a key (a join whose link
+            // I never held, until the chain brings it): the epoch the
+            // journal ends with is not known yet.
+            if self.holds_words(group_id).await? {
+                return Ok(Outcome::default());
+            }
             // The group has a newer link than the one I hold.
             self.refresh_row(group_id, &me, Some(MEMBERSHIP_STALE)).await?;
             return Ok(Outcome { events: vec![Self::updated(group_id)], resubscribe: true, ..Default::default() });
@@ -1782,6 +2021,19 @@ impl GroupService {
         // group's server, `dm`).
         outcome.publish.extend(self.welcome_myself(keys, group_id).await?);
         Ok(outcome)
+    }
+
+    /// Whether anything of the group waits under a key I hold (`drain`
+    /// tries it again whenever something is learned).
+    pub(crate) async fn holds_words(&self, group_id: &str) -> Result<bool> {
+        for id in repo::key_ids(&self.store, group_id).await? {
+            for bucket in [id.clone(), format!("{}{id}", crate::inbound::HELD)] {
+                if !repo::pending_in(&self.store, group_id, &bucket).await?.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub async fn approve_request(&self, keys: &Keys, group_id: &str, requester: &PubKey) -> Result<Outcome> {
@@ -1869,7 +2121,7 @@ impl GroupService {
         repo::mark_forgotten(&self.store, group_id, self.clock.now().secs()).await?;
         self.dm.mark_relations_owed().await?;
         repo::delete(&self.store, group_id).await?;
-        messenger_store::events_raw::forget_tagged(&self.store, wire::KIND_GROUP_EVENT, group_id).await?;
+        self.forget_raw(group_id).await?;
         self.forget_log(group_id).await;
         Ok(Outcome { events: vec![Self::updated(group_id)], resubscribe: true, ..Default::default() })
     }
@@ -1887,7 +2139,7 @@ impl GroupService {
             self.forget_links(group_id, row.link_epoch).await;
         }
         repo::forget_copy(&self.store, group_id).await?;
-        messenger_store::events_raw::forget_tagged(&self.store, wire::KIND_GROUP_EVENT, group_id).await?;
+        self.forget_raw(group_id).await?;
         self.forget_log(group_id).await;
         Ok(())
     }
@@ -1953,6 +2205,14 @@ impl GroupService {
         if row.needs_update && matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING) {
             let ctx = messenger_core::Context { my_pubkey: me.clone(), session_started_at: self.clock.now(), clock: self.clock.clone() };
             outcome.merge(self.replay_parked_welcomes(keys, group_id, &ctx).await?);
+            self.drain(keys, group_id, &ctx, &mut outcome).await?;
+            self.settle(keys, group_id, true, &ctx, &mut outcome).await?;
+        } else if matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING)
+            && repo::pending_prefix_size(&self.store, group_id, crate::inbound::AHEAD).await?.0 > 0
+        {
+            // Operations dated ahead of my clock wait for it: those it has
+            // reached since are taken now.
+            let ctx = messenger_core::Context { my_pubkey: me.clone(), session_started_at: self.clock.now(), clock: self.clock.clone() };
             self.drain(keys, group_id, &ctx, &mut outcome).await?;
             self.settle(keys, group_id, true, &ctx, &mut outcome).await?;
         }

@@ -85,7 +85,7 @@ pub(crate) struct PageSeen {
     again: std::collections::HashSet<String>,
 }
 
-fn catch_up_limit() -> i64 {
+pub(crate) fn catch_up_limit() -> i64 {
     #[cfg(test)]
     if let Some(n) = CATCH_UP_LIMIT_TEST.with(|c| c.get()) {
         return n;
@@ -431,6 +431,13 @@ impl ChannelService {
                 let mut filter = with_since(f, since);
                 filter.0["limit"] = serde_json::json!(catch_up_limit());
                 out.push(Outbound::Sync { scope: scope(&row.id), filter, local });
+                // The parents the journal here waits for: older than the
+                // round asks from, they come by no page of it.
+                if part == PART_JOURNAL {
+                    if let Some(log) = self.log(&row.id).await?.filter(|l| l.waiting_len() > 0) {
+                        out.extend(self.missing_ask(&row.id, &log).await?);
+                    }
+                }
             }
         }
         // The journals my keys from my other device wait for.
@@ -685,6 +692,14 @@ impl ChannelService {
             self.ask_later(Outbound::Sync { scope: scope(&cid), filter, local: vec![] });
         }
         Ok(())
+    }
+
+    /// An event given up on (`on_event_failed`): the cursor of its part
+    /// held before it (`db::channels::hold`).
+    pub(crate) async fn hold_heard(&self, signed: &serde_json::Value) -> Result<()> {
+        let Some((cid, part)) = part_of(signed) else { return Ok(()) };
+        let Some(at) = signed["created_at"].as_i64() else { return Ok(()) };
+        db::channels::hold(&self.env.db, &cid, &part, at.min(self.now() + wire::SKEW_SECS)).await
     }
 
     /// Whom `me` sees a channel as: a moderator sees everything (`None`),

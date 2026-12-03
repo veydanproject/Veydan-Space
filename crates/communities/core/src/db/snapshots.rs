@@ -29,6 +29,14 @@ pub async fn put_snapshot(db: &Db, community_id: &str, at: i64, event_json: &str
     tx.commit().await.map_err(storage)
 }
 
+/// Forget the snapshots of a channel dated `at` or later: those of a
+/// former keeper series, which a snapshot of the next one dated before
+/// them (a device whose clock runs behind) puts aside.
+pub async fn drop_from(db: &Db, community_id: &str, at: i64) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM cm_snapshots WHERE community_id = ? AND at >= ?").bind(community_id).bind(at).execute(db.pool()).await.map_err(storage)?;
+    Ok(res.rows_affected())
+}
+
 /// The newest snapshot: its time and the event.
 pub async fn latest(db: &Db, community_id: &str) -> Result<Option<(i64, String)>> {
     sqlx::query_as::<_, (i64, String)>("SELECT at, event_json FROM cm_snapshots WHERE community_id = ? ORDER BY at DESC LIMIT 1")

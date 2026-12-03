@@ -657,6 +657,7 @@ mod tests {
             relays_down_since: std::sync::Mutex::new(None),
             last_beat: std::sync::Mutex::new(None),
             asked: std::sync::atomic::AtomicUsize::new(0),
+            resync_seen: std::sync::Mutex::new(None),
         }
     }
 

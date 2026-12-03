@@ -20,8 +20,6 @@ use crate::log::OpLog;
 use crate::marks::{self, ModNote, REVIEW_OK, REVIEW_PENDING};
 use crate::member::readers::{Standing::Known, Standing::Unfetched, Standing::Wait, SNAPSHOT_MARKER};
 use crate::member::{OwnKeys, T_OWN_KEYS};
-use messenger_core::outbound::Filter;
-use messenger_core::{Outbound, Scope};
 use crate::notes::{self, Opened, KIND_OWN};
 use crate::op::OpBody;
 use crate::service::{
@@ -59,6 +57,7 @@ fn epoch_line(v: &crate::epoch::Verdict, signed: &serde_json::Value, cid: &str) 
         Verdict::Accepted { .. } => "accepted".to_string(),
         Verdict::Conflict => "another event for an epoch taken: its bundle is asked for again".to_string(),
         Verdict::Ahead => "ahead of the epochs here: kept aside".to_string(),
+        Verdict::Early(_) => "dated ahead of my clock: read again at its date".to_string(),
         Verdict::Refused(why) => format!("refused, {why}"),
     };
     Some(format!("epoch {n} of {}: {what}", short(cid)))
@@ -124,11 +123,12 @@ impl ChannelService {
             },
             _ => false,
         };
-        if !before_journal {
-            self.heard(signed, live).await?;
-        }
-        let out = match signed["kind"].as_u64().and_then(|k| u16::try_from(k).ok()) {
-            Some(wire::KIND_JOURNAL) => self.on_journal(keys, signed).await?,
+        // Heard only once its handler went through: one that failed (a
+        // storage error) moves no cursor and is read again by the host
+        // (`on_event_failed`); counted before, it was lost on the device,
+        // the next catch-up asking from past it (the audit of 2026-12, 8.3).
+        let out = match kind {
+            Some(wire::KIND_JOURNAL) => self.on_journal(keys, signed, live).await?,
             Some(wire::KIND_EPOCH) => self.on_epoch_event(keys, signed).await?,
             Some(wire::KIND_CONTENT) => self.on_content(keys, signed, live).await?,
             Some(wire::KIND_TYPING) => self.on_typing(keys, signed).await?,
@@ -138,6 +138,10 @@ impl ChannelService {
             Some(notes::KIND_WRAP) => self.on_wrap_heard(keys, signed, live).await?.unwrap_or_default(),
             _ => Outcome::default(),
         };
+        if !before_journal {
+            self.heard(signed, live).await?;
+        }
+        self.read_through(signed);
         Ok(out)
     }
 
@@ -183,8 +187,9 @@ impl ChannelService {
     }
 
     /// An operation of the journal: kept, applied in the order of
-    /// `OpLog`, and handed to the keeper when it is here.
-    async fn on_journal(&self, keys: &Keys, signed: &serde_json::Value) -> Result<Outcome> {
+    /// `OpLog`, and handed to the keeper when it is here; its parents not
+    /// here are asked for. `live`: it came now.
+    async fn on_journal(&self, keys: &Keys, signed: &serde_json::Value, live: bool) -> Result<Outcome> {
         let mut out = Outcome::default();
         let Some(cid) = tag(signed, "h") else { return Ok(out) };
         self.mark(Some(format!("channel {}: an operation of the journal", short(&cid))));
@@ -208,13 +213,28 @@ impl ChannelService {
             out.note("an operation dated ahead");
             return Ok(out);
         }
-        if !self.store_op(&cid, &op, signed).await? {
+        // Read again after a failure (`on_event_failed`): kept by the first
+        // reading, it goes on to what that one did not get to.
+        if !self.store_op(&cid, &op, signed).await? && !self.retrying(signed) {
             return Ok(out);
         }
         let Some(log) = self.log(&cid).await? else {
             out.note("an operation before the journal's create");
             return Ok(out);
         };
+        // Its parents not here: asked for (`missing_ask`). Heard live, at once;
+        // from a catch-up, whose pages bring most parents right after their
+        // children (newest first), by the turn once it waited a while.
+        if log.waits(&op.id()) {
+            out.note("an operation waits for its parents");
+            if live {
+                if let Some(ask) = self.missing_ask(&cid, &log).await? {
+                    self.ask_later(ask);
+                }
+            } else {
+                out.wake = u64::try_from(self.now() + crate::service::MISSING_AFTER_SECS).ok();
+            }
+        }
         // A secret of the link that came before its `rotate_link`.
         let waiting = db::channels::take_pending(&self.env.db, &cid, &link_marker(log.state().link_epoch)).await?;
         self.read_pending(keys, waiting, &mut out).await?;
@@ -304,21 +324,48 @@ impl ChannelService {
             out.note("a snapshot before the journal");
             return Ok(out);
         };
-        let known = db::snapshots::latest(&self.env.db, &cid).await?.map(|(at, _)| at);
+        // Newer is told within a keeper series: the first snapshot of the
+        // next one (a device whose clock runs behind the one before it, an
+        // emergency take) may bear an older date than the last of the one
+        // before, and was refused as «not newer» until that date came. Only
+        // the current keeper's are taken at all (`verify_snapshot`).
+        let held = db::snapshots::latest(&self.env.db, &cid).await?;
+        let keeper = log.state().keeper().map(|k| k.pubkey.as_hex().to_string());
+        let same_series = held.as_ref().is_some_and(|(_, json)| {
+            serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| v["pubkey"].as_str().map(str::to_string)) == keeper
+        });
+        let known = held.as_ref().filter(|_| same_series).map(|(at, _)| *at);
         // The one held, or one before it, heard again by the next round of
         // listening (the relays hand every snapshot): nothing to take and
-        // nothing to say. Nothing is taken without the checks below.
+        // nothing to say. Nothing is taken without the checks below. One
+        // read again after a failure (`on_event_failed`) goes on to what
+        // its first reading did not get to.
         let at = signed["content"].as_str().and_then(|c| serde_json::from_str::<crate::snapshot::Snapshot>(c).ok()).map(|s| s.at);
+        let again = self.retrying(signed) && at.is_some() && at == known;
+        let known = known.filter(|_| !again);
         if known.is_some_and(|k| at.is_some_and(|at| at <= k)) {
             return Ok(out);
         }
-        let s = match crate::snapshot::verify_snapshot(signed, log.state(), known, self.now()) {
+        // Dated past my clock and its skew, but not by more than
+        // `MAX_EARLY_SECS`: checked as at its date, kept aside and read
+        // again then (the keeper's clock runs ahead of mine); refused for
+        // good before.
+        let now = self.now();
+        let early = at.filter(|a| *a > now + wire::SKEW_SECS && *a <= now + wire::MAX_EARLY_SECS);
+        let s = match crate::snapshot::verify_snapshot(signed, log.state(), known, early.map_or(now, |a| a - wire::SKEW_SECS)) {
             Ok(s) => s,
             Err(e) => {
                 out.note(format!("snapshot refused: {e}"));
                 return Ok(out);
             }
         };
+        if let Some(a) = early {
+            self.park_early(&cid, SCOPE_EVERYONE, 0, a, signed, &mut out).await?;
+            return Ok(out);
+        }
+        if held.is_some() && !same_series {
+            db::snapshots::drop_from(&self.env.db, &cid, s.at).await?;
+        }
         db::snapshots::put_snapshot(&self.env.db, &cid, s.at, &serde_json::to_string(signed)?).await?;
         let froms: Vec<String> = s.shards.iter().map(|r| r.from.clone()).collect();
         db::snapshots::retain_shards(&self.env.db, &cid, &froms).await?;
@@ -329,9 +376,12 @@ impl ChannelService {
         // The snapshot never overrides the journal: heads it names that
         // are not here are fetched (wire §3), off the way of the event
         // (`ask_later`): the pool awaits a `Sync` to its end, 20 s a relay.
-        let missing: Vec<String> = s.heads.iter().filter(|h| !log.contains(h)).map(|h| h.0.clone()).collect();
-        if !missing.is_empty() {
-            self.ask_later(Outbound::Sync { scope: Scope::Channel { id: cid.clone() }, filter: Filter(serde_json::json!({ "kinds": [wire::KIND_JOURNAL], "ids": missing })), local: vec![] });
+        // Not by `ids`: the id of an operation is the hash of the operation,
+        // not of its event, and no relay ever matched one (the audit of
+        // 2026-12, 8.4); the journal up to the snapshot's date instead,
+        // reconciled against what is held here.
+        if s.heads.iter().any(|h| !log.contains(h) && !log.waits(h)) {
+            self.ask_later(self.journal_until(&cid, s.at + wire::SKEW_SECS).await?);
         }
         self.mark(Some(format!("channel {}: what waited for a snapshot read again", short(&cid))));
         let waiting = db::channels::take_pending(&self.env.db, &cid, SNAPSHOT_MARKER).await?;
@@ -388,6 +438,11 @@ impl ChannelService {
         // A section closed to me: the channel stays mine (wire §14.5).
         for scope_id in &m.closed {
             out.event(UI_EVENT_CHANNEL_UPDATED, serde_json::json!({ "community_id": cid, "closed_scope": scope_id }));
+        }
+        // Dated ahead of my clock: the turn reads it again at its date.
+        if let Some(crate::epoch::Verdict::Early(at)) = m.verdict {
+            let due = u64::try_from(at - wire::SKEW_SECS).unwrap_or(0);
+            out.wake = Some(out.wake.map_or(due, |w| w.min(due)));
         }
         // An epoch taken already, heard again by the next round: silent.
         if let Some(v) = m.verdict.as_ref() {
@@ -1470,6 +1525,32 @@ impl ChannelService {
             return Ok(false);
         }
         Ok(db::channels::count_pending(&self.env.db, community_id).await? < db::channels::MAX_PENDING)
+    }
+
+    /// Keeps an epoch or a snapshot dated `at`, past my clock and its skew,
+    /// aside under `EARLY_MARKER` (bounded as content that waits), to be
+    /// read again once my clock reaches it (`read_early`, by the turn the
+    /// outcome's wake asks for).
+    pub(crate) async fn park_early(&self, community_id: &str, scope_id: &str, epoch: i64, at: i64, signed: &serde_json::Value, out: &mut Outcome) -> Result<()> {
+        if db::channels::count_pending(&self.env.db, community_id).await? >= db::channels::MAX_PENDING {
+            out.note("dated ahead of my clock, and too much waiting: dropped");
+            return Ok(());
+        }
+        let row = PendingRow {
+            event_id: signed["id"].as_str().unwrap_or_default().to_string(),
+            community_id: community_id.to_string(),
+            scope_id: scope_id.to_string(),
+            epoch,
+            key_id: db::channels::EARLY_MARKER.to_string(),
+            event_json: serde_json::to_string(signed)?,
+            created_at: at,
+            received_at: self.now(),
+        };
+        db::channels::add_pending(&self.env.db, &row).await?;
+        out.note("dated ahead of my clock: read again at its date");
+        let due = u64::try_from(at - wire::SKEW_SECS).unwrap_or(0);
+        out.wake = Some(out.wake.map_or(due, |w| w.min(due)));
+        Ok(())
     }
 
     /// Keeps a sealed event aside under `marker` (in `cm_pending`, the 7

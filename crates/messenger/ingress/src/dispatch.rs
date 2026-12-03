@@ -69,6 +69,13 @@ impl Dispatcher {
     /// applied, and the loop leaves it unseen so that a later copy (the
     /// next history sync, another relay) is taken again.
     pub async fn dispatch(&self, inbound: Inbound, ctx: &Context, sink: &dyn EffectSink) -> bool {
+        self.dispatch_checked(inbound, ctx, sink).await.is_ok()
+    }
+
+    /// [`Dispatcher::dispatch`] with the handler's error itself: the replay
+    /// of the archive tells a store that could not run (`Storage`: stop and
+    /// try again) from an event refused for good, which a `false` cannot.
+    pub async fn dispatch_checked(&self, inbound: Inbound, ctx: &Context, sink: &dyn EffectSink) -> Result<()> {
         let family = inbound.family();
         let result = match inbound {
             Inbound::Dm(dm) => match &self.dm {
@@ -93,7 +100,7 @@ impl Dispatcher {
                     name: "ignored".into(),
                     payload: serde_json::json!({ "kind": kind, "reason": reason }),
                 });
-                return true;
+                return Ok(());
             }
         };
         match result {
@@ -102,14 +109,14 @@ impl Dispatcher {
                     name: "ignored".into(),
                     payload: serde_json::json!({ "family": family, "reason": "no handler registered" }),
                 });
-                true
+                Ok(())
             }
             Some(Err(e)) => {
                 sink.emit(UiEvent {
                     name: "error".into(),
                     payload: serde_json::json!({ "family": family, "error": e.to_string() }),
                 });
-                false
+                Err(e)
             }
             Some(Ok(effects)) => {
                 for effect in effects {
@@ -128,7 +135,7 @@ impl Dispatcher {
                 }
                 // A send that failed is the outbox's to retry; what the
                 // handler did stays done.
-                true
+                Ok(())
             }
         }
     }

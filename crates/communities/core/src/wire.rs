@@ -61,6 +61,10 @@ pub const CARD_VERSION: u32 = 1;
 pub const CHANNEL_FEED: &str = "feed";
 /// Clocks may differ this much (seconds), everywhere on the wire.
 pub const SKEW_SECS: i64 = 300;
+/// How far past my clock (beyond `SKEW_SECS`) an epoch or a snapshot is
+/// kept aside to be read at its date (`db::channels::EARLY_MARKER`): a
+/// keeper whose clock runs ahead of mine; one dated further is refused.
+pub const MAX_EARLY_SECS: i64 = 86_400;
 /// How long an invitation and an admission stand.
 pub const INVITE_TTL_SECS: i64 = 7 * 24 * 3600;
 /// The label of the bytes of a scope (§1).

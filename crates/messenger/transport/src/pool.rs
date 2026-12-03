@@ -31,11 +31,11 @@ use messenger_core::{
     Transport,
 };
 use nostr_sdk::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 /// The prefix of the subscription ids of the channels of a community.
 pub const CHANNEL_SUB_PREFIX: &str = "channel:";
@@ -154,6 +154,263 @@ impl AccessTold {
     }
 }
 
+/// The most events that wait between the relays and the stream
+/// (`Lane`), and the most bytes they may take: a catch-up of a busy group
+/// fits many times over; past it the device is far behind anyway, and a
+/// catch-up brings again what was dropped (`Resync`).
+const LANE_MAX_EVENTS: usize = 20_000;
+const LANE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// The events the relays sent, on their way to the stream the ingress
+/// reads. nostr-sdk hands each one over in the read loop of its relay
+/// (`Admit`), before its broadcast of notifications, which skips without a
+/// word whatever a slow reader fell behind: a burst bigger than that
+/// broadcast while the ingress wrote was lost (audit §4.2). Here an event
+/// waits for the ingress instead, up to the bound; one dropped past it is
+/// counted, and a catch-up asked for when it was a live subscription's.
+#[derive(Default)]
+struct Lane {
+    state: Mutex<LaneState>,
+    ready: Notify,
+    dropped: AtomicU64,
+}
+
+#[derive(Default)]
+struct LaneState {
+    queue: VecDeque<(RawEvent, usize)>,
+    bytes: usize,
+    closed: bool,
+}
+
+impl Lane {
+    /// Whether it was taken: false past the bound, or once closed.
+    fn push(&self, raw: RawEvent, size: usize) -> bool {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.closed || s.queue.len() >= LANE_MAX_EVENTS || s.bytes + size > LANE_MAX_BYTES {
+                drop(s);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            s.bytes += size;
+            s.queue.push_back((raw, size));
+        }
+        self.ready.notify_one();
+        true
+    }
+
+    /// The next event, waited for; `None` once closed and empty.
+    async fn pop(&self) -> Option<RawEvent> {
+        loop {
+            {
+                let mut s = self.state.lock().unwrap();
+                if let Some((raw, size)) = s.queue.pop_front() {
+                    s.bytes -= size;
+                    return Some(raw);
+                }
+                if s.closed {
+                    return None;
+                }
+            }
+            // A push between the look above and this wait leaves a permit.
+            self.ready.notified().await;
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.ready.notify_one();
+    }
+}
+
+/// What an event costs the lane: its content and tags, roughly.
+fn size_of(event: &Event) -> usize {
+    event.content.len() + event.tags.iter().map(|t| t.as_slice().iter().map(String::len).sum::<usize>() + 8).sum::<usize>() + 400
+}
+
+/// Takes every event a relay sends, each copy of each relay, onto the lane,
+/// or, for a subscription of the channels, to their own queue: nostr-sdk
+/// tells an event once per client (`ClientNotification::Event`, its tracker
+/// of ids), so a copy that comes by a second relay, or again after the
+/// ingress forgot it, would never reach the ingress — the copy of a group's
+/// own server after one by a wrong relay was dropped, the history of a
+/// private server put in again. The ingress dedups (`msg_events_raw`).
+/// Never refuses an event.
+struct Admit {
+    lane: Arc<Lane>,
+    live: Arc<Live>,
+    resync: Arc<Resync>,
+}
+
+impl std::fmt::Debug for Admit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admit").finish_non_exhaustive()
+    }
+}
+
+impl Admit {
+    fn take(&self, relay_url: &nostr::types::url::RelayUrl, subscription_id: &SubscriptionId, event: &Event) {
+        let Some(raw) = to_raw(event, EventSource::Relay { url: to_core_url(relay_url) }) else { return };
+        if let Some(channels) = channel_sink_of_sub(subscription_id.as_str()) {
+            // A module that stopped listening loses its own events; the
+            // messenger's go on.
+            let _ = channels.send(raw);
+            return;
+        }
+        if !self.lane.push(raw, size_of(event)) && self.live.holds(subscription_id.as_str()) {
+            // What a catch-up or a page brings is theirs to hand over; what
+            // a live subscription loses only a catch-up brings back.
+            let dropped = self.lane.dropped.load(Ordering::Relaxed);
+            if dropped.is_power_of_two() {
+                eprintln!("messenger relays: the ingress is behind, {dropped} events dropped on the way to it");
+            }
+            self.resync.want("events of a live subscription were dropped on the way to the ingress");
+        }
+    }
+}
+
+impl AdmitPolicy for Admit {
+    fn admit_event<'a>(
+        &'a self,
+        relay_url: &'a nostr::types::url::RelayUrl,
+        subscription_id: &'a SubscriptionId,
+        event: &'a Event,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>>
+    {
+        self.take(relay_url, subscription_id, event);
+        Box::pin(async { Ok(AdmitStatus::Success) })
+    }
+}
+
+/// How long a live subscription a relay closed with an error waits before
+/// it is asked again, by the number of times it was closed since its last
+/// EOSE: a hiccup of the relay's store (vrelay's `error: … ask again`),
+/// «too many subscriptions» that a closed one relieved.
+const CLOSED_BACKOFF: [Duration; 4] =
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
+/// The least a subscription closed `rate-limited:` waits: the relay asked
+/// for less, not for nothing.
+const RATE_LIMITED_WAIT: Duration = Duration::from_secs(30);
+
+/// What a `CLOSED` of a live subscription of ours leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnClosed {
+    /// Asked again after this long.
+    Reask(Duration),
+    /// Left to what handles it already: nostr-sdk signs in and sends it
+    /// again (`auth-required:`), the access of a private server
+    /// (`restricted:`, `access_signals`).
+    Leave,
+    /// A request the relay will never take (`blocked:`, `invalid:`, …): a
+    /// bug of ours, asked again it would be closed again.
+    GiveUp,
+}
+
+/// nostr-sdk drops for good a subscription closed with `error:`, an unknown
+/// prefix or none, and sends one closed `rate-limited:` again only at the
+/// next connection (its `handle_relay_message`): either way the device is
+/// deaf to it until the app starts again (audit §4.3).
+fn on_closed(why: &str, closed_before: u32) -> OnClosed {
+    let backoff = CLOSED_BACKOFF[(closed_before as usize).min(CLOSED_BACKOFF.len() - 1)];
+    match MachineReadablePrefix::parse(why) {
+        Some(MachineReadablePrefix::AuthRequired | MachineReadablePrefix::Restricted) => OnClosed::Leave,
+        Some(
+            MachineReadablePrefix::Blocked
+            | MachineReadablePrefix::Invalid
+            | MachineReadablePrefix::Pow
+            | MachineReadablePrefix::Duplicate
+            | MachineReadablePrefix::Unsupported,
+        ) => OnClosed::GiveUp,
+        Some(MachineReadablePrefix::RateLimited) => OnClosed::Reask(backoff.max(RATE_LIMITED_WAIT)),
+        _ => OnClosed::Reask(backoff),
+    }
+}
+
+/// The live subscriptions of the pool as it asked them (`Outbound::
+/// Subscribe`), so that one a relay closed can be asked again with its own
+/// filter, and how often each was closed by each relay since it last
+/// answered.
+#[derive(Default)]
+struct Live {
+    /// Id → the filter and the version of the request it came with.
+    subs: Mutex<HashMap<String, (Filter, u64)>>,
+    next: AtomicU64,
+    /// (relay, id) → closures since the last EOSE.
+    closed: Mutex<HashMap<(String, String), u32>>,
+}
+
+impl Live {
+    fn put(&self, id: &str, filter: Filter) {
+        let version = self.next.fetch_add(1, Ordering::Relaxed);
+        self.subs.lock().unwrap().insert(id.to_string(), (filter, version));
+    }
+
+    fn remove(&self, id: &str) {
+        self.subs.lock().unwrap().remove(id);
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        self.subs.lock().unwrap().contains_key(id)
+    }
+
+    fn version(&self, id: &str) -> Option<u64> {
+        self.subs.lock().unwrap().get(id).map(|(_, v)| *v)
+    }
+
+    /// The filter of `id` while it is still the request of `version`.
+    fn filter_of(&self, id: &str, version: u64) -> Option<Filter> {
+        self.subs.lock().unwrap().get(id).filter(|(_, v)| *v == version).map(|(f, _)| f.clone())
+    }
+
+    /// One more closure of `id` by `relay`: how many there were before.
+    fn closed_once_more(&self, relay: &str, id: &str) -> u32 {
+        let mut closed = self.closed.lock().unwrap();
+        let n = closed.entry((relay.to_string(), id.to_string())).or_default();
+        let before = *n;
+        *n = n.saturating_add(1);
+        before
+    }
+
+    /// `relay` answered `id`: the next closure starts the backoff anew.
+    fn answered(&self, relay: &str, id: &str) {
+        let mut closed = self.closed.lock().unwrap();
+        if !closed.is_empty() {
+            closed.remove(&(relay.to_string(), id.to_string()));
+        }
+    }
+}
+
+/// The pool's call for a catch-up: a relay connected again, events of a
+/// live subscription were dropped on the way to the ingress, a catch-up no
+/// relay answered. The runtime's session listens (`resync_wanted`), runs
+/// the catch-ups with a backoff of its own, and tells the others when it
+/// does (`resync_due`): negentropy names what is missing, so one catch-up
+/// covers whatever was lost.
+pub struct Resync {
+    wanted: watch::Sender<u64>,
+    due: watch::Sender<u64>,
+}
+
+impl Default for Resync {
+    fn default() -> Self {
+        Self { wanted: watch::channel(0).0, due: watch::channel(0).0 }
+    }
+}
+
+impl Resync {
+    fn want(&self, why: &str) {
+        let mut first = false;
+        self.wanted.send_modify(|n| {
+            first = *n == 0;
+            *n += 1;
+        });
+        // Every call would flood the log while a lane is full.
+        if first || self.wanted.borrow().is_power_of_two() {
+            eprintln!("messenger relays: a catch-up is wanted: {why}");
+        }
+    }
+}
+
 /// One relay to keep in the pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayConfig {
@@ -208,7 +465,9 @@ impl RelayConfig {
 }
 
 pub struct RelayPool {
-    client: Client,
+    /// Held here alone: the forwarder holds it weakly, so that the pool
+    /// dropped drops the client, which closes its connections.
+    client: Arc<Client>,
     silent: AtomicBool,
     tx: mpsc::Sender<RawEvent>,
     rx: Mutex<Option<mpsc::Receiver<RawEvent>>>,
@@ -220,13 +479,23 @@ pub struct RelayPool {
     access: broadcast::Sender<RelayAccess>,
     /// The websockets open now, whichever way they went.
     sockets: Arc<crate::ws::Sockets>,
+    /// The events on their way to the stream (`Lane`).
+    lane: Arc<Lane>,
+    /// The live subscriptions, to ask again one a relay closed (`Live`).
+    live: Arc<Live>,
+    /// The call for a catch-up (`Resync`).
+    resync: Arc<Resync>,
 }
 
-/// How long a relay that dropped waits before it is tried again. Fixed:
-/// `nostr-sdk` would stretch it from failures counted over the whole life
-/// of the pool, and a night of a sleeping phone holds every reconnect back a
-/// minute for good.
-const RETRY_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a relay that dropped waits before it is tried again, by
+/// nostr-sdk; the attempts of one outage wait longer, by the transport
+/// (`crate::ws::OUTAGE_STEPS`).
+use crate::ws::RETRY_INTERVAL;
+
+/// What nostr-sdk waits for a connection: the transport's own patience,
+/// after the turn the transport may hold an attempt of an outage for.
+const CONNECT_TIMEOUT: Duration =
+    Duration::from_secs(crate::ws::CONNECT_PATIENCE.as_secs() + crate::ws::MAX_HOLD.as_secs() + 5);
 
 impl RelayPool {
     /// `signer` enables NIP-42 authentication and is required for relays
@@ -237,47 +506,117 @@ impl RelayPool {
         // relay is reached: directly, or through a bridge.
         let transport = crate::ws::BridgedTransport::default();
         let sockets = transport.sockets();
-        let builder = Client::builder().websocket_transport(transport);
-        let client = match signer {
+        let (lane, live, resync) = (Arc::<Lane>::default(), Arc::<Live>::default(), Arc::<Resync>::default());
+        let admit = Admit { lane: lane.clone(), live: live.clone(), resync: resync.clone() };
+        let builder = Client::builder().websocket_transport(transport).admit_policy(admit);
+        let client = Arc::new(match signer {
             Some(keys) => builder.authenticator(SignerAuthenticator::new(keys)).build(),
             None => builder.build(),
-        };
+        });
         let (tx, rx) = mpsc::channel(1024);
+        let configured: Arc<Mutex<Vec<RelayConfig>>> = Arc::default();
+        // A relay of the pool connected again (not a peer's inbox relay,
+        // held for one message): a catch-up brings what it said meanwhile
+        // (audit §4.4), the live subscriptions are only sent again.
+        // The attempts of the relays of the pool are spaced out within an
+        // outage; a peer's inbox relay is tried once, with its own patience.
+        let of_pool = Arc::downgrade(&configured);
+        sockets.space_out(Arc::new(move |relay: &str| {
+            of_pool
+                .upgrade()
+                .is_some_and(|c| c.lock().unwrap().iter().any(|c| crate::ws::base_of(c.url.as_str()) == relay))
+        }));
+        let (of_pool, wants) = (Arc::downgrade(&configured), resync.clone());
+        sockets.on_reconnect(Arc::new(move |relay: &str| {
+            let Some(configured) = of_pool.upgrade() else { return };
+            let ours = configured.lock().unwrap().iter().any(|c| crate::ws::base_of(c.url.as_str()) == relay);
+            if ours {
+                wants.want("a relay connected again");
+            }
+        }));
         let pool = Self {
             client,
             silent: AtomicBool::new(false),
             tx,
             rx: Mutex::new(Some(rx)),
-            configured: Arc::default(),
+            configured,
             access: broadcast::channel(ACCESS_SIGNALS).0,
             sockets,
+            lane,
+            live,
+            resync,
         };
         pool.spawn_forwarder();
         pool
     }
 
-    /// Every event a relay sends, each copy of each relay, goes to the
-    /// stream: `nostr-sdk` tells an event once per client
-    /// (`ClientNotification::Event`, its tracker of ids), so a copy that
-    /// comes by a second relay, or again after the ingress forgot it, would
-    /// never reach the ingress — the copy of a group's own server after
-    /// one by a wrong relay was dropped, the history of a private server
-    /// put in again. The ingress dedups (`msg_events_raw`).
+    /// Changes each time the pool wants a catch-up (`Resync`): a relay of
+    /// the pool connected again, events of a live subscription were dropped
+    /// on the way to the ingress, or `want_resync` was called. Each call is
+    /// a reader of its own; what came before it is seen.
+    pub fn resync_wanted(&self) -> watch::Receiver<u64> {
+        self.resync.wanted.subscribe()
+    }
+
+    /// Asks for a catch-up: a catch-up no relay answered, which must not
+    /// count as done (audit §0 theme 1).
+    pub fn want_resync(&self, why: &str) {
+        self.resync.want(why);
+    }
+
+    /// Changes each time the session runs its catch-ups for a call of
+    /// `resync_wanted` (`tell_resync_due`): whoever has a catch-up of its
+    /// own (the groups) runs it then, with the session's backoff.
+    pub fn resync_due(&self) -> watch::Receiver<u64> {
+        self.resync.due.subscribe()
+    }
+
+    /// The session ran its catch-ups again: the readers of `resync_due`
+    /// run theirs.
+    pub fn tell_resync_due(&self) {
+        self.resync.due.send_modify(|n| *n += 1);
+    }
+
+    /// Events dropped on the way to the ingress since the pool was made.
+    pub fn events_dropped(&self) -> u64 {
+        self.lane.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The events of the lane go to the stream, waiting for the ingress as
+    /// long as it takes (`Lane`).
     ///
     /// What a relay of a private server says of this device's access (a
     /// `CLOSED` or an `OK false` that refuses it, an `OK true`, an `EOSE`)
     /// goes to `access_signals`, when it changed: only relays of private
     /// servers, only these messages, so the home set costs nothing.
+    ///
+    /// A live subscription of ours that a relay closed is asked again
+    /// (`on_closed`).
     fn spawn_forwarder(&self) {
         let mut stream = self.client.notifications();
-        let tx = self.tx.clone();
+        let (tx, lane) = (self.tx.clone(), self.lane.clone());
+        tokio::spawn(async move {
+            while let Some(raw) = lane.pop().await {
+                if tx.send(raw).await.is_err() {
+                    break;
+                }
+            }
+        });
         let configured = self.configured.clone();
         let access = self.access.clone();
+        let (lane, live, client) = (self.lane.clone(), self.live.clone(), Arc::downgrade(&self.client));
         tokio::spawn(async move {
             let mut told = AccessTold::default();
             while let Some(n) = stream.next().await {
                 match n {
                     ClientNotification::Message { relay_url, message } => {
+                        match &*message {
+                            RelayMessage::Closed { subscription_id, message } => {
+                                closed_live(&live, &client, &relay_url, subscription_id, message);
+                            }
+                            RelayMessage::EndOfStoredEvents(id) => live.answered(relay_url.as_str(), id.as_str()),
+                            _ => {}
+                        }
                         let verdict = match &*message {
                             RelayMessage::Ok { status: true, .. } => Some(AccessVerdict::Written),
                             RelayMessage::Ok { status: false, message, .. } | RelayMessage::Closed { message, .. }
@@ -288,46 +627,31 @@ impl RelayPool {
                             RelayMessage::EndOfStoredEvents(_) => Some(AccessVerdict::Read),
                             _ => None,
                         };
-                        if let Some(verdict) = verdict {
-                            let url = to_core_url(&relay_url);
-                            let server = configured
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .find(|c| c.url == url)
-                                .and_then(|c| c.server_id.clone());
-                            if let Some(server_id) = server {
-                                if told.news(url.as_str(), &verdict) {
-                                    let key = url.as_str().to_string();
-                                    let signal = RelayAccess { relay_url: url, server_id, verdict: verdict.clone() };
-                                    // Nobody listens (no session): the
-                                    // change is told to the next one.
-                                    if access.send(signal).is_ok() {
-                                        told.last.insert(key, verdict);
-                                    }
+                        let Some(verdict) = verdict else { continue };
+                        let url = to_core_url(&relay_url);
+                        let server = configured
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|c| c.url == url)
+                            .and_then(|c| c.server_id.clone());
+                        if let Some(server_id) = server {
+                            if told.news(url.as_str(), &verdict) {
+                                let key = url.as_str().to_string();
+                                let signal = RelayAccess { relay_url: url, server_id, verdict: verdict.clone() };
+                                // Nobody listens (no session): the change
+                                // is told to the next one.
+                                if access.send(signal).is_ok() {
+                                    told.last.insert(key, verdict);
                                 }
                             }
-                            continue;
-                        }
-                        let RelayMessage::Event { event, subscription_id } = *message else { continue };
-                        let Some(raw) = to_raw(&event, EventSource::Relay { url: to_core_url(&relay_url) }) else {
-                            continue;
-                        };
-                        if let Some(channels) = channel_sink_of_sub(subscription_id.as_str()) {
-                            // A module that stopped listening loses its own
-                            // events; the messenger's go on. Never awaited:
-                            // this loop is the messenger's too.
-                            let _ = channels.send(raw);
-                            continue;
-                        }
-                        if tx.send(raw).await.is_err() {
-                            break;
                         }
                     }
                     ClientNotification::Shutdown => break,
                     _ => {}
                 }
             }
+            lane.close();
         });
     }
 
@@ -347,6 +671,7 @@ impl RelayPool {
                 .add_relay(r.connect_url())
                 .retry_interval(RETRY_INTERVAL)
                 .adjust_retry_interval(false)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .await
                 .map_err(|e| MessengerError::Transport(e.to_string()))?;
         }
@@ -516,10 +841,12 @@ impl RelayPool {
     /// History catch-up. Per connected relay of `scope`: Negentropy against
     /// `local`; when the relay does not speak NIP-77 (or the attempt
     /// fails), a plain REQ with the same filter. Everything found is pushed
-    /// onto the event stream with `EventSource::Sync`. Returns the relays
-    /// that answered: Negentropy carried through, or the REQ answered as
-    /// `ask` judges it (events, EOSE or a clean CLOSED; not a timeout, not a
-    /// link dropped under it).
+    /// onto the event stream with `EventSource::Sync`, waiting for the
+    /// ingress as long as it takes. Returns the relays that answered:
+    /// Negentropy carried through and every event it named was handed over,
+    /// or the REQ answered as `ask` judges it (events, EOSE or a clean
+    /// CLOSED; not a timeout, not a link dropped under it). An empty list is
+    /// no catch-up: the caller must not count it as done.
     async fn reconcile(&self, scope: &Scope, filter: Filter, local: Vec<messenger_core::SyncItem>) -> Result<Vec<RelayUrl>> {
         let items: Vec<(nostr_sdk::prelude::EventId, nostr_sdk::prelude::Timestamp)> = local
             .iter()
@@ -537,9 +864,8 @@ impl RelayPool {
         let mut answered = Vec::new();
         let mut any_relay = false;
         let sink = self.sink_of(scope);
-        // Negentropy names what is missing and leaves the events to the
-        // stream of the client, which the ingress reads: a channel's are
-        // fetched instead, so they reach the channel's own stream.
+        // A channel's events are fetched rather than reconciled: the
+        // channels keep no set of their own to reconcile against here.
         let routed = matches!(scope, Scope::Channel { .. }) && channel_routes().is_some();
         for Member { address: url, relay, .. } in self.members(scope).await {
             if relay.status() != nostr_sdk::relay::RelayStatus::Connected {
@@ -547,25 +873,20 @@ impl RelayPool {
             }
             any_relay = true;
             let source = EventSource::Sync { url: to_core_url(&url) };
-            let fetch = || ask(&relay, filter.clone(), HISTORY_FETCH_TIMEOUT);
-            let events: Vec<Event> = if routed {
-                let Some(events) = fetch().await else { continue };
-                events
+            let synced = if routed {
+                Synced::NoNegentropy
             } else {
-                match relay.sync(filter.clone()).items(items.clone()).opts(opts.clone()).await {
-                    Ok(summary) => {
-                        let mut found = Vec::with_capacity(summary.received.len());
-                        for id in &summary.received {
-                            if let Ok(Some(ev)) = self.client.database().event_by_id(id).await {
-                                found.push(ev);
-                            }
-                        }
-                        found
-                    }
-                    Err(_) => {
-                        let Some(events) = fetch().await else { continue };
-                        events
-                    }
+                sync_down(&relay, &filter, items.clone(), opts.clone(), &known, &source, &sink).await
+            };
+            let events = match synced {
+                Synced::Done => {
+                    answered.push(to_core_url(&url));
+                    continue;
+                }
+                Synced::Short => continue,
+                Synced::NoNegentropy => {
+                    let Some(events) = ask(&relay, filter.clone(), HISTORY_FETCH_TIMEOUT).await else { continue };
+                    events
                 }
             };
             answered.push(to_core_url(&url));
@@ -763,6 +1084,127 @@ impl RelayPool {
     }
 }
 
+/// How a Negentropy catch-up with one relay ended (`sync_down`).
+#[derive(Debug, PartialEq, Eq)]
+enum Synced {
+    /// Reconciled, and every event it named handed over.
+    Done,
+    /// Reconciled, but events it named could not be had: no answer, and no
+    /// plain REQ in its stead, which a relay cuts at its limit.
+    Short,
+    /// No Negentropy (not spoken, timed out, failed on the way): a plain
+    /// REQ in its stead.
+    NoNegentropy,
+}
+
+/// How many ids one REQ asks for, when the events Negentropy named are
+/// fetched again: under the limit of a REQ's answer of every relay.
+const IDS_PER_ASK: usize = 400;
+/// How long the events of a finished reconciliation may still be on their
+/// way from the relay's notifications, before the ones missing are fetched.
+const SYNC_TAIL: Duration = Duration::from_millis(500);
+
+/// Negentropy with one relay, its events handed to `sink` here, as they
+/// come. nostr-sdk fetches what the reconciliation names by REQs of ids and
+/// keeps nothing (the client has no database): the events are read from
+/// the relay's own notifications, taken before the reconciliation starts
+/// and read on a task of their own so that a busy ingress never holds them
+/// back; the reconciliation runs on a task of its own too, so that it is
+/// never starved while `sink` waits. An event counts as the catch-up's
+/// when it came for no live subscription and matches `filter`; what the
+/// reconciliation named and was not read so (a reader that fell behind) is
+/// fetched by its ids.
+async fn sync_down(
+    relay: &Relay,
+    filter: &Filter,
+    items: Vec<(nostr_sdk::prelude::EventId, nostr_sdk::prelude::Timestamp)>,
+    opts: SyncOptions,
+    known: &HashSet<String>,
+    source: &EventSource,
+    sink: &Sink,
+) -> Synced {
+    let live: HashSet<SubscriptionId> = relay.subscriptions().await.into_keys().collect();
+    let (found_tx, mut found) = mpsc::unbounded_channel::<Event>();
+    let mut notes = relay.notifications();
+    let wanted = filter.clone();
+    let _gather = AbortOnDrop(tokio::spawn(async move {
+        while let Some(note) = notes.next().await {
+            let RelayNotification::Message { message } = note else { continue };
+            let RelayMessage::Event { subscription_id, event } = *message else { continue };
+            if !live.contains(subscription_id.as_ref())
+                && wanted.match_event(&event, MatchEventOptions::new())
+                && found_tx.send(event.into_owned()).is_err()
+            {
+                return;
+            }
+        }
+    }));
+    let run = {
+        let (relay, filter) = (relay.clone(), filter.clone());
+        AbortOnDrop(tokio::spawn(async move { relay.sync(filter).items(items).opts(opts).await }))
+    };
+    let mut handed: HashSet<nostr_sdk::prelude::EventId> = HashSet::new();
+    let hand = |ev: Event, handed: &mut HashSet<nostr_sdk::prelude::EventId>| {
+        let fresh = handed.insert(ev.id) && !known.contains(&ev.id.to_hex());
+        let raw = fresh.then(|| to_raw(&ev, source.clone())).flatten();
+        async move {
+            if let Some(raw) = raw {
+                sink.send(raw).await;
+            }
+        }
+    };
+    let mut run = run;
+    let summary = loop {
+        tokio::select! {
+            done = &mut run.0 => break done,
+            Some(ev) = found.recv() => hand(ev, &mut handed).await,
+        }
+    };
+    let summary = match summary {
+        Ok(Ok(summary)) => summary,
+        _ => return Synced::NoNegentropy,
+    };
+    let missing = |handed: &HashSet<nostr_sdk::prelude::EventId>| {
+        summary.received.iter().filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex())).count()
+    };
+    while missing(&handed) > 0 {
+        match tokio::time::timeout(SYNC_TAIL, found.recv()).await {
+            Ok(Some(ev)) => hand(ev, &mut handed).await,
+            _ => break,
+        }
+    }
+    let rest: Vec<nostr_sdk::prelude::EventId> = summary
+        .received
+        .iter()
+        .filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex()))
+        .copied()
+        .collect();
+    if !rest.is_empty() {
+        eprintln!("messenger relays: {} events of a catch-up were not read as they came; fetched by their ids", rest.len());
+    }
+    for ids in rest.chunks(IDS_PER_ASK) {
+        let Some(events) = ask(relay, Filter::new().ids(ids.iter().copied()), HISTORY_FETCH_TIMEOUT).await else {
+            return Synced::Short;
+        };
+        for ev in events {
+            hand(ev, &mut handed).await;
+        }
+    }
+    if rest.iter().any(|id| !handed.contains(id)) {
+        return Synced::Short;
+    }
+    Synced::Done
+}
+
+/// A task that ends with its handle.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A plain REQ with `filter` to one relay until EOSE or `patience`: the
 /// events it sent, or `None` when it did not answer. nostr-sdk ends the REQ
 /// as quietly at EOSE as when `patience` runs out or the link drops under
@@ -824,6 +1266,61 @@ async fn ask_at_most(relay: &Relay, filter: Filter, patience: Duration, limit: u
     // The EOSE that ended the stream is already among the notifications.
     let said = said.or_else(|| done.now_or_never()).unwrap_or(false);
     (!events.is_empty() || said).then(|| events.into_iter().collect())
+}
+
+/// A `CLOSED` that `relay_url` sent: when it closed a live subscription of
+/// ours for a reason that passes (`on_closed`), the same request goes to
+/// that relay again after the wait, with the filter the subscription holds
+/// then; not when it was replaced or let go meanwhile, nor once the pool is
+/// gone. Every closure of one of ours is logged.
+fn closed_live(
+    live: &Arc<Live>,
+    client: &Weak<Client>,
+    relay_url: &nostr::types::url::RelayUrl,
+    id: &SubscriptionId,
+    why: &str,
+) {
+    let Some(version) = live.version(id.as_str()) else { return };
+    let relay = to_core_url(relay_url);
+    let before = live.closed_once_more(relay_url.as_str(), id.as_str());
+    let wait = match on_closed(why, before) {
+        OnClosed::Reask(wait) => wait,
+        OnClosed::Leave => return,
+        OnClosed::GiveUp => {
+            eprintln!("messenger relays: {} closed «{id}» for good: {why}", relay.as_str());
+            return;
+        }
+    };
+    eprintln!("messenger relays: {} closed «{id}» ({why}); asked again in {} s", relay.as_str(), wait.as_secs());
+    let (live, client, relay_url, id) = (live.clone(), client.clone(), relay_url.clone(), id.clone());
+    tokio::spawn(async move {
+        let mut wait = wait;
+        let mut tries = before;
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(filter) = live.filter_of(id.as_str(), version) else { return };
+            let Some(client) = client.upgrade() else { return };
+            let Ok(Some(relay)) = client.relay(&relay_url).await else { return };
+            drop(client);
+            // `rate-limited:` leaves the subscription with nostr-sdk, marked
+            // closed: the REQ alone, under the id it holds. Any other
+            // closure took it: registered anew.
+            let sent = if relay.subscription(&id).await.is_some() {
+                relay.send_msg(ClientMessage::req(id.clone(), vec![filter])).await.map(|_| ())
+            } else {
+                relay.subscribe(vec![filter]).with_id(id.clone()).await.map(|_| ())
+            };
+            match sent {
+                Ok(()) => return,
+                // Not connected: asked again later, and the connection made
+                // anew sends what nostr-sdk holds.
+                Err(_) => {
+                    tries = tries.saturating_add(1);
+                    wait = CLOSED_BACKOFF[(tries as usize).min(CLOSED_BACKOFF.len() - 1)];
+                }
+            }
+        }
+    });
 }
 
 /// Core relay identity is the base url: the `?key=` query used for gated
@@ -894,6 +1391,8 @@ impl Transport for RelayPool {
                 if targets.is_empty() {
                     return Err(none_connected(&scope));
                 }
+                // Kept before the REQ goes, so that a CLOSED at once finds it.
+                self.live.put(id.as_str(), f.clone());
                 let out = self
                     .client
                     .subscribe(ReqTarget::manual(targets))
@@ -903,6 +1402,7 @@ impl Transport for RelayPool {
                 Ok(ack_from(&out))
             }
             Outbound::Unsubscribe { id } => {
+                self.live.remove(&id.0);
                 // Unsubscribing from a relay that already dropped the
                 // subscription is not an error worth surfacing.
                 let _ = self.client.unsubscribe(&SubscriptionId::new(id.0)).await;
@@ -1800,5 +2300,246 @@ mod tests {
         assert_eq!(pool.reopen_server("nobody"), 0);
         assert!(wait_connected(&pool, WAIT.as_secs()).await, "made anew");
         pool.shutdown().await;
+    }
+
+    /// nostr-sdk's local relay ends a REQ by ids it answered in full with
+    /// `CLOSED <id> ""` after the EOSE; vrelay and strfry do not. Its sync
+    /// reuses one id for its batches, so that late CLOSED ends a long
+    /// reconciliation at its second batch. A way to the relay that drops
+    /// those frames, as the stand's proxy does.
+    async fn without_closed_after_eose(to: &RelayUrl) -> RelayUrl {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = to.as_str().to_string();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let Ok(client) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let host = target.trim_start_matches("ws://").to_string();
+                    let Ok(up) = tokio::net::TcpStream::connect(&host).await else { return };
+                    let Ok((relay, _)) = tokio_tungstenite::client_async(target.as_str(), up).await else { return };
+                    let (mut client_tx, mut client_rx) = client.split();
+                    let (mut relay_tx, mut relay_rx) = relay.split();
+                    let up = async move {
+                        while let Some(Ok(frame)) = client_rx.next().await {
+                            if relay_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let down = async move {
+                        while let Some(Ok(frame)) = relay_rx.next().await {
+                            if let WsMessage::Text(text) = &frame {
+                                if text.starts_with("[\"CLOSED\"") && text.ends_with(",\"\"]") {
+                                    continue;
+                                }
+                            }
+                            if client_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! { _ = up => {}, _ = down => {} }
+                });
+            }
+        });
+        RelayUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap()
+    }
+
+    /// `n` notes of `author` stored on the relay at `url`.
+    async fn store_notes(url: &RelayUrl, author: &Keys, n: usize) {
+        let client = Client::default();
+        client.add_relay(url.as_str()).await.unwrap();
+        client.connect().and_wait(WAIT).await;
+        let events: Vec<Event> =
+            (0..n).map(|i| EventBuilder::new(Kind::TextNote, format!("note {i}")).finalize(author).unwrap()).collect();
+        let sent: Vec<bool> = futures_util::stream::iter(events.iter())
+            .map(|ev| {
+                let client = &client;
+                async move { client.send_event(ev).await.is_ok_and(|out| !out.success.is_empty()) }
+            })
+            .buffer_unordered(64)
+            .collect()
+            .await;
+        assert_eq!(sent.iter().filter(|ok| **ok).count(), n, "the relay took every note");
+        client.shutdown().await;
+    }
+
+    /// A catch-up bigger than every buffer between the socket and the
+    /// ingress, read by an ingress that takes its time: every event the
+    /// reconciliation named reaches the stream as history, none lost on the
+    /// way (audit §4.2: 6000 sent, about 3000 kept).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_catch_up_of_thousands_hands_every_event_over() {
+        const N: usize = 6000;
+        let relay = messenger_testkit::local_relay_with(|| {
+            LocalRelay::builder()
+                .rate_limit(nostr_sdk::local_relay::RateLimit { max_reqs: 500, notes_per_minute: 100_000 })
+                .messages_per_minute(100_000)
+        })
+        .await;
+        let url = RelayUrl::parse(relay.url().await.as_str_without_trailing_slash()).unwrap();
+        let alice = Keys::generate();
+        store_notes(&url, &alice, N).await;
+
+        let way = without_closed_after_eose(&url).await;
+        let pool = RelayPool::new(None);
+        let mut inbox = pool.events();
+        pool.set_relays(vec![home(&way)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        let reader = tokio::spawn(async move {
+            let mut synced = HashSet::new();
+            let mut read = 0usize;
+            while let Some(raw) = inbox.recv().await {
+                read += 1;
+                // An ingress that decrypts and writes: slower than a relay.
+                if read.is_multiple_of(50) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if matches!(raw.source, EventSource::Sync { .. }) {
+                    synced.insert(raw.id.as_hex().to_string());
+                    if synced.len() == N {
+                        return synced.len();
+                    }
+                }
+            }
+            synced.len()
+        });
+        let filter = CoreFilter(serde_json::json!({ "kinds": [1], "authors": [alice.public_key().to_hex()] }));
+        let ack = pool.send(Outbound::Sync { scope: Scope::Own, filter, local: vec![] }).await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()], "the relay answered");
+        let got = tokio::time::timeout(WAIT * 2, reader).await.expect("every event reaches the stream").unwrap();
+        assert_eq!(got, N);
+        assert_eq!(pool.events_dropped(), 0);
+        pool.shutdown().await;
+    }
+
+    /// A relay that refuses the first REQ of `dm-live` with `error:`, as
+    /// vrelay does when its store fails a read, and takes the next.
+    #[derive(Debug, Default)]
+    struct Hiccup {
+        refused: AtomicBool,
+    }
+
+    impl nostr_sdk::local_relay::QueryPolicy for Hiccup {
+        fn admit_query<'a>(
+            &'a self,
+            _: &'a mut Filter,
+            _: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nostr_sdk::local_relay::QueryPolicyResult> + Send + 'a>> {
+            use nostr_sdk::local_relay::QueryPolicyResult;
+            let first = !self.refused.swap(true, Ordering::SeqCst);
+            Box::pin(async move {
+                if first {
+                    QueryPolicyResult::reject(MachineReadablePrefix::Error, "the stored events could not be read, ask again")
+                } else {
+                    QueryPolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    /// A live subscription a relay closed with `error:` is asked again, and
+    /// what is published after reaches the stream (audit §4.3: nostr-sdk
+    /// dropped it for good).
+    #[tokio::test]
+    async fn a_live_subscription_closed_with_an_error_is_asked_again() {
+        let relay = messenger_testkit::local_relay_with(|| LocalRelay::builder().query_policy(Hiccup::default())).await;
+        let url = RelayUrl::parse(relay.url().await.as_str_without_trailing_slash()).unwrap();
+        let alice = Keys::generate();
+        let sender = connected_pool(Some(alice.clone()), vec![home(&url)]).await;
+        let receiver = RelayPool::new(None);
+        let mut inbox = receiver.events();
+        receiver.set_relays(vec![home(&url)]).await.unwrap();
+        assert!(wait_connected(&receiver, WAIT.as_secs()).await);
+        let filter = CoreFilter(serde_json::json!({ "kinds": [1], "authors": [alice.public_key().to_hex()] }));
+        receiver.send(Outbound::Subscribe { id: SubId("dm-live".into()), filter, scope: Scope::Own }).await.unwrap();
+        // Past the first wait of the backoff: the REQ went again.
+        tokio::time::sleep(CLOSED_BACKOFF[0] + Duration::from_secs(1)).await;
+
+        let note = signed_note(&alice, "after the hiccup");
+        assert!(sender.send(Outbound::PublishOwn { event: note.clone() }).await.unwrap().is_delivered());
+        let got = tokio::time::timeout(WAIT, async {
+            loop {
+                let raw = inbox.recv().await.expect("the stream");
+                if raw.id == note.id {
+                    return raw;
+                }
+            }
+        })
+        .await
+        .expect("the subscription is live again");
+        assert!(matches!(got.source, EventSource::Relay { .. }));
+        sender.shutdown().await;
+        receiver.shutdown().await;
+    }
+
+    #[test]
+    fn a_closed_subscription_waits_by_the_reason() {
+        assert_eq!(on_closed("error: ask again", 0), OnClosed::Reask(Duration::from_secs(2)));
+        assert_eq!(on_closed("error: ask again", 1), OnClosed::Reask(Duration::from_secs(5)));
+        assert_eq!(on_closed("error: ask again", 2), OnClosed::Reask(Duration::from_secs(15)));
+        assert_eq!(on_closed("error: ask again", 9), OnClosed::Reask(Duration::from_secs(60)));
+        assert_eq!(on_closed("too many subscriptions", 0), OnClosed::Reask(Duration::from_secs(2)), "no prefix");
+        assert_eq!(on_closed("rate-limited: slow down", 0), OnClosed::Reask(RATE_LIMITED_WAIT));
+        assert_eq!(on_closed("rate-limited: slow down", 9), OnClosed::Reask(Duration::from_secs(60)));
+        assert_eq!(on_closed("auth-required: sign in", 0), OnClosed::Leave);
+        assert_eq!(on_closed("restricted: not a member", 0), OnClosed::Leave);
+        assert_eq!(on_closed("blocked: spam", 0), OnClosed::GiveUp);
+        assert_eq!(on_closed("invalid: bad filter", 0), OnClosed::GiveUp);
+    }
+
+    /// A relay of the pool that connects again calls for a catch-up; its
+    /// first connection does not, the session's own catch-up is there.
+    #[tokio::test]
+    async fn a_relay_that_connects_again_calls_for_a_catch_up() {
+        let (_relay, relay_url) = local_relay().await;
+        let (url, _, accepted) = black_hole(&relay_url).await;
+        let pool = RelayPool::new(None);
+        let mut wanted = pool.resync_wanted();
+        pool.set_relays(vec![home(&url)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        assert!(!wanted.has_changed().unwrap(), "the first connection");
+        let before = accepted.load(Ordering::SeqCst);
+        pool.reopen();
+        tokio::time::timeout(WAIT, wanted.changed()).await.expect("a catch-up is called for").unwrap();
+        assert!(accepted.load(Ordering::SeqCst) > before);
+        pool.shutdown().await;
+    }
+
+    fn raw_note(i: usize) -> RawEvent {
+        RawEvent {
+            id: EventId::parse(&format!("{i:064x}")).unwrap(),
+            kind: 1,
+            pubkey: PubKey::parse(&"a".repeat(64)).unwrap(),
+            created_at: Timestamp(0),
+            json: serde_json::json!({}),
+            source: EventSource::Relay { url: RelayUrl::parse("wss://r.example").unwrap() },
+        }
+    }
+
+    /// The lane keeps the order, holds what the ingress has not taken up to
+    /// its bound, counts what it drops past it, and ends once closed and
+    /// empty.
+    #[tokio::test]
+    async fn the_lane_holds_up_to_its_bound() {
+        let lane = Lane::default();
+        for i in 0..LANE_MAX_EVENTS {
+            assert!(lane.push(raw_note(i), 1));
+        }
+        assert!(!lane.push(raw_note(LANE_MAX_EVENTS), 1), "past the bound");
+        assert_eq!(lane.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(lane.pop().await.unwrap().id, raw_note(0).id);
+        assert!(lane.push(raw_note(LANE_MAX_EVENTS + 1), 1), "room again");
+        assert!(!lane.push(raw_note(0), LANE_MAX_BYTES), "past the bytes");
+        lane.close();
+        let mut left = 0;
+        while lane.pop().await.is_some() {
+            left += 1;
+        }
+        assert_eq!(left, LANE_MAX_EVENTS);
     }
 }

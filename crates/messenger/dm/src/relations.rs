@@ -32,6 +32,14 @@ pub const UI_EVENT_DM_RELATIONSHIP: &str = "dm.relationship";
 /// Set once `fill_book_once` has run on this device.
 const KEY_BOOK_FILLED: &str = "contacts.filled_from_relations";
 
+/// `dm.confirm_owed.<chat id>`: my accept is owed to the peer of the chat,
+/// the value the time of their word it answers (`DmService::owe_confirm`).
+const KEY_CONFIRM_OWED: &str = "dm.confirm_owed.";
+
+fn confirm_owed_key(chat_id: &str) -> String {
+    format!("{KEY_CONFIRM_OWED}{chat_id}")
+}
+
 /// `contacts.updated` for one peer, or for several (`None`).
 pub fn contacts_updated(peer: Option<&PubKey>) -> UiEvent {
     UiEvent {
@@ -702,6 +710,87 @@ impl DmService {
         Ok(())
     }
 
+    /// My accept is owed to the peer of `chat_id`: we became mutual here by
+    /// their word dated `at` (an accept, or a text over my quiet add) and
+    /// nothing of mine answered it yet. Kept on disk, so a lock, a kill or
+    /// a word that came as history does not lose it; paid by
+    /// `pay_confirm`. Of two words owed the newer is kept.
+    pub(crate) async fn owe_confirm(&self, chat_id: &str, at: i64) -> Result<()> {
+        let key = confirm_owed_key(chat_id);
+        let prev = settings::get(&self.store, &key).await?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(i64::MIN);
+        if at > prev {
+            settings::set(&self.store, &key, &at.to_string()).await?;
+        }
+        Ok(())
+    }
+
+    /// The accept owed to `peer` goes now, when it still is owed: I approve
+    /// them and do not block them, they approve me, and no signal of mine
+    /// dated after their word is known (the answer of my other device, a
+    /// confirm-back of mine the history brought back). One that is no
+    /// longer owed is forgotten; one owed while the keys of a session are
+    /// not here waits for them. Returns the wraps to send.
+    pub(crate) async fn pay_confirm(&self, peer: &DmPeer) -> Result<Vec<Effect>> {
+        if !self.gate_enabled() {
+            return Ok(vec![]);
+        }
+        let chat_id = peer.chat_id();
+        let key = confirm_owed_key(&chat_id);
+        let Some(owed) = settings::get(&self.store, &key).await?.and_then(|v| v.parse::<i64>().ok()) else { return Ok(vec![]) };
+        let r = self.load_relation(peer).await?;
+        let due = r.my_contact == MyContact::Approved
+            && !r.blocked
+            && r.peer_signal == PeerSignal::Approved
+            && r.last_my_signal_at < owed
+            && !self.is_bot_chat(peer)
+            && !self.is_banned(&peer.key).await?;
+        if !due {
+            settings::delete(&self.store, &key).await?;
+            return Ok(vec![]);
+        }
+        let keys = self.signer.read().unwrap().clone();
+        let Some(keys) = keys else { return Ok(vec![]) };
+        let (at, outs) = self.control(&keys, &chat_id, peer, Signal::Accept, None).await?;
+        let mut next = r;
+        next.last_my_signal_at = at;
+        // Dated as its copy dates it on my other devices (apply_own_signal),
+        // and told in the list: a device that kept the older date counted
+        // the next list of another as a change of this peer.
+        next.decided_at = next.decided_at.max(at);
+        self.save_relation(peer, &next).await?;
+        settings::delete(&self.store, &key).await?;
+        if next.decided_at != r.decided_at {
+            self.mark_relations_owed().await?;
+        }
+        Ok(outs.into_iter().map(Effect::Send).collect())
+    }
+
+    /// Every accept still owed goes (`pay_confirm`): what a locked session
+    /// or the history left. Run by the sweep of the queue, which the
+    /// session runs once its history caught up and then hourly: by then a
+    /// newer accept of mine in that history is known and nothing is said
+    /// twice. Only a relation that may owe one is looked at: mutual, and
+    /// their word newer than mine.
+    pub(crate) async fn pay_owed_confirms(&self) -> Result<Vec<Effect>> {
+        let signer = self.signer.read().unwrap().is_some();
+        if !signer || !self.gate_enabled() {
+            return Ok(vec![]);
+        }
+        let mut rows = dm_relations::decided_rows(&self.store).await?;
+        rows.extend(dm_relations::decided_private_rows(&self.store).await?);
+        let mut effects = Vec::new();
+        for row in rows {
+            let may_owe = row.my_contact == MyContact::Approved.as_str()
+                && !row.blocked
+                && row.peer_signal == PeerSignal::Approved.as_str()
+                && row.last_my_signal_at < row.last_signal_at;
+            let Some(key) = PubKey::parse(&row.peer_pubkey).filter(|_| may_owe) else { continue };
+            let server = Some(row.server_id.as_str()).filter(|s| !s.is_empty());
+            effects.extend(self.pay_confirm(&DmPeer::on(key, server)).await?);
+        }
+        Ok(effects)
+    }
+
     /// Whether a hidden envelope of the peer (a signal, an edit, a delete)
     /// is heard at all, decided before anything of it is stored: a key that
     /// is not let in leaves no row behind. A stranger's first word being a
@@ -846,6 +935,14 @@ impl DmService {
         }
         self.save_relation(peer, &next).await?;
         self.owe_will(&r, &next).await?;
+        // I added them quietly and their request came: the text says it
+        // first and their accept, coming after it, changes nothing here,
+        // so it would be answered by nobody and they would wait for good.
+        // The answer is owed now; it goes once the text is stored (or when
+        // the keys of a session are back, or after the history).
+        if r.my_contact == MyContact::Approved && !r.blocked && implied == PeerSignal::Approved && r.last_my_signal_at < at {
+            self.owe_confirm(chat_id, next.last_signal_at).await?;
+        }
         let line = if r.my_contact == MyContact::Approved { SystemLine::RequestAccepted } else { SystemLine::RequestReceived };
         if let Some(ev) = self.system_line(chat_id, peer, line, at - 1, true).await? {
             effects.push(Effect::Emit(ev));
@@ -884,6 +981,9 @@ impl DmService {
             }
             let mut effects = self.implied_by_message(chat_id, peer, r, row.created_at).await?;
             effects.extend(self.land_row(row, live).await?);
+            if live {
+                effects.extend(self.pay_confirm(peer).await?);
+            }
             return Ok(effects);
         }
         Ok(vec![])
@@ -1017,9 +1117,22 @@ impl DmService {
             self.save_relation(peer, &next).await?;
             self.owe_will(&current, &next).await?;
         }
+        // Their accept made us mutual: my answer is owed whether it goes now
+        // (live, the keys here) or later (locked, or history: answered
+        // after the history caught up, unless my newer accept came in it).
+        if outcome.owes_confirm {
+            self.owe_confirm(chat_id, next.last_signal_at).await?;
+        }
+        // A live accept pays what is owed: its own, or one a text of theirs
+        // left (a quiet add), whatever this accept itself changed.
+        let live_accept = !historical && signal == Signal::Accept;
         let raised = next.request_floor > current.request_floor;
         if !outcome.applied {
-            return if raised { self.regate(chat_id, peer, !historical).await } else { Ok(vec![]) };
+            let mut effects = if live_accept { self.pay_confirm(peer).await? } else { vec![] };
+            if raised {
+                effects.extend(self.regate(chat_id, peer, !historical).await?);
+            }
+            return Ok(effects);
         }
         let mut effects = Vec::new();
         if let Some(line) = outcome.system_line {
@@ -1027,15 +1140,8 @@ impl DmService {
                 effects.push(Effect::Emit(ev));
             }
         }
-        if outcome.confirm_back {
-            let keys = self.signer.read().unwrap().clone();
-            if let Some(keys) = keys {
-                let (at, outs) = self.control(&keys, chat_id, peer, Signal::Accept, None).await?;
-                let mut r = next;
-                r.last_my_signal_at = at;
-                self.save_relation(peer, &r).await?;
-                effects.extend(outs.into_iter().map(Effect::Send));
-            }
+        if live_accept {
+            effects.extend(self.pay_confirm(peer).await?);
         }
         if raised {
             effects.extend(self.regate(chat_id, peer, !historical).await?);
@@ -1059,8 +1165,8 @@ impl DmService {
     /// signal. When my other device admitted them already (its copy or
     /// the snapshot came first), nothing is said twice: their use was
     /// recorded, the rest stands. Without the keys of a session (locked)
-    /// the decision is taken and the answer waits for their accept to
-    /// come again, as a confirm-back does. An accept the chat held when it
+    /// the decision is taken and the answer is owed (`owe_confirm`): it
+    /// goes once the keys are back, by the sweep or their next accept. An accept the chat held when it
     /// was deleted here (history on a device set up later) still counts,
     /// but makes no chat: an empty one would come back. Told as their
     /// messages are, by their own time (`peer_upto`) and by id, not by
@@ -1087,14 +1193,23 @@ impl DmService {
             next.was_ever_mutual = true;
             let answered = current.last_my_signal_at >= at;
             let keys = self.signer.read().unwrap().clone();
-            if let Some(keys) = keys.filter(|_| !answered) {
-                let (sig_at, outs) = self.control(&keys, chat_id, peer, Signal::Accept, None).await?;
-                effects.extend(outs.into_iter().map(Effect::Send));
-                next.last_my_signal_at = sig_at;
+            match keys.filter(|_| !answered) {
+                Some(keys) => {
+                    let (sig_at, outs) = self.control(&keys, chat_id, peer, Signal::Accept, None).await?;
+                    effects.extend(outs.into_iter().map(Effect::Send));
+                    next.last_my_signal_at = sig_at;
+                    // Dated as its copy dates it on my other devices (pay_confirm).
+                    next.decided_at = next.decided_at.max(sig_at);
+                }
+                None if !answered => self.owe_confirm(chat_id, next.last_signal_at).await?,
+                None => {}
             }
             if next != current {
                 self.save_relation(peer, &next).await?;
                 self.owe_will(&current, &next).await?;
+                if next.decided_at != current.decided_at {
+                    self.mark_relations_owed().await?;
+                }
             }
             if !current.was_ever_mutual {
                 if let Some(ev) = self.system_line(chat_id, peer, SystemLine::Invited, at, false).await? {
@@ -1116,7 +1231,10 @@ impl DmService {
                 next.last_my_signal_at = sig_at;
                 sig_at
             }
-            None => decided_now(current.decided_at, now),
+            None => {
+                self.owe_confirm(chat_id, next.last_signal_at).await?;
+                decided_now(current.decided_at, now)
+            }
         };
         next.decided_at = decided;
         self.save_relation(peer, &next).await?;

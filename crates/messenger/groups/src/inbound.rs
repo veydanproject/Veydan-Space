@@ -29,7 +29,7 @@ use nostr::key::Keys;
 /// Bucket of welcomes that arrived before my own consent did.
 const BUCKET_WELCOME: &str = "welcome";
 /// Opened, but the author is not known as a member yet.
-const HELD: &str = "held:";
+pub(crate) const HELD: &str = "held:";
 /// How long something of an unknown author is kept.
 pub(crate) const HELD_TTL_SECS: i64 = 24 * 3600;
 /// Clocks differ: a message may be dated a little before the join.
@@ -49,6 +49,10 @@ struct Item {
     ciphertext: String,
     created_at: i64,
     historical: bool,
+    /// The kind the relay had it under: `KIND_GROUP_EVENT` for what came
+    /// before the journal had its own kind, and for what waited in
+    /// `pending` (the row does not keep the kind).
+    kind: u16,
 }
 
 enum Verdict {
@@ -67,6 +71,12 @@ const FUTURE: &str = "future:";
 /// member who floods the group with what this build cannot read does
 /// not push out the welcome a manager sent me.
 const FUTURE_WELCOME: &str = "welcome:future";
+/// Where the AHEAD bucket's rows of a key are: operations dated further
+/// ahead of my clock than `wire::OP_SKEW_SECS`, kept until my clock
+/// reaches their date and taken then (`drain`), so that one member's
+/// clock does not set the time of the group for everyone. Bounded as the
+/// FUTURE bucket is.
+pub(crate) const AHEAD: &str = "ahead:";
 /// What one group may park under each of those: rows, and bytes of
 /// ciphertext. Past that, what came first makes room.
 pub(crate) const MAX_FUTURE_ROWS: i64 = 1000;
@@ -837,6 +847,36 @@ impl GroupService {
             return Ok(Outcome { notes, ..Default::default() });
         }
 
+        // The journal is on the relay (a welcome after the transition): the
+        // keys and the link are kept, the group is one I am getting into,
+        // and the journal comes by the subscription; `settle` makes me
+        // joined once it says so. The screen hears of the group then.
+        if body.ops.is_empty() && body.journal_on_relay {
+            let link = match (&body.link, body.link_epoch) {
+                (Some(link), Some(epoch)) => wire::decode_secret(link).and_then(|b| LinkSecret::from_bytes(&b).ok()).map(|s| (epoch, s)),
+                _ => None,
+            };
+            // The row may be here already (getting in by the snapshot of my
+            // relations): the keys and the link are kept either way.
+            let creator = body.creator.as_deref().and_then(PubKey::parse);
+            let mut out = self.await_journal(me, &group_id, &body.relay, vec![], None, creator.as_ref()).await?;
+            for key in wire::decode_keys(&body.keys) {
+                self.store_key(&group_id, &key).await?;
+            }
+            if let Some((epoch, secret)) = &link {
+                self.keep_link_secret(&group_id, *epoch, secret).await?;
+            }
+            self.consume_consent(&group_id, me).await?;
+            if from_me && repo::self_welcome(&self.store, &group_id).await?.is_none() {
+                repo::set_self_welcome(&self.store, &group_id, wire_id).await?;
+                self.dm.mark_relations_owed().await?;
+            }
+            self.drain(keys, &group_id, ctx, &mut out).await?;
+            self.settle(keys, &group_id, true, ctx, &mut out).await?;
+            out.resubscribe = true;
+            return Ok(out);
+        }
+
         // The log as the welcome tells it, every operation verified. One
         // of a version newer than this build reads is kept as it came
         // (`keep_op_ahead`), for the log to take after an update.
@@ -1023,7 +1063,7 @@ impl GroupService {
             return Ok(out);
         }
         let Some(row) = repo::get(&self.store, &msg.group_id).await? else { return Ok(out) };
-        if !matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING) {
+        if !matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING | MEMBERSHIP_STALE) {
             return Ok(out);
         }
         // A group lives on its server, and only there (the wire
@@ -1045,6 +1085,7 @@ impl GroupService {
             ciphertext: msg.ciphertext,
             created_at: msg.created_at.secs(),
             historical,
+            kind: msg.kind,
         };
         let Some(key) = self.key(&msg.group_id, &KeyId(key_id.clone())).await? else {
             self.hold(&msg.group_id, &key_id, &item).await?;
@@ -1055,7 +1096,19 @@ impl GroupService {
             self.drain(keys, &msg.group_id, ctx, &mut out).await?;
         }
         self.settle(keys, &msg.group_id, historical, ctx, &mut out).await?;
+        self.note_gap(&msg.group_id, &mut out).await?;
         Ok(out)
+    }
+
+    /// The journal here waits for an operation that never came (a parent
+    /// an operation names): the runtime is told, and asks the relay for
+    /// it. A history that comes newest first leaves such a gap for a
+    /// moment; the runtime looks again before it asks.
+    async fn note_gap(&self, group_id: &str, out: &mut Outcome) -> Result<()> {
+        if self.log(group_id).await?.is_some_and(|l| !l.missing().is_empty()) && !out.gaps.iter().any(|g| g == group_id) {
+            out.gaps.push(group_id.to_string());
+        }
+        Ok(())
     }
 
     async fn hold(&self, group_id: &str, bucket: &str, item: &Item) -> Result<()> {
@@ -1081,6 +1134,13 @@ impl GroupService {
     /// receipt here, not by the date its author wrote) makes room.
     async fn hold_future(&self, group_id: &str, bucket: &str, item: &Item) -> Result<()> {
         let scope = if bucket == FUTURE_WELCOME { FUTURE_WELCOME } else { FUTURE };
+        self.hold_bounded(group_id, scope, bucket, item).await?;
+        repo::set_needs_update(&self.store, group_id, true).await
+    }
+
+    /// Hold under `bucket`, the buckets of `scope` kept within the bounds
+    /// of what is parked: past them, what came first makes room.
+    async fn hold_bounded(&self, group_id: &str, scope: &str, bucket: &str, item: &Item) -> Result<()> {
         let (mut rows, mut bytes) = repo::pending_prefix_size(&self.store, group_id, scope).await?;
         let size = item.ciphertext.len() as i64;
         while rows >= max_future_rows() || bytes + size > MAX_FUTURE_BYTES {
@@ -1088,8 +1148,7 @@ impl GroupService {
             rows -= 1;
             bytes -= dropped;
         }
-        self.hold(group_id, bucket, item).await?;
-        repo::set_needs_update(&self.store, group_id, true).await
+        self.hold(group_id, bucket, item).await
     }
 
     /// A welcome this build cannot read whole (`on_welcome`): kept for
@@ -1104,6 +1163,7 @@ impl GroupService {
             ciphertext: serde_json::json!({ "from": sender.as_hex(), "body": body }).to_string(),
             created_at,
             historical: true,
+            kind: wire::KIND_GROUP_EVENT,
         };
         if row.is_none_or(|r| r.membership != MEMBERSHIP_JOINED) {
             repo::upsert(
@@ -1190,6 +1250,12 @@ impl GroupService {
             }
         };
         match opened {
+            // The journal's kind carries the journal: a message under it
+            // would be one the relay never deletes, which is not the deal.
+            Opened::Message(_) if item.kind == wire::KIND_GROUP_JOURNAL => {
+                out.notes.push("group: a message under the kind of the journal, dropped".into());
+                Ok(false)
+            }
             Opened::Message(m) => {
                 if let Verdict::Hold = self.on_message(group_id, m, item, ctx, out).await? {
                     self.hold(group_id, &format!("{HELD}{}", key.id().0), item).await?;
@@ -1197,6 +1263,21 @@ impl GroupService {
                 Ok(false)
             }
             Opened::Op { op, signed, envelopes } => {
+                // An operation dated ahead of my clock waits for it: taken
+                // now, it would date every next operation of the group after
+                // it. Far ahead, it is dropped.
+                let ahead = op.created_at - self.now();
+                if ahead > wire::OP_AHEAD_MAX_SECS {
+                    out.notes.push("group: an operation dated far ahead of my clock, dropped".into());
+                    return Ok(false);
+                }
+                if ahead > wire::OP_SKEW_SECS {
+                    // Under the date of the operation, which `drain` waits for.
+                    let held = Item { event_id: item.event_id.clone(), ciphertext: item.ciphertext.clone(), created_at: op.created_at, historical: true, kind: item.kind };
+                    self.hold_bounded(group_id, AHEAD, &format!("{AHEAD}{}", key.id().0), &held).await?;
+                    out.notes.push("group: an operation dated ahead of my clock, kept until it is due".into());
+                    return Ok(false);
+                }
                 // A join has to show the key of the link that is current.
                 match self.join_proven(group_id, &op).await? {
                     Some(true) => self.on_op(keys, group_id, op, signed, envelopes, out).await,
@@ -1258,7 +1339,7 @@ impl GroupService {
             return Ok(out);
         }
         let Some(row) = repo::get(&self.store, group_id).await? else { return Ok(out) };
-        if !matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING) {
+        if !matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING | MEMBERSHIP_STALE) {
             return Ok(out);
         }
         repo::add_key(&self.store, group_id, key_id).await?;
@@ -1271,6 +1352,8 @@ impl GroupService {
     /// Try again everything that waited, until nothing more is learned.
     pub(crate) async fn drain(&self, keys: &Keys, group_id: &str, ctx: &Context, out: &mut Outcome) -> Result<()> {
         let oldest = self.now() - HELD_TTL_SECS;
+        // Rare: looked for per key only when the group has any.
+        let any_ahead = repo::pending_prefix_size(&self.store, group_id, AHEAD).await?.0 > 0;
         for _ in 0..64 {
             let mut progress = false;
             for id in repo::key_ids(&self.store, group_id).await? {
@@ -1280,9 +1363,21 @@ impl GroupService {
                         if held && row.received_at < oldest {
                             continue;
                         }
-                        let item = Item { event_id: row.event_id, ciphertext: row.ciphertext, created_at: row.created_at, historical: true };
+                        let item = Item { event_id: row.event_id, ciphertext: row.ciphertext, created_at: row.created_at, historical: true, kind: wire::KIND_GROUP_EVENT };
                         progress |= self.process(keys, group_id, &key, &item, ctx, out).await?;
                     }
+                }
+                // What was dated ahead of my clock goes the usual way once
+                // the clock reached it; the rest stays where it lies.
+                let due = self.now() + wire::OP_SKEW_SECS;
+                let ahead = if any_ahead { repo::pending_in(&self.store, group_id, &format!("{AHEAD}{id}")).await? } else { vec![] };
+                for row in ahead {
+                    if row.created_at > due {
+                        continue;
+                    }
+                    repo::delete_pending(&self.store, &row.event_id).await?;
+                    let item = Item { event_id: row.event_id, ciphertext: row.ciphertext, created_at: row.created_at, historical: true, kind: wire::KIND_GROUP_JOURNAL };
+                    progress |= self.process(keys, group_id, &key, &item, ctx, out).await?;
                 }
                 // What was ahead of this build is looked at where it lies:
                 // most of it stays until an update, and what the build reads
@@ -1292,7 +1387,7 @@ impl GroupService {
                         continue;
                     }
                     repo::delete_pending(&self.store, &row.event_id).await?;
-                    let item = Item { event_id: row.event_id, ciphertext: row.ciphertext, created_at: row.created_at, historical: true };
+                    let item = Item { event_id: row.event_id, ciphertext: row.ciphertext, created_at: row.created_at, historical: true, kind: wire::KIND_GROUP_EVENT };
                     progress |= self.process(keys, group_id, &key, &item, ctx, out).await?;
                 }
             }
@@ -1421,7 +1516,15 @@ impl GroupService {
                 sink.on_members_changed(group_id).await;
             }
         }
-        if row.membership == MEMBERSHIP_JOINING {
+        // A link I held for stale: the journal that has come since may end
+        // with an epoch I do hold (its words waited for a key).
+        let stale_no_more = row.membership == MEMBERSHIP_STALE
+            && log.state().kind == GroupKind::Public
+            && self.link_secret(group_id, log.state().link_epoch).await?.is_some();
+        if stale_no_more {
+            self.refresh_row(group_id, me, Some(MEMBERSHIP_JOINING)).await?;
+        }
+        if row.membership == MEMBERSHIP_JOINING || stale_no_more {
             match self.try_join(keys, group_id).await {
                 Ok(o) => out.merge(o),
                 Err(e) => out.notes.push(format!("group: joining failed: {e}")),
@@ -1463,8 +1566,11 @@ impl GroupService {
         // The time inside is the author's word. What comes live is judged by
         // the log as it stands: one who was removed, left or was muted does
         // not speak again by dating a message back under a key they kept.
-        // History is judged by its date.
-        let at = if item.historical { m.created_at } else { m.created_at.max(head_time(&log)) };
+        // History is judged by its date. The head of the log counts no
+        // further than a little ahead of my clock: a journal that took an
+        // operation dated a day ahead (before such were held) does not
+        // judge every live word a day ahead.
+        let at = if item.historical { m.created_at } else { m.created_at.max(head_time(&log).min(self.now() + wire::OP_SKEW_SECS)) };
         let rules = rules_at(&log, &m.author, at);
         // A member is writing: a word for the screen alone, kept nowhere
         // and never held (an outsider's is nothing; mine says nothing new).

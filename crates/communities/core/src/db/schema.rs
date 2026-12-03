@@ -967,6 +967,14 @@ DELETE FROM cm_level_requests WHERE direction = 'in';
 ALTER TABLE cm_level_requests ADD COLUMN fingerprint TEXT NOT NULL DEFAULT '';
 "#;
 
+/// `039_sync_hold`: the oldest date of an event of a part whose handler
+/// failed twice and was given up on (`ChannelService::on_event_failed`):
+/// the cursor of the part stays before it until a round came back whole,
+/// so that the next catch-up asks for it again instead of from past it.
+pub(crate) const MIGRATION_039: &str = r#"
+ALTER TABLE cm_sync ADD COLUMN hold_at INTEGER;
+"#;
+
 /// The migrations of the database, oldest first.
 pub(crate) fn migrations() -> Migrator {
     Migrator::with_migrations(vec![
@@ -1007,5 +1015,6 @@ pub(crate) fn migrations() -> Migrator {
         Migration::new(36, Cow::Borrowed("keeper_asked"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_036), false),
         Migration::new(37, Cow::Borrowed("own_wait"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_037), false),
         Migration::new(38, Cow::Borrowed("level_asks"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_038), false),
+        Migration::new(39, Cow::Borrowed("sync_hold"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_039), false),
     ])
 }

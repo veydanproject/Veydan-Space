@@ -59,7 +59,17 @@ const BACKFILL_PAGE: i64 = 500;
 pub const KEY_BACKFILL_AFTER: &str = "archive.backfill_after";
 /// The kinds the backfill walks: gift wraps, events of groups, the
 /// snapshot of my relations.
-const BACKFILL_KINDS: [u16; 3] = [messenger_archive::KIND_GIFT_WRAP, messenger_ingress::classify::KIND_GROUP_MESSAGE, messenger_ingress::classify::KIND_RELATIONS];
+const BACKFILL_KINDS: [u16; 4] = [
+    messenger_archive::KIND_GIFT_WRAP,
+    messenger_ingress::classify::KIND_GROUP_MESSAGE,
+    messenger_ingress::classify::KIND_GROUP_JOURNAL,
+    messenger_ingress::classify::KIND_RELATIONS,
+];
+
+/// A group event as the relay has it: a message or a word of the journal.
+fn is_group_kind(kind: u16) -> bool {
+    kind == messenger_ingress::classify::KIND_GROUP_MESSAGE || kind == messenger_ingress::classify::KIND_GROUP_JOURNAL
+}
 
 /// The seams of the archive the runtime reads and feeds — `ArchiveMarks`
 /// (how far the archive reaches) and `ArchiveHooks` (a sink with marks) —
@@ -258,7 +268,7 @@ impl ArchiveBridge {
                         hooks.record(ArchivedEvent::dm(inbound, received_at)).await?;
                         handed += 1;
                     }
-                    Inbound::Group(g) if raw.kind == messenger_ingress::classify::KIND_GROUP_MESSAGE => {
+                    Inbound::Group(g) if is_group_kind(raw.kind) => {
                         hooks.record(ArchivedEvent::wire(raw, ArchiveScope::Group { id: g.group_id }, received_at)).await?;
                         handed += 1;
                     }
@@ -325,7 +335,7 @@ impl Replayer for ArchiveBridge {
         let processed = match event.body {
             Body::Wire { mut raw } => {
                 raw.source = messenger_core::EventSource::Archive;
-                if raw.kind == messenger_ingress::classify::KIND_GROUP_MESSAGE {
+                if is_group_kind(raw.kind) {
                     let Some(group) = group_of(&raw) else { return Ok(Replayed::Ignored) };
                     let mine = messenger_store::groups::get(&self.store, group).await?.is_some_and(|row| {
                         matches!(row.membership.as_str(), messenger_groups::service::MEMBERSHIP_JOINED | messenger_groups::service::MEMBERSHIP_JOINING)
@@ -336,7 +346,7 @@ impl Replayer for ArchiveBridge {
                 } else if raw.kind == messenger_ingress::classify::KIND_RELATIONS && raw.pubkey != me {
                     return Err(not_mine());
                 }
-                ingress.process(raw).await
+                ingress.process_checked(raw).await?
             }
             Body::Dm { mut inbound } => {
                 inbound.envelope.source = messenger_core::EventSource::Archive;
@@ -348,13 +358,15 @@ impl Replayer for ArchiveBridge {
                         return Err(MessengerError::Invalid(REFUSED_SERVER_UNKNOWN.into()));
                     }
                 }
-                ingress.process_opened(inbound).await
+                ingress.process_opened_checked(inbound).await?
             }
         };
         Ok(match processed {
             Processed::Applied => Replayed::Applied,
             Processed::Duplicate => Replayed::Duplicate,
             Processed::Ignored => Replayed::Ignored,
+            // The checked ways in give a failure as its error, with its
+            // class (`Storage` stops the replay); the arm only closes the match.
             Processed::Failed => return Err(MessengerError::Other("the handler refused the event".into())),
         })
     }
@@ -552,7 +564,8 @@ mod tests {
         for row in messenger_store::outbox::due(a.store(), i64::MAX / 4, 0).await.unwrap() {
             if let Ok(Outbound::PublishScoped { event, .. }) = row.outbound() {
                 let ev: Event = serde_json::from_value(event.json).unwrap();
-                if ev.kind.as_u16() == messenger_ingress::classify::KIND_GROUP_MESSAGE {
+                // The journal under its own kind (1009), the messages under 9.
+                if is_group_kind(ev.kind.as_u16()) {
                     events.push(raw_of(&ev));
                 }
             }
@@ -587,7 +600,8 @@ mod tests {
         for row in messenger_store::outbox::due(a.store(), i64::MAX / 4, 0).await.unwrap() {
             if let Ok(Outbound::PublishScoped { event, .. }) = row.outbound() {
                 let ev: Event = serde_json::from_value(event.json).unwrap();
-                if ev.kind.as_u16() == messenger_ingress::classify::KIND_GROUP_MESSAGE {
+                // The journal under its own kind (1009), the messages under 9.
+                if is_group_kind(ev.kind.as_u16()) {
                     events.push(raw_of(&ev));
                 }
             }

@@ -16,7 +16,7 @@ use crate::classify::{classify, KIND_GIFT_WRAP, KIND_PRESENCE};
 use crate::dispatch::{Dispatcher, EffectSink};
 use async_trait::async_trait;
 use messenger_core::envelope::{KIND_GROUP_TYPING, KIND_TYPING_WRAP};
-use messenger_core::{Context, DmInbound, EventSource, Inbound, MetaInbound, RawEvent, Timestamp};
+use messenger_core::{Context, DmInbound, EventSource, Inbound, MetaInbound, RawEvent, Result, Timestamp};
 use messenger_store::{banned, events_raw, servers, Store};
 use nostr::key::Keys;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,6 +135,14 @@ impl Ingress {
     /// One wire event, as a relay brings it, or as the archive replays it
     /// (`EventSource::Archive`).
     pub async fn process(&self, raw: RawEvent) -> Processed {
+        self.process_checked(raw).await.unwrap_or(Processed::Failed)
+    }
+
+    /// [`Ingress::process`] with the error of a failure instead of
+    /// [`Processed::Failed`], which it never returns: the replay of the
+    /// archive stops on a store that could not run (`Storage`) and tries
+    /// again, and leaves behind only an event refused for good.
+    pub async fn process_checked(&self, raw: RawEvent) -> Result<Processed> {
         let _one_at_a_time = self.gate.lock().await;
         let st = &self.stats;
         st.received.fetch_add(1, Ordering::Relaxed);
@@ -144,11 +152,11 @@ impl Ingress {
                 Ok(false) => {}
                 Ok(true) => {
                     st.duplicates.fetch_add(1, Ordering::Relaxed);
-                    return Processed::Duplicate;
+                    return Ok(Processed::Duplicate);
                 }
                 Err(e) => {
                     eprintln!("messenger ingress: dedup store failed: {e}");
-                    return Processed::Failed;
+                    return Err(e);
                 }
             }
         }
@@ -162,7 +170,7 @@ impl Ingress {
         if let Inbound::Group(g) = &inbound {
             if banned::group_contains(&self.store, &g.group_id).await.unwrap_or(false) {
                 st.ignored.fetch_add(1, Ordering::Relaxed);
-                return Processed::Ignored;
+                return Ok(Processed::Ignored);
             }
             // A group lives on its server, and only there
             // (`servers::group_heard_on`): its event by another
@@ -172,7 +180,7 @@ impl Ingress {
             if !servers::group_heard_on(&self.store, &g.group_id, &g.envelope.source).await.unwrap_or(true) {
                 eprintln!("messenger ingress: an event of a group by a relay not of the group's server, dropped");
                 st.ignored.fetch_add(1, Ordering::Relaxed);
-                return Processed::Ignored;
+                return Ok(Processed::Ignored);
             }
         }
         // A wrap of a private chat on a server this device does not have
@@ -183,7 +191,7 @@ impl Ingress {
             if !servers::dm_heard_on(&self.store, dm.srv.as_deref(), &dm.envelope.source).await.unwrap_or(true) {
                 eprintln!("messenger ingress: a wrap of a private chat on a server this device does not have, left unseen");
                 st.ignored.fetch_add(1, Ordering::Relaxed);
-                return Processed::Ignored;
+                return Ok(Processed::Ignored);
             }
         }
         let ignored = matches!(inbound, Inbound::Ignored { .. });
@@ -202,10 +210,7 @@ impl Ingress {
         // Seen only once applied: an event whose handler failed is
         // taken again from the next copy. Events come one at a
         // time, so a duplicate still finds the row of the first.
-        let applied = self.dispatcher.dispatch(inbound, &self.ctx, self.sink.as_ref()).await;
-        if !applied {
-            return Processed::Failed;
-        }
+        self.dispatcher.dispatch_checked(inbound, &self.ctx, self.sink.as_ref()).await?;
         if kept && !unread {
             match events_raw::insert_if_new(&self.store, &raw).await {
                 Ok(true) => {
@@ -217,11 +222,7 @@ impl Ingress {
                 Err(e) => eprintln!("messenger ingress: dedup store failed: {e}"),
             }
         }
-        if ignored {
-            Processed::Ignored
-        } else {
-            Processed::Applied
-        }
+        Ok(if ignored { Processed::Ignored } else { Processed::Applied })
     }
 
     /// A personal message the archive restores: the wrap was opened on
@@ -233,6 +234,12 @@ impl Ingress {
     /// it again (plan §9 D8); its `raw_json` holds no wrap, and what
     /// reads one (the proofs of a report) treats it as a wrap gone.
     pub async fn process_opened(&self, inbound: DmInbound) -> Processed {
+        self.process_opened_checked(inbound).await.unwrap_or(Processed::Failed)
+    }
+
+    /// [`Ingress::process_opened`] with the error of a failure, as
+    /// [`Ingress::process_checked`].
+    pub async fn process_opened_checked(&self, inbound: DmInbound) -> Result<Processed> {
         let _one_at_a_time = self.gate.lock().await;
         let st = &self.stats;
         st.received.fetch_add(1, Ordering::Relaxed);
@@ -240,23 +247,21 @@ impl Ingress {
             Ok(false) => {}
             Ok(true) => {
                 st.duplicates.fetch_add(1, Ordering::Relaxed);
-                return Processed::Duplicate;
+                return Ok(Processed::Duplicate);
             }
             Err(e) => {
                 eprintln!("messenger ingress: dedup store failed: {e}");
-                return Processed::Failed;
+                return Err(e);
             }
         }
         let stub = stub_of_opened(&inbound);
         st.dm.fetch_add(1, Ordering::Relaxed);
         st.dispatched.fetch_add(1, Ordering::Relaxed);
-        if !self.dispatcher.dispatch(Inbound::Dm(inbound), &self.ctx, self.sink.as_ref()).await {
-            return Processed::Failed;
-        }
+        self.dispatcher.dispatch_checked(Inbound::Dm(inbound), &self.ctx, self.sink.as_ref()).await?;
         if let Err(e) = events_raw::insert_if_new(&self.store, &stub).await {
             eprintln!("messenger ingress: dedup store failed: {e}");
         }
-        Processed::Applied
+        Ok(Processed::Applied)
     }
 }
 
@@ -742,6 +747,37 @@ mod tests {
         assert_eq!(lp.stats.snapshot().1, 1, "one duplicate");
         assert_eq!(events_raw::count(&store).await.unwrap(), 1);
         assert!(sink.0.lock().unwrap().iter().any(|e| e.name == "error"), "the failure is still reported");
+        drop(lp);
+    }
+
+    /// The replay of the archive hears why a handler failed: a store that
+    /// could not run is `Storage`, not a bare failure, by either way in;
+    /// the event stays unseen and the next try takes it.
+    #[tokio::test]
+    async fn the_checked_way_in_tells_the_class_of_a_failure() {
+        let store = Store::open_in_memory().await.unwrap();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let handler = Arc::new(Flaky { calls: Default::default(), fail: 2 });
+        let dispatcher = Arc::new(Dispatcher::new().with_dm(handler.clone()));
+        let sink = Arc::new(Sink(Mutex::new(vec![])));
+        let (_tx, rx) = mpsc::channel(1);
+        let lp = IngressLoop::spawn(rx, store.clone(), Some(bob.clone()), dispatcher, ctx_of(&bob), sink, None);
+        let ingress = lp.ingress();
+
+        let wrap = PrivateDirectMessageBuilder::new(bob.public_key(), "x").finalize(&alice).unwrap();
+        let err = ingress.process_checked(raw_of(&wrap)).await.unwrap_err();
+        assert!(matches!(err, messenger_core::MessengerError::Storage(_)), "{err:?}");
+        assert!(!events_raw::contains(&store, &raw_of(&wrap).id).await.unwrap(), "not seen");
+
+        let opened = crate::classify::classify(&raw_of(&wrap), Some(&bob));
+        let Inbound::Dm(mut opened) = opened else { panic!("a dm") };
+        opened.envelope.source = EventSource::Archive;
+        let err = ingress.process_opened_checked(opened.clone()).await.unwrap_err();
+        assert!(matches!(err, messenger_core::MessengerError::Storage(_)), "{err:?}");
+
+        assert_eq!(ingress.process_opened_checked(opened.clone()).await.unwrap(), Processed::Applied);
+        assert_eq!(ingress.process_opened(opened).await, Processed::Duplicate, "the old way in answers as before");
         drop(lp);
     }
 }

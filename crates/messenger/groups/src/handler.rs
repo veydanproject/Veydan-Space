@@ -21,6 +21,9 @@ pub enum Signal {
     Resubscribe,
     /// The key of this group needs a manager, and I am one.
     Maintain(String),
+    /// The journal of this group here waits for operations that never
+    /// came: the relay is asked for them (`Outcome::gaps`).
+    JournalGap(String),
     Note(String),
 }
 
@@ -38,6 +41,9 @@ pub fn effects(outcome: Outcome, signals: &Signals) -> Vec<Effect> {
     }
     for g in outcome.maintain {
         let _ = signals.send(Signal::Maintain(g));
+    }
+    for g in outcome.gaps {
+        let _ = signals.send(Signal::JournalGap(g));
     }
     for n in outcome.notes {
         let _ = signals.send(Signal::Note(n));

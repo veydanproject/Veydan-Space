@@ -148,7 +148,7 @@ pub async fn record(store: &Store, row: &EventRow) -> Result<bool> {
         .await
         .map_err(storage)?;
     } else {
-        sqlx::query("UPDATE msg_archive_events SET replayed = 1 WHERE id = ? AND replayed = 0")
+        sqlx::query("UPDATE msg_archive_events SET replayed = 1 WHERE id = ? AND replayed <= 0")
             .bind(&row.id)
             .execute(&mut *tx)
             .await
@@ -369,10 +369,15 @@ pub async fn ids_in_file(store: &Store, scope: &str, month: &str, count: i64) ->
 /// The events of a segment merged from the storage and not yet through
 /// the ingress, `(id, event_json)` by `(at, id)`: the order a reader
 /// replays in (`messenger-wire.md` §8).
+///
+/// `replayed` is 1 once an event went through, 0 before, and `-n` after
+/// `n` tries its handler failed on for a reason that may pass
+/// ([`note_replay_failed`]): the count of tries needs no column of its
+/// own, so the schema of a release stays as it was.
 pub async fn unreplayed(store: &Store, scope: &str, month: &str) -> Result<Vec<(String, String)>> {
     sqlx::query_as(
         "SELECT id, event_json FROM msg_archive_events
-         WHERE scope = ? AND month = ? AND replayed = 0 AND dropped = 0 ORDER BY at, id",
+         WHERE scope = ? AND month = ? AND replayed <= 0 AND dropped = 0 ORDER BY at, id",
     )
     .bind(scope)
     .bind(month)
@@ -384,7 +389,7 @@ pub async fn unreplayed(store: &Store, scope: &str, month: &str) -> Result<Vec<(
 /// Whether a segment holds events not yet through the ingress.
 pub async fn has_unreplayed(store: &Store, scope: &str, month: &str) -> Result<bool> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM msg_archive_events WHERE scope = ? AND month = ? AND replayed = 0 AND dropped = 0)",
+        "SELECT EXISTS (SELECT 1 FROM msg_archive_events WHERE scope = ? AND month = ? AND replayed <= 0 AND dropped = 0)",
     )
     .bind(scope)
     .bind(month)
@@ -392,6 +397,19 @@ pub async fn has_unreplayed(store: &Store, scope: &str, month: &str) -> Result<b
     .await
     .map_err(storage)?;
     Ok(n != 0)
+}
+
+/// One more try of the replay of `id` failed for a reason that may pass:
+/// it stays unreplayed, its tries counted. Returns the tries so far; 0
+/// when the event is replayed already or not held.
+pub async fn note_replay_failed(store: &Store, id: &str) -> Result<i64> {
+    let left: Option<i64> =
+        sqlx::query_scalar("UPDATE msg_archive_events SET replayed = replayed - 1 WHERE id = ? AND replayed <= 0 RETURNING replayed")
+            .bind(id)
+            .fetch_optional(store.pool())
+            .await
+            .map_err(storage)?;
+    Ok(left.map_or(0, |r| -r))
 }
 
 /// The events went through the ingress: one transaction for the batch.
@@ -999,6 +1017,28 @@ mod tests {
         set_written(&s, "dm", "2026-11", 3, "union", 11, false).await.unwrap();
         absorb(&s, "dm", "2026-11", &[row("b", 2), row("c", 3), row("a", 1)], "union").await.unwrap();
         assert!(!state(&s, "dm", "2026-11").await.unwrap().unwrap().dirty);
+    }
+
+    /// The tries of a replay that failed are counted on the row, which
+    /// stays unreplayed until it is marked; an event the ingress took
+    /// meanwhile is marked by its record.
+    #[tokio::test]
+    async fn a_failed_try_of_a_replay_is_counted_and_the_event_stays_unreplayed() {
+        let s = Store::open_in_memory().await.unwrap();
+        absorb(&s, "dm", "2026-11", &[row("a", 1), row("b", 2)], "theirs").await.unwrap();
+        assert_eq!(note_replay_failed(&s, "a").await.unwrap(), 1);
+        assert_eq!(note_replay_failed(&s, "a").await.unwrap(), 2);
+        assert_eq!(note_replay_failed(&s, "nothing").await.unwrap(), 0, "not held");
+        let left: Vec<String> = unreplayed(&s, "dm", "2026-11").await.unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left, ["a", "b"], "still to replay");
+        assert!(has_unreplayed(&s, "dm", "2026-11").await.unwrap());
+
+        mark_replayed(&s, &["a".to_string()]).await.unwrap();
+        assert_eq!(note_replay_failed(&s, "a").await.unwrap(), 0, "replayed already");
+        assert_eq!(note_replay_failed(&s, "b").await.unwrap(), 1);
+        // The live ingress took b meanwhile: its record marks it.
+        assert!(!record(&s, &row("b", 2)).await.unwrap());
+        assert!(!has_unreplayed(&s, "dm", "2026-11").await.unwrap());
     }
 
     #[tokio::test]

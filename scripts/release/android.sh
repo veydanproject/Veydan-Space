@@ -104,7 +104,8 @@ case "${1:-}" in
       fail "No release app bundle (.aab) after tauri android build"
     fi
     rm -rf play-bundle && mkdir -p play-bundle
-    SIGNED="play-bundle/${ASSET_PREFIX}_${VERSION}_android.aab"
+    # The version in the name: X.Y.Z-rc.N of an rc (meta.sh asset_version).
+    SIGNED="play-bundle/${ASSET_PREFIX}_${ASSET_VERSION:-$VERSION}_android.aab"
     cp "$UNSIGNED" "$SIGNED"
     # jarsigner signs in place; the passwords come from the environment.
     "$JARSIGNER" -sigalg SHA256withRSA -digestalg SHA-256 \

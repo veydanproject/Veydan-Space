@@ -11,6 +11,11 @@
 //   assets.mjs collect --bundle <dir> --name "Veydan Notes" --version 5.0.0 [--target <triple>] --pubkey <key> --out <dir>
 //   assets.mjs latest  --dir <dir> --prefix Veydan.Notes --version 5.0.0 --keys "linux-x86_64 …" --base-url <url>
 //   assets.mjs verify  --dir <dir> --prefix Veydan.Notes --version 5.0.0 --keys "linux-x86_64 …" --pubkey <key> [--ios true|false]
+//   assets.mjs relabel --dir <dir> --prefix Veydan.Notes --from 5.0.0 --to 5.0.0-rc.2
+//
+// relabel: the files of an rc carry its number (Veydan.Notes_5.0.0-rc.2_…),
+// renamed after verify and before latest.json, so its URLs name them; a
+// release keeps X.Y.Z. The bundler and the build jobs name by the version.
 //
 // collect: <dir> is cargo's `…/release/bundle`. It takes the installers and
 // the updater signatures of this product and this version only — the target
@@ -231,6 +236,31 @@ export function verify({ dir, prefix, version, keys, pubkey, ios = false }) {
   return problems;
 }
 
+/**
+ * The files of `dir` of the product named by `to` in place of `from`
+ * (Prefix_from_… and Prefix-from-…); the names it gave, in order.
+ * latest.json and SHA256SUMS are not touched; a name already taken refuses.
+ */
+export function relabel({ dir, prefix, from, to }) {
+  if (from === to) return [];
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Prefix-X.Y.Z-rc.N-… of an .rpm is already named: its "-" is also the separator.
+  const labelled = new RegExp(`^${esc(prefix)}[_-]${esc(from)}-rc\\.\\d+[_-]`);
+  const names = fs.readdirSync(dir).sort();
+  const plan = [];
+  for (const n of names) {
+    if (labelled.test(n)) continue;
+    for (const sep of ['_', '-']) {
+      const head = `${prefix}${sep}${from}${sep}`;
+      if (n.startsWith(head)) { plan.push([n, `${prefix}${sep}${to}${sep}${n.slice(head.length)}`]); break; }
+    }
+  }
+  // Every name checked before the first is changed: a refusal leaves the folder as it was.
+  for (const [, next] of plan) if (names.includes(next)) throw new Error(`${next}: already in ${dir}`);
+  for (const [n, next] of plan) fs.renameSync(path.join(dir, n), path.join(dir, next));
+  return plan.map(([, next]) => next);
+}
+
 /** The names the .ipa of a release may have: signed (TestFlight, the App Store) or built without a signature. */
 export const ipaNames = (prefix, version) => [`${prefix}_${version}_ios-arm64.ipa`, `${prefix}_${version}_ios-arm64-unsigned.ipa`];
 
@@ -269,8 +299,12 @@ function main([command, ...rest]) {
     for (const p of problems) console.error(`::error::${p}`);
     if (problems.length) process.exit(1);
     console.log(`verified: ${fs.readdirSync(opts.dir).length} files of ${opts.prefix} ${opts.version}`);
+  } else if (command === 'relabel') {
+    need(opts, 'dir', 'prefix', 'from', 'to');
+    const names = relabel({ dir: opts.dir, prefix: opts.prefix, from: opts.from, to: opts.to });
+    console.log(`${names.length} files named ${opts.to}`);
   } else {
-    throw new Error('usage: assets.mjs collect|latest|verify … (see the head of the file)');
+    throw new Error('usage: assets.mjs collect|latest|verify|relabel … (see the head of the file)');
   }
 }
 

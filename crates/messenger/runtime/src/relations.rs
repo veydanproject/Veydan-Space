@@ -11,7 +11,13 @@
 //! of my other devices come as they are taken; and it publishes this
 //! device's list three seconds after a decision, and at the start when the
 //! relays are behind it. Without a relay, or in silent mode, nothing is
-//! read and the session goes on as before.
+//! read and the session goes on without the list, which is read later.
+//!
+//! A read is a word on the relays only when one of them answered it
+//! (EOSE): a relay that stays silent, drops the REQ or runs out of patience
+//! says nothing of what it holds, and a list read as nothing from it would
+//! be published over the real one. Until a relay answers, the list stays
+//! unknown, nothing of it is published, and the read is made again.
 //!
 //! One path applies the pieces, live or fetched: the pool forwards every
 //! event the relays answer, a fetch's among them, and the ingress loop
@@ -26,7 +32,7 @@ use crate::session::history_catch_up;
 use crate::RelayService;
 use async_trait::async_trait;
 use messenger_core::traits::{RelayState, SystemClock, UiEvent};
-use messenger_core::{Clock, Context, Effect, EventId, Handler, MetaInbound, Outbound, PubKey, Result, Scope, SubId, Timestamp, Transport};
+use messenger_core::{Clock, Context, Effect, Handler, MessengerError, MetaInbound, Outbound, PubKey, Result, Scope, SubId, Timestamp, Transport};
 use messenger_dm::snapshot::{Applied, Known, Piece, KEY_REV};
 use messenger_dm::DmService;
 use messenger_ingress::{filters, Outbox};
@@ -56,6 +62,10 @@ const APPLY_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const PUBLISH_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
 /// After a failed build the next try waits this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// A read of the list no relay answered is made again this long after,
+/// then twice as long each time, up to `REREAD_MAX`.
+const REREAD_FIRST: Duration = Duration::from_secs(5);
+const REREAD_MAX: Duration = Duration::from_secs(60);
 
 /// The pieces of the snapshot as the ingress loop brings them, fetched at
 /// the start or live: what another device of mine decided takes effect
@@ -116,6 +126,14 @@ fn told(applied: &Applied, start: bool) -> Vec<Effect> {
             payload: serde_json::json!({ "ids": applied.groups_forgotten }),
         }));
     }
+    if !applied.groups_wanted.is_empty() {
+        out.push(Effect::Emit(UiEvent {
+            name: messenger_dm::snapshot::UI_EVENT_GROUPS_WANTED.into(),
+            payload: serde_json::json!({
+                "groups": applied.groups_wanted.iter().map(|w| serde_json::json!({ "id": w.group_id, "server": w.server, "creator": w.creator })).collect::<Vec<_>>(),
+            }),
+        }));
+    }
     out.extend(welcomes_wanted(&applied.groups_wanted).into_iter().map(Effect::Send));
     out
 }
@@ -170,22 +188,22 @@ pub(crate) async fn open_inbox(
     // Before the list is read: a server it brings is told while the start
     // is still under way, and must not be missed.
     let mut told = ui.subscribe();
-    read_list(&store, &pool, &keys, &dm, &outbox, &me, &ui).await;
-    // A decision of the last run that was not published (the app closed
-    // inside `PUBLISH_AFTER`): the mark outlived the close in the store,
-    // but the loop that publishes hears a mark only as it is set, so it is
-    // set again, after the fetch, so that the revision continues from what
-    // the relays hold. Without a relay the outbox keeps it for one.
-    if dm.relations_owed().await.unwrap_or(false) {
-        if let Err(e) = dm.mark_relations_owed().await {
-            eprintln!("messenger relations: {e}");
-        }
-    }
-    // My list lives on the home set alone.
-    let subscribe = |id: &str, filter| Outbound::Subscribe { id: SubId(id.into()), filter, scope: Scope::Own };
-    if let Err(e) = pool.send(subscribe(filters::SUB_RELATIONS, filters::relations_live(&me))).await {
-        eprintln!("messenger relations: the list is not followed: {e}");
-    }
+    let heard = read_list(&store, &pool, &keys, &dm, &outbox, &me, &ui).await;
+    // No relay answered in time: the start goes on without the list, and
+    // a task of its own reads it until one does. Dropped with this task,
+    // so it ends with the session.
+    let _reread = (!heard).then(|| {
+        AbortOnDrop(tokio::spawn(reread_list(
+            store.clone(),
+            pool.clone(),
+            keys.clone(),
+            dm.clone(),
+            outbox.clone(),
+            me.clone(),
+            ui.clone(),
+        )))
+    });
+    follow_list(&pool, &me).await;
     // The inbox on every server where peers may write to me: the home set
     // under the id it always had, each private server under its own, with a
     // catch-up and a cursor of its own (internal/messenger-wire.md,
@@ -227,11 +245,18 @@ pub(crate) async fn open_inbox(
     }
 }
 
-/// The snapshot from every connected relay, applied, and what this device
-/// knows of the list after it. Skipped (the list stays unknown, as before
-/// the snapshot) in silent mode, without a relay in `WAIT_FOR_RELAY`, or
-/// when the fetch fails. The relays are owed a publication when they hold
-/// no list, or an older revision than this device's.
+/// The live subscription on my list; my list lives on the home set alone.
+/// Sent again after a late read: the first went out to the same silence.
+async fn follow_list(pool: &RelayPool, me: &PubKey) {
+    let live = Outbound::Subscribe { id: SubId(filters::SUB_RELATIONS.into()), filter: filters::relations_live(me), scope: Scope::Own };
+    if let Err(e) = pool.send(live).await {
+        eprintln!("messenger relations: the list is not followed: {e}");
+    }
+}
+
+/// The read of the list at the start: the first connected relay waited
+/// for up to `WAIT_FOR_RELAY`, then one read (`read_once`). Whether a relay
+/// answered; not in silent mode, nor without a relay in time.
 async fn read_list(
     store: &Store,
     pool: &Arc<RelayPool>,
@@ -240,48 +265,129 @@ async fn read_list(
     outbox: &Outbox,
     me: &PubKey,
     ui: &broadcast::Sender<UiEvent>,
-) {
+) -> bool {
     let deadline = tokio::time::Instant::now() + WAIT_FOR_RELAY;
     loop {
         if pool.is_silent() {
-            return;
+            return false;
         }
-        if pool.status().await.relays.iter().any(|r| r.state == RelayState::Connected) {
-            let local_rev = local_rev(store).await;
-            let (applied, effects) = match fetch_and_apply(store, pool, keys, dm, me).await {
-                Ok(read) => read,
-                Err(e) => {
-                    eprintln!("messenger relations: the list was not read: {e}");
-                    return;
-                }
-            };
-            forward(outbox, ui, effects).await;
-            dm.set_relations_known(match (applied.rev, applied.complete) {
-                (None, _) => Known::No,
-                (Some(_), true) => Known::Complete,
-                (Some(_), false) => Known::Partial,
-            });
-            if applied.settings_changed {
-                match dm.sweep_requests(SystemClock.now().secs()).await {
-                    Ok(fx) => forward(outbox, ui, fx).await,
-                    Err(e) => eprintln!("messenger requests: the queue was not swept: {e}"),
-                }
-            }
-            forward(outbox, ui, told(&applied, true)).await;
-            if applied.rev.is_none_or(|fetched| fetched < local_rev) {
-                if let Err(e) = dm.mark_relations_owed().await {
-                    eprintln!("messenger relations: {e}");
-                }
-            }
-            if let Err(e) = dm.owe_wills_once().await {
-                eprintln!("messenger relations: {e}");
-            }
-            return;
+        if connected(pool).await {
+            return read_once(store, pool, keys, dm, outbox, me, ui).await;
         }
         if tokio::time::Instant::now() >= deadline {
-            return;
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn connected(pool: &RelayPool) -> bool {
+    pool.status().await.relays.iter().any(|r| r.state == RelayState::Connected)
+}
+
+/// The read again, after a start no relay answered: `REREAD_FIRST`, then
+/// twice as long each time up to `REREAD_MAX`, or at once when the link
+/// comes back, until a relay answers. Then the live subscription anew.
+async fn reread_list(
+    store: Store,
+    pool: Arc<RelayPool>,
+    keys: Keys,
+    dm: DmService,
+    outbox: Outbox,
+    me: PubKey,
+    ui: broadcast::Sender<UiEvent>,
+) {
+    let mut link = ui.subscribe();
+    let mut wait = REREAD_FIRST;
+    loop {
+        let _ = tokio::time::timeout(wait, link_back(&mut link)).await;
+        wait = (wait * 2).min(REREAD_MAX);
+        if pool.is_silent() || !connected(&pool).await {
+            continue;
+        }
+        if read_once(&store, &pool, &keys, &dm, &outbox, &me, &ui).await {
+            follow_list(&pool, &me).await;
+            return;
+        }
+    }
+}
+
+/// Until the page is told that the link is back (`"link"`, `ok`).
+async fn link_back(link: &mut broadcast::Receiver<UiEvent>) {
+    loop {
+        match link.recv().await {
+            Ok(ev) if ev.name == "link" && ev.payload["state"] == "ok" => return,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
+    }
+}
+
+/// Whether the relays are owed this device's list after a read: only when
+/// a relay answered, and holds no list or an older revision than the one
+/// here (`local_rev`). A read no relay answered says nothing of them.
+fn owed_after(fetched: Option<u64>, local_rev: u64, answered: bool) -> bool {
+    answered && fetched.is_none_or(|rev| rev < local_rev)
+}
+
+/// One read of the snapshot from every connected relay, applied, and what
+/// this device knows of the list after it. Whether a relay answered: when
+/// none did, nothing is set, nothing is owed, and the list stays unknown.
+/// When one did, the list is heard (`DmService::relations_heard`), and the
+/// relays are owed a publication when they hold no list, or an older
+/// revision than this device's, or a decision waits here: one of the last
+/// run (the app closed inside `PUBLISH_AFTER`), or one taken before the
+/// list was heard. The loop that publishes hears a mark only as it is set,
+/// so the mark is set again now that the revision can continue from what
+/// the relays hold.
+async fn read_once(
+    store: &Store,
+    pool: &RelayPool,
+    keys: &Keys,
+    dm: &DmService,
+    outbox: &Outbox,
+    me: &PubKey,
+    ui: &broadcast::Sender<UiEvent>,
+) -> bool {
+    let local_rev = local_rev(store).await;
+    let (applied, effects) = match fetch_and_apply(store, pool, keys, dm, me).await {
+        Ok(read) => read,
+        Err(e) => {
+            eprintln!("messenger relations: the list was not read: {e}");
+            return false;
+        }
+    };
+    dm.set_relations_heard(true);
+    forward(outbox, ui, effects).await;
+    dm.set_relations_known(match (applied.rev, applied.complete) {
+        (None, _) => Known::No,
+        (Some(_), true) => Known::Complete,
+        (Some(_), false) => Known::Partial,
+    });
+    if applied.settings_changed {
+        match dm.sweep_requests(SystemClock.now().secs()).await {
+            Ok(fx) => forward(outbox, ui, fx).await,
+            Err(e) => eprintln!("messenger requests: the queue was not swept: {e}"),
+        }
+    }
+    forward(outbox, ui, told(&applied, true)).await;
+    if owed_after(applied.rev, local_rev, true) || dm.relations_owed().await.unwrap_or(false) {
+        if let Err(e) = dm.mark_relations_owed().await {
+            eprintln!("messenger relations: {e}");
+        }
+    }
+    if let Err(e) = dm.owe_wills_once().await {
+        eprintln!("messenger relations: {e}");
+    }
+    true
+}
+
+/// A task aborted when its handle is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -289,35 +395,48 @@ async fn local_rev(store: &Store) -> u64 {
     settings::get(store, KEY_REV).await.ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-/// The header, then the pages it names, from every connected relay. The
-/// relays' answer reaches the ingress loop as well, which applies each
-/// piece (`RelationsHandler`) and keeps it as seen: this waits for that,
-/// then reads the set as a whole for what it is. What the loop did not
-/// apply in time is applied here, and what it did changes nothing twice.
+/// The header, then the pages it names, from every connected relay. An
+/// error when no relay answered either (`fetched`): that is no read.
 async fn fetch_and_apply(store: &Store, pool: &RelayPool, keys: &Keys, dm: &DmService, me: &PubKey) -> Result<(Applied, Vec<Effect>)> {
     let my_key = keys.public_key();
-    let mut found = pool.fetch(&filters::relations_header(me), &Scope::Own, FETCH_PATIENCE).await?;
+    let mut found = fetched(store, pool, &filters::relations_header(me)).await?;
     let pages = found.iter().filter_map(|j| Piece::of_json(j, &my_key)).filter_map(|p| pages_named(keys, &p)).max().unwrap_or(1);
     if pages > 1 {
-        found.extend(pool.fetch(&filters::relations_pages(me, pages), &Scope::Own, FETCH_PATIENCE).await?);
-    }
-    let ids: Vec<EventId> = found.iter().filter_map(|j| EventId::parse(j["id"].as_str()?)).collect();
-    let deadline = tokio::time::Instant::now() + APPLY_WAIT;
-    while tokio::time::Instant::now() < deadline {
-        let mut seen = true;
-        for id in &ids {
-            if !events_raw::contains(store, id).await.unwrap_or(false) {
-                seen = false;
-                break;
-            }
-        }
-        if seen {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        found.extend(fetched(store, pool, &filters::relations_pages(me, pages)).await?);
     }
     let pieces: Vec<Piece> = found.iter().filter_map(|j| Piece::of_json(j, &my_key)).collect();
     dm.apply_relations_snapshot(keys, &pieces).await
+}
+
+/// What the relays of the home set that answered `filter` (EOSE) hold,
+/// as the ingress loop kept it. `fetch_page` tells a relay that answered
+/// with nothing from one that never answered, and is an error when none
+/// did. What they sent goes through the ingress loop, which applies each
+/// piece (`RelationsHandler`) and keeps it as seen: this waits for that,
+/// then takes the events as kept, so the caller reads the set as a whole
+/// for what it is, and what the loop applied changes nothing twice. An
+/// event not kept within `APPLY_WAIT` makes the read an error too: the
+/// set would lack it, and could be taken for less than the relay holds.
+async fn fetched(store: &Store, pool: &RelayPool, filter: &messenger_core::outbound::Filter) -> Result<Vec<serde_json::Value>> {
+    let answers = pool.fetch_page(filter, &Scope::Own, FETCH_PATIENCE).await?;
+    let mut ids: Vec<String> = answers.into_iter().flat_map(|page| page.ids).collect();
+    ids.sort();
+    ids.dedup();
+    let deadline = tokio::time::Instant::now() + APPLY_WAIT;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        loop {
+            if let Some(json) = events_raw::raw_json(store, &id).await? {
+                found.push(serde_json::from_str(&json)?);
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MessengerError::Transport(format!("event {id} of the list was not taken in {} s", APPLY_WAIT.as_secs())));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(found)
 }
 
 /// How many events a header names, when `piece` is a header this device
@@ -376,10 +495,12 @@ pub(crate) async fn publish_loop(dm: DmService, outbox: Outbox, keys: Keys, owed
 /// One revision of this device's list into the outbox (durable: the pump
 /// publishes it, and retries). The mark is cleared before the build, so
 /// a decision taken during it marks again; a failure marks again too.
+/// `(0, 0)` when nothing was built: the list unheard, or nothing to say.
 pub(crate) async fn publish_once(dm: &DmService, outbox: &Outbox, keys: &Keys) -> Result<(u64, usize)> {
-    dm.relations_settled().await?;
+    // Nothing while no relay was heard on my list: the mark stays, and the
+    // read that hears one rings again (`read_once`).
+    let Some((rev, events)) = dm.relations_publication(keys, SystemClock.now().secs()).await? else { return Ok((0, 0)) };
     let published = async {
-        let (rev, events) = dm.build_relations_snapshot(keys, SystemClock.now().secs()).await?;
         let n = events.len();
         for event in events {
             outbox.enqueue(Outbound::PublishOwn { event }).await?;
@@ -397,7 +518,26 @@ pub(crate) async fn publish_once(dm: &DmService, outbox: &Outbox, keys: &Keys) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use messenger_core::EventId;
     use messenger_dm::snapshot::GroupWanted;
+
+    /// Only a relay that answered says what it holds: silence owes
+    /// nothing, whatever the revision here.
+    #[test]
+    fn the_list_is_owed_only_to_relays_that_answered() {
+        for (fetched, local, answered, owed) in [
+            (None, 0, false, false),
+            (None, 7, false, false),
+            (Some(3), 7, false, false),
+            (None, 0, true, true),
+            (None, 7, true, true),
+            (Some(3), 7, true, true),
+            (Some(7), 7, true, false),
+            (Some(9), 7, true, false),
+        ] {
+            assert_eq!(owed_after(fetched, local, answered), owed, "{fetched:?} {local} {answered}");
+        }
+    }
 
     /// One ask by ids per place the welcomes wait in: my inbox for the
     /// groups of the home set, each private server for its own.
@@ -407,6 +547,7 @@ mod tests {
             group_id: format!("{n:064x}"),
             wrap_id: EventId::parse(&format!("{:064x}", n + 100)).unwrap(),
             server: server.map(str::to_string),
+            creator: None,
         };
         let asks = welcomes_wanted(&[wanted(1, None), wanted(2, Some("0123456789abcdef")), wanted(3, None)]);
         assert_eq!(asks.len(), 2);

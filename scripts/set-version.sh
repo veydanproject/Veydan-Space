@@ -29,7 +29,11 @@ perl -pi -e '$done ||= s/^version = "[^"]*"/version = "$ENV{TO}"/' "$APP_DIR/Car
 # The lock file carries the version of the product's package; CI builds with --locked.
 perl -pi -e 'if ($next) { s/^version = "[^"]*"/version = "$ENV{TO}"/; $next = 0 } $next = 1 if /^name = "\Q$ENV{PRODUCT_BIN}\E"$/' "$ROOT/Cargo.lock"
 
+# The code of the folder: base·100 + 99, base = 2000000 + 10000·X + 100·Y + Z.
+# An rc.N is built with base·100 + N and a release with the code of its last
+# rc (scripts/release/play.mjs code): a build of the folder (dev, the phone)
+# is never below a published build of its version, so it installs over it.
 IFS=. read -r NMAJOR NMINOR NPATCH <<<"$TO"
-CODE=$((2000000 + NMAJOR * 10000 + NMINOR * 100 + NPATCH))
+CODE=$(((2000000 + NMAJOR * 10000 + NMINOR * 100 + NPATCH) * 100 + 99))
 export CODE
 perl -pi -e 's/"versionCode": [0-9]*/"versionCode": $ENV{CODE}/' "$APP_DIR/tauri.android.conf.json"

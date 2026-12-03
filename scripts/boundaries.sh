@@ -517,6 +517,9 @@ allowed() {
     archive)   echo "messenger-core messenger-store" ;;
     testkit)   echo "messenger-core messenger-store messenger-runtime messenger-notify messenger-dm messenger-groups messenger-vlink messenger-calls messenger-rtc" ;;
     rtc)       echo "messenger-core messenger-calls" ;;
+    # The audit stand: a program of checks over real runtimes, shipped in
+    # no product; it takes the runtime and the testkit as a host would.
+    stand)     echo "messenger-core messenger-store messenger-runtime messenger-testkit" ;;
     # The proofs of a report: built by the server of the project too, so
     # nothing of the messenger but its tests (messenger-spec.md 4.2).
     evidence)  echo "" ;;

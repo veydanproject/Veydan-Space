@@ -10,13 +10,14 @@ use crate::relays::RelayService;
 use crate::scopes;
 use crate::MessengerRuntime;
 use messenger_core::traits::{RelayState, SystemClock, UiEvent};
+use messenger_core::outbound::Filter;
 use messenger_core::{Clock, MessengerError, Outbound, PubKey, RelayUrl, Result, Scope, SubId, SyncItem, TextFormat, Timestamp, Transport};
 use messenger_dm::{ChatView, MessageView};
 use messenger_groups::{GroupKind, GroupService, GroupView, InviteView, OpBody, Outcome, Signal};
 use messenger_archive::ArchiveScope;
 use messenger_ingress::{filters, Outbox};
 use messenger_store::{cursors, events_raw, groups as repo, servers, settings, Store};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -38,6 +39,36 @@ const WINDOW_MISSES_ENOUGH: u32 = 2;
 pub const HISTORY_WINDOW_MAX: u32 = 1_000;
 pub(crate) const MAX_PROFILE_AUTHORS: usize = 500;
 const KIND_GROUP_EVENT: u16 = 9;
+/// The journal of a group on the relay, kept for ever (`messenger_core::envelope::KIND_GROUP_JOURNAL`).
+const KIND_GROUP_JOURNAL: u16 = messenger_core::envelope::KIND_GROUP_JOURNAL;
+/// What a relay holds of a group and this device compares against it.
+const GROUP_KINDS: [u16; 2] = [KIND_GROUP_EVENT, KIND_GROUP_JOURNAL];
+/// `msg_settings`: what `heal_journal` found of the group's journal under
+/// its own kind, as `ops:<n>`: the journal of `n` operations was all there,
+/// or was published anew from this device. A journal grown since (an
+/// operation that came by kind 9 alone) is looked at again; a value of
+/// before (`seen`, a bare count) is looked at once more.
+fn journal_published_key(group_id: &str) -> String {
+    format!("groups.journal_published.{group_id}")
+}
+
+fn journal_published_value(ops: usize) -> String {
+    format!("ops:{ops}")
+}
+
+/// A gap in a group's journal (`Signal::JournalGap`) is looked at after
+/// this: a history that comes newest first leaves one for a moment.
+const GAP_SETTLE: Duration = Duration::from_secs(3);
+/// An operation the journal waits for is asked of the relay once in this
+/// long at most.
+const GAP_ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// The ids of missing operations remembered as asked for, at most (all
+/// groups together); one past it counts as not asked yet.
+const GAP_IDS_MAX: usize = 2_000;
+/// One group's journal is asked for no more often than this, whatever its
+/// gap: a group with more missing operations than are remembered is not
+/// asked on every event.
+const GAP_GROUP_EVERY: Duration = Duration::from_secs(30);
 
 /// Where «load earlier» of a group stands (`msg_settings`): the oldest
 /// bound asked for and how many windows in a row brought nothing, as
@@ -73,14 +104,16 @@ async fn note_window(store: &Store, group_id: &str, before: i64, received: u32) 
 /// Ask the relays of `scope` (the server the groups live on) for
 /// everything of `ids` since `since` that this device lacks: every local
 /// id of the window goes along, so that Negentropy sends back only what is
-/// missing.
+/// missing. Whether any relay answered: a request no relay answered (a
+/// link dead under a «connected» status) fetched nothing, and the cursor
+/// stays where it was (audit §0.1, §4.1).
 pub(crate) async fn request_since(
     store: &Store,
     transport: &dyn Transport,
     scope: Scope,
     ids: &[String],
     since: Option<i64>,
-) -> Result<()> {
+) -> Result<bool> {
     // A server hears of the ids of its own groups alone: what this device
     // holds of the groups of other servers is none of its business. A
     // private server's are those of `ids`; the home set's all but those of
@@ -90,19 +123,26 @@ pub(crate) async fn request_since(
         Scope::Server { .. } => {
             let mut items = Vec::new();
             for id in ids {
-                items.extend(events_raw::items_tagged_since(store, KIND_GROUP_EVENT, id, since_at).await.unwrap_or_default());
+                for kind in GROUP_KINDS {
+                    items.extend(events_raw::items_tagged_since(store, kind, id, since_at).await.unwrap_or_default());
+                }
             }
             items
         }
         _ => {
-            let mut items = events_raw::items_since(store, KIND_GROUP_EVENT, since_at).await.unwrap_or_default();
+            let mut items = Vec::new();
+            for kind in GROUP_KINDS {
+                items.extend(events_raw::items_since(store, kind, since_at).await.unwrap_or_default());
+            }
             let mut elsewhere = HashSet::new();
             for g in repo::list(store).await.unwrap_or_default() {
                 // A group of a private server, or of one removed on
                 // purpose (`servers::group_closed`): not the home set's.
                 if !matches!(servers::of_group(store, &g.id).await, Ok(None)) {
-                    let theirs = events_raw::items_tagged_since(store, KIND_GROUP_EVENT, &g.id, since_at).await.unwrap_or_default();
-                    elsewhere.extend(theirs.into_iter().map(|(id, _)| id.as_hex().to_string()));
+                    for kind in GROUP_KINDS {
+                        let theirs = events_raw::items_tagged_since(store, kind, &g.id, since_at).await.unwrap_or_default();
+                        elsewhere.extend(theirs.into_iter().map(|(id, _)| id.as_hex().to_string()));
+                    }
                 }
             }
             if !elsewhere.is_empty() {
@@ -115,8 +155,25 @@ pub(crate) async fn request_since(
     .map(|(id, at)| SyncItem { id, created_at: Timestamp(at) })
     .collect();
     let filter = filters::group_events(ids, since.map(Timestamp));
-    transport.send(Outbound::Sync { scope, filter, local }).await?;
-    Ok(())
+    let ack = transport.send(Outbound::Sync { scope, filter, local }).await?;
+    Ok(!ack.accepted_by.is_empty())
+}
+
+/// Ask the relays of `scope` for the journal of `group_id` under
+/// `KIND_GROUP_JOURNAL`, whatever its age, that this device lacks: the
+/// local ids of the group's journal go along. The relay knows the outer
+/// events alone, not the ids of the operations inside them, so a lost
+/// operation is asked for this way and not by its id. Whether any relay
+/// answered.
+pub(crate) async fn request_journal(store: &Store, transport: &dyn Transport, scope: Scope, group_id: &str) -> Result<bool> {
+    let local = events_raw::items_tagged_since(store, KIND_GROUP_JOURNAL, group_id, 0)
+        .await?
+        .into_iter()
+        .map(|(id, at)| SyncItem { id, created_at: Timestamp(at) })
+        .collect();
+    let filter = Filter(serde_json::json!({ "kinds": [KIND_GROUP_JOURNAL], "#h": [group_id] }));
+    let ack = transport.send(Outbound::Sync { scope, filter, local }).await?;
+    Ok(!ack.accepted_by.is_empty())
 }
 
 /// Ask the relays of `scope` (the group's server) for one window of a
@@ -138,6 +195,26 @@ pub(crate) async fn request_window(
     let filter = filters::group_events_until(&[group_id.to_string()], Timestamp(before), limit as usize);
     let ack = transport.send(Outbound::Sync { scope, filter, local }).await?;
     Ok((known, !ack.accepted_by.is_empty()))
+}
+
+/// What an ask of a group's journal (`request_journal`) brought arrives
+/// on the stream and is stored once it is read: waited for until the
+/// count of the group's journal here stands still.
+async fn settle_journal(store: &Store, group_id: &str) {
+    let count = || async { events_raw::items_tagged_since(store, KIND_GROUP_JOURNAL, group_id, 0).await.map(|v| v.len()).unwrap_or(0) };
+    let deadline = tokio::time::Instant::now() + WINDOW_SETTLE;
+    let mut last = count().await;
+    let mut still = 0;
+    while tokio::time::Instant::now() < deadline && still < 2 {
+        tokio::time::sleep(WINDOW_POLL).await;
+        let now = count().await;
+        if now == last {
+            still += 1;
+        } else {
+            still = 0;
+            last = now;
+        }
+    }
 }
 
 /// One window of the past asked of `transport` and counted. A window no
@@ -205,6 +282,15 @@ pub struct GroupsDriver {
     /// The archive of the conversation: how far it reaches, and whether a
     /// fresh database should wait for it (`crate::archive`).
     archive: Arc<crate::archive::ArchiveBridge>,
+    /// Groups whose journal `heal_journal` looked at in this session: at
+    /// most once each.
+    healed: Arc<Mutex<HashSet<String>>>,
+    /// Groups a look at a gap of the journal is due for (`journal_gap`).
+    gaps: Arc<Mutex<HashSet<String>>>,
+    /// Ids of missing operations asked of the relay, and when.
+    asked: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
+    /// Groups whose journal was asked for, and when.
+    asked_groups: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
 }
 
 impl GroupsDriver {
@@ -227,6 +313,10 @@ impl GroupsDriver {
             listened: Arc::default(),
             servers_known: Arc::default(),
             archive,
+            healed: Arc::default(),
+            gaps: Arc::default(),
+            asked: Arc::default(),
+            asked_groups: Arc::default(),
         }
     }
 
@@ -364,6 +454,9 @@ impl GroupsDriver {
         for g in outcome.maintain {
             self.maintain_later(g);
         }
+        for g in outcome.gaps {
+            self.journal_gap(g);
+        }
         Ok(())
     }
 
@@ -376,6 +469,55 @@ impl GroupsDriver {
             eprintln!("messenger groups: what the groups forgotten on another device left was not forgotten: {e}");
         }
         self.resubscribe().await;
+    }
+
+    /// Groups another device of mine is in and this one has not got, by the
+    /// snapshot of my relations. Their welcomes to myself are asked by id
+    /// beside this; when the relay's term took a welcome, nothing would
+    /// come. With an archive of the conversation the keys come from it, and
+    /// the journal lives on the relay for ever (`KIND_GROUP_JOURNAL`): each
+    /// such group is made one I am getting into (`await_journal`), so that
+    /// the session listens to it and asks its history, and the journal
+    /// makes me joined. Without an archive nothing is made: a row that
+    /// nothing can fill would stand in the list for nothing.
+    async fn groups_wanted(&self, payload: &serde_json::Value) {
+        if self.archive.hooks().is_none() {
+            return;
+        }
+        let Some(me) = self.me() else { return };
+        let Some(groups) = payload["groups"].as_array() else { return };
+        let mut changed = false;
+        for g in groups {
+            let Some(id) = g["id"].as_str() else { continue };
+            let relay = match g["server"].as_str() {
+                Some(server) => match servers::get(&self.store, server).await {
+                    Ok(Some(row)) => row.relay_url,
+                    // Not a server of mine (yet): the snapshot brings it first.
+                    _ => continue,
+                },
+                None => String::new(),
+            };
+            let outcome = {
+                let lock = self.groups.lock_of(id).await;
+                let _guard = lock.lock().await;
+                // Whose `create` the row takes, when the snapshot says.
+                let creator = g["creator"].as_str().and_then(PubKey::parse);
+                self.groups.await_journal(&me, id, &relay, vec![], None, creator.as_ref()).await
+            };
+            match outcome {
+                Ok(o) => {
+                    changed |= o.resubscribe;
+                    if let Err(e) = self.apply(Outcome { resubscribe: false, ..o }).await {
+                        eprintln!("messenger groups: {e}");
+                    }
+                }
+                Err(e) => eprintln!("messenger groups: a group of my snapshot was not taken up: {e}"),
+            }
+        }
+        if changed {
+            self.resubscribe().await;
+            self.archive.wake();
+        }
     }
 
     /// Listen to the groups I am in; ask for the history of those that
@@ -504,16 +646,25 @@ impl GroupsDriver {
         // Each server for its own groups, with a cursor of its own.
         let mut asked = Vec::new();
         for (server, part) in self.by_server(&ids).await {
-            match request_since(&self.store, pool.as_ref(), scopes::of_server(server.as_deref()), &part, since).await {
-                Ok(()) => {
+            let asked_of = request_since(&self.store, pool.as_ref(), scopes::of_server(server.as_deref()), &part, since).await;
+            match asked_of {
+                Ok(true) => {
                     if since.is_some() {
                         let key = cursors::of_server(server.as_deref());
                         let _ = cursors::advance(&self.store, filters::CURSOR_GROUPS, key, started).await;
                     }
                     asked.extend(part);
                 }
-                Err(e) => {
-                    eprintln!("messenger groups: history not fetched: {e}");
+                // No relay answered: nothing came, the cursor stays, and
+                // the groups are asked again by the pool's resync (or when
+                // the session listens anew).
+                result => {
+                    match result {
+                        Err(e) => eprintln!("messenger groups: history not fetched: {e}"),
+                        // The pool's catch-up again, on its backoff: the
+                        // beat calls `resync` when it is due.
+                        _ => pool.want_resync("groups: no relay answered"),
+                    }
                     let mut synced = self.synced.lock().await;
                     for g in &part {
                         synced.remove(g);
@@ -527,6 +678,165 @@ impl GroupsDriver {
         tokio::time::sleep(SETTLE_AFTER_SYNC).await;
         for g in asked {
             self.maintain_now(&g).await;
+            self.heal_journal(&g).await;
+            // What the catch-up left the journal waiting for.
+            if !self.groups.journal_missing(&g).await.unwrap_or_default().is_empty() {
+                self.journal_gap(g);
+            }
+        }
+    }
+
+    /// A group made before the journal had its own kind has its journal on
+    /// the relay as kind 9 only, which the relay deletes by its term: a
+    /// newcomer by the link finds no `create`. After the catch-up of the
+    /// group, a manager whose journal is not all inside the events of
+    /// `KIND_GROUP_JOURNAL` stored here (from the relay, or echoes of my
+    /// own) asks the relay for the journal of the group under its kind
+    /// first (a device that got its journal by a welcome never fetched
+    /// that), and when it is still not all there, publishes the whole
+    /// journal anew under that kind (`GroupService::journal_heal`): one
+    /// Leave of today under the kind proves nothing of the `create` (audit
+    /// §3.1). Once a session, and once for a journal of a given size: the
+    /// latch (`groups.journal_published.<id>`) says how many operations
+    /// were seen whole or published, and is written only then. A second
+    /// manager that never heard the first one's copy (it came after its own
+    /// check) sends a copy of its own: the journal is idempotent, the bytes
+    /// are borne.
+    async fn heal_journal(&self, group_id: &str) {
+        if self.groups.signer().is_none() || !self.healed.lock().await.insert(group_id.to_string()) {
+            return;
+        }
+        let latch = settings::get(&self.store, &journal_published_key(group_id)).await.ok().flatten();
+        if let Some(latch) = &latch {
+            let ops = repo::ops(&self.store, group_id).await.map(|v| v.len()).unwrap_or(0);
+            if *latch == journal_published_value(ops) {
+                return;
+            }
+        }
+        let heal = match self.journal_heal(group_id).await {
+            Some(heal) if !heal.publish.is_empty() => {
+                // What the relay holds under the kind and this device has
+                // not stored: asked for, then looked at again. A relay that
+                // did not answer says nothing: the next session tries.
+                let scope = match scopes::server_of_group(&self.store, group_id).await {
+                    Ok(server) => scopes::of_server(server.as_deref()),
+                    Err(_) => return,
+                };
+                let pool = self.relays.pool().await;
+                match request_journal(&self.store, pool.as_ref(), scope, group_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        eprintln!("messenger groups: the journal of a group not asked for: {e}");
+                        return;
+                    }
+                }
+                settle_journal(&self.store, group_id).await;
+                match self.journal_heal(group_id).await {
+                    Some(heal) => heal,
+                    None => return,
+                }
+            }
+            Some(heal) => heal,
+            // Not mine to decide (no manager here, no key): looked at again
+            // in the next session.
+            None => return,
+        };
+        if !heal.publish.is_empty() {
+            eprintln!("messenger groups: the journal of a group is published anew: {} of {} operation(s) not under its kind", heal.missing, heal.ops);
+            if let Err(e) = self.apply(Outcome { publish: heal.publish, ..Default::default() }).await {
+                eprintln!("messenger groups: journal not published anew: {e}");
+                return;
+            }
+        }
+        let _ = settings::set(&self.store, &journal_published_key(group_id), &journal_published_value(heal.ops)).await;
+    }
+
+    /// `GroupService::journal_heal` under the group's lock.
+    async fn journal_heal(&self, group_id: &str) -> Option<messenger_groups::JournalHeal> {
+        let keys = self.groups.signer()?;
+        let lock = self.groups.lock_of(group_id).await;
+        let _guard = lock.lock().await;
+        match self.groups.journal_heal(&keys, group_id).await {
+            Ok(heal) => heal,
+            Err(e) => {
+                eprintln!("messenger groups: journal not published anew: {e}");
+                None
+            }
+        }
+    }
+
+    /// The journal of `group_id` waits for operations that never came
+    /// (`Signal::JournalGap`): a moment later, when it still does, the
+    /// relay is asked for the journal of the group under its kind, all of
+    /// it that this device lacks (`request_journal`); each missing
+    /// operation once in `GAP_ASK_AGAIN`. What comes goes the usual way,
+    /// and what waited on it (the operation on top, the words of whoever it
+    /// let in) is taken then (`drain`).
+    pub(crate) fn journal_gap(&self, group_id: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if !this.gaps.lock().await.insert(group_id.clone()) {
+                return;
+            }
+            tokio::time::sleep(GAP_SETTLE).await;
+            this.gaps.lock().await.remove(&group_id);
+            this.ask_journal(&group_id).await;
+        });
+    }
+
+    async fn ask_journal(&self, group_id: &str) {
+        if self.groups.signer().is_none() {
+            return;
+        }
+        let missing = self.groups.journal_missing(group_id).await.unwrap_or_default();
+        let now = tokio::time::Instant::now();
+        let due: Vec<String> = {
+            let asked = self.asked.lock().await;
+            missing.into_iter().filter(|id| asked.get(id).is_none_or(|at| now.duration_since(*at) >= GAP_ASK_AGAIN)).collect()
+        };
+        let recently = self.asked_groups.lock().await.get(group_id).is_some_and(|at| now.duration_since(*at) < GAP_GROUP_EVERY);
+        if due.is_empty() || recently || !self.wait_for_relay().await {
+            return;
+        }
+        let scope = match scopes::server_of_group(&self.store, group_id).await {
+            Ok(server) => scopes::of_server(server.as_deref()),
+            Err(_) => return,
+        };
+        let pool = self.relays.pool().await;
+        match request_journal(&self.store, pool.as_ref(), scope, group_id).await {
+            Ok(true) => {}
+            // Nobody answered: nothing is marked, the next gap asks again.
+            Ok(false) => return,
+            Err(e) => {
+                eprintln!("messenger groups: the journal of a group not asked for: {e}");
+                return;
+            }
+        }
+        {
+            let mut groups = self.asked_groups.lock().await;
+            groups.retain(|_, at| now.duration_since(*at) < GAP_GROUP_EVERY);
+            groups.insert(group_id.to_string(), now);
+        }
+        {
+            let mut asked = self.asked.lock().await;
+            asked.retain(|_, at| now.duration_since(*at) < GAP_ASK_AGAIN);
+            for id in &due {
+                if asked.len() >= GAP_IDS_MAX {
+                    break;
+                }
+                asked.insert(id.clone(), now);
+            }
+        }
+        // What the relay sent is read on the stream: a while later, what is
+        // still missing is not on the relay under the journal's kind. A
+        // manager holds the journal whole; asking one is left for later
+        // (the backend audit of 2026-12 §3.2).
+        settle_journal(&self.store, group_id).await;
+        let still = self.groups.journal_missing(group_id).await.unwrap_or_default();
+        let left = due.iter().filter(|id| still.contains(id)).count();
+        if left > 0 {
+            eprintln!("messenger groups: {left} operation(s) of a group's journal are not on its relay");
         }
     }
 
@@ -562,9 +872,17 @@ impl GroupsDriver {
         Ok(received)
     }
 
+    /// The pool's catch-up again (`RelayPool::resync_due`, by the beat):
+    /// every group of mine listened to anew and its history asked again.
+    pub(crate) async fn resync(&self) {
+        self.synced.lock().await.clear();
+        self.resubscribe().await;
+    }
+
     /// A session began: listen, and catch up on what was missed.
     pub(crate) async fn session_started(&self) {
         self.synced.lock().await.clear();
+        self.healed.lock().await.clear();
         // The keys of groups a removal took while the secrets were locked.
         if let Err(e) = self.groups.forget_gone().await {
             eprintln!("messenger groups: what the groups of a removed server left was not forgotten: {e}");
@@ -705,12 +1023,14 @@ impl GroupsDriver {
                 s = signals.recv() => match s {
                     Some(Signal::Resubscribe) => self.resubscribe().await,
                     Some(Signal::Maintain(g)) => self.maintain_later(g),
+                    Some(Signal::JournalGap(g)) => self.journal_gap(g),
                     Some(Signal::Note(n)) => eprintln!("messenger groups: {n}"),
                     None => return,
                 },
                 ev = told.recv(), if open => match ev {
                     Ok(ev) if ev.name == crate::private::UI_EVENT_SERVERS_UPDATED => self.servers_changed().await,
                     Ok(ev) if ev.name == messenger_dm::snapshot::UI_EVENT_GROUPS_FORGOTTEN => self.groups_forgotten().await,
+                    Ok(ev) if ev.name == messenger_dm::snapshot::UI_EVENT_GROUPS_WANTED => self.groups_wanted(&ev.payload).await,
                     Ok(_) => {}
                     // Missed events may have been one of them.
                     Err(broadcast::error::RecvError::Lagged(_)) => self.servers_changed().await,
@@ -1040,17 +1360,42 @@ mod tests {
     /// `n` events of `group`, one per second from `from`, straight into the
     /// store: the row-by-row insert is too slow for tens of thousands.
     async fn fill(store: &Store, group: &str, from: i64, n: i64) {
+        fill_kind(store, group, KIND_GROUP_EVENT, from, n).await;
+    }
+
+    async fn fill_kind(store: &Store, group: &str, kind: u16, from: i64, n: i64) {
         for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
-            let values = chunk.iter().map(|_| "(?, 9, ?, ?, 0, '{}', ?)").collect::<Vec<_>>().join(", ");
+            let values = chunk.iter().map(|_| "(?, ?, ?, ?, 0, '{}', ?)").collect::<Vec<_>>().join(", ");
             let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO msg_events_raw (event_id, kind, pubkey, created_at, received_at, source_json, raw_json) VALUES {values}"
             )));
             for i in chunk {
-                let id = format!("{}{:016x}{:016x}", &group[..32], from, *i);
-                q = q.bind(id).bind("ab".repeat(32)).bind(from + i).bind(format!("{{\"tags\":[[\"h\",\"{group}\"]]}}"));
+                let id = format!("{}{:04x}{:012x}{:016x}", &group[..32], kind, from, *i);
+                q = q.bind(id).bind(i64::from(kind)).bind("ab".repeat(32)).bind(from + i).bind(format!("{{\"tags\":[[\"h\",\"{group}\"]]}}"));
             }
             q.execute(store.pool()).await.unwrap();
         }
+    }
+
+    /// The relay holds the words of the journal under their own kind beside
+    /// the events of the group, and the reconciliation asks for both: the
+    /// local ids of both go along, or the relay would send the journal
+    /// again every time.
+    #[tokio::test]
+    async fn the_reconciliation_carries_the_journal_too() {
+        let store = Store::open_in_memory().await.unwrap();
+        let g = "f".repeat(64);
+        fill(&store, &g, 1_000, 10).await;
+        fill_kind(&store, &g, KIND_GROUP_JOURNAL, 2_000, 3).await;
+        let t = FakeTransport::new();
+        request_since(&store, &t, Scope::Own, std::slice::from_ref(&g), None).await.unwrap();
+        let sent = t.sent();
+        let (filter, local) = sync_of(&sent[0]);
+        assert_eq!(filter["kinds"], serde_json::json!([9, 20009, 1009]));
+        assert_eq!(local.len(), 13, "the events and the journal");
+        let t = FakeTransport::new();
+        request_since(&store, &t, Scope::Server { id: "s".into() }, std::slice::from_ref(&g), None).await.unwrap();
+        assert_eq!(sync_of(&t.sent()[0]).1.len(), 13, "of a server's group too");
     }
 
     fn sync_of(out: &Outbound) -> (&serde_json::Value, &Vec<SyncItem>) {

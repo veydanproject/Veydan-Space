@@ -109,6 +109,11 @@ pub enum Verdict {
     /// `prev_epoch` not taken): kept aside and tried again when the epochs
     /// between come.
     Ahead,
+    /// Dated past my clock and its skew (by no more than
+    /// `wire::MAX_EARLY_SECS`), at this date: kept aside and read again
+    /// once my clock reaches it. A keeper's clock ahead of mine refused it
+    /// for good before (the audit of 2026-12, 8.6).
+    Early(i64),
     /// Refused, and why.
     Refused(&'static str),
 }
@@ -145,7 +150,7 @@ impl Acceptance {
         }
         let at = i64::try_from(e.at).unwrap_or(i64::MAX);
         if at > now + SKEW_SECS {
-            return Verdict::Refused("dated ahead");
+            return if at <= now + wire::MAX_EARLY_SECS { Verdict::Early(at) } else { Verdict::Refused("dated ahead") };
         }
         let starts_series = e.epoch == series.from_epoch;
         // The first epochs of a later series in a scope (wire §15,
@@ -370,7 +375,8 @@ mod tests {
         assert_eq!(a.accept(&c, signed(&k1, event(3, Some(2), 300, &[1])), now), Verdict::Refused("not the keeper of this range"), "the new keeper before its range");
         assert_eq!(a.accept(&c, signed(&k0, event(20, Some(19), 300, &[1])), now), Verdict::Refused("not the keeper of this range"), "the old keeper past its range");
         // Dated ahead of my clock past the skew.
-        assert_eq!(a.accept(&c, signed(&k0, event(3, Some(2), (now + SKEW_SECS + 1) as u64, &[1])), now), Verdict::Refused("dated ahead"));
+        assert_eq!(a.accept(&c, signed(&k0, event(3, Some(2), (now + SKEW_SECS + 1) as u64, &[1])), now), Verdict::Early(now + SKEW_SECS + 1), "kept for its date");
+        assert_eq!(a.accept(&c, signed(&k0, event(3, Some(2), (now + crate::wire::MAX_EARLY_SECS + 1) as u64, &[1])), now), Verdict::Refused("dated ahead"));
         assert!(accepted(&a.accept(&c, signed(&k0, event(3, Some(2), (now + SKEW_SECS) as u64, &[1])), now)), "within the skew");
         // Inside a series a gap of up to 16 (a superseded epoch burns its
         // number), none wider; `prev_epoch` not before: refused.

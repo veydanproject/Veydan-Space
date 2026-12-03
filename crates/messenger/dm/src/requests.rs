@@ -6,12 +6,15 @@
 //! for an answer. A request is a chat in the mode `request_received`, no
 //! flag says it twice (`dm_relations::REQUEST_SQL`); the queue has a term
 //! and a size, and what runs out of either is gone as if I had deleted the
-//! chat, with the key shut (`MyContact::Expired`) until I add it myself.
-//! The settings of whom I take messages from live here too.
+//! chat. One that ran out of its term (my setting) shuts the key
+//! (`MyContact::Expired`) until I add it myself; one pushed out of a full
+//! queue does not: a wave of strangers is no decision of mine, and the
+//! next text of the one pushed out is a new request. The settings of whom
+//! I take messages from live here too.
 
 use crate::peer::DmPeer;
 use crate::relations::UI_EVENT_DM_RELATIONSHIP;
-use crate::relationship::{decided_now, screen_mode, DmFrom, MyContact, ScreenMode};
+use crate::relationship::{decided_now, screen_mode, DmFrom, MyContact, PeerSignal, ScreenMode};
 use crate::service::DmService;
 use crate::snapshot::KEY_PRIVACY_DECIDED_AT;
 use messenger_core::traits::UiEvent;
@@ -160,7 +163,8 @@ impl DmService {
 
     /// The queue is kept: a request whose activity is older than the term
     /// runs out, and past `MAX_REQUESTS` the ones with the oldest activity
-    /// are pushed out. At the start of a session and once an hour. The
+    /// are pushed out. At the start of a session and once an hour, which is
+    /// also when the accepts still owed go (`pay_owed_confirms`). The
     /// activity is the time of the request's newest message, bounded by
     /// when this device wrote its chat (`dm_relations::request_rows`): the
     /// peer's clock alone decides neither who runs out nor who is the oldest.
@@ -177,27 +181,39 @@ impl DmService {
             }
         }
         effects.extend(self.cap_requests(now).await?);
+        effects.extend(self.pay_owed_confirms().await?);
         Ok(effects)
     }
 
     /// Past the size of the queue, the oldest go: called when a request
-    /// lands, so the queue never grows beyond it.
+    /// lands, so the queue never grows beyond it. Pushed out, not shut: a
+    /// flood of throwaway keys must not lock out for good a person who
+    /// wrote days before it (`expire_request`).
     pub(crate) async fn cap_requests(&self, now: i64) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         let over = dm_relations::count_requests(&self.store).await? - MAX_REQUESTS;
         if over > 0 {
             for (chat_id, peer, _) in dm_relations::oldest_requests(&self.store, over).await? {
-                effects.extend(self.expire_request(&chat_id, &peer, now).await?);
+                effects.extend(self.end_request(&chat_id, &peer, now, false).await?);
             }
         }
         Ok(effects)
     }
 
-    /// The request of `peer` is over: the chat goes as if I had deleted it
-    /// (its tombstone keeps the texts out, what was held is purged), and
-    /// the key is shut until I add it myself. The peer is told nothing: an
-    /// expiry is not an answer. Decided here, now.
+    /// The request of `peer` ran out of its term.
     async fn expire_request(&self, chat_id: &str, peer_hex: &str, now: i64) -> Result<Vec<Effect>> {
+        self.end_request(chat_id, peer_hex, now, true).await
+    }
+
+    /// The request of `peer` is over: the chat goes as if I had deleted it
+    /// (its tombstone keeps the texts out, what was held is purged). The
+    /// peer is told nothing: neither end is an answer. `shut` (its term
+    /// ran out, by my setting): the key is shut until I add it myself,
+    /// decided here, now. Otherwise (pushed out of a full queue) nothing of
+    /// mine is decided: their request is forgotten (their will goes back
+    /// to none, as after my no), and their next text, dated after what the
+    /// tombstone keeps out, is a new request.
+    async fn end_request(&self, chat_id: &str, peer_hex: &str, now: i64, shut: bool) -> Result<Vec<Effect>> {
         // The request of the chat, the private one by its own relation.
         let Some(peer) = DmPeer::of_chat(chat_id).filter(|p| p.key.as_hex() == peer_hex) else { return Ok(vec![]) };
         let current = self.load_relation(&peer).await?;
@@ -206,10 +222,16 @@ impl DmService {
         }
         self.delete_chat(chat_id).await?;
         let mut next = current;
-        next.my_contact = MyContact::Expired;
-        next.decided_at = decided_now(current.decided_at, now);
+        if shut {
+            next.my_contact = MyContact::Expired;
+            next.decided_at = decided_now(current.decided_at, now);
+        } else {
+            next.peer_signal = PeerSignal::None;
+        }
         self.save_relation(&peer, &next).await?;
-        self.mark_relations_owed().await?;
+        if shut {
+            self.mark_relations_owed().await?;
+        }
         let (mode, can_send) = self.mode_of(chat_id, &peer).await?;
         Ok(vec![
             Effect::Emit(UiEvent {

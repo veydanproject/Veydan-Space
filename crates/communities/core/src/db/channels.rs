@@ -463,6 +463,29 @@ pub async fn take_pending(db: &Db, community_id: &str, key_id: &str) -> Result<V
     Ok(rows)
 }
 
+/// The mark an epoch or a snapshot dated past my clock and its skew waits
+/// under (its `created_at` the date it bears): read again once my clock
+/// reaches it (`take_early`).
+pub const EARLY_MARKER: &str = "early";
+
+/// Take (and remove) the events dated ahead whose date came by `until`,
+/// of every channel, oldest first.
+pub async fn take_early(db: &Db, until: i64) -> Result<Vec<PendingRow>> {
+    let mut rows = sqlx::query_as::<_, PendingRow>(sqlx::AssertSqlSafe(format!("DELETE FROM cm_pending WHERE key_id = ? AND created_at <= ? RETURNING {P_COLS}")))
+        .bind(EARLY_MARKER)
+        .bind(until)
+        .fetch_all(db.pool())
+        .await
+        .map_err(storage)?;
+    rows.sort_by(|a, b| (a.created_at, &a.event_id).cmp(&(b.created_at, &b.event_id)));
+    Ok(rows)
+}
+
+/// The date of the next event dated ahead that waits, of any channel.
+pub async fn next_early(db: &Db) -> Result<Option<i64>> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT MIN(created_at) FROM cm_pending WHERE key_id = ?").bind(EARLY_MARKER).fetch_one(db.pool()).await.map_err(storage)
+}
+
 /// Whether an event of an epoch past `epoch` waits under `key_id` (an
 /// epoch ahead of the ones taken).
 pub async fn has_pending_after(db: &Db, community_id: &str, key_id: &str, epoch: i64) -> Result<bool> {
@@ -596,11 +619,12 @@ pub async fn link_paid(db: &Db, community_id: &str, link_epoch: i64) -> Result<(
 
 // ─── How far the relays were heard ──────────────────────────────────────────
 
-/// An event of `part` dated `at` was heard: the cursor moves forward only.
+/// An event of `part` dated `at` was heard: the cursor moves forward only,
+/// and never past an event given up on (`hold`).
 pub async fn heard(db: &Db, community_id: &str, part: &str, at: i64) -> Result<()> {
     sqlx::query(
         "INSERT INTO cm_sync (community_id, part, last_at) VALUES (?, ?, ?)
-         ON CONFLICT(community_id, part) DO UPDATE SET last_at = MAX(cm_sync.last_at, excluded.last_at)",
+         ON CONFLICT(community_id, part) DO UPDATE SET last_at = MIN(MAX(cm_sync.last_at, excluded.last_at), COALESCE(cm_sync.hold_at - 1, MAX(cm_sync.last_at, excluded.last_at)))",
     )
     .bind(community_id)
     .bind(part)
@@ -631,9 +655,32 @@ pub async fn put_keeper_seen(db: &Db, community_id: &str, at: i64, serial: u32) 
     Ok(())
 }
 
-/// The newest date heard of `part`, if any.
+/// The newest date heard of `part`, if any: before an event given up on
+/// (`hold`) while one is held.
 pub async fn heard_at(db: &Db, community_id: &str, part: &str) -> Result<Option<i64>> {
-    sqlx::query_scalar::<_, i64>("SELECT last_at FROM cm_sync WHERE community_id = ? AND part = ?").bind(community_id).bind(part).fetch_optional(db.pool()).await.map_err(storage)
+    sqlx::query_scalar::<_, i64>("SELECT MIN(last_at, COALESCE(hold_at - 1, last_at)) FROM cm_sync WHERE community_id = ? AND part = ?")
+        .bind(community_id)
+        .bind(part)
+        .fetch_optional(db.pool())
+        .await
+        .map_err(storage)
+}
+
+/// An event of `part` dated `at` was given up on (its handler failed
+/// again): the cursor stays before it until a round came back whole
+/// (`round_done`), so that the next catch-up asks for it again.
+pub async fn hold(db: &Db, community_id: &str, part: &str, at: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cm_sync (community_id, part, last_at, hold_at) VALUES (?, ?, 0, ?)
+         ON CONFLICT(community_id, part) DO UPDATE SET hold_at = MIN(COALESCE(cm_sync.hold_at, excluded.hold_at), excluded.hold_at)",
+    )
+    .bind(community_id)
+    .bind(part)
+    .bind(at)
+    .execute(db.pool())
+    .await
+    .map_err(storage)?;
+    Ok(())
 }
 
 /// The round of a catch-up of one part of a channel (`013_sync_rounds`).
@@ -656,11 +703,13 @@ pub async fn round(db: &Db, community_id: &str, part: &str) -> Result<Option<Rou
         .map_err(storage)
 }
 
-/// The cursor moves to what the round heard (it came back whole), and
-/// the round closes.
+/// The cursor moves to what the round heard (it came back whole), but not
+/// past an event given up on (`hold`), and the round closes; the next one
+/// asks from before that event, which lets the hold go.
 pub async fn round_done(db: &Db, community_id: &str, part: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE cm_sync SET last_at = MAX(last_at, COALESCE(round_max, last_at)), round_since = NULL, page_count = 0, page_min = NULL, round_max = NULL
+        "UPDATE cm_sync SET last_at = MIN(MAX(last_at, COALESCE(round_max, last_at)), COALESCE(hold_at - 1, MAX(last_at, COALESCE(round_max, last_at)))),
+           hold_at = NULL, round_since = NULL, page_count = 0, page_min = NULL, round_max = NULL
          WHERE community_id = ? AND part = ?",
     )
     .bind(community_id)

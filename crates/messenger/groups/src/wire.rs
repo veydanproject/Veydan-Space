@@ -26,6 +26,19 @@ use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub const KIND_GROUP_EVENT: u16 = 9;
+/// The journal of the group on the relay: its operations and the chain of
+/// its older keys, under a kind the relay keeps for ever (the relay
+/// deletes kind 9 by its term, and a newcomer of an old group found no
+/// `create`). The same seal, the same tags; messages stay kind 9.
+pub use messenger_core::envelope::KIND_GROUP_JOURNAL;
+/// The transition: with `true`, every operation and chain is published
+/// twice, as `KIND_GROUP_JOURNAL` and as the kind 9 the apps installed
+/// before the journal had its own kind listen to. Reading takes both,
+/// whatever this says; the journal is idempotent by the id of the
+/// operation, so a copy changes nothing. Off by the owner's word of
+/// 2026-12-02: hardly a group in use yet, so the journal moves in one
+/// step, and an app of before updates to read it.
+pub const OPS_ALSO_AS_KIND_9: bool = false;
 /// Inner event kinds. They never reach a relay in the open.
 pub const KIND_INNER_MESSAGE: u16 = 9;
 pub const KIND_INNER_OP: u16 = 39100;
@@ -309,6 +322,21 @@ pub fn seal_note(
     seal_inner(group_id, key, grace, signed, author, true)
 }
 
+/// An operation under kind 9 alone, as a build of before the journal's
+/// kind published it (tests).
+#[cfg(test)]
+pub(crate) fn seal_op_as_kind_9(group_id: &str, key: &GroupKey, signed: &Event, author: &Keys) -> Result<WireEvent> {
+    seal_kind(KIND_GROUP_EVENT, group_id, key, None, &op_payload(signed, vec![])?, signed.created_at.as_secs() as i64, author, true)
+}
+
+/// A message under the kind of the journal: what no honest client sends,
+/// and what a reader drops (tests).
+#[cfg(test)]
+pub(crate) fn seal_message_as_journal(group_id: &str, key: &GroupKey, signed: &Event, author: &Keys) -> Result<WireEvent> {
+    let payload = Payload { v: PAYLOAD_VERSION, t: "msg".into(), event: serde_json::to_value(signed)?, envelopes: vec![], keys: vec![] };
+    seal_kind(KIND_GROUP_JOURNAL, group_id, key, None, &payload, signed.created_at.as_secs() as i64, author, true)
+}
+
 fn seal_inner(group_id: &str, key: &GroupKey, grace: Option<&GroupKey>, signed: &Event, author: &Keys, quiet: bool) -> Result<WireEvent> {
     let payload = Payload { v: PAYLOAD_VERSION, t: "msg".into(), event: serde_json::to_value(signed)?, envelopes: vec![], keys: vec![] };
     seal(group_id, key, grace, &payload, signed.created_at.as_secs() as i64, author, quiet)
@@ -323,7 +351,8 @@ pub fn seal_typing(group_id: &str, key: &GroupKey, grace: Option<&GroupKey>, sig
     seal_kind(KIND_GROUP_TYPING, group_id, key, grace, &payload, signed.created_at.as_secs() as i64, author, true)
 }
 
-/// Older keys for the holders of a newer one.
+/// Older keys for the holders of a newer one: one event of the journal
+/// (`KIND_GROUP_JOURNAL`). What goes to the relay is [`seal_chain_all`].
 pub fn seal_chain(
     group_id: &str,
     key: &GroupKey,
@@ -331,16 +360,27 @@ pub fn seal_chain(
     created_at: i64,
     author: &Keys,
 ) -> Result<WireEvent> {
-    let payload = Payload {
-        v: PAYLOAD_VERSION,
-        t: "chain".into(),
-        event: serde_json::Value::Null,
-        envelopes: vec![],
-        keys: encode_keys(older),
-    };
-    seal(group_id, key, None, &payload, created_at, author, true)
+    seal_kind(KIND_GROUP_JOURNAL, group_id, key, None, &chain_payload(older), created_at, author, true)
 }
 
+/// The chain as it is published: the journal's kind and, through the
+/// transition, a copy under kind 9 (`OPS_ALSO_AS_KIND_9`).
+pub fn seal_chain_all(
+    group_id: &str,
+    key: &GroupKey,
+    older: &[GroupKey],
+    created_at: i64,
+    author: &Keys,
+) -> Result<Vec<WireEvent>> {
+    seal_journal(group_id, key, &chain_payload(older), created_at, author)
+}
+
+fn chain_payload(older: &[GroupKey]) -> Payload {
+    Payload { v: PAYLOAD_VERSION, t: "chain".into(), event: serde_json::Value::Null, envelopes: vec![], keys: encode_keys(older) }
+}
+
+/// An operation: one event of the journal (`KIND_GROUP_JOURNAL`). What
+/// goes to the relay is [`seal_op_all`].
 pub fn seal_op(
     group_id: &str,
     key: &GroupKey,
@@ -348,8 +388,37 @@ pub fn seal_op(
     envelopes: Vec<SecretEnvelope>,
     author: &Keys,
 ) -> Result<WireEvent> {
-    let payload = Payload { v: PAYLOAD_VERSION, t: "op".into(), event: serde_json::to_value(signed)?, envelopes, keys: vec![] };
-    seal(group_id, key, None, &payload, signed.created_at.as_secs() as i64, author, true)
+    seal_kind(KIND_GROUP_JOURNAL, group_id, key, None, &op_payload(signed, envelopes)?, signed.created_at.as_secs() as i64, author, true)
+}
+
+/// The operation as it is published: the journal's kind and, through the
+/// transition, a copy under kind 9 (`OPS_ALSO_AS_KIND_9`). Two events of
+/// the relay, each under its own once-only key; one operation inside.
+pub fn seal_op_all(
+    group_id: &str,
+    key: &GroupKey,
+    signed: &Event,
+    envelopes: Vec<SecretEnvelope>,
+    author: &Keys,
+) -> Result<Vec<WireEvent>> {
+    seal_journal(group_id, key, &op_payload(signed, envelopes)?, signed.created_at.as_secs() as i64, author)
+}
+
+fn op_payload(signed: &Event, envelopes: Vec<SecretEnvelope>) -> Result<Payload> {
+    Ok(Payload { v: PAYLOAD_VERSION, t: "op".into(), event: serde_json::to_value(signed)?, envelopes, keys: vec![] })
+}
+
+/// Which kinds a word of the journal is published under now.
+pub fn journal_kinds() -> &'static [u16] {
+    if OPS_ALSO_AS_KIND_9 {
+        &[KIND_GROUP_JOURNAL, KIND_GROUP_EVENT]
+    } else {
+        &[KIND_GROUP_JOURNAL]
+    }
+}
+
+fn seal_journal(group_id: &str, key: &GroupKey, payload: &Payload, created_at: i64, author: &Keys) -> Result<Vec<WireEvent>> {
+    journal_kinds().iter().map(|kind| seal_kind(*kind, group_id, key, None, payload, created_at, author, true)).collect()
 }
 
 /// Open the content of a group event and verify what is inside.
@@ -421,6 +490,18 @@ pub struct Invite {
 /// How far ahead of my clock an invitation may be dated.
 pub const INVITE_SKEW_SECS: i64 = 300;
 
+/// How far ahead of my clock an operation of the journal may be dated
+/// and still be taken when it comes. One dated later waits here until my
+/// clock reaches it (`inbound::AHEAD`): a member whose clock runs a day
+/// ahead would otherwise date the group's time line a day ahead, since
+/// every next operation is dated after the newest one (2026-12-02, audit
+/// §3.5). My own next operation is dated no later than this either.
+pub const OP_SKEW_SECS: i64 = INVITE_SKEW_SECS;
+
+/// An operation dated further ahead than this is nobody's honest clock:
+/// it is dropped, not kept waiting for days.
+pub const OP_AHEAD_MAX_SECS: i64 = 7 * 24 * 3600;
+
 impl Invite {
     /// Whether an invitation that came is one to keep, by my clock `now`:
     /// ids as this app makes them, a name without controls that still shows
@@ -490,6 +571,7 @@ pub struct Rejected {
 pub struct Welcome {
     pub group_id: String,
     pub relay: String,
+    /// The journal, every operation signed; empty with `journal_on_relay`.
     pub ops: Vec<serde_json::Value>,
     /// Base64 key bytes: all of them when the group shows its history,
     /// the current one otherwise.
@@ -498,7 +580,32 @@ pub struct Welcome {
     /// newcomer can share the link too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// The journal is not here: the reader takes it from the relay, where
+    /// it lives for ever under `KIND_GROUP_JOURNAL` (2026-12-02). A welcome
+    /// of any size then fits one message. Not sent (`WELCOME_CARRIES_JOURNAL`):
+    /// a build of before reads nothing of it, and a newcomer to a group
+    /// whose history is closed could not read the journal from the relay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub journal_on_relay: bool,
+    /// The epoch of `link`, when the journal that would tell it is not here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_epoch: Option<u32>,
+    /// Who made the group: the author of its `create` (hex), not its owner
+    /// of now. A reader whose journal is to come from the relay takes the
+    /// first `create` by this author alone, so that a holder of a key of
+    /// the group cannot forge one in their own name (audit §3.6). Absent
+    /// in a welcome of before, which then binds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
 }
+
+/// Whether a welcome carries the journal. Yes: the words of the journal
+/// on the relay are sealed with the key of their day, and a group whose
+/// history is closed gives a newcomer the current key alone, so the
+/// journal before them is theirs to read from the welcome only. A welcome
+/// without it (`journal_on_relay`) is read all the same: it fits where
+/// every key comes with it (a group of my snapshot, with the archive).
+pub const WELCOME_CARRIES_JOURNAL: bool = true;
 
 /// Keys for a member who lacks them.
 #[derive(Clone, Debug, Serialize, Deserialize)]

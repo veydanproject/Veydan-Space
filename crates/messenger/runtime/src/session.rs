@@ -33,6 +33,17 @@ pub const UI_EVENT_HISTORY_SYNCED: &str = "history.synced";
 
 /// How long the history task waits for a first relay connection.
 const HISTORY_WAIT_FOR_RELAY: Duration = Duration::from_secs(60);
+/// How long a call for a catch-up waits before it is run: the relays that
+/// came back together are caught up together, after their subscriptions
+/// and sign-in went out again.
+const RESYNC_SETTLE: Duration = Duration::from_secs(3);
+/// The least time between two runs of the catch-ups again: a relay that
+/// keeps dropping is not reconciled on every connection.
+const RESYNC_MIN_GAP: Duration = Duration::from_secs(10);
+/// How long a catch-up no relay answered waits before it is tried again,
+/// by the number of tries in a row that went unanswered.
+const RESYNC_BACKOFF: [Duration; 4] =
+    [Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(60)];
 const PUMP_INTERVAL: Duration = Duration::from_secs(5);
 /// Setting that remembers when this device was last online.
 const KEY_LAST_SEEN: &str = "session.last_seen";
@@ -91,6 +102,8 @@ pub struct Session {
     archive: Arc<ArchiveBridge>,
     /// The steps of the ingress loop, which the archive replays through.
     steps: Arc<Ingress>,
+    /// Runs the catch-ups again when the pool calls for it (`resync_loop`).
+    resync: JoinHandle<()>,
 }
 
 impl Session {
@@ -157,6 +170,17 @@ impl Session {
         let ring = owed.clone();
         dm.set_relations_hook(Some(Arc::new(move || ring.notify_one())));
         let relations = tokio::spawn(crate::relations::publish_loop(dm.clone(), outbox.clone(), keys.clone(), owed));
+        // Taken before the inbox opens, so that a call of its first
+        // catch-up is seen.
+        let resync = tokio::spawn(resync_loop(
+            store.clone(),
+            pool.clone(),
+            me.clone(),
+            started_at,
+            ui.clone(),
+            archive.clone(),
+            pool.resync_wanted(),
+        ));
         let inbox = tokio::spawn(crate::relations::open_inbox(
             store,
             relays,
@@ -170,7 +194,7 @@ impl Session {
             ui,
             archive.clone(),
         ));
-        Ok(Self { keys, started_at, ingress, pump, inbox, relations, receipts, presence, avatars, meta, requests, access, archive, steps })
+        Ok(Self { keys, started_at, ingress, pump, inbox, relations, receipts, presence, avatars, meta, requests, access, archive, steps, resync })
     }
 
     /// Whether the keeper of the queue of requests is still running.
@@ -195,6 +219,7 @@ impl Session {
         self.meta.abort();
         self.requests.abort();
         self.access.abort();
+        self.resync.abort();
     }
 }
 
@@ -279,6 +304,9 @@ pub(crate) async fn dm_local_set(store: &Store, server: Option<&str>, since: i64
 /// list of my relations was read (`crate::relations::open_inbox`), so the
 /// history meets it; and, on a fresh database with an archive, after the
 /// archive restored its newest months, so the mark is a real one.
+///
+/// A catch-up no relay answered is not done (audit §4.1): the cursor stays,
+/// and the session's `resync_loop` is called to try it again.
 pub(crate) async fn history_catch_up(
     store: Store,
     pool: Arc<RelayPool>,
@@ -295,36 +323,142 @@ pub(crate) async fn history_catch_up(
             break;
         }
         if tokio::time::Instant::now() >= deadline {
+            pool.want_resync("no relay was connected for the catch-up of the start");
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let cursor_key = cursors::of_server(server.as_deref());
-    let cursor = cursors::get(&store, filters::CURSOR_DM_INBOX, cursor_key).await.ok().flatten();
+    if !catch_up_once(&store, &pool, &me, started_at, &ui, server.as_deref(), &archive, true).await {
+        pool.want_resync("no relay answered the catch-up of the start");
+    }
+}
+
+/// The DM history of `server` reconciled once, as `history_catch_up` says.
+/// Whether a relay answered: only then does the cursor move and is the
+/// catch-up told done (`UI_EVENT_HISTORY_SYNCED`). A failure is told to the
+/// page when `tell`; the tries again of `resync_loop` only log it.
+#[allow(clippy::too_many_arguments)]
+async fn catch_up_once(
+    store: &Store,
+    pool: &RelayPool,
+    me: &PubKey,
+    started_at: Timestamp,
+    ui: &broadcast::Sender<UiEvent>,
+    server: Option<&str>,
+    archive: &ArchiveBridge,
+    tell: bool,
+) -> bool {
+    let scope = crate::scopes::of_server(server);
+    let cursor_key = cursors::of_server(server);
+    let cursor = cursors::get(store, filters::CURSOR_DM_INBOX, cursor_key).await.ok().flatten();
     let since = match cursor {
         Some(c) => (c - filters::DM_LIVE_MARGIN_SECS).max(0),
         None => {
             archive.wait_restored().await;
-            let scope = match &server {
-                Some(id) => ArchiveScope::DmServer { id: id.clone() },
+            let scope = match server {
+                Some(id) => ArchiveScope::DmServer { id: id.to_string() },
                 None => ArchiveScope::Dm,
             };
             archive.since_without_cursor(&scope, filters::DM_LIVE_MARGIN_SECS, started_at).await
         }
     };
-    let local = dm_local_set(&store, server.as_deref(), since).await;
-    let result = pool.send(Outbound::Sync { scope, filter: filters::dm_history(&me, Timestamp(since)), local }).await;
-    match result {
-        Ok(_) => {
-            let _ = cursors::advance(&store, filters::CURSOR_DM_INBOX, cursor_key, started_at.secs()).await;
+    let local = dm_local_set(store, server, since).await;
+    let result = pool.send(Outbound::Sync { scope, filter: filters::dm_history(me, Timestamp(since)), local }).await;
+    let failure = match result {
+        Ok(ack) if !ack.accepted_by.is_empty() => {
+            let _ = cursors::advance(store, filters::CURSOR_DM_INBOX, cursor_key, started_at.secs()).await;
             let _ = ui.send(UiEvent { name: UI_EVENT_HISTORY_SYNCED.into(), payload: serde_json::json!({ "since": since }) });
+            return true;
         }
-        Err(e) => {
-            let _ = ui.send(UiEvent {
-                name: "error".into(),
-                payload: serde_json::json!({ "family": "history", "error": e.to_string() }),
-            });
+        Ok(_) => "no relay answered".to_string(),
+        Err(e) => e.to_string(),
+    };
+    if tell {
+        let _ = ui.send(UiEvent {
+            name: "error".into(),
+            payload: serde_json::json!({ "family": "history", "error": failure }),
+        });
+    } else {
+        eprintln!("messenger history: the catch-up was not done, tried again later: {failure}");
+    }
+    false
+}
+
+/// The catch-ups again, for as long as the session runs: whenever the pool
+/// calls for one (`RelayPool::resync_wanted`: a relay of the pool connected
+/// again, events of a live subscription were dropped on the way to the
+/// ingress, a catch-up no relay answered), the DM history of the home set
+/// and of every private server; one no relay answered is tried again after
+/// `RESYNC_BACKOFF`, until one does. Each run tells the others with a
+/// catch-up of their own (`RelayPool::tell_resync_due`: the groups, by the
+/// beat of the runtime), so they follow the same calls and the same
+/// backoff. Negentropy names what is missing, so a run costs little when
+/// nothing is.
+async fn resync_loop(
+    store: Store,
+    pool: Arc<RelayPool>,
+    me: PubKey,
+    started_at: Timestamp,
+    ui: broadcast::Sender<UiEvent>,
+    archive: Arc<ArchiveBridge>,
+    mut wanted: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut owed: std::collections::BTreeSet<Option<String>> = std::collections::BTreeSet::new();
+    let mut unanswered = 0usize;
+    let mut last: Option<tokio::time::Instant> = None;
+    loop {
+        let called = if owed.is_empty() {
+            if wanted.changed().await.is_err() {
+                return;
+            }
+            true
+        } else {
+            let wait = RESYNC_BACKOFF[unanswered.saturating_sub(1).min(RESYNC_BACKOFF.len() - 1)];
+            tokio::select! {
+                changed = wanted.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    true
+                }
+                _ = tokio::time::sleep(wait) => false,
+            }
+        };
+        tokio::time::sleep(RESYNC_SETTLE).await;
+        if let Some(gap) = last.map(|at| at.elapsed()).filter(|gap| *gap < RESYNC_MIN_GAP) {
+            tokio::time::sleep(RESYNC_MIN_GAP - gap).await;
         }
+        // The calls that came while this one settled are this run's.
+        if called || wanted.has_changed().unwrap_or(false) {
+            wanted.borrow_and_update();
+            owed.insert(None);
+            owed.extend(crate::scopes::private_servers(&store).await.into_iter().map(Some));
+        }
+        last = Some(tokio::time::Instant::now());
+        if pool.is_silent() {
+            continue;
+        }
+        if called {
+            pool.tell_resync_due();
+        }
+        let mut caught = false;
+        for server in owed.clone() {
+            let scope = crate::scopes::of_server(server.as_deref());
+            if pool.connected_in(&scope).await == 0 {
+                continue;
+            }
+            if catch_up_once(&store, &pool, &me, started_at, &ui, server.as_deref(), &archive, false).await {
+                owed.remove(&server);
+                caught = true;
+            }
+        }
+        // A silence ended: what the others asked in it went unanswered too.
+        // Not on every try, or a private server that stays down would have
+        // the groups asked again every minute.
+        if caught && !called {
+            pool.tell_resync_due();
+        }
+        unanswered = if owed.is_empty() { 0 } else { unanswered + 1 };
     }
 }
 

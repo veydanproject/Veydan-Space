@@ -116,6 +116,35 @@ pub fn stops_replay(e: &MessengerError) -> bool {
         || matches!(e, MessengerError::NotLoggedIn | MessengerError::Storage(_) | MessengerError::Io(_) | MessengerError::SecretsLocked)
 }
 
+/// Whether a failure of the handler is a refusal of that one event for
+/// good: an event it cannot take (`Invalid`: malformed, another
+/// identity's) or cannot open (`Crypto`). It is marked replayed and left
+/// behind at once. Any other failure that does not [`stops_replay`] (a
+/// transport, a secret not here yet, a failure without a class, as the
+/// runtime reports a bare `Processed::Failed`) may pass: the event stays
+/// unreplayed for the next try, up to [`MAX_REPLAY_TRIES`].
+pub fn refuses_for_good(e: &MessengerError) -> bool {
+    !stops_replay(e) && matches!(e, MessengerError::Invalid(_) | MessengerError::Crypto(_))
+}
+
+/// How many tries an event whose handler fails for a reason that may pass
+/// gets before it is given up and marked replayed with a warning: a
+/// poison event does not keep its segment, and the restore, from ending.
+pub const MAX_REPLAY_TRIES: i64 = 3;
+
+const LEFT_PREFIX: &str = "archive: left for another try: ";
+
+/// The replay went through the segment but left events whose handler
+/// failed for a reason that may pass: the item is not done, and the next
+/// try takes them from what is held.
+pub fn left_for_another_try(n: u64, last: &MessengerError) -> MessengerError {
+    MessengerError::Other(format!("{LEFT_PREFIX}{n} events ({last})"))
+}
+
+pub fn is_left_for_another_try(e: &MessengerError) -> bool {
+    matches!(e, MessengerError::Other(m) if m.starts_with(LEFT_PREFIX))
+}
+
 const FORMAT_PREFIX: &str = "archive format: ";
 
 /// A file or a record this build does not understand: another version of
@@ -570,6 +599,19 @@ mod tests {
         assert!(is_format_error(&big) && is_too_large(&big));
         assert!(is_too_large_reason(&big.to_string()));
         assert!(!is_too_large(&format_error("version 2")));
+    }
+
+    #[test]
+    fn a_refusal_for_good_is_told_from_a_failure_that_may_pass() {
+        assert!(refuses_for_good(&MessengerError::Invalid("not_mine".into())));
+        assert!(refuses_for_good(&MessengerError::Crypto("seal".into())));
+        assert!(!refuses_for_good(&MessengerError::Invalid(REFUSED_GROUP_UNKNOWN.into())), "parked, not refused");
+        assert!(!refuses_for_good(&MessengerError::Storage("database is locked".into())));
+        assert!(!refuses_for_good(&MessengerError::Other("the handler refused the event".into())));
+        assert!(!refuses_for_good(&MessengerError::Transport("down".into())));
+        let left = left_for_another_try(2, &MessengerError::Transport("down".into()));
+        assert!(is_left_for_another_try(&left) && !stops_replay(&left) && !is_format_error(&left));
+        assert!(!is_left_for_another_try(&MessengerError::Other("x".into())));
     }
 
     #[test]

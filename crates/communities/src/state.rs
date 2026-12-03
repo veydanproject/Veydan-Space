@@ -89,6 +89,10 @@ pub(crate) const JOURNAL_WAIT: Duration = Duration::from_secs(45);
 /// preview) is waited for; a relay of the link that does not answer by
 /// then is said to be out of reach.
 pub(crate) const PREVIEW_WAIT: Duration = Duration::from_secs(10);
+/// How long after its handler failed an event is read again, once
+/// (`ChannelService::on_event_failed`): a storage error of the moment
+/// (SQLITE_BUSY_SNAPSHOT) has passed by then.
+const EVENT_AGAIN: Duration = Duration::from_secs(2);
 
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1424,6 +1428,9 @@ impl Driver {
         match self.service.turn().await {
             Ok(turned) => {
                 *write(&self.next_wake) = turned.wake;
+                // What the epochs and snapshots dated ahead led to, read at
+                // their date by the turn.
+                self.apply(turned.outcome).await;
                 for cid in self.service.kept().await.unwrap_or_default() {
                     let now = status(&cid);
                     if now.is_some() && before.get(&cid) == Some(&now) {
@@ -1508,14 +1515,16 @@ impl Driver {
 
     /// An event of a channel's relays: one channel at a time, as the
     /// journal is rebuilt on every operation; a wrap names no channel.
-    async fn on_event(&self, raw: RawEvent) {
+    /// The event again when its handler failed the first time: the loop
+    /// reads it again a little later (`ChannelService::on_event_failed`).
+    async fn on_event(&self, raw: RawEvent) -> Option<RawEvent> {
         // A preview waits for the card, an opening for the journal: given
         // them by the hand-off of the pool already (`Shared::open`).
         // Nothing is read without the identity at work (the lock closed):
         // said once, as a note to the keeper would wait unseen otherwise.
         let Some(keys) = self.service.signer() else {
             self.service.say_state("the events of the channels", Some("not read: the messenger has no identity at work (the lock is closed?)"), "read again");
-            return;
+            return None;
         };
         self.service.say_state("the events of the channels", None, "read again");
         let live = !matches!(raw.source, EventSource::Sync { .. });
@@ -1532,18 +1541,23 @@ impl Driver {
             None => self.service.on_event(&keys, &raw.json, live).await,
         };
         self.service.mark(Some("what the event led to, to the page".into()));
-        match outcome {
-            Ok(outcome) => self.apply(outcome).await,
+        let again = match outcome {
+            Ok(outcome) => {
+                self.apply(outcome).await;
+                false
+            }
             Err(e) => {
                 crate::log::clog!("an event was not taken: {e}");
                 self.spawn_asks();
+                self.service.on_event_failed(&raw.json, live).await
             }
-        }
+        };
         // A note to a keeper kept here: joins streaming in may want the
         // service of a phone.
         if raw.json["kind"] == communities_core::notes::KIND_WRAP && self.background.heard(&raw.json, now_secs()) {
             self.background_soon(false);
         }
+        again.then_some(raw)
     }
 
     /// The background of a phone read again, off the loop: the plugin's
@@ -1594,6 +1608,9 @@ impl Driver {
         // behind them waited minutes in the one queue (живой запуск
         // 2026-10-23: a join published at 18:54:30 taken at 18:58:26).
         let mut queue = Queue::default();
+        // The events whose handler failed once, read again from this time on
+        // (a storage error such as SQLITE_BUSY_SNAPSHOT passes).
+        let mut again: std::collections::VecDeque<(std::time::Instant, RawEvent)> = std::collections::VecDeque::new();
         loop {
             while let Ok(raw) = events.try_recv() {
                 queue.push(raw);
@@ -1601,20 +1618,29 @@ impl Driver {
             while let Ok(signal) = signals.try_recv() {
                 self.on_signal(signal);
             }
+            while again.front().is_some_and(|(at, _)| *at <= std::time::Instant::now()) {
+                if let Some((_, raw)) = again.pop_front() {
+                    queue.push(raw);
+                }
+            }
             if let Some(raw) = queue.next() {
                 let started = std::time::Instant::now();
                 let kind = raw.json["kind"].as_u64().unwrap_or(0);
                 *hold(&busy) = Some((format!("an event of kind {kind}"), started));
                 steps.set(Some(format!("an event of kind {kind}")));
-                steps.run(self.on_event(raw)).await;
+                if let Some(raw) = steps.run(self.on_event(raw)).await {
+                    again.push_back((std::time::Instant::now() + EVENT_AGAIN, raw));
+                }
                 *hold(&busy) = None;
                 steps.set(None);
                 slow(started, &format!("an event of kind {kind}"), "held the loop");
                 continue;
             }
+            let next_again = again.front().map(|(at, _)| tokio::time::Instant::from_std(*at));
             tokio::select! {
                 Some(raw) = events.recv() => queue.push(raw),
                 Some(signal) = signals.recv() => self.on_signal(signal),
+                () = tokio::time::sleep_until(next_again.unwrap_or_else(tokio::time::Instant::now)), if next_again.is_some() => {}
                 else => return,
             }
         }

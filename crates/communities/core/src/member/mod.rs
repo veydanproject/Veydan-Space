@@ -346,7 +346,7 @@ impl Member {
             let n = u32::try_from(n).unwrap_or(u32::MAX);
             let reason = if key_id == readers::SNAPSHOT_MARKER {
                 Wait::Snapshot
-            } else if key_id == ahead_marker(&scope_id) || key_id.starts_with("link:") {
+            } else if key_id == ahead_marker(&scope_id) || key_id.starts_with("link:") || key_id == db::channels::EARLY_MARKER {
                 Wait::Ahead
             } else {
                 if !scopes.contains_key(&scope_id) {
@@ -630,6 +630,23 @@ impl Member {
                     received_at: now,
                 };
                 db::channels::add_pending(&self.env.db, &row).await?;
+            }
+            // Dated past my clock: kept aside to be read at its date
+            // (`ChannelService::read_early`), bounded as what waits.
+            Verdict::Early(at) => {
+                if db::channels::count_pending(&self.env.db, cid).await? < db::channels::MAX_PENDING {
+                    let row = PendingRow {
+                        event_id: signed["id"].as_str().unwrap_or_default().to_string(),
+                        community_id: cid.clone(),
+                        scope_id: scope_id.clone(),
+                        epoch: i64::from(ev_epoch),
+                        key_id: db::channels::EARLY_MARKER.to_string(),
+                        event_json: serde_json::to_string(signed)?,
+                        created_at: *at,
+                        received_at: now,
+                    };
+                    db::channels::add_pending(&self.env.db, &row).await?;
+                }
             }
             Verdict::Refused(why) => tracing::info!(community = %cid, why, "an epoch event refused"),
         }

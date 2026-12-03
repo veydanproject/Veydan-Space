@@ -174,6 +174,25 @@ impl OpLog {
         self.rejected.get(id)
     }
 
+    /// Whether `id` is kept aside, waiting for its parents.
+    pub fn waits(&self, id: &OpId) -> bool {
+        self.waiting.contains_key(id)
+    }
+
+    /// `missing`, each with the date of the newest operation kept aside
+    /// that names it: a parent is dated no later than its child, so the
+    /// relays are asked for the journal up to it.
+    pub fn missing_dated(&self) -> Vec<(OpId, i64)> {
+        let mut out: std::collections::BTreeMap<OpId, i64> = std::collections::BTreeMap::new();
+        for op in self.waiting.values() {
+            for p in op.parents.iter().filter(|p| !self.ops.contains_key(*p) && !self.waiting.contains_key(*p)) {
+                let at = out.entry(p.clone()).or_insert(op.created_at);
+                *at = (*at).max(op.created_at);
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// Ids of parents that operations kept aside are waiting for.
     pub fn missing(&self) -> Vec<OpId> {
         let mut out: BTreeSet<OpId> = BTreeSet::new();
@@ -306,21 +325,32 @@ impl OpLog {
         }
     }
 
-    /// Operations kept aside whose parents are all here now.
+    /// Operations kept aside whose parents are all here now, and those that
+    /// waited for them in turn: one pass over what waits, then down the
+    /// children. A pass over all of it for every step down a chain was
+    /// O(chain × waiting), the whole of `MAX_WAITING_OPS` held at once.
     fn adopt_waiting(&mut self) {
-        loop {
-            let ready: Vec<OpId> = self
-                .waiting
-                .iter()
-                .filter(|(_, op)| op.parents.iter().all(|p| self.ops.contains_key(p)))
-                .map(|(id, _)| id.clone())
-                .collect();
-            if ready.is_empty() {
-                return;
+        if self.waiting.is_empty() {
+            return;
+        }
+        let mut children: HashMap<OpId, Vec<OpId>> = HashMap::new();
+        let mut ready: Vec<OpId> = Vec::new();
+        for (id, op) in self.waiting.iter() {
+            let mut here = true;
+            for p in op.parents.iter().filter(|p| !self.ops.contains_key(*p)) {
+                here = false;
+                children.entry(p.clone()).or_default().push(id.clone());
             }
-            for id in ready {
-                if let Some(op) = Arc::make_mut(&mut self.waiting).remove(&id) {
-                    Arc::make_mut(&mut self.ops).insert(id, op);
+            if here {
+                ready.push(id.clone());
+            }
+        }
+        while let Some(id) = ready.pop() {
+            let Some(op) = Arc::make_mut(&mut self.waiting).remove(&id) else { continue };
+            Arc::make_mut(&mut self.ops).insert(id.clone(), op);
+            for child in children.remove(&id).unwrap_or_default() {
+                if self.waiting.get(&child).is_some_and(|c| c.parents.iter().all(|p| self.ops.contains_key(p))) {
+                    ready.push(child);
                 }
             }
         }
@@ -838,6 +868,25 @@ mod tests {
         assert!(d.log.missing().is_empty());
         assert_eq!(d.log.state(), da.log.state());
         assert!(!d.log.state().staff_of(&u).unwrap().muted && d.log.state().staff_of(&w).unwrap().muted);
+    }
+
+    /// A chain kept aside child first (a relay hands the newest first) asks
+    /// for its one missing parent up to the date of its child, and comes in
+    /// whole, in one step, when that parent does.
+    #[test]
+    fn a_long_chain_kept_aside_comes_in_with_its_first_parent() {
+        let (base, [_, a, _, u, _]) = team();
+        let mut da = base.fork(&a);
+        let chain: Vec<Op> = (0..2000).map(|i| da.make(OpBody::SetMuted { who: u.clone(), muted: i % 2 == 0, until: None })).collect();
+        let mut d = base.fork(&u);
+        for op in chain.iter().skip(1).rev() {
+            assert!(matches!(d.log.insert(op.clone()), Insert::Waiting { .. }));
+        }
+        assert_eq!(d.log.missing_dated(), vec![(chain[0].id(), chain[1].created_at)]);
+        assert!(d.log.waits(&chain[1].id()) && !d.log.waits(&chain[0].id()));
+        assert_eq!(d.log.insert(chain[0].clone()), Insert::Applied);
+        assert_eq!(d.log.waiting_len(), 0);
+        assert_eq!(d.log.state(), da.log.state());
     }
 
     #[test]

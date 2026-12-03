@@ -898,15 +898,15 @@ async fn a_link_with_the_card_of_its_server_leads_there() {
     bob.shutdown().await;
 }
 
-/// Both devices of one person are past the list a start publishes, and a
+/// Both devices of one person are past the read of the list at the start
+/// and what it publishes (nothing, when there is nothing to say), and a
 /// second is gone since: a change made now is dated after both, and the
 /// relay keeps it. Two revisions made in the same second on two devices
 /// are one `d` the relay keeps once, and the device whose word was dropped
 /// does not publish it again (a fix of the snapshot owed, not of this test).
 async fn lists_settled(a: &MessengerRuntime, b: &MessengerRuntime) {
     async fn past_start(rt: &MessengerRuntime) -> bool {
-        let rev = messenger_store::settings::get(rt.store(), messenger_dm::snapshot::KEY_REV).await.unwrap();
-        rev.is_some_and(|r| r != "0") && !rt.dm().relations_owed().await.unwrap()
+        rt.dm().relations_heard() && !rt.dm().relations_owed().await.unwrap()
     }
     until!("both lists past the start", past_start(a).await && past_start(b).await);
     tokio::time::sleep(Duration::from_millis(1_100)).await;

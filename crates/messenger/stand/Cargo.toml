@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Veydan Project
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
+
+[package]
+name = "messenger-stand"
+description = "The audit stand: real messenger runtimes against a local relay with fault knobs, named probes, a JSON report"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+messenger-core.workspace = true
+messenger-store.workspace = true
+# Without the engine of calls: the probes make no call, and libwebrtc
+# need not be built for them. By path, not from the workspace table:
+# cargo ignores `default-features = false` on an inherited dependency.
+messenger-runtime = { path = "../runtime", default-features = false }
+# The relay that retries its port (`local_relay_with`) and the secret
+# store kept in memory; without the testkit's own engine of calls.
+messenger-testkit = { path = "../testkit", default-features = false }
+nostr.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
+# The database the local relay keeps its events in, held by the stand as
+# well, so that a probe reads and deletes what the relay has. Already in
+# the tree through nostr-sdk's `local-relay`.
+nostr-memory = { version = "0.45", default-features = false }
+# The proxy between a device and the relay; `connect` adds no crate.
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+futures-util.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

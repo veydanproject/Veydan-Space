@@ -1180,6 +1180,48 @@ async fn a_handler_that_could_not_run_keeps_the_segment_for_the_next_restore() {
     assert_eq!(b.runtime.restored.load(Ordering::SeqCst), 1);
 }
 
+/// A process killed between the two databases at the end of an item: the
+/// queue of the messenger says done, the row of the segment here is not
+/// marked replayed. The next restore finds the version held and replayed
+/// whole, marks the row and is over, instead of waiting for an item no
+/// queue holds (and holding every catch-up of the runtime up for it).
+#[tokio::test]
+async fn a_restore_killed_between_the_two_databases_ends_on_the_next_run() {
+    let v = vault().await;
+    let engine = &v.engine;
+    let a = Device::new("dev-a").await;
+    let oct = seg(ArchiveScope::Dm, 2026, 10);
+    a.store.hold(&oct, &[&id(1), &id(2)]);
+    let (ops, _) = a.collect(engine).await;
+    let hash = ops[0].payload["hash"].as_str().unwrap().to_string();
+
+    let b = Device::new("dev-b").await;
+    // The ops come while the messenger does not run: the row waits.
+    b.arch.provide_runtime(None, None);
+    b.apply(engine, &ops).await;
+    let st = archive::load(&b.core.db, &oct.entity_id()).await.unwrap().unwrap();
+    assert!(st.replayed_hash.is_empty());
+    // What the run before the kill left: the file read and replayed whole,
+    // its item done in the messenger's database, the row not marked here.
+    {
+        let mut inner = b.store.inner();
+        inner.held.insert(hash.clone(), oct.entity_id());
+        inner.local.insert(oct.entity_id(), [id(1), id(2)].into_iter().collect());
+        inner.replayed.insert(oct.entity_id(), [id(1), id(2)].into_iter().collect());
+        let meta = SegmentMeta { hash: hash.clone(), ..built(&oct, &BTreeSet::new()).meta };
+        inner.queue.insert(oct.entity_id(), Queued { meta, status: "done", build: String::new() });
+    }
+
+    b.arch.provide_runtime(Some(b.runtime.clone()), None);
+    b.drain(engine).await;
+
+    let st = archive::load(&b.core.db, &oct.entity_id()).await.unwrap().unwrap();
+    assert_eq!(st.replayed_hash, hash, "the row is marked");
+    assert_eq!(b.runtime.restored.load(Ordering::SeqCst), 1, "the restore is over");
+    assert!(b.replayed().is_empty(), "nothing replayed twice");
+    assert_eq!(b.store.inner().downloads, 0, "nothing downloaded again");
+}
+
 /// A full quota and a read-only account (grace) pause the writing: the
 /// cycle goes on, the reason is kept for the card and told to the UI, the
 /// segments of other devices are still restored, and the writing waits an

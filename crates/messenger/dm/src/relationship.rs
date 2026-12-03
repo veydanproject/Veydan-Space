@@ -27,8 +27,9 @@ pub enum MyContact {
     None,
     Approved,
     Declined,
-    /// Their request ran out (its term, or pushed out of a full queue):
-    /// nothing of theirs comes through until I add them myself.
+    /// Their request ran out by its term (a setting of mine): nothing of
+    /// theirs comes through until I add them myself. A request pushed out
+    /// of a full queue is not shut so (`DmService::cap_requests`).
     Expired,
 }
 
@@ -484,6 +485,11 @@ pub struct SignalOutcome {
     pub applied: bool,
     /// Answer with my own `dm_accept` so the peer leaves "request sent".
     pub confirm_back: bool,
+    /// My answer is owed whether or not it can go now: the peer's accept
+    /// made us mutual here. `confirm_back` is it when the accept is live;
+    /// a historical one is answered once the history caught up, unless a
+    /// newer accept of mine is known by then (`DmService::pay_confirm`).
+    pub owes_confirm: bool,
     pub system_line: Option<SystemLine>,
 }
 
@@ -493,14 +499,15 @@ pub struct SignalOutcome {
 ///
 /// Order is decided by `at` against the stored `last_signal_at` (a replay
 /// of history in any order cannot undo a newer signal), and historical
-/// signals never trigger an answer. `at` counts no further than my clock
+/// signals never trigger an answer at once (`owes_confirm` keeps it for
+/// later). `at` counts no further than my clock
 /// plus the skew (`FLOOR_SKEW_SECS`): a signal dated in the far future
 /// would stay the newest for good, and every later word of the peer,
 /// written with an honest clock, would be stale.
 pub fn apply_peer_signal(r: &Relationship, signal: Signal, at: i64, live: bool, now: i64) -> SignalOutcome {
     use PeerSignal as P;
     let at = at.min(now.saturating_add(FLOOR_SKEW_SECS));
-    let unchanged = SignalOutcome { next: *r, applied: false, confirm_back: false, system_line: None };
+    let unchanged = SignalOutcome { next: *r, applied: false, confirm_back: false, owes_confirm: false, system_line: None };
     if at < r.last_signal_at {
         return unchanged;
     }
@@ -519,7 +526,7 @@ pub fn apply_peer_signal(r: &Relationship, signal: Signal, at: i64, live: bool, 
         // Not applicable, but it still is the newest word of the peer.
         let mut next = *r;
         next.last_signal_at = at;
-        return SignalOutcome { next, applied: false, confirm_back: false, system_line: None };
+        return SignalOutcome { next, applied: false, confirm_back: false, owes_confirm: false, system_line: None };
     };
     let changed = target != r.peer_signal;
     let mut next = *r;
@@ -543,12 +550,8 @@ pub fn apply_peer_signal(r: &Relationship, signal: Signal, at: i64, live: bool, 
             P::Blocked | P::None => None,
         }
     };
-    SignalOutcome {
-        next,
-        applied: true,
-        confirm_back: live && changed && target == P::Approved && mine_approved,
-        system_line,
-    }
+    let owes_confirm = changed && target == P::Approved && mine_approved;
+    SignalOutcome { next, applied: true, confirm_back: live && owes_confirm, owes_confirm, system_line }
 }
 
 // ─── My actions ─────────────────────────────────────────────────────────────
@@ -1199,19 +1202,21 @@ mod tests {
         assert!(echo.applied && !echo.confirm_back);
         assert_eq!(echo.system_line, None);
 
-        // Historical accept: applied, never answered.
+        // Historical accept: applied, not answered at once, but owed (it
+        // is answered once the history caught up).
         let hist = apply_peer_signal(&mine, Signal::Accept, 10, false, NOW);
-        assert!(hist.applied && !hist.confirm_back);
+        assert!(hist.applied && !hist.confirm_back && hist.owes_confirm);
+        assert!(!echo.owes_confirm, "an echo owes nothing");
 
         // A stranger's accept is a request, not something to confirm.
         let stranger = apply_peer_signal(&rel(M::None, false, P::None, false), Signal::Accept, 10, true, NOW);
-        assert!(!stranger.confirm_back);
+        assert!(!stranger.confirm_back && !stranger.owes_confirm);
         assert!(!stranger.next.was_ever_mutual);
         assert_eq!(stranger.system_line, Some(SystemLine::RequestReceived));
 
         // While I block them nothing is answered or shown.
         let blocked = apply_peer_signal(&rel(M::Approved, true, P::None, false), Signal::Accept, 10, true, NOW);
-        assert!(blocked.applied && !blocked.confirm_back);
+        assert!(blocked.applied && !blocked.confirm_back && !blocked.owes_confirm);
         assert_eq!(blocked.system_line, None);
     }
 

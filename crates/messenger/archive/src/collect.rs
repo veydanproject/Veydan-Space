@@ -35,8 +35,9 @@
 
 use crate::segment::{self, RawRead};
 use crate::{
-    format_error, stops_replay, too_large, ArchiveMarks, ArchiveScope, ArchiveSink, ArchivedEvent, Body, Month, Replayed,
-    Replayer, SegmentId, SegmentMeta, AT_SKEW_SECS, FLUSH_INTERVAL_SECS, MAX_RECORDS, MAX_RECORD_BYTES, MAX_SEGMENT_BYTES,
+    format_error, left_for_another_try, refuses_for_good, stops_replay, too_large, ArchiveMarks, ArchiveScope, ArchiveSink,
+    ArchivedEvent, Body, Month, Replayed, Replayer, SegmentId, SegmentMeta, AT_SKEW_SECS, FLUSH_INTERVAL_SECS, MAX_RECORDS,
+    MAX_RECORD_BYTES, MAX_REPLAY_TRIES, MAX_SEGMENT_BYTES,
 };
 use async_trait::async_trait;
 use messenger_core::{envelope, Clock, MessengerError, PubKey, Result, Timestamp};
@@ -80,7 +81,8 @@ pub struct ReplayReport {
     /// Had already: by the ingress, or held by the archive before.
     pub duplicate: u64,
     pub ignored: u64,
-    /// The handler refused the event; it is left behind with a warning.
+    /// The handler refused the event for good, or failed on it
+    /// [`MAX_REPLAY_TRIES`] times; it is left behind with a warning.
     pub failed: u64,
     /// The file broke off; what came before was replayed.
     pub truncated: bool,
@@ -399,12 +401,18 @@ impl Archive {
     /// close to where it stopped (an event taken twice is a duplicate to
     /// the ingress). A refusal of the runtime for now (`NotLoggedIn`
     /// between sessions, a group or a server the device has no row for)
-    /// and a failure of the store stop the replay where it is; an event
-    /// the handler refuses is left behind with a warning and counted
-    /// `failed`, so the rest of the month comes.
+    /// and a failure of the store stop the replay where it is
+    /// ([`stops_replay`]). An event the handler refuses for good
+    /// ([`refuses_for_good`]) is left behind with a warning and counted
+    /// `failed`, so the rest of the month comes. An event whose handler
+    /// failed for a reason that may pass is not marked: its tries are
+    /// counted, the rest of the month goes on, and the replay ends with
+    /// [`crate::left_for_another_try`], so that the item is tried again
+    /// from what is held; after [`MAX_REPLAY_TRIES`] it is given up.
     pub(crate) async fn replay_held(&self, seg: &SegmentId, replayer: &dyn Replayer, report: &mut ReplayReport) -> Result<()> {
         let held = repo::unreplayed(&self.store, &seg.scope.as_key(), &seg.month.to_string()).await?;
         let mut batch: Vec<String> = Vec::with_capacity(REPLAY_BATCH.min(held.len()));
+        let mut left: Option<(u64, MessengerError)> = None;
         for (id, json) in held {
             match serde_json::from_str::<ArchivedEvent>(&json) {
                 Ok(event) => match replayer.replay(event).await {
@@ -416,8 +424,21 @@ impl Archive {
                         repo::mark_replayed(&self.store, &batch).await?;
                         return Err(e);
                     }
-                    Err(e) => {
+                    Err(e) if refuses_for_good(&e) => {
                         tracing::warn!(id = %id, error = %e, "archive: the handler refused a kept record; left behind");
+                        report.failed += 1;
+                    }
+                    Err(e) => {
+                        let tries = repo::note_replay_failed(&self.store, &id).await?;
+                        if tries < MAX_REPLAY_TRIES {
+                            // Not marked: the next try of the item takes it
+                            // from what is held.
+                            tracing::warn!(id = %id, tries, error = %e, "archive: the handler failed on a kept record; tried again later");
+                            let n = left.as_ref().map_or(0, |(n, _)| *n);
+                            left = Some((n + 1, e));
+                            continue;
+                        }
+                        tracing::warn!(id = %id, tries, error = %e, "archive: the handler failed on a kept record again and again; given up");
                         report.failed += 1;
                     }
                 },
@@ -432,7 +453,11 @@ impl Archive {
                 batch.clear();
             }
         }
-        repo::mark_replayed(&self.store, &batch).await
+        repo::mark_replayed(&self.store, &batch).await?;
+        match left {
+            Some((n, last)) => Err(left_for_another_try(n, &last)),
+            None => Ok(()),
+        }
     }
 
     /// Keep the records of a file read from the storage (the order of the
