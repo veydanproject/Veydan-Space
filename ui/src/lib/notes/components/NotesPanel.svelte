@@ -405,6 +405,10 @@
               {/if}
             </div>
           </div>
+          {#if isTrash}
+          <!-- DS-STUB: the caption of the trash — no hint element of a list header in the design system; the base `.hint` text style. -->
+          <p class="hint trash-note">{$t('notes_trash_server_note')}</p>
+          {/if}
           <div class="list-scroll">
             <NotesList
               notes={displayList}
@@ -657,6 +661,7 @@
     min-width: 140px;
   }
 
+  .trash-note { margin: 0; padding: 0 var(--sp-4) var(--sp-3); }
   .list-header {
     padding: var(--sp-4) var(--sp-4) var(--sp-3);
     display: flex;

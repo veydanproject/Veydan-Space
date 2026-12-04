@@ -2718,6 +2718,90 @@ async fn my_file_is_shown_from_here_and_the_same_file_again_uploads_nothing() {
     assert!(w.hosts.puts.load(Ordering::SeqCst) > puts, "uploaded again");
 }
 
+/// A file this device fetched from someone else's post lives by the
+/// retention of whoever put it up, which may be the shortest (3 days): sent
+/// again here it goes as those chunks only within a day and a half of that
+/// post, whatever my own retention; then it goes up anew, and from then on
+/// it is mine and keeps the window of my retention.
+#[tokio::test]
+async fn a_fetched_file_is_sent_again_by_its_chunks_only_within_the_shortest_window() {
+    const DAY: i64 = 24 * 3600;
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1, H2]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let video = dir.path().join("film.mp4");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 233) as u8).collect();
+    std::fs::write(&video, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, crate::media::NewFile::at(&video)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    let id = owner.svc.media_send(&owner.keys, &row.id, None, &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}")).0;
+    w.pump(&all).await;
+    let out = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let got = reader.svc.media_fetch(&cid, &id, out.path(), &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("fetch: {e}"));
+    // The reader posts it in a channel of his own on the same hosts.
+    let mine = create(&w, &reader, JoinMode::Open, History::Open, &[H1, H2]).await;
+    reader.svc.set_media_retention_days(Some(14));
+    let send = || {
+        let (svc, keys, cid, path) = (reader.svc.clone(), reader.keys.clone(), mine.clone(), got.clone());
+        async move {
+            let (row, _) = svc.media_placeholder_file(&keys, &cid, crate::media::NewFile::at(&path)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+            svc.media_send(&keys, &row.id, None, &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+        }
+    };
+    let puts = || w.hosts.puts.load(Ordering::SeqCst);
+    w.clock.advance(DAY);
+    let before = puts();
+    send().await;
+    assert_eq!(puts(), before, "a day after the post: its chunks again");
+    w.clock.advance(DAY);
+    send().await;
+    let again = puts();
+    assert!(again > before, "two days after: up anew, though my retention keeps a week");
+    // Now it went up from here: my window, a week of 14 days.
+    w.clock.advance(5 * DAY);
+    send().await;
+    assert_eq!(puts(), again, "five days after my upload: reused");
+}
+
+/// The chunks of my file go with the type the app says (brief for an
+/// account that keeps its media a few days), to every host, and as bytes
+/// until it says; a cover is a picture whatever it says.
+#[tokio::test]
+async fn the_chunks_of_my_file_go_with_the_type_the_app_says() {
+    let w = World::new();
+    let owner = w.node().await;
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1, H2]).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let send = |name: &'static str, seed: u32| {
+        let (svc, keys, cid, path) = (owner.svc.clone(), owner.keys.clone(), cid.clone(), dir.path().join(name));
+        async move {
+            std::fs::write(&path, (0..200_000u32).map(|i| ((i + seed) % 229) as u8).collect::<Vec<u8>>()).unwrap_or_else(|e| panic!("{e}"));
+            let (row, _) = svc.media_placeholder_file(&keys, &cid, crate::media::NewFile::at(&path)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+            let (id, _) = svc.media_send(&keys, &row.id, None, &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+            let item = svc.history(&keys, &cid, 50, None).await.unwrap_or_else(|e| panic!("{e}")).items.into_iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post"));
+            messenger_media::MediaDescriptor::from_envelope(&Envelope::parse(item.media_json.as_deref().unwrap_or("")).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"))
+        }
+    };
+    let types = |d: &messenger_media::MediaDescriptor| {
+        let t = w.hosts.types.lock().unwrap_or_else(|e| e.into_inner());
+        d.chunks.iter().flat_map(|c| [H1, H2].map(|h| t.get(&(h.to_string(), c.sha256.clone())).cloned())).collect::<Vec<_>>()
+    };
+    let plain = send("a.bin", 0).await;
+    assert!(types(&plain).iter().all(|t| t.as_deref() == Some(messenger_media::backend::CHUNK_TYPE)), "{:?}", types(&plain));
+    owner.svc.set_media_chunk_type(messenger_media::backend::BRIEF_TYPE);
+    let brief = send("b.bin", 7).await;
+    assert!(!brief.chunks.is_empty());
+    assert!(types(&brief).iter().all(|t| t.as_deref() == Some(messenger_media::backend::BRIEF_TYPE)), "{:?}", types(&brief));
+    let rgba: Vec<u8> = (0..64u32 * 64).flat_map(|i| [(i % 251) as u8, 30, 200, 255]).collect();
+    let png = messenger_avatar::png_of_rgba(64, 64, &rgba).unwrap_or_else(|e| panic!("png: {e:?}"));
+    let cover = owner.svc.upload_cover(&owner.keys, &cid, &png).await.unwrap_or_else(|e| panic!("cover: {e}"));
+    let t = w.hosts.types.lock().unwrap_or_else(|e| e.into_inner()).get(&(H1.to_string(), cover.sha.clone())).cloned();
+    assert_eq!(t.as_deref(), Some("image/jpeg"), "a cover is never brief");
+}
+
 /// A video picked on a phone goes as the copy made of it, with the frame
 /// the page took: the post and a comment carry its preview and size to the
 /// reader, and so does the same file sent again (no chunk goes up, the

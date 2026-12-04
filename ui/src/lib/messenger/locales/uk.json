@@ -760,7 +760,7 @@
     "msg_media_err_server": "Сховище тимчасово недоступне.",
     "msg_media_err_rejected": "Сховище відхилило запит.",
     "msg_media_err_file_not_found": "Файлу більше немає на диску.",
-    "msg_media_err_not_found": "Файл більше недоступний у сховищі.",
+    "msg_media_err_not_found": "Файл більше не зберігається на сервері: строк зберігання минув.",
     "msg_media_err_chunk_hash_mismatch": "Файл надійшов пошкодженим. Спробуйте ще раз.",
     "msg_media_err_file_hash_mismatch": "Файл не відповідає опису, тому його відкинуто.",
     "msg_media_err_interrupted": "Передачу перервано.",

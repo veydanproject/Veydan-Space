@@ -378,6 +378,9 @@ fn serve(
     rt: &Arc<MessengerRuntime>,
     #[cfg(desktop)] desktop: Arc<desktop_notify::DesktopNotify>,
 ) -> Vec<Task> {
+    // The chunks of a file go with the type the account's retention says,
+    // asked as every attempt of an upload starts.
+    rt.media().set_chunk_types(Some(Arc::new(PlanChunkTypes(app.clone()))));
     let mut tasks = vec![
         spawn_relay_status_watcher(app.clone(), rt.clone()),
         spawn_manifest_refresher(rt.clone()),
@@ -407,6 +410,29 @@ fn serve(
         desktop,
     ));
     tasks
+}
+
+/// The type of the chunks of a file of a chat (`messenger_media::ChunkTypes`)
+/// by how long the account at work keeps its media, as the module `cloud`
+/// says through its seam `CloudPlan`: brief below the free days; without
+/// the module, without an account or when it cannot say, as bytes.
+struct PlanChunkTypes(tauri::AppHandle);
+
+#[async_trait::async_trait]
+impl messenger_media::ChunkTypes for PlanChunkTypes {
+    async fn chunk_type(&self) -> &'static str {
+        let days = match veydan_shell::seams::seam::<dyn veydan_shell::seams::CloudPlan, _, _>(&self.0) {
+            Some(plan) => plan.media_retention_days().await.unwrap_or(None),
+            None => None,
+        };
+        chunk_type_of(days)
+    }
+}
+
+/// `messenger_media::backend::chunk_type` of the seam's days (`None`: no
+/// account, or not known) against the free retention of the app.
+fn chunk_type_of(days: Option<u64>) -> &'static str {
+    messenger_media::backend::chunk_type(days, veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS)
 }
 
 /// What waits in the chats changed: the count on the icon follows.
@@ -2677,6 +2703,21 @@ mod tests {
 
         async fn is_unlocked(&self) -> bool {
             self.0.secret_box(SECRET_BOX).is_unlocked()
+        }
+    }
+
+    /// The chunks of a chat file are brief only for an account that keeps
+    /// its media above none and below the free days; no account (`None`
+    /// from the seam), a seam that fails (also `None`), the free days, more
+    /// and no limit go as bytes.
+    #[test]
+    fn the_chunks_of_a_chat_file_are_brief_only_below_the_free_days() {
+        use messenger_media::backend::{BRIEF_TYPE, CHUNK_TYPE};
+        for days in [3, 7, 13] {
+            assert_eq!(chunk_type_of(Some(days)), BRIEF_TYPE, "{days}");
+        }
+        for days in [Some(veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS), Some(365), Some(0), None] {
+            assert_eq!(chunk_type_of(days), CHUNK_TYPE, "{days:?}");
         }
     }
 

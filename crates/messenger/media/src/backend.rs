@@ -79,6 +79,35 @@ impl From<BackendError> for MessengerError {
 
 pub type BackendResult<T> = std::result::Result<T, BackendError>;
 
+/// The type the chunks of a file of a chat or a channel go with: bytes,
+/// nothing to render.
+pub const CHUNK_TYPE: &str = "application/octet-stream";
+
+/// The type of the chunks of a file put up by an account that chose to
+/// keep its media less than the free retention (`chunk_type`). A media
+/// server of Veydan keeps a blob by the rule of the key that put it up,
+/// typed by the Content-Type of its first upload, and holds a retention
+/// shorter than the free one only to blobs of this type: so nobody who
+/// chose a few days shortens the life of someone else's file by putting
+/// its bytes up again. A server that knows no such rule (an older one, a
+/// private one, an S3 bucket) stores the blob with this type as with any
+/// other and keeps it by its catch-all rule: the type is harmless there,
+/// and nobody reads it back (a chunk is fetched by its hash, whatever the
+/// server says it is).
+pub const BRIEF_TYPE: &str = "application/x-veydan-brief";
+
+/// The type the chunks of a file go with, by how long the account at work
+/// keeps its media at the time of the upload, days: `Some(0)` no limit,
+/// `None` no account or not known. A retention above none and below
+/// `free_days` (the free retention of the app) is brief; any other goes
+/// as the chunks always went.
+pub fn chunk_type(retention_days: Option<u64>, free_days: u64) -> &'static str {
+    match retention_days {
+        Some(days) if days > 0 && days < free_days => BRIEF_TYPE,
+        _ => CHUNK_TYPE,
+    }
+}
+
 #[async_trait]
 pub trait BlobBackend: Send + Sync {
     /// Base under which blobs are readable: `<public_base>/<sha256>`.
@@ -94,6 +123,13 @@ pub trait BlobBackend: Send + Sync {
         self.put(sha256, bytes.to_vec()).await?;
         sent.fetch_add(len, Ordering::Relaxed);
         Ok(())
+    }
+    /// `put_counted` of a chunk of a file that goes with `content_type`
+    /// (`chunk_type`). A backend that cannot keep a type stores it as
+    /// `put_counted` does.
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
+        let _ = content_type;
+        self.put_counted(sha256, bytes, sent).await
     }
     /// Store a blob that is served with `content_type` (a public blob).
     /// A backend that cannot keep a type stores it as `put` does.
@@ -358,14 +394,18 @@ impl BlobBackend for S3Backend {
     }
 
     async fn put(&self, sha256: &str, bytes: Vec<u8>) -> BackendResult<()> {
-        self.put_typed(sha256, bytes, "application/octet-stream").await
+        self.put_typed(sha256, bytes, CHUNK_TYPE).await
+    }
+
+    async fn put_counted(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>) -> BackendResult<()> {
+        self.put_counted_typed(sha256, bytes, sent, CHUNK_TYPE).await
     }
 
     /// Streamed. The name of a blob is the SHA-256 of its bytes, so it is
     /// the payload hash SigV4 signs; a wrong one is refused by the store.
-    async fn put_counted(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>) -> BackendResult<()> {
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
         let body = Payload { bytes, sha256: sha256.to_string(), sent: Some(sent) };
-        self.put_payload(sha256, body, "application/octet-stream").await
+        self.put_payload(sha256, body, content_type).await
     }
 
     /// The content type is signed with the request and kept by the store,
@@ -570,13 +610,18 @@ impl BlobBackend for BlossomBackend {
     }
 
     async fn put(&self, sha256: &str, bytes: Vec<u8>) -> BackendResult<()> {
-        self.put_typed(sha256, bytes, "application/octet-stream").await
+        self.put_typed(sha256, bytes, CHUNK_TYPE).await
     }
 
-    /// Streamed; `x-sha-256` names the blob the server must find.
     async fn put_counted(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>) -> BackendResult<()> {
+        self.put_counted_typed(sha256, bytes, sent, CHUNK_TYPE).await
+    }
+
+    /// Streamed; `x-sha-256` names the blob the server must find, and the
+    /// Content-Type the rule it keeps the blob by (`BRIEF_TYPE`).
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
         let body = Payload { bytes, sha256: sha256.to_string(), sent: Some(sent) };
-        self.put_payload(body, "application/octet-stream").await
+        self.put_payload(body, content_type).await
     }
 
     async fn put_typed(&self, sha256: &str, bytes: Vec<u8>, content_type: &str) -> BackendResult<()> {
@@ -610,7 +655,8 @@ pub struct MemoryBackend {
     /// (`None` = never): the connection dropped mid-transfer.
     pub die_after_puts: Arc<Mutex<Option<u32>>>,
     pub put_calls: Arc<Mutex<u32>>,
-    /// Content type of every blob stored by `put_typed`.
+    /// Content type of every blob stored by `put_typed` or
+    /// `put_counted_typed`.
     pub content_types: Arc<Mutex<HashMap<String, String>>>,
     pub delete_calls: Arc<Mutex<u32>>,
     pub base: String,
@@ -721,6 +767,13 @@ impl BlobBackend for MemoryBackend {
         sent.fetch_add(early, Ordering::Relaxed);
         self.put(sha256, bytes.to_vec()).await?;
         sent.fetch_add(len - early, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
+        check_content_type(content_type)?;
+        self.put_counted(sha256, bytes, sent).await?;
+        self.content_types.lock().unwrap().insert(sha256.to_string(), content_type.to_string());
         Ok(())
     }
 
@@ -907,12 +960,37 @@ mod tests {
 
     #[test]
     fn content_types() {
-        for ok in ["image/jpeg", "image/png", "application/octet-stream", "text/plain; charset=utf-8"] {
+        for ok in ["image/jpeg", "image/png", "application/octet-stream", "text/plain; charset=utf-8", CHUNK_TYPE, BRIEF_TYPE] {
             assert!(valid_content_type(ok), "{ok}");
         }
         for bad in ["", "jpeg", "/jpeg", "image/", "image/jpeg\r\nx-evil: 1", "image/jpég", &format!("image/{}", "a".repeat(130))] {
             assert!(!valid_content_type(bad), "{bad:?}");
         }
+    }
+
+    /// Brief only above none and below the free retention: 3, 7 and 13 of
+    /// 14 days; the free days, more, no limit, no account and a retention
+    /// not known go as the chunks always went.
+    #[test]
+    fn the_type_of_chunks_follows_the_retention() {
+        for days in [3, 7, 13] {
+            assert_eq!(chunk_type(Some(days), 14), BRIEF_TYPE, "{days}");
+        }
+        for days in [Some(14), Some(365), Some(0), None] {
+            assert_eq!(chunk_type(days, 14), CHUNK_TYPE, "{days:?}");
+        }
+        assert_eq!(CHUNK_TYPE, "application/octet-stream");
+    }
+
+    /// A chunk put typed keeps its type in memory; one put plain keeps
+    /// none, as a picture keeps its own.
+    #[tokio::test]
+    async fn memory_backend_keeps_the_type_of_a_chunk() {
+        let m = MemoryBackend::new("mem://t");
+        let sha = crate::crypto::sha256_hex(b"c");
+        m.put_counted_typed(&sha, Bytes::from_static(b"c"), Arc::default(), BRIEF_TYPE).await.unwrap();
+        assert_eq!(m.content_type(&sha).as_deref(), Some(BRIEF_TYPE));
+        assert!(m.put_counted_typed(&sha, Bytes::from_static(b"c"), Arc::default(), "brief").await.is_err(), "a type without a slash");
     }
 
     /// SigV4 signs a header value with its spaces collapsed and its ends
@@ -1259,7 +1337,45 @@ mod tests {
         assert_eq!(header(r, "content-length"), body.len().to_string());
         assert!(header(r, "transfer-encoding").is_empty());
         assert_eq!(header(r, "x-sha-256"), sha);
+        assert_eq!(header(r, "content-type"), CHUNK_TYPE, "a chunk goes as bytes by default");
         assert_eq!(tag(&auth_event(r), "x"), Some(sha));
+    }
+
+    /// A brief chunk carries its type in the upload, streamed as any chunk;
+    /// a picture keeps its own type whatever the retention.
+    #[tokio::test]
+    async fn blossom_brief_chunk_carries_its_type() {
+        let server = MockServer::start().await;
+        let body = chunk();
+        let sha = crate::crypto::sha256_hex(&body);
+        Mock::given(method("PUT")).and(path("/upload")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        let b = BlossomBackend::new(&server.uri(), Keys::generate()).unwrap();
+        let sent = Arc::new(AtomicU64::new(0));
+        b.put_counted_typed(&sha, Bytes::from(body.clone()), sent.clone(), BRIEF_TYPE).await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), body.len() as u64);
+        let jpeg = b"\xff\xd8 a jpeg".to_vec();
+        let jsha = crate::crypto::sha256_hex(&jpeg);
+        b.put_typed(&jsha, jpeg, "image/jpeg").await.unwrap();
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(header(&seen[0], "content-type"), BRIEF_TYPE);
+        assert_eq!(header(&seen[0], "x-sha-256"), sha);
+        assert_eq!(seen[0].body, body);
+        assert_eq!(header(&seen[1], "content-type"), "image/jpeg");
+    }
+
+    /// The same on S3: the type is signed with the request.
+    #[tokio::test]
+    async fn s3_brief_chunk_signs_its_type() {
+        let server = MockServer::start().await;
+        let body = chunk();
+        let sha = crate::crypto::sha256_hex(&body);
+        Mock::given(method("PUT")).and(path(format!("/avatars/{sha}"))).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        s3(&server).put_counted_typed(&sha, Bytes::from(body), Arc::default(), BRIEF_TYPE).await.unwrap();
+        let seen = server.received_requests().await.unwrap();
+        assert_eq!(header(&seen[0], "content-type"), BRIEF_TYPE);
+        let signed = header(&seen[0], "authorization");
+        let signed = signed.split("SignedHeaders=").nth(1).unwrap().split(',').next().unwrap();
+        assert!(signed.split(';').any(|h| h == "content-type"), "{signed}");
     }
 
     #[tokio::test]

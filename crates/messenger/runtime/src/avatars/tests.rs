@@ -342,7 +342,11 @@ fn plan_checks_and_touches_when_due() {
     let f = facts(Some(mine('a', T0 - TOUCH_EVERY_SECS)), Some(Some(url.clone())));
     assert_eq!(
         plan(&f),
-        vec![Step::Check { server_id: "m".into(), sha: sha('a') }, Step::Touch { url: url.clone(), server_id: "m".into(), sha: sha('a') }]
+        vec![
+            Step::Check { server_id: "m".into(), sha: sha('a') },
+            Step::Touch { url: url.clone(), server_id: "m".into(), sha: sha('a') },
+            Step::TouchOther { url: format!("https://n.example/{}", sha('a')), server_id: "n".into(), sha: sha('a') },
+        ]
     );
     // The file is fetched first: everything after needs it.
     let mut f = facts(Some(mine('a', T0 - CHECK_EVERY_SECS)), Some(Some(url.clone())));
@@ -459,6 +463,101 @@ fn plan_looks_after_every_copy_on_its_own_server() {
     f.bases.remove(0);
     f.known.remove(0);
     assert_eq!(plan(&f), vec![Step::Rehost { sha: sha('a') }]);
+}
+
+/// Every server of mine is read by hash when a touch is due, not only those
+/// of the copies this device knows: a device that took the avatar on from
+/// kind 0 knows one copy, and the other server, which has the blob in its
+/// index too, would forget it and take it out of the shared bucket.
+#[test]
+fn plan_touches_every_server_of_mine_by_hash() {
+    let url = format!("https://m.example/{}", sha('a'));
+    let second = format!("https://n.example/{}", sha('a'));
+    let third = format!("https://o.example/{}", sha('a'));
+    let other = |u: &str, id: &str| Step::TouchOther { url: u.to_string(), server_id: id.into(), sha: sha('a') };
+    let touch = |u: &str, id: &str| Step::Touch { url: u.to_string(), server_id: id.into(), sha: sha('a') };
+    let check = |id: &str| Step::Check { server_id: id.into(), sha: sha('a') };
+    // One copy known, two servers: both read, the second as best effort.
+    let one = |at| own_avatar::OwnAvatar { copies_json: copies_json(&[("m", &url)]), ..mine('a', at) };
+    assert_eq!(plan(&facts(Some(one(T0 - TOUCH_EVERY_SECS)), Some(Some(url.clone())))), vec![check("m"), touch(&url, "m"), other(&second, "n")]);
+    // Nothing read before the interval.
+    assert_eq!(plan(&facts(Some(one(T0 - TOUCH_EVERY_SECS + 1)), Some(Some(url.clone())))), vec![check("m")]);
+    assert_eq!(plan(&facts(Some(one(T0 - CHECK_EVERY_SECS + 1)), Some(Some(url.clone())))), vec![]);
+    // The device that put it up knows both copies: no server twice.
+    let two = own_avatar::OwnAvatar { copies_json: copies_json(&[("m", &url), ("n", &second)]), ..mine('a', T0 - TOUCH_EVERY_SECS) };
+    assert_eq!(
+        plan(&facts(Some(two.clone()), Some(Some(url.clone())))),
+        vec![check("m"), check("n"), touch(&url, "m"), touch(&second, "n")]
+    );
+    // A third server: read as best effort, after the copies.
+    let mut f = facts(Some(two), Some(Some(url.clone())));
+    f.bases.push(("o".into(), "https://o.example/".into()));
+    f.known.push(("o".into(), "https://o.example/".into()));
+    assert_eq!(plan(&f), vec![check("m"), check("n"), touch(&url, "m"), touch(&second, "n"), other(&third, "o")]);
+    // One known copy, three servers: the two others best effort.
+    let mut f = facts(Some(one(T0 - TOUCH_EVERY_SECS)), Some(Some(url.clone())));
+    f.bases.push(("o".into(), "https://o.example".into()));
+    f.known.push(("o".into(), "https://o.example".into()));
+    assert_eq!(plan(&f), vec![check("m"), touch(&url, "m"), other(&second, "n"), other(&third, "o")]);
+    // Named on a server in use that cannot be written now: its copy waits,
+    // and no server is read by hash meanwhile (the row stays due).
+    let mut f = facts(Some(one(T0 - TOUCH_EVERY_SECS)), Some(Some(second.clone())));
+    f.own = Some(own_avatar::OwnAvatar { url: second.clone(), server_id: Some("n".into()), copies_json: copies_json(&[("n", &second)]), ..mine('a', T0 - TOUCH_EVERY_SECS) });
+    f.bases.remove(1);
+    assert_eq!(plan(&f), vec![]);
+}
+
+/// A picture on a server that is not mine is read where it is, and from no
+/// server of mine: as before.
+#[test]
+fn plan_reads_no_server_of_mine_for_a_picture_elsewhere() {
+    let foreign = format!("https://elsewhere.example/{}", sha('a'));
+    let row = own_avatar::OwnAvatar { url: foreign.clone(), server_id: Some("x".into()), ..mine('a', T0 - TOUCH_EVERY_SECS) };
+    // Not a relay's word yet: nothing (the move waits for it).
+    let mut f = facts(Some(row.clone()), Some(Some(foreign.clone())));
+    f.fresh = false;
+    assert_eq!(plan(&f), vec![]);
+    // A copy of it listed on a server of mine is looked after there, and
+    // the other servers of mine are not read by hash.
+    let mine_copy = format!("https://m.example/{}", sha('a'));
+    let listed = own_avatar::OwnAvatar { copies_json: copies_json(&[("x", &foreign), ("m", &mine_copy)]), ..row.clone() };
+    let mut g = facts(Some(listed), Some(Some(foreign.clone())));
+    g.fresh = false;
+    assert_eq!(
+        plan(&g),
+        vec![Step::Check { server_id: "m".into(), sha: sha('a') }, Step::Touch { url: mine_copy, server_id: "m".into(), sha: sha('a') }]
+    );
+    // No server of mine at all: kept alive where it is.
+    f.bases.clear();
+    f.known.clear();
+    assert_eq!(plan(&f), vec![Step::KeepAlive { url: foreign.clone(), sha: sha('a') }]);
+    // A group's picture elsewhere (a private server's): kept alive there alone.
+    let mut g = kept("g", 'a', T0 - TOUCH_EVERY_SECS);
+    g.url = foreign.clone();
+    g.server_id = None;
+    assert_eq!(group_plan(&group_facts(Some(g), Some(&foreign), true)), vec![GroupStep::KeepAlive { url: foreign, sha: sha('a') }]);
+}
+
+#[test]
+fn group_plan_touches_every_server_of_mine_by_hash() {
+    let url = format!("https://m.example/{}", sha('a'));
+    let second = format!("https://n.example/{}", sha('a'));
+    let third = format!("https://o.example/{}", sha('a'));
+    let other = |u: &str, id: &str| GroupStep::TouchOther { url: u.to_string(), server_id: id.into(), sha: sha('a') };
+    let touch = |u: &str, id: &str| GroupStep::Touch { url: u.to_string(), server_id: id.into(), sha: sha('a') };
+    // Taken on from the log: one copy known; nothing read before the interval.
+    let mut row = kept("g", 'a', T0 - TOUCH_EVERY_SECS + 1);
+    row.checked_at = T0;
+    assert_eq!(group_plan(&group_facts(Some(row.clone()), Some(&url), true)), vec![]);
+    row.touched_at = T0 - TOUCH_EVERY_SECS;
+    assert_eq!(group_plan(&group_facts(Some(row.clone()), Some(&url), true)), vec![touch(&url, "m"), other(&second, "n")]);
+    // Both copies known: no server twice; a third one best effort.
+    row.copies_json = copies_json(&[("m", &url), ("n", &second)]);
+    let mut f = group_facts(Some(row), Some(&url), true);
+    assert_eq!(group_plan(&f), vec![touch(&url, "m"), touch(&second, "n")]);
+    f.bases.push(("o".into(), "https://o.example".into()));
+    f.known.push(("o".into(), "https://o.example".into()));
+    assert_eq!(group_plan(&f), vec![touch(&url, "m"), touch(&second, "n"), other(&third, "o")]);
 }
 
 // ─── Mine ───────────────────────────────────────────────────────────────────
@@ -806,6 +905,59 @@ async fn the_keeper_looks_after_the_second_copy_where_it_is() {
     assert!(fresh.iter().any(|u| u.starts_with(&format!("{}?k=", row.url))), "{fresh:?}");
     assert!(fresh.iter().any(|u| u.starts_with(&format!("{url2}?k="))), "{fresh:?}");
     assert_eq!(r.row().await.unwrap().touched_at, T0, "not touched until every copy was");
+}
+
+/// A device that knows one copy of my avatar (it took the avatar on from
+/// kind 0) reads the other server of mine by hash as well; that read
+/// failing is no lost copy: nothing is put back and the row is touched.
+#[tokio::test]
+async fn the_keeper_reads_my_other_server_by_hash_and_shrugs_off_its_failure() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (s1, s2) = (MockServer::start().await, MockServer::start().await);
+    for s in [&s1, &s2] {
+        Mock::given(method("PUT")).and(path("/upload")).respond_with(ResponseTemplate::new(200)).mount(s).await;
+        Mock::given(method("HEAD")).respond_with(ResponseTemplate::new(200)).mount(s).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory().await.unwrap();
+    let media = MediaService::new(store.clone(), Arc::new(MemorySecretStore::unlocked()), dir.path()).unwrap();
+    for (id, s, prio) in [("one", &s1, 10), ("two", &s2, 20)] {
+        local_blossom(&store, id, s.uri(), prio).await;
+    }
+    // The network of the test serves the first host; the second does not answer.
+    let r = rig_with_media(store, media, MemoryBackend::new(&s1.uri()), Keys::generate(), MemNet::default(), dir);
+    let row = r.set(bmp(64, 64, [33, 66, 99])).await;
+    r.backend.blobs.lock().unwrap().insert(row.sha256.clone(), std::fs::read(r.own_file(&row.sha256)).unwrap());
+    let url2 = format!("{}/{}", s2.uri(), row.sha256);
+    // As a device that took it on knows it: the one copy kind 0 names.
+    let one = copies_json(&[("one", &row.url)]);
+    own_avatar::set(&r.store, &own_avatar::OwnAvatar { copies_json: one, ..row.clone() }).await.unwrap();
+    let puts2 = requests(&s2.received_requests().await.unwrap(), "PUT");
+
+    // Nothing read before the interval.
+    r.clock.advance(TOUCH_EVERY_SECS - 1);
+    assert!(!r.av.keep(&r.keys).await.unwrap().iter().any(|s| matches!(s, Step::Touch { .. } | Step::TouchOther { .. })));
+    assert!(r.net.fresh.lock().unwrap().is_empty());
+
+    r.clock.advance(1);
+    let steps = r.av.keep(&r.keys).await.unwrap();
+    assert_eq!(
+        steps,
+        vec![
+            Step::Touch { url: row.url.clone(), server_id: "one".into(), sha: row.sha256.clone() },
+            Step::TouchOther { url: url2.clone(), server_id: "two".into(), sha: row.sha256.clone() },
+        ]
+    );
+    let fresh = r.net.fresh.lock().unwrap().clone();
+    assert!(fresh[0].starts_with(&format!("{}?k=", row.url)), "the known copy first: {fresh:?}");
+    assert!(fresh[1].starts_with(&format!("{url2}?k=")), "{fresh:?}");
+    // The second host did not answer: nothing put back, nothing failed.
+    assert_eq!(requests(&s2.received_requests().await.unwrap(), "PUT"), puts2);
+    let now = r.row().await.unwrap();
+    assert_eq!(now.touched_at, T0 + TOUCH_EVERY_SECS, "touched as the known copy was");
+    assert_eq!(now.url, row.url);
+    assert_eq!(r.picture().await.as_deref(), Some(row.url.as_str()));
 }
 
 // ─── Others ─────────────────────────────────────────────────────────────────
@@ -1429,6 +1581,7 @@ fn group_plan_looks_after_the_picture_of_a_group_i_manage() {
         vec![
             GroupStep::Check { server_id: "m".into(), sha: sha('a') },
             GroupStep::Touch { url: url.clone(), server_id: "m".into(), sha: sha('a') },
+            GroupStep::TouchOther { url: format!("https://n.example/{}", sha('a')), server_id: "n".into(), sha: sha('a') },
         ]
     );
     // Set by another manager or another device of mine: taken on, the file fetched first.

@@ -18,6 +18,8 @@
   interface Props {
     content: string;
     resolveSrc: ResolveSrc;
+    /** The way back from a blob URL the editor shows to the path the text keeps. */
+    unresolveSrc?: ResolveSrc;
     /** The note's attachments; a link to one not among them shows «File deleted». Null: not read yet. */
     knownAttachments?: KnownAttachments | null;
     placeholder: string;
@@ -31,7 +33,7 @@
     autofocus?: boolean;
   }
 
-  let { content, resolveSrc, knownAttachments = null, placeholder, onchange, onwiki, onwikilink, ontpl, autofocus = false }: Props = $props();
+  let { content, resolveSrc, unresolveSrc = (s: string) => s, knownAttachments = null, placeholder, onchange, onwiki, onwikilink, ontpl, autofocus = false }: Props = $props();
 
   let hostEl: HTMLElement | null = $state(null);
   let editor: Editor | null = null;
@@ -59,7 +61,7 @@
   onMount(() => {
     editor = new Editor({
       element: hostEl!,
-      extensions: noteExtensions(resolveSrc),
+      extensions: noteExtensions(resolveSrc, unresolveSrc),
       content,
       contentType: 'markdown',
       autofocus: autofocus ? 'end' : false,

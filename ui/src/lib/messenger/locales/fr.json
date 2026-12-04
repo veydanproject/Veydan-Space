@@ -760,7 +760,7 @@
     "msg_media_err_server": "Le stockage est temporairement indisponible.",
     "msg_media_err_rejected": "Le stockage a refusé la demande.",
     "msg_media_err_file_not_found": "Le fichier n'est plus sur le disque.",
-    "msg_media_err_not_found": "Le fichier n'est plus disponible sur le stockage.",
+    "msg_media_err_not_found": "Le fichier n’est plus conservé sur le serveur : sa durée de conservation est écoulée.",
     "msg_media_err_chunk_hash_mismatch": "Le fichier est arrivé endommagé. Réessayez.",
     "msg_media_err_file_hash_mismatch": "Le fichier ne correspond pas à sa description et a été rejeté.",
     "msg_media_err_interrupted": "Le transfert a été interrompu.",

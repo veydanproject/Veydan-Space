@@ -128,6 +128,8 @@ cloud_recovery_status cloud all
 cloud_redeem cloud all
 cloud_restore_peek cloud all
 cloud_restore_with_words cloud all
+cloud_retention_reset cloud all
+cloud_retention_set cloud all
 cloud_status cloud all
 cloud_trustees_check cloud all
 cloud_trustees_disable cloud all
@@ -399,6 +401,7 @@ note_attachment_add notes desktop
 note_attachment_add_from_path notes all
 note_attachment_delete notes all
 note_attachment_fetch notes all
+note_attachment_keep notes all
 note_attachment_list notes all
 note_attachment_open notes desktop
 note_attachment_read notes all

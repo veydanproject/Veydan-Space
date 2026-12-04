@@ -760,7 +760,7 @@
     "msg_media_err_server": "Depolama geçici olarak kullanılamıyor.",
     "msg_media_err_rejected": "Depolama isteği reddetti.",
     "msg_media_err_file_not_found": "Dosya artık diskte yok.",
-    "msg_media_err_not_found": "Dosya artık depolamada mevcut değil.",
+    "msg_media_err_not_found": "Dosya artık sunucuda saklanmıyor: saklama süresi doldu.",
     "msg_media_err_chunk_hash_mismatch": "Dosya hasarlı geldi. Tekrar deneyin.",
     "msg_media_err_file_hash_mismatch": "Dosya açıklamasıyla eşleşmiyor ve atıldı.",
     "msg_media_err_interrupted": "Aktarım kesildi.",

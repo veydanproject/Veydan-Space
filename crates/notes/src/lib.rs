@@ -41,6 +41,7 @@
 #[cfg(test)]
 mod command_futures;
 mod attachments;
+mod attachments_clean;
 mod binding;
 #[cfg(desktop)]
 pub mod capture;
@@ -336,6 +337,7 @@ pub fn module() -> Module {
                 attachments::note_attachment_fetch,
                 attachments::note_attachment_read,
                 attachments::note_attachment_delete,
+                attachments::note_attachment_keep,
                 #[cfg(desktop)]
                 attachments::note_attachment_open,
                 attachments::note_attachment_save,

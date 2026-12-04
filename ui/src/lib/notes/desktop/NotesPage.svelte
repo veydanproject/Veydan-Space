@@ -412,6 +412,10 @@
           </button>
         </div>
       </div>
+      {#if isTrash}
+        <!-- DS-STUB: the caption of the trash — no hint element of a list header in the design system; the base `.hint` text style. -->
+        <p class="hint trash-note">{$t('notes_trash_server_note')}</p>
+      {/if}
       <div class="list-scroll" class:table-view={viewMode === 'table'}>
         {#if viewMode === 'table'}
           <NotesTable
@@ -592,6 +596,7 @@
     box-shadow: var(--pane-highlight), var(--pane-shadow);
   }
 
+  .trash-note { margin: 0; padding: 0 var(--sp-4) var(--sp-3); }
   /* Always two rows: the title with its buttons (back the sidebar, create or the trash's), then the
      field, the sort and the view on one line that never wraps. */
   .list-header {

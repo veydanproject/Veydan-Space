@@ -34,7 +34,7 @@
 //! Public blobs (an avatar) skip all of that: one small piece, not
 //! encrypted, stored whole on as many of the enabled servers as asked.
 
-use crate::backend::{valid_content_type, BackendError, BackendResult, BlobBackend, BlossomBackend, S3Backend, S3Config};
+use crate::backend::{valid_content_type, BackendError, BackendResult, BlobBackend, BlossomBackend, S3Backend, S3Config, CHUNK_TYPE};
 use crate::control::{pauses, Control, TransferCtx, CANCEL, CHUNK_SLOTS, INTERRUPT, PAUSE, SMALL_RESERVED, WORKERS};
 use crate::descriptor::{mime_for, safe_name, MediaDescriptor};
 use crate::download::{self, BlobFetcher, DownloadOutcome, DownloadState, HttpFetcher};
@@ -372,6 +372,15 @@ fn stop_reason(stop: u8) -> Option<&'static str> {
     (stop == INTERRUPT).then_some(repo::REASON_INTERRUPTED)
 }
 
+/// What type the chunks of a file go with (`backend::chunk_type`), asked
+/// by the service as every attempt of an upload starts: the app knows how
+/// long the account at work keeps its media, the messenger does not.
+#[async_trait::async_trait]
+pub trait ChunkTypes: Send + Sync {
+    /// `backend::CHUNK_TYPE` or `backend::BRIEF_TYPE`.
+    async fn chunk_type(&self) -> &'static str;
+}
+
 #[derive(Clone)]
 pub struct MediaService {
     store: Store,
@@ -396,6 +405,9 @@ pub struct MediaService {
     chunk_size: Option<u64>,
     /// Tests and offline development: use this instead of configured servers.
     fixed_backend: Option<Arc<dyn BlobBackend>>,
+    /// Who says the type of the chunks of an upload (`set_chunk_types`);
+    /// none: `CHUNK_TYPE`.
+    chunk_types: Arc<Mutex<Option<Arc<dyn ChunkTypes>>>>,
     /// Base time of one request about a public blob.
     public_timeout: Duration,
     /// See `CLEANUP_GRACE`.
@@ -440,6 +452,7 @@ impl MediaService {
             retry_delays: RETRY_DELAYS.to_vec(),
             chunk_size: None,
             fixed_backend: None,
+            chunk_types: Arc::default(),
             public_timeout: PUBLIC_TIMEOUT,
             cleanup_grace: CLEANUP_GRACE,
             ask_wait: ASK_WAIT,
@@ -458,6 +471,23 @@ impl MediaService {
         self.fixed_backend = Some(backend);
         self.fetcher = fetcher;
         self
+    }
+
+    /// Who says the type of the chunks of every upload from now on, asked
+    /// as each attempt starts (a retry, a resume, one taken up after a
+    /// restart): the app, by how long the account keeps its media. `None`:
+    /// they go as `CHUNK_TYPE`. Shared by every clone of the service.
+    pub fn set_chunk_types(&self, types: Option<Arc<dyn ChunkTypes>>) {
+        *self.chunk_types.lock().unwrap_or_else(|e| e.into_inner()) = types;
+    }
+
+    /// The type the chunks of an attempt starting now go with.
+    async fn chunk_type(&self) -> &'static str {
+        let types = self.chunk_types.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match types {
+            Some(t) => t.chunk_type().await,
+            None => CHUNK_TYPE,
+        }
     }
 
     /// Other waits before the automatic retries (tests, tools).
@@ -1544,7 +1574,9 @@ impl MediaService {
                 let _ = tx.send((done, serde_json::to_string(state).unwrap_or_else(|_| "{}".into()), ack));
                 Some(saved)
             };
-            let params = UploadParams { path: &path, caption: caption.clone(), batch: None, resume, chunk_size: self.chunk_size };
+            // The type of the chunks as the account keeps its media now.
+            let content_type = self.chunk_type().await;
+            let params = UploadParams { path: &path, caption: caption.clone(), batch: None, resume, chunk_size: self.chunk_size, content_type };
             let ctx = self.ctx(control, meter.live(), row.size.max(0) as u64);
             let outcome = tokio::select! {
                 outcome = upload::upload(backend.as_ref(), params, &ctx, &on_chunk) => outcome,
@@ -2350,6 +2382,49 @@ mod tests {
     }
 
     const MIB: usize = 1024 * 1024;
+
+    /// The app's word on the type of chunks, as it stands now.
+    struct Types(Mutex<&'static str>, AtomicU64);
+    #[async_trait]
+    impl ChunkTypes for Types {
+        async fn chunk_type(&self) -> &'static str {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// Every chunk of a file goes with the type the app says as the upload
+    /// starts (brief for an account that keeps its media a few days), a
+    /// later upload with what it says then; without a word, as bytes. A
+    /// picture keeps its own type whatever the word.
+    #[tokio::test]
+    async fn chunks_go_with_the_type_the_app_says_and_pictures_keep_theirs() {
+        let r = rig().await;
+        let types_of = |d: &MediaDescriptor| d.chunks.iter().map(|c| r.backend.content_type(&c.sha256)).collect::<Vec<_>>();
+        let path = file(&r, "a.bin", 2 * MIB + 5).await;
+        let t = r.svc.queue_upload(&path, "chat", "p1").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert!(types_of(&d).iter().all(|t| t.as_deref() == Some(CHUNK_TYPE)), "no word: bytes");
+
+        let types = Arc::new(Types(Mutex::new(crate::backend::BRIEF_TYPE), AtomicU64::new(0)));
+        r.svc.set_chunk_types(Some(types.clone()));
+        let path = file(&r, "b.bin", 2 * MIB + 7).await;
+        let t = r.svc.queue_upload(&path, "chat", "p2").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert!(types_of(&d).iter().all(|t| t.as_deref() == Some(crate::backend::BRIEF_TYPE)), "{:?}", types_of(&d));
+        assert_eq!(types.1.load(Ordering::SeqCst), 1, "asked once as the attempt starts");
+
+        let jpeg = content(4_000);
+        let sha = crate::crypto::sha256_hex(&jpeg);
+        r.svc.upload_public(&r.keys, jpeg, "image/jpeg", 1).await.unwrap();
+        assert_eq!(r.backend.content_type(&sha).as_deref(), Some("image/jpeg"), "a picture is never brief");
+
+        *types.0.lock().unwrap() = CHUNK_TYPE;
+        let path = file(&r, "c.bin", MIB + 9).await;
+        let t = r.svc.queue_upload(&path, "chat", "p3").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert!(types_of(&d).iter().all(|t| t.as_deref() == Some(CHUNK_TYPE)), "the word of now");
+    }
 
     #[tokio::test]
     async fn round_trip_of_a_multi_chunk_file() {

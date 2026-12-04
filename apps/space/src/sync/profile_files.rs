@@ -515,37 +515,44 @@ impl<'a> BlobIndex<'a> {
         Ok(name)
     }
 
-    /// The blob of a file read for a snapshot. A large one is looked for
-    /// first: a collect cut short (a launch, the network, the app closed)
-    /// sent it already, and the next one does not send it again.
-    async fn upload(&mut self, data: &[u8]) -> CmdResult<String> {
+    /// The blob of a file read for a snapshot, and whether this walk wrote
+    /// it (`false`: found in the vault). A large one is looked for first: a
+    /// collect cut short (a launch, the network, the app closed) sent it
+    /// already, and the next one does not send it again.
+    async fn upload(&mut self, data: &[u8]) -> CmdResult<(String, bool)> {
         if data.len() as u64 >= LOOK_FIRST {
             let name = self.engine.blob_name(data);
             if self.exists(&name).await? {
-                return Ok(name);
+                return Ok((name, false));
             }
         }
-        self.put(data).await
+        Ok((self.put(data).await?, true))
     }
 
-    /// Just before the snapshot goes out: a blob found or written longer
-    /// than `RECHECK_AFTER` ago may have been taken by the GC of another
-    /// device since (a walk of a large profile outlives its grace); one that
-    /// is gone is uploaded again from its file. A blob the head names
-    /// (`None` in `found`) is not looked at. The inner `Err` says why it
-    /// cannot be: the file is gone or changed since. `None` when a launch
-    /// waits for a profile of `held`.
+    /// Just before the snapshot goes out, the blobs no op in the vault
+    /// names yet are looked at again; one that is gone is uploaded again
+    /// from its file. A blob found in the vault, not written by this walk,
+    /// is looked at whatever its age: until the snapshot names it, it is
+    /// garbage to the GC of every other device — a phone, Notes, Pass
+    /// collect beside Space since 2026-12-04 (spec 9.2, rule 2) — which may
+    /// have marked it a day ago and delete it in the seconds between the
+    /// find and the push. A blob written by this walk is looked at once it
+    /// is `RECHECK_AFTER` old (a walk of a large profile outlives its
+    /// grace). A blob the head names (`None` in `found`) is not looked at:
+    /// the head op keeps it. One request per blob looked at, one after the
+    /// other. The inner `Err` says why it cannot be: the file is gone or
+    /// changed since. `None` when a launch waits for a profile of `held`.
     async fn recheck(
         &self,
         files: &[ManifestFile],
-        found: &[Option<(PathBuf, Instant)>],
+        found: &[Option<Taken>],
         held: &Held<'_>,
     ) -> CmdResult<Option<Result<(), String>>> {
         for (f, found) in files.iter().zip(found) {
-            let Some((abs, at)) = found else {
+            let Some(Taken { abs, at, written }) = found else {
                 continue;
             };
-            if at.elapsed() < RECHECK_AFTER {
+            if *written && at.elapsed() < RECHECK_AFTER {
                 continue;
             }
             let Some(exists) = held.unless_wanted(self.engine.blob_exists(&f.blob)).await else {
@@ -620,8 +627,17 @@ fn give_up_wanted(out: &mut LocalChanges, waits: &LaunchWaits, app: Option<&AppH
     }
 }
 
-/// A blob found in the vault longer ago than this is looked at again before
-/// the snapshot that names it goes out.
+/// A blob of a manifest a walk makes that the head does not name: the file
+/// it was read from, when, and whether the walk wrote it or found it in
+/// the vault (`BlobIndex::recheck`).
+struct Taken {
+    abs: PathBuf,
+    at: Instant,
+    written: bool,
+}
+
+/// A blob this walk wrote longer ago than this is looked at again before
+/// the snapshot that names it goes out; one it found, always.
 const RECHECK_AFTER: Duration = Duration::from_secs(60);
 
 /// A file this large is looked for in the vault before it is sent.
@@ -806,7 +822,7 @@ async fn build_manifest(
                             }
                             None => return Ok(None),
                         }
-                        found.push(None);
+                        found.push(kept(dir, f, trusted));
                         files.push(f.clone());
                     }
                     continue;
@@ -823,8 +839,13 @@ async fn build_manifest(
                     }
                     None => match held.unless_wanted(blobs.upload(&data)).await {
                         Some(put) => {
-                            found.push(Some((dir.join(&path), Instant::now())));
-                            put?
+                            let (blob, written) = put?;
+                            found.push(Some(Taken {
+                                abs: dir.join(&path),
+                                at: Instant::now(),
+                                written,
+                            }));
+                            blob
                         }
                         None => return Ok(None),
                     },
@@ -848,7 +869,7 @@ async fn build_manifest(
                 if let Some(f) = prev.files.iter().find(|f| f.path == rel) {
                     match held.unless_wanted(keep_last(blobs, f, trusted)).await {
                         Some(Ok(true)) => {
-                            found.push(None);
+                            found.push(kept(dir, f, trusted));
                             files.push(f.clone());
                         }
                         Some(Ok(false)) => {}
@@ -882,7 +903,11 @@ async fn build_manifest(
             None => None,
         };
         if let Some(blob) = reusable {
-            found.push(Some((abs, Instant::now())));
+            found.push(Some(Taken {
+                abs,
+                at: Instant::now(),
+                written: false,
+            }));
             files.push(ManifestFile {
                 path: rel,
                 blob,
@@ -896,11 +921,15 @@ async fn build_manifest(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Ok(Some(Err(format!("{rel}: {e}")))),
         };
-        let blob = match held.unless_wanted(blobs.upload(&data)).await {
+        let (blob, written) = match held.unless_wanted(blobs.upload(&data)).await {
             Some(put) => put?,
             None => return Ok(None),
         };
-        found.push(Some((abs, Instant::now())));
+        found.push(Some(Taken {
+            abs,
+            at: Instant::now(),
+            written,
+        }));
         files.push(ManifestFile {
             path: rel,
             blob,
@@ -909,7 +938,7 @@ async fn build_manifest(
         });
     }
     // The files of a database go in the order of the walk, as the others.
-    let mut listed: Vec<(ManifestFile, Option<(PathBuf, Instant)>)> =
+    let mut listed: Vec<(ManifestFile, Option<Taken>)> =
         files.into_iter().zip(found).collect();
     listed.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     let (files, found): (Vec<_>, Vec<_>) = listed.into_iter().unzip();
@@ -928,6 +957,16 @@ async fn keep_last(blobs: &BlobIndex<'_>, f: &ManifestFile, trusted: bool) -> Cm
         return Ok(true);
     }
     blobs.exists(&f.blob).await
+}
+
+/// What `recheck` looks at of a file `keep_last` took: nothing when the
+/// manifest is the head, whose op keeps the blob; else the blob it found.
+fn kept(dir: &Path, f: &ManifestFile, trusted: bool) -> Option<Taken> {
+    (!trusted).then(|| Taken {
+        abs: dir.join(&f.path),
+        at: Instant::now(),
+        written: false,
+    })
 }
 
 /// Lease ops only: a tiny payload, never waits on profile files. A
@@ -2960,6 +2999,9 @@ mod tests {
     struct Requests {
         looks: std::sync::atomic::AtomicUsize,
         puts: std::sync::atomic::AtomicUsize,
+        /// A key the GC of another device deletes right after the first
+        /// look that finds it.
+        vanish: std::sync::Mutex<Option<String>>,
     }
 
     struct Counting {
@@ -2994,7 +3036,18 @@ mod tests {
             self.n
                 .looks
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.exists(key).await
+            let found = self.inner.exists(key).await?;
+            let vanish = {
+                let mut vanish = self.n.vanish.lock().unwrap();
+                match vanish.as_deref() {
+                    Some(k) if found && k == key => vanish.take(),
+                    _ => None,
+                }
+            };
+            if vanish.is_some() {
+                self.inner.delete(key).await?;
+            }
+            Ok(found)
         }
     }
 
@@ -3085,7 +3138,9 @@ mod tests {
         n.puts.store(0, SeqCst);
         let healed = build!(&mut blobs, &changed, false);
         assert_eq!(healed.to_json(), changed.to_json());
-        assert_eq!((n.looks.load(SeqCst), n.puts.load(SeqCst)), (3, 1));
+        // Three looks of the walk, then the two blobs it found looked at
+        // again before the snapshot; the one it wrote, not.
+        assert_eq!((n.looks.load(SeqCst), n.puts.load(SeqCst)), (5, 1));
         assert!(engine.blob_exists(gone).await.unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3484,6 +3539,78 @@ mod tests {
             assert_eq!(built.files.len(), 2);
             assert_eq!(n.puts.load(SeqCst), puts);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A blob the walk found in the vault is looked at again before the
+    /// snapshot goes out, however young the find: until the snapshot names
+    /// it, the GC of a phone or of Notes beside Space may delete it (spec
+    /// 9.2, rule 2), and here one does right after the find. The walk
+    /// uploads it again from its file, and the manifest names a blob that
+    /// is there.
+    #[tokio::test]
+    async fn a_blob_found_in_the_vault_is_looked_at_again_before_the_snapshot() {
+        use crate::sync::registries_tests::write;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let root = crate::db::test_dir();
+        let (vault, firefox) = (root.join("vault"), root.join("firefox-profile"));
+        let n = std::sync::Arc::new(Requests::default());
+        let storage = Counting {
+            inner: veydan_sync::LocalDir::new(&vault),
+            n: n.clone(),
+        };
+        let vmk = veydan_sync::Vmk::from_base64(&format!("{}=", "A".repeat(43))).unwrap();
+        let engine = Engine::with_key(Box::new(storage), &vmk, "vault", "device");
+        let cache = HashCache::default();
+        let locks = crate::browser::ProfileLocks::default();
+        let waits = locks.launch_waits();
+        let held = Held {
+            waits: &waits,
+            ids: vec!["pr-1".into()],
+        };
+        write(&firefox.join("prefs.js"), b"user_pref(\"a\", 1);");
+        let large = vec![7u8; LOOK_FIRST as usize];
+        write(&firefox.join("places.sqlite"), &large);
+        let blob = engine.blob_name(&large);
+        let build = || async {
+            let mut blobs = BlobIndex {
+                engine: &engine,
+                uploaded: BTreeSet::new(),
+            };
+            build_manifest(
+                &cache,
+                &mut blobs,
+                &firefox,
+                &Manifest::default(),
+                false,
+                false,
+                None,
+                &held,
+                &|_, _| {},
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        };
+        // A collect cut short sent the large file; no snapshot names it.
+        build().await;
+        assert!(engine.blob_exists(&blob).await.unwrap());
+
+        *n.vanish.lock().unwrap() = Some(veydan_sync::log::blob_key(&blob));
+        n.puts.store(0, SeqCst);
+        let built = build().await;
+        assert!(n.vanish.lock().unwrap().is_none(), "the find came first");
+        let named = built
+            .files
+            .iter()
+            .find(|f| f.path == "places.sqlite")
+            .unwrap();
+        assert_eq!(named.blob, blob);
+        // The small file goes up as always, the large one again.
+        assert_eq!(n.puts.load(SeqCst), 2);
+        assert!(engine.blob_exists(&blob).await.unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

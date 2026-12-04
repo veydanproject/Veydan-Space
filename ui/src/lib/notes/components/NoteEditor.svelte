@@ -18,6 +18,7 @@
   import NoteToolbar, { type EditorMode } from './NoteToolbar.svelte';
   import NoteRichEditor from './NoteRichEditor.svelte';
   import NoteFindBar from './NoteFindBar.svelte';
+  import { stripAttachmentLinks } from '$lib/notes/attachmentLinks';
   import NoteAttachments from './NoteAttachments.svelte';
   import NoteLinks from './NoteLinks.svelte';
   import NoteContext from './NoteContext.svelte';
@@ -365,6 +366,34 @@
     if (note?.id) void loadAttachments();
   });
 
+  /**
+   * Deletes an attachment by hand. Its links go out of the text first, saved through the normal
+   * path: a link left in the text would bring the file back from another device (the sync of
+   * notes lets a link win over a deletion). A failed save keeps the text and the file as they were.
+   */
+  async function removeAttachment(a: NoteAttachment) {
+    if (!note) return;
+    const id = note.id;
+    attachError = null;
+    const before = contentValue;
+    const stripped = stripAttachmentLinks(before, id, a.name);
+    if (stripped !== before) {
+      setContent(stripped);
+      await notesStore.save();
+      if (notesStore.saveStatus === 'failed' || notesStore.saveStatus === 'external') {
+        attachError = $t(notesStore.saveStatus === 'failed' ? 'note_status_error' : 'note_status_external');
+        if (note?.id === id) setContent(before);
+        return;
+      }
+    }
+    try {
+      await api.notes.attachmentDelete(id, a.name);
+    } catch (e) {
+      attachError = formatError(e);
+    }
+    await loadAttachments();
+  }
+
   /** Download a vault-only attachment into the note's directory. */
   async function fetchAttachment(a: NoteAttachment) {
     if (!note) return;
@@ -384,6 +413,18 @@
       if (note?.id !== id) return;
       await fetchAttachment(a);
     }
+  }
+
+  /** Keeps a file the device waits to remove; the list reloads and the line goes. */
+  async function keepAttachment(a: NoteAttachment) {
+    if (!note) return;
+    attachError = null;
+    try {
+      await api.notes.attachmentKeep(note.id, a.name);
+    } catch (e) {
+      attachError = formatError(e);
+    }
+    await loadAttachments();
   }
 
   /** Insert a Markdown link to the attachment at the cursor. */
@@ -499,6 +540,7 @@
     void ensureEntitiesLoaded();
     let unlisten: (() => void) | null = null;
     let unlistenSync: (() => void) | null = null;
+    let unlistenCleaned: (() => void) | null = null;
     let unlistenStatus: (() => void) | null = null;
     let unlistenTransfer: (() => void) | null = null;
     let disposed = false;
@@ -516,13 +558,17 @@
         void onOsDrop(event.payload.paths, event.payload.position.x, event.payload.position.y);
       }),
     ).then((un) => { if (disposed) un(); else unlisten = un; });
+    // The device removed files that were no longer in a text: the lines of the panel change
+    void import('@tauri-apps/api/event').then(({ listen }) =>
+      listen('notes://attachments-cleaned', () => { void loadAttachments(); }),
+    ).then((un) => { if (disposed) un(); else unlistenCleaned = un; });
     // Attachments pulled by vault sync for the open note
     void import('@tauri-apps/api/event').then(({ listen }) =>
       listen<string>('notes://attachments-changed', (event) => {
         if (event.payload === note?.id) void loadAttachments();
       }),
     ).then((un) => { if (disposed) un(); else unlistenSync = un; });
-    return () => { disposed = true; unlisten?.(); unlistenSync?.(); unlistenStatus?.(); unlistenTransfer?.(); };
+    return () => { disposed = true; unlisten?.(); unlistenSync?.(); unlistenCleaned?.(); unlistenStatus?.(); unlistenTransfer?.(); };
   });
 
   // Resizable history panel
@@ -967,9 +1013,11 @@
           error={attachError}
           oninsert={insertAttachmentLink}
           onchanged={loadAttachments}
+          onremove={removeAttachment}
           onpick={pickFiles}
           onrecord={(kind) => (recording = kind)}
           onfetch={fetchAttachment}
+          onkeep={keepAttachment}
         />
       {/if}
     </div>

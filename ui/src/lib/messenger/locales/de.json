@@ -760,7 +760,7 @@
     "msg_media_err_server": "Der Speicher ist vorübergehend nicht verfügbar.",
     "msg_media_err_rejected": "Der Speicher hat die Anfrage abgelehnt.",
     "msg_media_err_file_not_found": "Die Datei ist nicht mehr auf dem Datenträger.",
-    "msg_media_err_not_found": "Die Datei ist im Speicher nicht mehr verfügbar.",
+    "msg_media_err_not_found": "Die Datei ist auf dem Server nicht mehr gespeichert: Die Aufbewahrungsfrist ist abgelaufen.",
     "msg_media_err_chunk_hash_mismatch": "Die Datei ist beschädigt angekommen. Versuche es erneut.",
     "msg_media_err_file_hash_mismatch": "Die Datei stimmt nicht mit ihrer Beschreibung überein und wurde verworfen.",
     "msg_media_err_interrupted": "Die Übertragung wurde unterbrochen.",

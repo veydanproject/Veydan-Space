@@ -126,6 +126,8 @@ export const api = {
     attachmentFetch: (noteId: string, name: string) =>
       call<NoteAttachment>('note_attachment_fetch', { noteId, name }),
     attachmentDelete: (noteId: string, name: string) => call<void>('note_attachment_delete', { noteId, name }),
+    /** Keeps a file the device waits to remove; sync carries the decision to the other devices. */
+    attachmentKeep: (noteId: string, name: string) => call<void>('note_attachment_keep', { noteId, name }),
     attachmentOpen: (noteId: string, name: string) => call<void>('note_attachment_open', { noteId, name }),
     attachmentSave: (noteId: string, name: string, dest: string) =>
       call<void>('note_attachment_save', { noteId, name, dest }),

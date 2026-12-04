@@ -115,6 +115,32 @@ pub async fn refresh(
     }
 }
 
+/// Keeps the account a call of the server answered, as `refresh` keeps
+/// the one it asks for.
+async fn keep_answer(boxed: &dyn LockBox, account: Account) -> Result<Option<Account>, CloudError> {
+    write(boxed, &KeptAccount::of(&account, now()?)).await?;
+    Ok(Some(account))
+}
+
+/// The account chooses how many days the media of its chats is kept
+/// (`PUT /cloud/v1/retention`); the answer is the account, kept as
+/// `cloud_account_refresh` keeps it and returned the same way.
+pub async fn retention_set(
+    api: &dyn CloudApi,
+    boxed: &dyn LockBox,
+    days: u64,
+) -> Result<Option<Account>, CloudError> {
+    keep_answer(boxed, api.retention_set(days).await?).await
+}
+
+/// Back to the days of the plan (`DELETE /cloud/v1/retention`).
+pub async fn retention_reset(
+    api: &dyn CloudApi,
+    boxed: &dyn LockBox,
+) -> Result<Option<Account>, CloudError> {
+    keep_answer(boxed, api.retention_reset().await?).await
+}
+
 /// The box `cloud` of the app: the one offered as a seam (a test's), else
 /// the lock's.
 pub fn boxed<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn LockBox> {
@@ -177,6 +203,24 @@ pub async fn cloud_account_refresh<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<Option<Account>, CloudError> {
     refresh(crate::client(&app).as_ref(), boxed(&app).as_ref()).await
+}
+
+/// Chooses the days the media of chats is kept; answers as
+/// `cloud_account_refresh` does.
+#[tauri::command]
+pub async fn cloud_retention_set<R: Runtime>(
+    app: AppHandle<R>,
+    days: u64,
+) -> Result<Option<Account>, CloudError> {
+    retention_set(crate::client(&app).as_ref(), boxed(&app).as_ref(), days).await
+}
+
+/// Gives back the days of the plan; answers as `cloud_account_refresh` does.
+#[tauri::command]
+pub async fn cloud_retention_reset<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Option<Account>, CloudError> {
+    retention_reset(crate::client(&app).as_ref(), boxed(&app).as_ref()).await
 }
 
 /// The answer of `cloud_limits`: the plan and its limits as kept on this
@@ -399,6 +443,62 @@ mod tests {
             .await
             .expect_err("no host");
         assert_eq!(refused.code, code::NO_HOST);
+    }
+
+    /// The retention is chosen through the server, and the answer is kept
+    /// like a refreshed account; a cap refuses with `plan_limit`.
+    #[tokio::test]
+    async fn the_retention_is_chosen_and_kept() {
+        let fake = Fake::start(2).await;
+        fake.add_account();
+        let app = fake.app();
+        let shown = cloud_retention_set(app.handle().clone(), 7)
+            .await
+            .expect("set")
+            .expect("account");
+        assert_eq!(fake.log(), ["PUT /cloud/v1/retention"]);
+        let r = shown.retention.expect("retention");
+        assert_eq!((r.days, r.chosen, r.plan_days, r.steps), (7, Some(7), 14, vec![3, 7, 14]));
+        let kept = load(app.handle()).await.expect("load").expect("kept");
+        assert_eq!(kept.limits["media.retention_days"], 7);
+
+        let refused = cloud_retention_set(app.handle().clone(), 30)
+            .await
+            .expect_err("above the cap");
+        assert_eq!(refused.code, "plan_limit");
+        assert!(refused.message.contains("media.retention_max_days: 14"), "{}", refused.message);
+        let bad = cloud_retention_set(app.handle().clone(), 5).await.expect_err("step");
+        assert_eq!(bad.code, code::BAD_REQUEST);
+        let kept = load(app.handle()).await.expect("load").expect("kept");
+        assert_eq!(kept.limits["media.retention_days"], 7);
+
+        let back = cloud_retention_reset(app.handle().clone())
+            .await
+            .expect("reset")
+            .expect("account");
+        assert_eq!(fake.log().last().map(String::as_str), Some("DELETE /cloud/v1/retention"));
+        assert_eq!(back.retention.map(|r| (r.days, r.chosen)), Some((14, None)));
+        let kept = load(app.handle()).await.expect("load").expect("kept");
+        assert_eq!(kept.limits["media.retention_days"], 14);
+    }
+
+    /// An older server sends no `retention`; a partial one fills the rest.
+    #[test]
+    fn an_account_parses_with_and_without_retention() {
+        let mut body = serde_json::json!({
+            "npub": "ab", "state": "free", "plan": "free",
+            "until": null, "grace_until": null, "usage": null, "recovery": null,
+            "last_seen_at": null, "server_time": null, "subscription": null,
+        });
+        let old: Account = serde_json::from_value(body.clone()).expect("old");
+        assert_eq!(old.retention, None);
+        body["retention"] = serde_json::json!({ "days": 7, "chosen": 7, "plan_days": 14,
+            "min": 3, "max": 14, "steps": [3, 7, 14] });
+        let new: Account = serde_json::from_value(body.clone()).expect("new");
+        assert_eq!(new.retention.expect("r").steps, [3, 7, 14]);
+        body["retention"] = serde_json::json!({ "days": 7 });
+        let thin: Account = serde_json::from_value(body).expect("thin");
+        assert_eq!(thin.retention.map(|r| (r.days, r.chosen, r.steps.len())), Some((7, None, 0)));
     }
 
     /// The account of another identity, kept from before a key was

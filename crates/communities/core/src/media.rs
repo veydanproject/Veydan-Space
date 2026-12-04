@@ -329,10 +329,28 @@ impl UploadMeta {
     }
 }
 
-/// How long a file stored once goes again as its chunks (`reused`): the
-/// free hosts keep a file 14 days from its upload, and a new message of it
-/// keeps a week at least.
+/// The longest a file stored once goes again as its chunks (`reused`).
 pub const REUSE_SECS: i64 = 7 * 24 * 3600;
+
+/// How long a file stored once goes again as its chunks (`reused`), by
+/// the retention of the account that put it up (mine), days: a host keeps
+/// a file that long since it was last downloaded through that host, so a
+/// file is there at least that long from its upload, and a new message of
+/// it, sent within half of it, keeps half of it at least. A week at most;
+/// a week too when the retention is not known (`None`) or has no limit
+/// (`Some(0)`).
+pub fn reuse_secs(retention_days: Option<u64>) -> i64 {
+    match retention_days {
+        None | Some(0) => REUSE_SECS,
+        Some(days) => (i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(24 * 3600) / 2).min(REUSE_SECS),
+    }
+}
+
+/// The shortest retention an account may choose, days (the first step the
+/// Cloud offers). A file this device fetched lives by the retention of
+/// whoever put it up, which it does not know: it is sent again by its
+/// chunks only within `reuse_secs` of this, a day and a half.
+pub const SHORTEST_RETENTION_DAYS: u64 = 3;
 
 /// The hex SHA-256 of the file at `path`, read a piece at a time.
 fn file_sha256(path: &Path) -> Option<String> {
@@ -679,24 +697,56 @@ impl ChannelService {
         Some(Registered { map: &self.transfers, id: id.to_string(), control })
     }
 
+    /// How long the hosts keep a file of the account at work, days, as
+    /// the app knows it now (`None`: not known; `Some(0)`: no limit): how
+    /// long a file stored once is sent again by its chunks (`reuse_secs`).
+    pub fn set_media_retention_days(&self, days: Option<u64>) {
+        *self.env.retention_days.write().unwrap_or_else(|e| e.into_inner()) = days;
+    }
+
+    /// `set_media_retention_days` as told last.
+    pub fn media_retention_days(&self) -> Option<u64> {
+        *self.env.retention_days.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The type the chunks of my files go with from the next attempt of an
+    /// upload on (`messenger_media::backend::chunk_type` of the same
+    /// retention): brief when the account keeps its media less than the
+    /// free retention.
+    pub fn set_media_chunk_type(&self, content_type: &'static str) {
+        *self.env.chunk_type.write().unwrap_or_else(|e| e.into_inner()) = Some(content_type);
+    }
+
+    /// `set_media_chunk_type` as told last; bytes until it is.
+    pub fn media_chunk_type(&self) -> &'static str {
+        self.env.chunk_type.read().unwrap_or_else(|e| e.into_inner()).unwrap_or(messenger_media::backend::CHUNK_TYPE)
+    }
+
     /// What `d` was stored as, kept for the same file sent again
-    /// (`reused`); `at`: when its chunks went up.
-    async fn know_file(&self, d: &MediaDescriptor, at: i64) {
+    /// (`reused`); `at`: when its chunks went up; `mine`: from here (else
+    /// fetched from another's message).
+    async fn know_file(&self, d: &MediaDescriptor, at: i64, mine: bool) {
         let Ok(size) = i64::try_from(d.size) else { return };
-        if let Err(e) = db::content::put_known_file(&self.env.db, &d.sha256, size, &d.to_envelope().encode(), at).await {
+        if let Err(e) = db::content::put_known_file(&self.env.db, &d.sha256, size, &d.to_envelope().encode(), at, mine).await {
             tracing::warn!(error = %e, "a stored file was not noted");
         }
     }
 
     /// The file of `row` as the hosts hold it already: one this device
     /// sent or fetched before (`cm_known_files`, by its plaintext hash and
-    /// size), stored within `REUSE_SECS` on hosts of this channel, each of
-    /// which still has every chunk. Looked at only when a file of that
-    /// size is known: the file is read whole for its hash. `None`: it goes
-    /// up as a new file.
+    /// size), on hosts of this channel, each of which still has every
+    /// chunk, and stored lately enough: one I sent within `reuse_secs` of
+    /// my retention, one I fetched within that of the shortest
+    /// (`SHORTEST_RETENTION_DAYS`), as its chunks live by the retention of
+    /// whoever put them up. Looked at only when a file of that size is
+    /// known: the file is read whole for its hash. `None`: it goes up as a
+    /// new file.
     async fn reused(&self, keys: &Keys, row: &UploadRow, storage: &[String], meter: &ProgressMeter<'_>) -> Option<MediaDescriptor> {
         let size = tokio::fs::metadata(&row.path).await.ok()?.len();
-        let known = db::content::known_files(&self.env.db, i64::try_from(size).ok()?, self.now() - REUSE_SECS).await.ok()?;
+        let now = self.now();
+        let mine_since = now - reuse_secs(self.media_retention_days());
+        let others_since = now - reuse_secs(Some(SHORTEST_RETENTION_DAYS));
+        let known = db::content::known_files(&self.env.db, i64::try_from(size).ok()?, mine_since, others_since).await.ok()?;
         if known.is_empty() {
             return None;
         }
@@ -873,7 +923,7 @@ impl ChannelService {
                         // file sent again goes as these chunks.
                         db::content::put_local_file(&self.env.db, &id, &row.path).await?;
                         if fresh {
-                            self.know_file(&d, self.now()).await;
+                            self.know_file(&d, self.now(), true).await;
                         }
                         let mut row = row;
                         row.status = "sent".into();
@@ -977,7 +1027,9 @@ impl ChannelService {
                 let _ = tx.send((done, serde_json::to_string(state).unwrap_or_else(|_| "{}".into()), ack));
                 Some(saved)
             };
-            let params = UploadParams { path: &path, caption: row.caption.clone(), batch: row.batch.clone(), resume, chunk_size: None };
+            // The type of the chunks as the account keeps its media now.
+            let content_type = self.media_chunk_type();
+            let params = UploadParams { path: &path, caption: row.caption.clone(), batch: row.batch.clone(), resume, chunk_size: None, content_type };
             let ctx = TransferCtx { control: control.clone(), slots: self.chunk_slots.clone(), lane: None, workers: WORKERS, live: meter.live().clone() };
             let outcome = upload::upload(backend, params, &ctx, &on_chunk).await;
             drop(tx);
@@ -1099,7 +1151,7 @@ impl ChannelService {
         match ending {
             Ending::Done(path) => {
                 // The same file sent again goes as these chunks (`reused`).
-                self.know_file(&d, row.created_at).await;
+                self.know_file(&d, row.created_at, false).await;
                 meter.done(Some(path.to_string_lossy().into_owned()));
                 Ok(path)
             }
@@ -1548,5 +1600,80 @@ mod picked_tests {
         let mut src = Counted(&big, 0);
         assert_eq!(picked_preview(&mut src).unwrap_or_else(|e| panic!("{e}")), None);
         assert_eq!(src.1, MAX_COVER_INPUT_BYTES + 1);
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    const DAY: i64 = 24 * 3600;
+
+    /// A file stored once is sent again by its chunks within half of my
+    /// retention, a week at most.
+    #[test]
+    fn the_window_of_reuse_follows_my_retention() {
+        assert_eq!(reuse_secs(Some(3)), 3 * DAY / 2, "a day and a half");
+        assert_eq!(reuse_secs(Some(7)), 7 * DAY / 2);
+        assert_eq!(reuse_secs(Some(14)), 7 * DAY, "the free one");
+        assert_eq!(reuse_secs(Some(365)), 7 * DAY);
+        assert_eq!(reuse_secs(Some(u64::MAX)), 7 * DAY);
+        assert_eq!(reuse_secs(None), 7 * DAY, "not known");
+        assert_eq!(reuse_secs(Some(0)), 7 * DAY, "no limit");
+    }
+
+    /// With a retention of 3 days a file stored a day ago goes again as
+    /// its chunks, one stored two days ago goes up anew; the free retention,
+    /// none known and no limit keep the week.
+    #[tokio::test]
+    async fn a_stored_file_is_sent_again_within_half_of_my_retention() {
+        use crate::op::{History, JoinMode};
+        use crate::testkit::{World, H1};
+        use std::sync::atomic::Ordering;
+        let w = World::new();
+        let owner = w.node().await;
+        let channel = crate::service::NewChannel {
+            name: "News".into(),
+            about: String::new(),
+            picture: String::new(),
+            join: JoinMode::Open,
+            history: History::Open,
+            relays: vec!["wss://r1.example".into()],
+            storage: vec![H1.to_string()],
+        };
+        let (cid, _) = owner.svc.create(&owner.keys, channel).await.unwrap_or_else(|e| panic!("create: {e}"));
+        w.pump(&[&owner]).await;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("film.mp4");
+        std::fs::write(&path, (0..300_000u32).map(|i| (i % 239) as u8).collect::<Vec<u8>>()).unwrap_or_else(|e| panic!("{e}"));
+        let send = || {
+            let (svc, keys, cid, path) = (owner.svc.clone(), owner.keys.clone(), cid.clone(), path.clone());
+            async move {
+                let (row, _) = svc.media_placeholder_file(&keys, &cid, NewFile::at(&path)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+                svc.media_send(&keys, &row.id, None, &Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+            }
+        };
+        let puts = || w.hosts.puts.load(Ordering::SeqCst);
+        owner.svc.set_media_retention_days(Some(3));
+        send().await;
+        let first = puts();
+        assert!(first > 0);
+        w.clock.advance(DAY);
+        send().await;
+        assert_eq!(puts(), first, "a day after: reused");
+        w.clock.advance(DAY);
+        send().await;
+        let again = puts();
+        assert!(again > first, "two days after: uploaded again");
+        // Six days after that upload: within the week for the others.
+        w.clock.advance(6 * DAY);
+        for days in [Some(14), None, Some(0)] {
+            owner.svc.set_media_retention_days(days);
+            send().await;
+            assert_eq!(puts(), again, "{days:?}: reused");
+        }
+        owner.svc.set_media_retention_days(Some(3));
+        send().await;
+        assert!(puts() > again, "3 days: uploaded again");
     }
 }

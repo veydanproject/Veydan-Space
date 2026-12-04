@@ -7,7 +7,7 @@
 // (internal/vcloud-plan.md 4.2, 4.5, 4.6). No state here: the store and
 // the components read these.
 
-import type { CloudAccount, CloudAccountState, CloudAccountUsage, CloudKeptAccount, CloudStatus } from '$lib/cloud/api';
+import type { CloudAccount, CloudAccountState, CloudAccountUsage, CloudKeptAccount, CloudRetention, CloudStatus } from '$lib/cloud/api';
 
 /** The screen the page shows. */
 export type CloudView =
@@ -45,6 +45,8 @@ export interface ShownAccount {
   limits: Record<string, number>;
   usage: CloudAccountUsage | null;
   recovery: CloudAccount['recovery'];
+  /** How long the files of the chats are kept; only the server's answer knows it (none from an older server). */
+  retention: CloudRetention | null;
   /** Unix seconds of the server's answer kept on this device; null for a live one. */
   keptAt: number | null;
 }
@@ -61,6 +63,7 @@ export function shownAccount(status: CloudStatus | null): ShownAccount | null {
       limits: live.limits ?? {},
       usage: live.usage ?? null,
       recovery: live.recovery ?? null,
+      retention: live.retention ?? null,
       keptAt: null,
     };
   }
@@ -75,6 +78,7 @@ export function shownAccount(status: CloudStatus | null): ShownAccount | null {
     limits: kept.limits ?? {},
     usage: kept.usage,
     recovery: null,
+    retention: null,
     keptAt: kept.refreshed_at,
   };
 }

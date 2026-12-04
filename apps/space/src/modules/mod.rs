@@ -564,6 +564,19 @@ mod tests {
         }
     }
 
+    /// Spec 9.2, rule 2: every type Space registers, on a computer and on a
+    /// phone, is in one of the two lists of `gc` — the types that keep no
+    /// blob of format v1 in any build, and those that keep them — and in
+    /// one only; asked with a payload that hides a blob in every field
+    /// (the manifest of a snapshot too), no handler names one for a type
+    /// of the first list, and every handler of the second names some.
+    #[tokio::test]
+    async fn every_type_space_syncs_is_classed_for_the_blobs_of_format_v1() {
+        let registry = sync_registry();
+        registry.check_v1_classes().unwrap();
+        registry.check_no_v1_blob_refs().await.unwrap();
+    }
+
     /// The driver of the shell takes the parts from `Module::demo`; the
     /// tests of the demo data from `demo_parts`. Both name the same modules.
     #[test]

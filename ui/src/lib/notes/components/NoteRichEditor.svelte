@@ -3,6 +3,7 @@
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
+  import { unresolveAssetSrc } from '$lib/notes/unresolveSrc';
   import { onMount, tick } from 'svelte';
   import { Editor } from '@tiptap/core';
   import { convertFileSrc } from '@tauri-apps/api/core';
@@ -73,7 +74,7 @@
   onMount(() => {
     editor = new Editor({
       element: hostEl!,
-      extensions: noteExtensions(resolveSrc),
+      extensions: noteExtensions(resolveSrc, unresolveAssetSrc),
       content,
       contentType: 'markdown',
       editable: !readonly,
@@ -381,7 +382,8 @@
     const src = String(editor.getAttributes('image').src ?? '');
     const name = fileNameFromSrc(src);
     if (noteId && isRelative(src)) {
-      await downloadNoteAttachment(noteId, name);
+      // The image may come from another note (pasted); its path names the note.
+      await downloadNoteAttachment(/^attachments\/([^/]+)\//.exec(src)?.[1] ?? noteId, name);
       return;
     }
     await saveAs({ defaultPath: name }, async (dest) => {

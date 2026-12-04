@@ -321,6 +321,9 @@ pub struct UploadParams<'a> {
     pub resume: Option<UploadState>,
     /// Chunk size of a new upload instead of `chunk_size_for` (tests).
     pub chunk_size: Option<u64>,
+    /// The type every chunk goes with (`backend::chunk_type`): brief when
+    /// the account keeps its media less than the free retention.
+    pub content_type: &'a str,
 }
 
 fn modified(meta: &std::fs::Metadata) -> Option<Duration> {
@@ -465,7 +468,7 @@ pub async fn upload(
     let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
     let mut started_over = false;
     let sha256 = loop {
-        let work = store_chunks(backend, params.path, &key, &state, ctx, on_chunk);
+        let work = store_chunks(backend, params.path, &key, &state, ctx, on_chunk, params.content_type);
         let stored = tokio::select! {
             biased;
             stop = ctx.control.stopped() => {
@@ -549,6 +552,7 @@ async fn store_chunks(
     state: &Mutex<UploadState>,
     ctx: &TransferCtx,
     on_chunk: &(dyn Fn(u64, &UploadState) -> Saved + Send + Sync),
+    content_type: &str,
 ) -> Result<String> {
     let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
     let (size, chunk_size) = {
@@ -590,7 +594,7 @@ async fn store_chunks(
     let (tx, rx) = mpsc::channel::<Sealed>(SEALED_AHEAD);
     let rx = tokio::sync::Mutex::new(rx);
     let reader = seal_chunks(path, key, size, chunk_size, sent, put, tx);
-    let workers = futures_util::future::try_join_all((0..ctx.workers).map(|_| store_worker(backend, ctx, &rx, state, on_chunk)));
+    let workers = futures_util::future::try_join_all((0..ctx.workers).map(|_| store_worker(backend, ctx, &rx, state, on_chunk, content_type)));
     // The first chunk that fails for good stops the others where they are.
     let (sha256, _) = tokio::try_join!(reader, workers)?;
 
@@ -704,6 +708,7 @@ async fn store_worker(
     rx: &tokio::sync::Mutex<mpsc::Receiver<Sealed>>,
     state: &Mutex<UploadState>,
     on_chunk: &(dyn Fn(u64, &UploadState) -> Saved + Send + Sync),
+    content_type: &str,
 ) -> Result<()> {
     let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -726,7 +731,7 @@ async fn store_worker(
             on_chunk(ctx.live.confirmed(), s)
         };
         kept(saved).await?;
-        put_with_retry(backend, ctx, &chunk, slot).await?;
+        put_with_retry(backend, ctx, &chunk, slot, content_type).await?;
         let mut s = lock();
         s.store(chunk.index, ChunkRef { sha256: chunk.sha256.clone(), size: chunk.cipher.len() as u64 });
         on_chunk(ctx.live.confirmed(), &s);
@@ -734,8 +739,9 @@ async fn store_worker(
 }
 
 /// One chunk, in the slot taken for it, with a few quick retries for a
-/// server that hiccups. The slot is given back while waiting.
-async fn put_with_retry(backend: &dyn BlobBackend, ctx: &TransferCtx, chunk: &Sealed, slot: Slot) -> Result<()> {
+/// server that hiccups. The slot is given back while waiting. Every
+/// attempt goes with `content_type` (`UploadParams::content_type`).
+async fn put_with_retry(backend: &dyn BlobBackend, ctx: &TransferCtx, chunk: &Sealed, slot: Slot, content_type: &str) -> Result<()> {
     let mut slot = Some(slot);
     let mut attempt = 0;
     loop {
@@ -745,7 +751,7 @@ async fn put_with_retry(backend: &dyn BlobBackend, ctx: &TransferCtx, chunk: &Se
                 None => ctx.slot().await?,
             };
             let flight = ctx.live.begin(chunk.plain);
-            let r = backend.put_counted(&chunk.sha256, chunk.cipher.clone(), flight.sent.clone()).await;
+            let r = backend.put_counted_typed(&chunk.sha256, chunk.cipher.clone(), flight.sent.clone(), content_type).await;
             if r.is_ok() {
                 flight.confirm(chunk.index);
             }
@@ -824,7 +830,7 @@ mod tests {
     }
 
     fn params(path: &Path, resume: Option<UploadState>) -> UploadParams<'_> {
-        UploadParams { path, caption: None, batch: None, resume, chunk_size: Some(64 * KIB as u64) }
+        UploadParams { path, caption: None, batch: None, resume, chunk_size: Some(64 * KIB as u64), content_type: crate::backend::CHUNK_TYPE }
     }
 
     /// The last state handed out, and how many times.
@@ -1317,7 +1323,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Sealed>(SEALED_AHEAD);
         let rx = tokio::sync::Mutex::new(rx);
         let state = Mutex::new(UploadState::default());
-        let workers = futures_util::future::try_join_all((0..4).map(|_| store_worker(&backend, &ctx, &rx, &state, &|_, _| None)));
+        let workers = futures_util::future::try_join_all((0..4).map(|_| store_worker(&backend, &ctx, &rx, &state, &|_, _| None, crate::backend::CHUNK_TYPE)));
         let free = tokio::select! {
             _ = workers => panic!("the reader is still there"),
             free = async {

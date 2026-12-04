@@ -1356,6 +1356,10 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         }
     }
 
+    if clean {
+        keep(db, config::LAST_CLEAN_CYCLE_KEY, &Utc::now().to_rfc3339()).await?;
+    }
+
     if engine.own_chunk_count().await.map_err(AppError::other)? > COMPACT_AFTER_CHUNKS {
         progress(&host, "compact", 94, 0, 0, "");
         log(&host, "info", "compact", "compacting");
@@ -1366,17 +1370,27 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         }
     }
 
-    #[cfg(desktop)]
+    // Every platform collects (platform-spec 9.2, rule 2): a user with
+    // phones alone frees the storage too.
     if clean && gc::due(db).await {
         progress(&host, "gc", 97, 0, 0, "");
         log(&host, "info", "gc", "running");
         match gc::run(&engine, db, registry).await {
+            // A bug of this build, never of the vault: said where it is seen.
+            Ok(outcome) if !outcome.breach.is_empty() => {
+                let line = format!(
+                    "gc: blobs kept: a handler names blobs for types listed as keeping none: {}",
+                    outcome.breach.join(", ")
+                );
+                log(&host, "error", "gc", &line);
+                warnings.push(line);
+            }
             Ok(outcome) if !outcome.unknown.is_empty() => log(
                 &host,
                 "info",
                 "gc",
                 &format!(
-                    "blobs kept: the vault holds types this build does not sync: {}",
+                    "blobs kept: the vault holds types this build neither syncs nor knows to keep no blobs: {}",
                     outcome.unknown.join(", ")
                 ),
             ),
@@ -1387,8 +1401,6 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
             }
         }
     }
-    #[cfg(mobile)]
-    let _ = clean;
 
     if let Err(e) = engine.publish_device_name(&cfg.device_name).await {
         warnings.push(format!("device name: {e}"));

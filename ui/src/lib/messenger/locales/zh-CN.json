@@ -760,7 +760,7 @@
     "msg_media_err_server": "存储暂时不可用。",
     "msg_media_err_rejected": "存储拒绝了请求。",
     "msg_media_err_file_not_found": "该文件已不在磁盘上。",
-    "msg_media_err_not_found": "该文件在存储中已不可用。",
+    "msg_media_err_not_found": "该文件已不再保存在服务器上：保存期限已过。",
     "msg_media_err_chunk_hash_mismatch": "文件在传输中损坏。请重试。",
     "msg_media_err_file_hash_mismatch": "文件与其描述不符，已被丢弃。",
     "msg_media_err_interrupted": "传输已中断。",

@@ -20,7 +20,11 @@
 //! a server I use when its server is no longer one of them, puts a copy
 //! back on whichever of its servers lost it, and fetches every copy from
 //! its own server every five days so that a server that forgets what
-//! nobody read through it keeps it. What it does on a run is
+//! nobody read through it keeps it. With them it reads the same hash from
+//! every other media server of mine, best effort: a server may hold the
+//! blob in its index without this device knowing (a copy another device of
+//! mine put there), and when it forgets it, it takes the blob out of the
+//! bucket the servers share, for everybody. What it does on a run is
 //! decided from the state alone (`plan`). It puts nothing back and
 //! publishes nothing until a relay has told this session my kind 0, so a
 //! picture removed or replaced on another device of mine while this one
@@ -94,8 +98,9 @@ const USED_EVERY_SECS: i64 = 24 * 3600;
 pub const REFRESH_SECS: i64 = 7 * 24 * 3600;
 /// The keeper looks whether my avatar is still on its server…
 pub const CHECK_EVERY_SECS: i64 = 24 * 3600;
-/// …and fetches it to keep it alive (Veydan's servers keep a blob for 14
-/// days after it was last read).
+/// …and fetches it to keep it alive: Veydan's servers keep a picture 90
+/// days since it was last read through that server, and each server counts
+/// only the reads it served itself.
 pub const TOUCH_EVERY_SECS: i64 = 5 * 24 * 3600;
 /// The keeper's first run waits for the relays and my kind 0.
 const KEEPER_FIRST_RUN: Duration = Duration::from_secs(20);
@@ -414,6 +419,13 @@ pub enum Step {
     /// Fetch one copy past the caches to keep it alive; put it back if
     /// gone. One for every copy; the row counts as touched once all were.
     Touch { url: String, server_id: String, sha: String },
+    /// Fetch the same hash past the caches from another server of mine,
+    /// one that holds no copy this device knows of, with the `Touch`es: a
+    /// server that has it in its index (put there by another device of
+    /// mine) keeps it, one that has not serves it from the bucket or says
+    /// 404. Best effort: whatever it answers is no lost copy, puts nothing
+    /// back and leaves the row as the `Touch`es leave it.
+    TouchOther { url: String, server_id: String, sha: String },
     /// No server of mine can take it now: fetch it past the caches all the
     /// same, so the server it is on keeps it meanwhile.
     KeepAlive { url: String, sha: String },
@@ -475,12 +487,35 @@ pub fn plan(facts: &Facts) -> Vec<Step> {
             steps.push(Step::Check { server_id: server_id.clone(), sha: sha.clone() });
         }
     }
-    if facts.now - touched_at >= TOUCH_EVERY_SECS {
+    if facts.now - touched_at >= TOUCH_EVERY_SECS && !copies.is_empty() {
+        // The other servers of my home set by hash, after the copies: only
+        // for a picture that is on that set (one on a server no longer
+        // mine waits for its move).
+        let at_home = server_of(&url, &facts.bases).is_some() || server_of(&url, &facts.known).is_some();
+        let others = if at_home { other_servers(&sha, &copies, &facts.bases) } else { Vec::new() };
         for (server_id, copy) in copies {
             steps.push(Step::Touch { url: copy, server_id, sha: sha.clone() });
         }
+        for (server_id, other) in others {
+            steps.push(Step::TouchOther { url: other, server_id, sha: sha.clone() });
+        }
     }
     steps
+}
+
+/// `(server id, <base>/<sha>)` of every server of `bases` that holds none
+/// of `copies`, once each: what the keeper reads by hash besides the
+/// copies it knows (`Step::TouchOther`).
+fn other_servers(sha: &str, copies: &[(String, String)], bases: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (server_id, base) in bases {
+        let url = messenger_media::MediaDescriptor::chunk_url(base, sha);
+        let known = copies.iter().any(|(id, copy)| id == server_id || *copy == url);
+        if !known && out.iter().all(|(id, u)| id != server_id && *u != url) {
+            out.push((server_id.clone(), url));
+        }
+    }
+    out
 }
 
 /// `(server id, address)` of every copy of the picture `url` (of `sha`)
@@ -757,7 +792,8 @@ impl Avatars {
         };
         let steps = plan(&facts);
         // Whether every copy asked (touched) on this run is where it
-        // should be; `None` while none was.
+        // should be; `None` while none was. A `TouchOther` counts for
+        // neither: it is best effort.
         let (mut checked, mut touched) = (None, None);
         for step in &steps {
             let done = self.run_step(keys, step, &facts, profile.as_ref()).await?;
@@ -883,6 +919,7 @@ impl Avatars {
                     }
                 });
             }
+            Step::TouchOther { url, .. } => self.touch_other(url).await,
             Step::KeepAlive { url, sha } => match self.net.own(&unique(url), MAX_FETCH_BYTES, true).await {
                 Ok(Some(body)) if avatar::sha256_hex(&body) == *sha => own_avatar::mark_touched(&self.store, now).await?,
                 Ok(_) => eprintln!("messenger avatar: {url} is gone and no server of mine can take it"),
@@ -903,6 +940,17 @@ impl Avatars {
         self.media.put_public(keys, server_id, bytes, JPEG).await?;
         settings::set(&self.store, KEY_PUT_BACK, sha).await?;
         Ok(true)
+    }
+
+    /// A read of `url` past the caches, of my avatar or of a group's
+    /// picture on another server of mine (`Step::TouchOther`), best effort:
+    /// a server that has it marks the read, one that has not answers what
+    /// it answers, and either way nothing follows. Only a failure of the
+    /// network is noted in the log.
+    async fn touch_other(&self, url: &str) {
+        if let Err(e) = self.net.own(&unique(url), MAX_FETCH_BYTES, true).await {
+            eprintln!("messenger avatar: {url} not read (best effort): {e}");
+        }
     }
 
     /// `put_back` of one copy: a server that does not take it keeps the

@@ -28,6 +28,7 @@
   import { activating, cloudPage } from '$lib/cloud/status.svelte';
   import type { CloudPlanOffer } from '$lib/cloud/api';
   import { dateOf, errorKeyOf, normalizeKey, shownAccount, viewOf } from '$lib/cloud/account';
+  import { cardShown } from '$lib/cloud/retention';
   import { distribution } from '$lib/core/store/distribution.svelte';
   import { planName } from '$lib/cloud/plans';
   import AccessList from '$lib/cloud/AccessList.svelte';
@@ -39,6 +40,7 @@
   import PlanCard from '$lib/cloud/PlanCard.svelte';
   import PlanPicker from '$lib/cloud/PlanPicker.svelte';
   import RedeemDialog from '$lib/cloud/RedeemDialog.svelte';
+  import RetentionCard from '$lib/cloud/RetentionCard.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
   import UsageCard from '$lib/cloud/UsageCard.svelte';
   import Welcome from '$lib/cloud/Welcome.svelte';
@@ -190,8 +192,15 @@
             <div class="{card} pad">
               <PlanCard {account} name={planName(plans, account.plan)} nextName={account.next ? planName(plans, account.next.plan) : ''} hasPlans={canPick} onPlans={toPlans} onKey={() => openKey()} />
             </div>
-            <div class="{card} pad">
-              <UsageCard {account} categories={cloudPage.categories} onMore={canPick ? toPlans : () => openKey()} />
+            <div class="col">
+              <div class="{card} pad">
+                <UsageCard {account} categories={cloudPage.categories} onMore={canPick ? toPlans : () => openKey()} />
+              </div>
+              {#if cardShown(account)}
+                <div class="{card} pad">
+                  <RetentionCard {account} onMore={canPick ? toPlans : () => openKey()} />
+                </div>
+              {/if}
             </div>
           </div>
         {:else if view === 'no_account'}
@@ -262,5 +271,7 @@
   /* The plan and its room side by side where the page is wide enough. */
   .pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); align-items: start; }
   .m .pair { gap: var(--sp-3); }
+  .col { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
+  .m .col { gap: var(--sp-3); }
   @container (min-width: 640px) { .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>

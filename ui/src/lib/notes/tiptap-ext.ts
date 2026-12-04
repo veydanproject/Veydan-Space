@@ -145,54 +145,65 @@ function escAttr(s: string): string {
 }
 
 /** Inline image whose `src` attr stays a relative attachment path; display URL is resolved at render. */
-export const NoteImage = Image.extend<ImageOptions & { resolveSrc: ResolveSrc }>({
-  addOptions() {
-    const base = this.parent?.() as ImageOptions;
-    return {
-      ...base,
-      inline: true,
-      resolveSrc: (s: string) => s,
-      resize: {
-        enabled: true,
-        directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
-        minWidth: 40,
-        minHeight: 40,
-        alwaysPreserveAspectRatio: true,
-      },
-    };
-  },
-
-  addAttributes() {
-    const parent = this.parent?.() ?? {};
-    return {
-      ...parent,
-      src: {
-        default: null,
-        renderHTML: (attrs: { src?: string | null }) => {
-          if (!attrs.src) return {};
-          return { src: this.options.resolveSrc(attrs.src) };
+function noteImage(unresolve: ResolveSrc) {
+  return Image.extend<ImageOptions & { resolveSrc: ResolveSrc }>({
+    addOptions() {
+      const base = this.parent?.() as ImageOptions;
+      return {
+        ...base,
+        inline: true,
+        resolveSrc: (s: string) => s,
+        resize: {
+          enabled: true,
+          directions: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
+          minWidth: 40,
+          minHeight: 40,
+          alwaysPreserveAspectRatio: true,
         },
-      },
-    };
-  },
+      };
+    },
 
-  renderHTML({ HTMLAttributes }) {
-    const src = this.options.resolveSrc(HTMLAttributes.src ?? '');
-    return ['img', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, { src })];
-  },
+    addAttributes() {
+      const parent = this.parent?.() ?? {};
+      return {
+        ...parent,
+        src: {
+          default: null,
+          parseHTML: (el: HTMLElement) => {
+            const src = el.getAttribute('src');
+            return src === null ? null : unresolve(src);
+          },
+          renderHTML: (attrs: { src?: string | null }) => {
+            if (!attrs.src) return {};
+            return { src: this.options.resolveSrc(attrs.src) };
+          },
+        },
+      };
+    },
 
-  renderMarkdown: (node: JSONContent) => {
-    const src = String(node.attrs?.src ?? '');
-    const alt = String(node.attrs?.alt ?? '');
-    const title = String(node.attrs?.title ?? '');
-    const width = Number(node.attrs?.width);
-    if (width > 0) {
-      return `<img src="${escAttr(src)}" alt="${escAttr(alt)}" width="${Math.round(width)}">`;
-    }
-    const dest = markdownDestination(src);
-    return title ? `![${alt}](${dest} "${title}")` : `![${alt}](${dest})`;
-  },
-});
+    renderHTML({ HTMLAttributes }) {
+      const src = this.options.resolveSrc(HTMLAttributes.src ?? '');
+      return ['img', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, { src })];
+    },
+
+    // A text saved with a resolved URL (an image cut and pasted before this) is repaired as it is read.
+    parseMarkdown(token, helpers) {
+      return helpers.createNode('image', { src: unresolve(token.href ?? ''), title: token.title, alt: token.text });
+    },
+
+    renderMarkdown: (node: JSONContent) => {
+      const src = String(node.attrs?.src ?? '');
+      const alt = String(node.attrs?.alt ?? '');
+      const title = String(node.attrs?.title ?? '');
+      const width = Number(node.attrs?.width);
+      if (width > 0) {
+        return `<img src="${escAttr(src)}" alt="${escAttr(alt)}" width="${Math.round(width)}">`;
+      }
+      const dest = markdownDestination(src);
+      return title ? `![${alt}](${dest} "${title}")` : `![${alt}](${dest})`;
+    },
+  });
+}
 
 /** The attachments a note has (on disk or still in the vault); `prefix` is `attachments/<note_id>/`. */
 export interface KnownAttachments {
@@ -418,13 +429,13 @@ export function noteMarkdownExtensions(): Extensions {
   return [noteStarterKit(), NoteOrderedList, SoftBreak, NoteParagraph, TaskList, TaskItem.configure({ nested: true }), TableKit, WikiLink];
 }
 
-export function noteExtensions(resolveSrc: ResolveSrc): Extensions {
+export function noteExtensions(resolveSrc: ResolveSrc, unresolveSrc: ResolveSrc = (s) => s): Extensions {
   return [
     noteStarterKit(),
     NoteOrderedList,
     SoftBreak,
     NoteParagraph,
-    NoteImage.configure({ resolveSrc }),
+    noteImage(unresolveSrc).configure({ resolveSrc }),
     TaskList,
     // The checkbox is announced in the UI's language (TipTap's default is English).
     TaskItem.configure({

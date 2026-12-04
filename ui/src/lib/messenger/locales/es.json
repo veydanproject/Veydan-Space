@@ -760,7 +760,7 @@
     "msg_media_err_server": "El almacenamiento no está disponible temporalmente.",
     "msg_media_err_rejected": "El almacenamiento rechazó la solicitud.",
     "msg_media_err_file_not_found": "El archivo ya no está en el disco.",
-    "msg_media_err_not_found": "El archivo ya no está disponible en el almacenamiento.",
+    "msg_media_err_not_found": "El archivo ya no se conserva en el servidor: su periodo de almacenamiento ha terminado.",
     "msg_media_err_chunk_hash_mismatch": "El archivo llegó dañado. Inténtalo de nuevo.",
     "msg_media_err_file_hash_mismatch": "El archivo no coincide con su descripción y se descartó.",
     "msg_media_err_interrupted": "La transferencia se interrumpió.",

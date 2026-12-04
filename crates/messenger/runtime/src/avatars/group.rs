@@ -15,8 +15,11 @@
 //! on one of my servers, asks the server of every copy once a day whether
 //! it still has it and puts it back at the same address when it does not,
 //! and fetches every copy from its own server every five days so that a
-//! server that forgets what nobody read through it keeps it; a picture on
-//! a server of somebody else is fetched every five days all the same. A
+//! server that forgets what nobody read through it keeps it, and with them
+//! the same hash from every other server of my home set, best effort (a
+//! copy another manager or device of mine put there is kept too); a
+//! picture on a server of somebody else (a private server's included) is
+//! fetched every five days all the same, from there alone. A
 //! picture the log no longer names is taken down from my server, unless
 //! another group of mine or my own avatar is the same picture. What it
 //! does on a run is decided from the state alone (`group_plan`).
@@ -27,7 +30,7 @@
 //! back at its own address names nothing new; when the log moves on, the
 //! next run takes it down again.
 
-use super::{copies_of_parts, copies_on_my_servers, hash_of, invalid, is_own_encode, joined, server_of, unique, write_whole, Avatars};
+use super::{copies_of_parts, copies_on_my_servers, hash_of, invalid, is_own_encode, joined, other_servers, server_of, unique, write_whole, Avatars};
 use super::{CHECK_EVERY_SECS, JPEG, MAX_FETCH_BYTES, OWN_COPIES, TOUCH_EVERY_SECS, UI_EVENT_AVATAR_READY};
 use crate::MessengerRuntime;
 use messenger_avatar::{self as avatar, CropRect};
@@ -77,6 +80,10 @@ pub enum GroupStep {
     /// Fetch one copy past the caches to keep it alive; put it back if
     /// gone. One for every copy; the row counts as touched once all were.
     Touch { url: String, server_id: String, sha: String },
+    /// Fetch the same hash past the caches from another server of mine
+    /// that holds no copy this device knows of, with the `Touch`es; best
+    /// effort, as `Step::TouchOther` of my avatar.
+    TouchOther { url: String, server_id: String, sha: String },
     /// On a server not mine: fetch it past the caches all the same, so
     /// that the server keeps it.
     KeepAlive { url: String, sha: String },
@@ -135,9 +142,15 @@ pub fn group_plan(facts: &GroupFacts) -> Vec<GroupStep> {
                     steps.push(GroupStep::Check { server_id: server_id.clone(), sha: sha.clone() });
                 }
             }
-            if facts.now - touched_at >= TOUCH_EVERY_SECS {
+            if facts.now - touched_at >= TOUCH_EVERY_SECS && !copies.is_empty() {
+                // The picture is on my home set (`bases`): its other
+                // servers by hash, after the copies.
+                let others = other_servers(&sha, &copies, &facts.bases);
                 for (server_id, copy) in copies {
                     steps.push(GroupStep::Touch { url: copy, server_id, sha: sha.clone() });
+                }
+                for (server_id, other) in others {
+                    steps.push(GroupStep::TouchOther { url: other, server_id, sha: sha.clone() });
                 }
             }
         }
@@ -245,7 +258,8 @@ impl Avatars {
                 now: self.now(),
             };
             // Whether every copy asked (touched) on this run is where it
-            // should be; `None` while none was.
+            // should be; `None` while none was. A `TouchOther` counts for
+            // neither: it is best effort.
             let (mut checked, mut touched) = (None, None);
             for step in group_plan(&facts) {
                 let done_here = match self.run_group_step(keys, &id, &step, &facts).await {
@@ -345,6 +359,7 @@ impl Avatars {
                     }
                 });
             }
+            GroupStep::TouchOther { url, .. } => self.touch_other(url).await,
             GroupStep::KeepAlive { url, sha } => match self.net.foreign(&unique(url), MAX_FETCH_BYTES).await {
                 Ok(body) if avatar::sha256_hex(&body) == *sha => group_avatar::mark_touched(&self.store, group_id, now).await?,
                 Ok(_) => eprintln!("messenger avatar: {url} is not the picture it names"),

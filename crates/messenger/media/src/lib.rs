@@ -46,4 +46,4 @@ pub mod webm;
 pub use backend::{BlobBackend, BlossomBackend, MemoryBackend, S3Backend, S3Config};
 pub use descriptor::{ChunkRef, MediaDescriptor, MediaKind};
 pub use progress::{Progress, ProgressSink, TransferStage};
-pub use service::{Cancelled, MediaServerInput, MediaServerView, MediaService, Paused, PublicBlob, Publishing, Recovered, TransferView};
+pub use service::{Cancelled, ChunkTypes, MediaServerInput, MediaServerView, MediaService, Paused, PublicBlob, Publishing, Recovered, TransferView};

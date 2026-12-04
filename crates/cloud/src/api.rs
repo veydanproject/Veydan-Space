@@ -79,6 +79,30 @@ pub struct Account {
     pub server_time: Option<u64>,
     /// Only in the answer of `POST /cloud/v1/redeem` (4.2).
     pub subscription: Option<Subscription>,
+    /// How long the media of chats is kept and what the account may choose;
+    /// an older server sends none.
+    #[serde(default)]
+    pub retention: Option<Retention>,
+}
+
+/// The retention of the media of chats of an account (`retention` of the
+/// account): the effective days, the choice, the plan's default and the
+/// steps on offer between `min` and `max`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Retention {
+    #[serde(default)]
+    pub days: u64,
+    /// The account's own choice; none while the plan's default applies.
+    #[serde(default)]
+    pub chosen: Option<u64>,
+    #[serde(default)]
+    pub plan_days: u64,
+    #[serde(default)]
+    pub min: u64,
+    #[serde(default)]
+    pub max: u64,
+    #[serde(default)]
+    pub steps: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +425,11 @@ pub trait CloudApi: Send + Sync {
     fn delegate_put<'a>(&'a self, delegate: &'a veydan_shell::seams::DelegatePut) -> SeamFuture<'a, ()>;
     /// `DELETE /cloud/v1/delegates?pubkey=` (§17.2): revoked, its files stay mine.
     fn delegate_revoke<'a>(&'a self, pubkey: &'a str) -> SeamFuture<'a, ()>;
+    /// `PUT /cloud/v1/retention { days }`: the account keeps the media of
+    /// its chats that long; `plan_limit` above the cap of the plan.
+    fn retention_set(&self, days: u64) -> SeamFuture<'_, Account>;
+    /// `DELETE /cloud/v1/retention`: back to the days of the plan.
+    fn retention_reset(&self) -> SeamFuture<'_, Account>;
 }
 
 /// The client of a product whose messenger offers no way to the hosts of
@@ -503,6 +532,12 @@ impl CloudApi for Unconfigured {
     fn delegate_revoke<'a>(&'a self, _pubkey: &'a str) -> SeamFuture<'a, ()> {
         no_host()
     }
+    fn retention_set(&self, _days: u64) -> SeamFuture<'_, Account> {
+        no_host()
+    }
+    fn retention_reset(&self) -> SeamFuture<'_, Account> {
+        no_host()
+    }
 }
 
 /// What a refusal of a server carries besides its word (section 9): the
@@ -543,6 +578,9 @@ struct ErrorFields {
     message: String,
     d: Option<u8>,
     server_time: Option<u64>,
+    /// `plan_limit`: the limit that refused and its cap.
+    limit: Option<String>,
+    max: Option<u64>,
 }
 
 /// Unix seconds of this device.
@@ -581,6 +619,12 @@ pub fn refusal_of(answer: &HttpResponse) -> Refusal {
             let skew = here as i64 - server as i64;
             message = format!("the clock of this device differs from the server's by {skew} s");
         }
+    }
+    if let (true, Some(limit)) = (body.error.code == "plan_limit", &body.error.limit) {
+        message = match body.error.max {
+            Some(max) => format!("{message} ({limit}: {max})"),
+            None => format!("{message} ({limit})"),
+        };
     }
     let mut error = CloudError::new(&body.error.code, message);
     error.request_id = body.request_id.or(header_id);
@@ -1193,6 +1237,25 @@ impl CloudApi for HttpCloud {
             plain(done).map(|_| ())
         })
     }
+
+    fn retention_set(&self, days: u64) -> SeamFuture<'_, Account> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "days": days });
+            plain(
+                self.ask("PUT", "/cloud/v1/retention", Some(body), Auth::Identity)
+                    .await,
+            )
+        })
+    }
+
+    fn retention_reset(&self) -> SeamFuture<'_, Account> {
+        Box::pin(async move {
+            plain(
+                self.ask("DELETE", "/cloud/v1/retention", None, Auth::Identity)
+                    .await,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1216,6 +1279,8 @@ mod tests {
             api.recovery_config_put(3, 5, 1).await.err(),
             api.recovery_config_delete().await.err(),
             api.delegate_revoke(&"ab".repeat(32)).await.err(),
+            api.retention_set(7).await.err(),
+            api.retention_reset().await.err(),
             api.recovery_request(&"ab".repeat(32), &t, pow())
                 .await
                 .err(),

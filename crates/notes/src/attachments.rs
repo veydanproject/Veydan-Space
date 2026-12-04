@@ -38,9 +38,12 @@ pub struct NoteAttachment {
     pub is_image: bool,
     /// False for a chunked file that is still only in the vault.
     pub present: bool,
+    /// When the automatic clean takes the file (ms since the epoch): it was
+    /// removed from the text of its note and counts its days. `None` when
+    /// it is not, or the user keeps it (`note_attachment_keep`).
+    pub auto_remove_at_ms: Option<u64>,
 }
 
-#[cfg(desktop)]
 #[derive(Debug, Clone, Serialize)]
 pub struct OrphanAttachment {
     pub note_id: String,
@@ -153,6 +156,7 @@ fn to_attachment(note_id: &str, path: &Path) -> Option<NoteAttachment> {
         name,
         size,
         present: true,
+        auto_remove_at_ms: None,
     })
 }
 
@@ -163,6 +167,7 @@ fn deferred_attachment(note_id: &str, name: String, size: u64) -> NoteAttachment
         name,
         size,
         present: false,
+        auto_remove_at_ms: None,
     }
 }
 
@@ -270,24 +275,20 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(desktop)]
 fn is_link_boundary(c: char) -> bool {
     matches!(c, ')' | ' ' | '"' | '\'' | '\n' | '>' | ']')
 }
 
 /// `encodeURIComponent`, which leaves `'` `(` `)` raw.
-#[cfg(desktop)]
 fn encode_uri_component(name: &str) -> String {
     encode_path_name(name, true)
 }
 
 /// Same encoding, but `'` `(` `)` are percent-encoded so the link can end after the name.
-#[cfg(desktop)]
 fn encode_attachment_name(name: &str) -> String {
     encode_path_name(name, false)
 }
 
-#[cfg(desktop)]
 fn encode_path_name(name: &str, keep_parens: bool) -> String {
     let mut out = String::new();
     for ch in name.chars() {
@@ -306,9 +307,11 @@ fn encode_path_name(name: &str, keep_parens: bool) -> String {
     out
 }
 
-/// True when `name` appears as a whole path segment after `attachments/{id}/`.
-#[cfg(desktop)]
-fn body_references(body: &str, note_id: &str, name: &str) -> bool {
+/// True when `name` appears as a whole path segment after `attachments/{id}/`:
+/// the strict match, the evidence that a note linked a file
+/// (`attachments_clean::Ledger`). Who links a file now is looser
+/// (`attachments_clean::Refs`).
+pub(crate) fn body_references(body: &str, note_id: &str, name: &str) -> bool {
     let prefix = format!("attachments/{note_id}/");
     let needles = [
         format!("{prefix}{name}"),
@@ -318,7 +321,6 @@ fn body_references(body: &str, note_id: &str, name: &str) -> bool {
     needles.iter().any(|needle| contains_bounded(body, needle))
 }
 
-#[cfg(desktop)]
 fn contains_bounded(body: &str, needle: &str) -> bool {
     let mut start = 0;
     while let Some(rel) = body[start..].find(needle) {
@@ -450,7 +452,15 @@ pub async fn note_attachment_list(
     note_id: String,
     core: tauri::State<'_, Core>,
 ) -> CmdResult<Vec<NoteAttachment>> {
-    let note_file = note_file_path(&note_id, &core).await?;
+    list_attachments(&core, note_id).await
+}
+
+/// `note_attachment_list` without the app.
+pub(crate) async fn list_attachments(
+    core: &Core,
+    note_id: String,
+) -> CmdResult<Vec<NoteAttachment>> {
+    let note_file = note_file_path(&note_id, core).await?;
     let dir = attachments_dir_for(&note_file, &note_id);
     let mut list: Vec<NoteAttachment> = std::fs::read_dir(&dir)
         .into_iter()
@@ -459,8 +469,18 @@ pub async fn note_attachment_list(
         .filter(|e| e.path().is_file() && !is_staging_name(&e.file_name().to_string_lossy()))
         .filter_map(|e| to_attachment(&note_id, &e.path()))
         .collect();
+    // A file removed from the text counting its days: when it goes.
+    let ledger = crate::attachments_clean::Ledger::load(&core.db).await;
+    let kept = crate::attachments_clean::load_kept(&core.db).await;
+    for a in &mut list {
+        let key = crate::attachments_clean::file_key(&note_id, &a.name);
+        let file = crate::attachments_clean::FileId::of(&dir.join(&a.name));
+        a.auto_remove_at_ms = file
+            .filter(|file| kept.get(&key) != Some(file))
+            .and_then(|file| ledger.leaves_at(&key, file));
+    }
     // Vault-only files the policy did not download; a local copy wins.
-    for d in crate::sync::attachments::deferred_for_note(&core, &note_id).await? {
+    for d in crate::sync::attachments::deferred_for_note(core, &note_id).await? {
         if !list.iter().any(|a| a.name == d.name) {
             list.push(deferred_attachment(&note_id, d.name, d.size));
         }
@@ -492,12 +512,55 @@ pub async fn note_attachment_delete(
     name: String,
     core: tauri::State<'_, Core>,
 ) -> CmdResult<()> {
-    let note_file = note_file_path(&note_id, &core).await?;
-    let path = attachments_dir_for(&note_file, &note_id).join(safe_file_name(&name));
+    delete_attachment(&core, &note_id, &name).await
+}
+
+/// `note_attachment_delete` without the app.
+pub(crate) async fn delete_attachment(core: &Core, note_id: &str, name: &str) -> CmdResult<()> {
+    let note_file = note_file_path(note_id, core).await?;
+    let name = safe_file_name(name);
+    let path = attachments_dir_for(&note_file, note_id).join(&name);
     if path.is_file() {
         std::fs::remove_file(&path).map_err(AppError::io)?;
+        // The user deleted it: no longer kept.
+        let key = crate::attachments_clean::file_key(note_id, &name);
+        crate::attachments_clean::forget_kept(&core.db, &[key]).await?;
         veydan_sync_host::edits::edited();
     }
+    Ok(())
+}
+
+/// Keep a file of a note no text links: the user wants it. The automatic
+/// clean and the manual one never take it, and the list gives it no time of
+/// removal. Made on this device, for this very file (one attached again or
+/// replaced under the name is another), and carried to the others: the next
+/// collect of sync sends the file again with `keep`, and every device that
+/// applies it keeps it too. A deletion by hand on any device wins over it.
+#[tauri::command]
+pub async fn note_attachment_keep(
+    note_id: String,
+    name: String,
+    core: tauri::State<'_, Core>,
+) -> CmdResult<()> {
+    keep_attachment(&core, &note_id, &name).await
+}
+
+/// `note_attachment_keep` without the app.
+pub(crate) async fn keep_attachment(core: &Core, note_id: &str, name: &str) -> CmdResult<()> {
+    let note_file = note_file_path(note_id, core).await?;
+    let name = safe_file_name(name);
+    let path = attachments_dir_for(&note_file, note_id).join(&name);
+    let file = crate::attachments_clean::FileId::of(&path)
+        .filter(|_| path.is_file())
+        .ok_or_else(|| AppError::not_found(name.clone()))?;
+    crate::attachments_clean::keep_file(
+        &core.db,
+        crate::attachments_clean::file_key(note_id, &name),
+        file,
+    )
+    .await?;
+    // The collect sends the file again, with `keep`.
+    veydan_sync_host::edits::edited();
     Ok(())
 }
 
@@ -557,7 +620,8 @@ pub async fn note_attachment_save(
     .map_err(AppError::io)?
 }
 
-/// Find attachments no note body references. With `delete`, remove them.
+/// Find the attachments removed from the text of their note (see
+/// `collect_orphans`). With `delete`, remove them.
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn note_attachments_gc(
@@ -568,141 +632,11 @@ pub async fn note_attachments_gc(
         .fetch_all(&core.db)
         .await
         .map_err(AppError::db)?;
-    let orphans = collect_orphans(&core.app_data_dir, &rows, delete);
+    let orphans =
+        crate::attachments_clean::collect_orphans(&core.db, &core.app_data_dir, &rows, delete)
+            .await?;
     if delete && !orphans.is_empty() {
         veydan_sync_host::edits::edited();
     }
     Ok(orphans)
-}
-
-/// The attachments of `rows` (id, file path) their note does not reference.
-/// Only what was read counts: a note whose file cannot be read is skipped,
-/// not taken for an empty body, and a file newer than its note stays (the
-/// editor may hold its link unsaved, or sync brought it before the note).
-#[cfg(desktop)]
-fn collect_orphans(
-    app_data_dir: &Path,
-    rows: &[(String, String)],
-    delete: bool,
-) -> Vec<OrphanAttachment> {
-    let mut orphans = Vec::new();
-    for (id, file_path) in rows {
-        // `.` or `..` would name `attachments/` itself or the documents folder.
-        if !valid_id(id) {
-            continue;
-        }
-        let note_file = resolve_note_abs_path(app_data_dir, file_path);
-        let dir = attachments_dir_for(&note_file, id);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let Ok((_, _, body)) = read_note_file(&note_file) else {
-            continue;
-        };
-        let Ok(note_mtime) = std::fs::metadata(&note_file).and_then(|m| m.modified()) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-            else {
-                continue;
-            };
-            if body_references(&body, id, &name) || is_staging_name(&name) {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if meta.modified().map_or(true, |m| m > note_mtime) {
-                continue;
-            }
-            if delete {
-                let _ = std::fs::remove_file(&path);
-            }
-            orphans.push(OrphanAttachment {
-                note_id: id.clone(),
-                name,
-                size: meta.len(),
-            });
-        }
-        if delete
-            && std::fs::read_dir(&dir)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false)
-        {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-    orphans
-}
-
-#[cfg(all(test, desktop))]
-mod tests {
-    use super::*;
-    use std::time::{Duration, SystemTime};
-
-    fn touch(path: &Path, at: SystemTime) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(at)
-            .unwrap();
-    }
-
-    /// A note with `old.png` older and `new.png` newer than its file, both
-    /// unreferenced. Returns the row.
-    fn note(root: &Path, id: &str, body: &[u8]) -> (String, String) {
-        let file = root.join(format!("{id}.md"));
-        std::fs::write(&file, body).unwrap();
-        let at = SystemTime::now() - Duration::from_secs(3600);
-        touch(&file, at);
-        let dir = attachments_dir_for(&file, id);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, mtime) in [
-            ("old.png", at - Duration::from_secs(60)),
-            ("new.png", at + Duration::from_secs(60)),
-        ] {
-            std::fs::write(dir.join(name), b"png").unwrap();
-            touch(&dir.join(name), mtime);
-        }
-        (id.to_string(), file.to_string_lossy().to_string())
-    }
-
-    /// A4-08: a file newer than its note may be linked by an edit not saved
-    /// yet; it is neither listed nor removed.
-    #[test]
-    fn the_gc_keeps_a_file_newer_than_its_note() {
-        let root = tempfile::tempdir().unwrap();
-        let row = note(root.path(), "n1", b"no links");
-
-        let orphans = collect_orphans(root.path(), std::slice::from_ref(&row), true);
-        let names: Vec<&str> = orphans.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["old.png"]);
-        let dir = root.path().join("attachments/n1");
-        assert!(!dir.join("old.png").exists());
-        assert!(dir.join("new.png").exists());
-    }
-
-    /// SYNCROWS-11: a note whose file cannot be read is not an empty body:
-    /// none of its attachments is removed.
-    #[test]
-    fn the_gc_removes_nothing_of_a_note_it_could_not_read() {
-        let root = tempfile::tempdir().unwrap();
-        // Not UTF-8: the file is there and its body cannot be read.
-        let unreadable = note(root.path(), "n1", &[0xff, 0xfe, 0x00]);
-        let gone = note(root.path(), "n2", b"no links");
-        std::fs::remove_file(&gone.1).unwrap();
-
-        let orphans = collect_orphans(root.path(), &[unreadable, gone], true);
-        assert!(orphans.is_empty(), "{orphans:?}");
-        for id in ["n1", "n2"] {
-            let dir = root.path().join("attachments").join(id);
-            assert!(dir.join("old.png").exists() && dir.join("new.png").exists());
-        }
-    }
 }

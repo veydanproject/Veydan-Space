@@ -284,6 +284,15 @@ export function onNoteRemote(cb: (id: string) => void): Promise<UnlistenFn> {
   return listen<string>('notes://external-change', (e) => cb(e.payload));
 }
 
+/** Attachments of a note arrived by sync (`id` is the note), or the device removed files no text names (`id` null). */
+export async function onAttachmentsChanged(cb: (id: string | null) => void): Promise<UnlistenFn> {
+  const un = await Promise.all([
+    listen<string>('notes://attachments-changed', (e) => cb(e.payload)),
+    listen('notes://attachments-cleaned', () => cb(null)),
+  ]);
+  return () => un.forEach((f) => f());
+}
+
 // ── Writes ───────────────────────────────────────────────────────────────────
 
 const writtenListeners = new Set<() => void>();
@@ -475,5 +484,6 @@ export const api = {
     },
     read: (noteId: string, name: string) => shared.notes.attachmentRead(noteId, name),
     delete: (noteId: string, name: string) => shared.notes.attachmentDelete(noteId, name),
+    keep: (noteId: string, name: string) => shared.notes.attachmentKeep(noteId, name),
   },
 };

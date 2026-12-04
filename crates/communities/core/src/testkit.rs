@@ -329,6 +329,8 @@ pub struct MemHosts {
     /// all of them, 33 MB an epoch at 600 000 readers, are 250 GB. A put
     /// left out is counted as any other, and a get of it finds nothing.
     pub keep: Mutex<Option<KeepFn>>,
+    /// The type of each blob put typed, by host and hash (the last put).
+    pub types: Mutex<HashMap<(String, String), String>>,
 }
 
 /// `MemHosts::keep`: whether the bytes of a put are kept.
@@ -425,8 +427,10 @@ impl BlobHosts for MemHosts {
         self.put_keyed(signer, None, host, sha256, bytes).await
     }
 
-    async fn put_typed_keyed(&self, signer: &Keys, key: Option<&str>, host: &str, sha256: &str, bytes: &[u8], _content_type: &str) -> Result<()> {
-        self.put_keyed(signer, key, host, sha256, bytes).await
+    async fn put_typed_keyed(&self, signer: &Keys, key: Option<&str>, host: &str, sha256: &str, bytes: &[u8], content_type: &str) -> Result<()> {
+        self.put_keyed(signer, key, host, sha256, bytes).await?;
+        lock(&self.types).insert((host.to_string(), sha256.to_string()), content_type.to_string());
+        Ok(())
     }
 
     async fn gate(&self, host: &str) -> Option<crate::upload_keys::Gate> {

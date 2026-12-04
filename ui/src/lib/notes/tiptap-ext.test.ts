@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { flattenExtensions, getSchema, type JSONContent } from '@tiptap/core';
 import { MarkdownManager } from '@tiptap/markdown';
+import { unresolveAssetSrc } from './unresolveSrc';
 import { goneAttachments, noteExtensions, noteMarkdownExtensions } from './tiptap-ext';
 
 const mm = new MarkdownManager({ extensions: noteMarkdownExtensions(), markedOptions: { gfm: true, breaks: true } });
@@ -202,5 +203,25 @@ describe('note editor: an attachment deleted while its link stayed', () => {
       { type: 'text', text: '.pdf', marks: [{ type: 'bold' }, ...link('attachments/n1/old.pdf')] },
     ]);
     expect(goneAttachments(d, known)).toEqual([{ kind: 'link', from: 1, to: 8, name: 'old.pdf' }]);
+  });
+});
+
+describe('note editor: an image saved or pasted with its display URL', () => {
+  const resolve = (s: string) => (/^[a-z]+:|^\//i.test(s) ? s : `asset://localhost/${encodeURIComponent(`/base/${decodeURIComponent(s)}`)}`);
+  const m = new MarkdownManager({ extensions: noteExtensions(resolve, unresolveAssetSrc), markedOptions: { gfm: true, breaks: true } });
+  const asset = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+
+  it('keeps the relative path of an image the text holds', () => {
+    const md = '![](attachments/n1/a.png)';
+    expect(m.serialize(m.parse(md))).toBe(md);
+  });
+
+  it('writes a text that holds an asset URL back as the relative path', () => {
+    const doc = m.parse(`![shot](${asset('/base/attachments/n1/my photo (1).png')})`);
+    expect(m.serialize(doc)).toBe('![shot](attachments/n1/my%20photo%20%281%29.png)');
+  });
+
+  it('leaves foreign URLs', () => {
+    expect(m.serialize(m.parse('![](https://example.org/a.png)'))).toBe('![](https://example.org/a.png)');
   });
 });

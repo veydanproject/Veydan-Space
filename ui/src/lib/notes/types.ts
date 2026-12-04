@@ -68,6 +68,11 @@ export interface NoteAttachment {
   is_image: boolean;
   /** False for a chunked file that is still only in the vault. */
   present: boolean;
+  /**
+   * The file is no longer in the text of the note and this device removes it at this time
+   * (ms since the epoch, also from the server); null when nothing is planned.
+   */
+  auto_remove_at_ms: number | null;
 }
 
 export interface OrphanAttachment {

@@ -760,7 +760,7 @@
     "msg_media_err_server": "저장소를 일시적으로 사용할 수 없습니다.",
     "msg_media_err_rejected": "저장소에서 요청을 거부했습니다.",
     "msg_media_err_file_not_found": "파일이 더 이상 디스크에 없습니다.",
-    "msg_media_err_not_found": "파일을 더 이상 저장소에서 사용할 수 없습니다.",
+    "msg_media_err_not_found": "파일이 더 이상 서버에 보관되어 있지 않습니다. 보관 기간이 끝났습니다.",
     "msg_media_err_chunk_hash_mismatch": "파일이 손상된 상태로 도착했습니다. 다시 시도하세요.",
     "msg_media_err_file_hash_mismatch": "파일이 설명과 일치하지 않아 폐기했습니다.",
     "msg_media_err_interrupted": "전송이 중단되었습니다.",

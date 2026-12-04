@@ -39,7 +39,8 @@
   const total = $derived(account.limits['storage.total_bytes']);
   const files = $derived(account.limits['vault.files_bytes']);
   const chatFile = $derived(account.limits['media.max_file_bytes']);
-  const retention = $derived(account.limits['media.retention_days']);
+  /** What the plan gives (its default period), not the account's own choice (the usage card tells that one). */
+  const retention = $derived(account.retention?.plan_days ?? account.limits['media.retention_days']);
 </script>
 
 <section class="hero" class:m={isMobile} aria-labelledby="cloud-plan-title">
@@ -53,7 +54,10 @@
   </div>
 
   {#if account.state === 'grace' && account.grace_until}
-    <Notice tone="warn">{$t('cloud_grace_until', { date: dateOf(account.grace_until, $locale) })}</Notice>
+    <Notice tone="warn">
+      {$t('cloud_grace_until', { date: dateOf(account.grace_until, $locale) })}
+      <span class="more">{$t('cloud_grace_retention')}</span>
+    </Notice>
   {:else if account.state === 'suspended'}
     <Notice tone="danger">{$t('cloud_suspended_text')}</Notice>
   {:else if account.until}
@@ -97,6 +101,7 @@
   .words { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .label { font-size: var(--fs-xs); font-weight: var(--fw-bold); color: var(--text-dim); }
   .name { font-size: var(--fs-xl); font-weight: var(--fw-extrabold); color: var(--text); line-height: var(--lh-tight); }
+  .more { display: block; margin-top: var(--sp-1); }
   .line { margin: 0; font-size: var(--fs-base); color: var(--text-body); }
   .muted { color: var(--text-3); font-size: var(--fs-sm); }
   .facts { margin: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--sp-2); }

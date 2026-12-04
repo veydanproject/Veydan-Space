@@ -171,6 +171,21 @@ class CloudPageState {
     if (!this.error) await this.load();
   }
 
+  /**
+   * Sets how long the files of the chats are kept (`days`), or gives back the
+   * plan's (null). True when the server took it; the page is read again, so
+   * every line that shows the period shows the new one. A refusal stays in
+   * `error` for the caller to say and clear.
+   */
+  async setRetention(days: number | null): Promise<boolean> {
+    const account = await this.run(() => (days === null ? cloudApi.retentionReset() : cloudApi.retentionSet(days)));
+    if (this.error) return false;
+    // A host that answers null has nothing to show; the page is read again either way.
+    void account;
+    await this.load();
+    return true;
+  }
+
   /** Starts the activation of the free plan; the events carry it to its end. */
   async activate(): Promise<void> {
     const started = await this.run(() => cloudApi.activateFree());

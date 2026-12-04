@@ -760,7 +760,7 @@
     "msg_media_err_server": "Magazyn jest tymczasowo niedostępny.",
     "msg_media_err_rejected": "Magazyn odrzucił żądanie.",
     "msg_media_err_file_not_found": "Pliku nie ma już na dysku.",
-    "msg_media_err_not_found": "Plik nie jest już dostępny w magazynie.",
+    "msg_media_err_not_found": "Plik nie jest już przechowywany na serwerze: okres przechowywania minął.",
     "msg_media_err_chunk_hash_mismatch": "Plik dotarł uszkodzony. Spróbuj ponownie.",
     "msg_media_err_file_hash_mismatch": "Plik nie zgadza się ze swoim opisem i został odrzucony.",
     "msg_media_err_interrupted": "Przesyłanie zostało przerwane.",

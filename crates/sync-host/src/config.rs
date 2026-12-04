@@ -17,6 +17,11 @@ use veydan_sync::{
 use zeroize::Zeroizing;
 
 pub const DEFAULT_INTERVAL_SEC: u64 = 60;
+/// The time (rfc3339) of the last cycle that read every log, applied all
+/// it read and warned of nothing: the cycle that may collect the vault's
+/// garbage. Written by the cycle alone, cleared with the binding. The clean
+/// of a module that judges by what the last pull brought reads it.
+pub const LAST_CLEAN_CYCLE_KEY: &str = "sync_last_clean_cycle";
 /// The switch of the files of browser profiles: "0" off, anything else or
 /// none on. Shared between the desktops (Space registers it as a setting,
 /// platform-spec 9.5): a computer that joins takes the choice the others
@@ -504,6 +509,7 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
         crate::gc::MISSING_KEY,
         // `sync_hlc` is kept: a clock reset would break LWW against existing ops.
         "sync_last_run",
+        LAST_CLEAN_CYCLE_KEY,
         "sync_last_started",
         "sync_last_error",
         "sync_last_warning",

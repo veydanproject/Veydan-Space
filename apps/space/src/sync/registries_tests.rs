@@ -1256,6 +1256,152 @@ async fn a_product_that_knows_every_type_collects_as_before() {
     let _ = std::fs::remove_dir_all(&vault);
 }
 
+/// Ops pushed by `state` as they are, `None` a tombstone: what another
+/// product wrote, without its rows.
+async fn push_ops(state: &TestStates, ops: Vec<(&str, &str, Option<Value>)>) {
+    let db = &state.core.db;
+    let engine = open_engine(&state.core).await.unwrap();
+    let (mut local, last) = state::load_local_state(db).await.unwrap();
+    let mut clock = HlcClock::new(engine.device_id().to_string(), last.as_ref());
+    let ops = ops
+        .into_iter()
+        .map(|(entity, id, payload)| Op {
+            entity_type: entity.into(),
+            entity_id: id.into(),
+            hlc: clock.now(),
+            deleted: payload.is_none(),
+            payload: payload.unwrap_or_else(|| json!({})),
+        })
+        .collect();
+    engine.push(&mut local, ops).await.unwrap();
+    state::save_own_state(db, &local, &clock.last())
+        .await
+        .unwrap();
+}
+
+/// The latest op of note `id` in the vault.
+async fn latest_note(state: &TestStates, id: &str) -> Op {
+    open_engine(&state.core)
+        .await
+        .unwrap()
+        .all_latest_ops()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|op| op.entity_type == "note" && op.entity_id == id)
+        .unwrap()
+}
+
+/// Spec 9.2, rule 2, with the real handlers of the notes: Notes on a vault
+/// that also holds ops of types it does not register — `password`,
+/// `totp`, `workspace` (and `setting`, which a phone does not register),
+/// all of `gc::NO_V1_BLOBS` — collects the blobs of format v1 as in a
+/// vault of its own. A grace after the pass that marked it, the blob of a
+/// deleted note goes; the blob of a live note and that of its parent,
+/// which the note names for a merge, stay.
+#[tokio::test]
+async fn notes_beside_types_it_does_not_register_collects_the_blob_of_a_deleted_note() {
+    let vault = crate::db::test_dir();
+    let space = device(sync_registry(), &vault).await;
+    create_vault(&space).await;
+    push_ops(
+        &space,
+        vec![
+            ("password", "pw-1", Some(json!({ "title": "a login" }))),
+            ("totp", "totp-1", Some(json!({ "label": "deploy@prod" }))),
+            ("setting", "ui_locale", Some(json!({ "value": "ru" }))),
+            ("workspace", "ws-1", Some(json!({ "name": "SMM" }))),
+        ],
+    )
+    .await;
+    let notes = device(notes_like(), &vault).await;
+    join_vault(&notes).await;
+    cycle(&notes).await;
+    write_note(&notes, "note-1", "Deploy", "Text of Deploy.").await;
+    write_note(&notes, "note-2", "Draft", "A draft that goes.").await;
+    cycle(&notes).await;
+    let first = latest_note(&notes, "note-1").await.payload["blob"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let draft = latest_note(&notes, "note-2").await.payload["blob"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    write(
+        &documents(&notes).join("note-1.md"),
+        &note_file("note-1", "Deploy", "Text of Deploy, edited once more."),
+    );
+    sql(&notes, "UPDATE notes SET deleted = 1 WHERE id = 'note-2'").await;
+    cycle(&notes).await;
+    let edited = latest_note(&notes, "note-1").await;
+    let head = edited.payload["blob"].as_str().unwrap().to_string();
+    assert_ne!(head, first);
+    assert_eq!(edited.payload["parents"], json!([first]));
+    assert!(latest_note(&notes, "note-2").await.deleted);
+    let before = blobs(&notes).await;
+    for blob in [&first, &draft, &head] {
+        assert!(before.contains(blob), "{blob}");
+    }
+
+    veydan_sync::large_files::forget_touches_before(i64::MAX);
+    let outcome = collect_garbage(&notes).await;
+    assert!(outcome.unknown.is_empty(), "{:?}", outcome.unknown);
+    assert!(outcome.breach.is_empty(), "{:?}", outcome.breach);
+    assert_eq!(outcome.removed, 1);
+    let mut expected = before;
+    expected.remove(&draft);
+    assert_eq!(blobs(&notes).await, expected);
+
+    for state in [space, notes] {
+        close(state).await;
+    }
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
+/// Spec 9.2, rule 2: `profile_snapshot` is a type of `gc::V1_BLOBS`, and a
+/// product without the files of profiles (a phone, Notes) cannot judge its
+/// ops — not even when every one of them is a tombstone. Its pass marks and
+/// deletes no blob of format v1: not the files of the deleted snapshot, not
+/// one nothing names; Space on a computer collects them.
+#[tokio::test]
+async fn tombstones_of_snapshots_alone_still_stop_the_pass_of_a_product_without_profiles() {
+    let vault = crate::db::test_dir();
+    let space = device(sync_registry(), &vault).await;
+    create_vault(&space).await;
+    let snapshot = push_snapshot(&space).await;
+    push_ops(&space, vec![("profile_snapshot", "pr-1", None)]).await;
+    let orphan = open_engine(&space.core)
+        .await
+        .unwrap()
+        .put_blob(b"named by nothing")
+        .await
+        .unwrap();
+    let before = blobs(&space).await;
+    for blob in snapshot.iter().chain([&orphan]) {
+        assert!(before.contains(blob), "{blob}");
+    }
+    let notes = device(notes_like(), &vault).await;
+    join_vault(&notes).await;
+    assert!(!notes.sync.registry().entities().contains(&"profile_snapshot"));
+
+    veydan_sync::large_files::forget_touches_before(i64::MAX);
+    let outcome = collect_garbage(&notes).await;
+    assert_eq!(outcome.unknown, ["profile_snapshot"]);
+    assert_eq!(outcome.removed, 0);
+    assert_eq!(blobs(&notes).await, before);
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_gc_candidates")
+        .fetch_one(&notes.core.db)
+        .await
+        .unwrap();
+    assert_eq!(candidates, 0);
+
+    for state in [space, notes] {
+        close(state).await;
+    }
+    let _ = std::fs::remove_dir_all(&vault);
+}
+
 /// A segment of the archive of the messenger as Space's handler writes it
 /// (platform-spec 9.6): the file as a large file v2, the op with its
 /// summary and the manifest in `lf_refs` — the one field the collection
@@ -1326,9 +1472,11 @@ async fn segment_size_or_none(state: &TestStates, lf: &veydan_sync::LargeFileRef
 /// Plan §7, 11 (`internal/messenger-archive-plan.md`): Space wrote a
 /// segment of the archive of the messenger — a large file v2 whose manifest
 /// its op names in `lf_refs` — into the vault it shares with Notes and
-/// Pass. Neither knows the type: each sees it as unknown, takes nothing of
-/// it, and its garbage collection leaves the manifest and the chunks in
-/// place; Space's own, which knows the type, leaves them too. The file of
+/// Pass. Neither registers the type: each takes nothing of it, and its
+/// garbage collection, which finds the type among those that keep no blob
+/// of format v1 (`gc::NO_V1_BLOBS`) and so goes on with its own blobs,
+/// leaves the manifest and the chunks in place; Space's own, which knows
+/// the type, leaves them too. The file of
 /// a segment whose op names no manifest is garbage to every client, the
 /// type known or not: it is `lf_refs` that keeps a file, not the type.
 #[tokio::test]
@@ -1356,8 +1504,8 @@ async fn notes_and_pass_keep_the_segments_of_the_messenger_archive() {
         );
         veydan_sync::large_files::forget_touches_before(i64::MAX);
         let outcome = collect_garbage(state).await;
-        assert_eq!(outcome.unknown, [veydan_messenger_app::sync::ENTITY_SEGMENT]);
-        assert_eq!(outcome.removed, 0, "an unknown type: its ops stay");
+        assert!(outcome.unknown.is_empty(), "{:?}", outcome.unknown);
+        assert_eq!(outcome.removed, 0, "a first pass only marks");
         assert_eq!(segment_size(state, &segment).await, body.len() as u64, "the file named in lf_refs stays");
         // The file no op names is garbage to any client, this one first:
         // it is `lf_refs` that keeps a file, not the type.
@@ -3163,4 +3311,45 @@ fn an_edit_of_what_space_publishes_starts_a_cycle_and_a_setting_does_not() {
     }
     assert!(!tables.contains("app_settings"), "{tables:?}");
     assert!(!tables.iter().any(|t| t.starts_with("sync_")), "{tables:?}");
+}
+
+/// The cycle keeps the time it last ended clean (`sync_last_clean_cycle`,
+/// what the clean of the notes' attachments waits for): a cycle that warns
+/// leaves it as it was, a new binding forgets it.
+#[tokio::test]
+async fn a_clean_cycle_keeps_its_time_and_a_new_binding_forgets_it() {
+    let vault = crate::db::test_dir();
+    let notes = device(notes_like(), &vault).await;
+    let db = &notes.core.db;
+    create_vault(&notes).await;
+    assert_eq!(settings::get(db, config::LAST_CLEAN_CYCLE_KEY).await, None);
+    cycle(&notes).await;
+    let clean = settings::get(db, config::LAST_CLEAN_CYCLE_KEY)
+        .await
+        .expect("the time of a clean cycle");
+    chrono::DateTime::parse_from_rfc3339(&clean).unwrap();
+
+    // The folder of a note's attachments is a file: the collect warns.
+    write_note(&notes, "note-w", "Warned", "No files.").await;
+    let folder = documents(&notes).join("attachments").join("note-w");
+    write(&folder, b"not a folder");
+    let warnings = veydan_sync_host::cycle(notes.host(), &notes.core, &notes.sync)
+        .await
+        .unwrap();
+    assert!(!warnings.is_empty());
+    assert_eq!(
+        settings::get(db, config::LAST_CLEAN_CYCLE_KEY).await,
+        Some(clean.clone()),
+        "a cycle that warns is not clean"
+    );
+
+    std::fs::remove_file(&folder).unwrap();
+    cycle(&notes).await;
+    let next = settings::get(db, config::LAST_CLEAN_CYCLE_KEY)
+        .await
+        .unwrap();
+    assert!(next > clean, "{next} after {clean}");
+
+    config::clear_binding(db, notes.sync.registry()).await.unwrap();
+    assert_eq!(settings::get(db, config::LAST_CLEAN_CYCLE_KEY).await, None);
 }

@@ -257,7 +257,6 @@ mod tests {
     use crate::state::{save_row_state, RowSyncState};
     use crate::system::SETTING_ENTITY;
     use veydan_core::db::{hearing, on_write, open, Schema, SCHEMA};
-    use veydan_core::settings;
 
     static EDITS: Edits = Edits::new();
 
@@ -267,14 +266,36 @@ mod tests {
 
     const NOTES: Schema = Schema {
         module: "notes",
-        steps: &["CREATE TABLE notes (id TEXT PRIMARY KEY); \
-                  CREATE TABLE unpublished (id TEXT PRIMARY KEY);"],
+        steps: &["CREATE TABLE edits_test_notes (id TEXT PRIMARY KEY); \
+                  CREATE TABLE edits_test_unpublished (id TEXT PRIMARY KEY); \
+                  CREATE TABLE edits_test_settings \
+                  (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);"],
     };
+
+    async fn set(db: impl sqlx::SqliteExecutor<'_>, key: &str, value: &str) {
+        sqlx::query(
+            "INSERT INTO edits_test_settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn unset(db: impl sqlx::SqliteExecutor<'_>, key: &str) {
+        sqlx::query("DELETE FROM edits_test_settings WHERE key = ?")
+            .bind(key)
+            .execute(db)
+            .await
+            .unwrap();
+    }
 
     async fn pool(dir: &std::path::Path) -> Pool<Sqlite> {
         let _ = EDITS.tables.set(Tables {
-            edited: HashSet::from(["notes"]),
-            checked: HashSet::from(["app_settings"]),
+            edited: HashSet::from(["edits_test_notes"]),
+            checked: HashSet::from(["edits_test_settings"]),
         });
         on_write(heard);
         open(
@@ -300,7 +321,7 @@ mod tests {
         Table {
             spec: TableSpec {
                 pk: "key",
-                ..TableSpec::plain(SETTING_ENTITY, "app_settings", &["value"])
+                ..TableSpec::plain(SETTING_ENTITY, "edits_test_settings", &["value"])
             },
             hooks: Hooks::default(),
             push: true,
@@ -310,18 +331,21 @@ mod tests {
         }
     }
 
-    // One test: `EDITS` and the listener are one for the whole run.
+    // One test: `EDITS` and the listener are one for the whole run. The
+    // listener hears every database every test of the binary opens (the tests
+    // of the garbage collection and of the state write `app_settings` in
+    // parallel), so the tables here have names no other test writes.
     #[tokio::test]
     async fn an_edit_counts_when_it_commits_and_the_cycles_own_writes_do_not() {
         let dir = tempfile::tempdir().unwrap();
         let db = pool(dir.path()).await;
         EDITS.collecting(&db).await;
 
-        insert(&db, "unpublished", "k").await;
+        insert(&db, "edits_test_unpublished", "k").await;
         assert!(!EDITS.unsent(), "a table the cycle does not publish");
 
         let mut tx = db.begin().await.unwrap();
-        insert(&mut *tx, "notes", "rolled-back").await;
+        insert(&mut *tx, "edits_test_notes", "rolled-back").await;
         tx.rollback().await.unwrap();
         assert!(!EDITS.unsent(), "a transaction rolled back");
 
@@ -334,10 +358,10 @@ mod tests {
             let mut conn = cycle_db.acquire().await.unwrap();
             held.send(()).unwrap();
             written.await.unwrap();
-            insert(&mut *conn, "notes", "applied").await;
+            insert(&mut *conn, "edits_test_notes", "applied").await;
         }));
         hold.await.unwrap();
-        insert(&db, "notes", "typed").await;
+        insert(&db, "edits_test_notes", "typed").await;
         wrote.send(()).unwrap();
         cycle.await.unwrap();
         assert_eq!(EDITS.count.load(Ordering::SeqCst), 1, "only the user's");
@@ -348,16 +372,17 @@ mod tests {
         // Written before the collect, committed while it starts: its reads
         // wait for the commit, and the edit is not taken as sent.
         let mut tx = db.begin().await.unwrap();
-        insert(&mut *tx, "notes", "late").await;
+        insert(&mut *tx, "edits_test_notes", "late").await;
         let commit = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             tx.commit().await.unwrap();
         });
         EDITS.collecting(&db).await;
-        let seen: Option<(String,)> = sqlx::query_as("SELECT id FROM notes WHERE id = 'late'")
-            .fetch_optional(&db)
-            .await
-            .unwrap();
+        let seen: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM edits_test_notes WHERE id = 'late'")
+                .fetch_optional(&db)
+                .await
+                .unwrap();
         assert!(seen.is_some());
         assert!(
             EDITS.unsent(),
@@ -376,10 +401,10 @@ mod tests {
         // shared one is while it differs from what was synced.
         let table = settings_table();
         let tables = [&table];
-        settings::set(&db, "sync_last_applied", "3").await.unwrap();
+        set(&db, "sync_last_applied", "3").await;
         assert!(!EDITS.unsent(), "a setting is no row edit");
         assert!(!EDITS.checked_unsent(&db, &tables).await, "a local key");
-        settings::set(&db, "ui_locale", "ru").await.unwrap();
+        set(&db, "ui_locale", "ru").await;
         assert!(EDITS.checked_unsent(&db, &tables).await, "the language set");
         assert!(
             !EDITS.checked_unsent(&db, &tables).await,
@@ -401,15 +426,15 @@ mod tests {
         )
         .await
         .unwrap();
-        settings::set(&db, "ui_locale", "ru").await.unwrap();
-        settings::set(&db, "sync_last_applied", "4").await.unwrap();
+        set(&db, "ui_locale", "ru").await;
+        set(&db, "sync_last_applied", "4").await;
         assert!(
             !EDITS.checked_unsent(&db, &tables).await,
             "the value the vault has"
         );
-        settings::delete(&db, "ui_locale").await.unwrap();
+        unset(&db, "ui_locale").await;
         assert!(EDITS.checked_unsent(&db, &tables).await, "the key removed");
-        settings::set(&db, "ui_locale", "en").await.unwrap();
+        set(&db, "ui_locale", "en").await;
         EDITS.collecting(&db).await;
         assert!(
             !EDITS.checked_unsent(&db, &tables).await,
@@ -419,9 +444,13 @@ mod tests {
         // The cycle that took it failed: the language is still unsent, and
         // the error the cycle keeps of itself starts no cycle after it.
         assert!(rows::unsent(&db, &table).await.unwrap());
-        crate::cycle::keep(&db, "sync_last_error", "storage unreachable")
-            .await
-            .unwrap();
+        // As `cycle::keep` writes it (that one writes `app_settings`, which
+        // this test does not listen to): heard, under the cycle's own mark.
+        hearing(async {
+            let _own = Own::new();
+            set(&db, "sync_last_error", "storage unreachable").await;
+        })
+        .await;
         assert!(
             !EDITS.checked_unsent(&db, &tables).await,
             "the cycle's error, the setting unsent"

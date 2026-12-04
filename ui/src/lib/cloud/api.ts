@@ -33,6 +33,21 @@ export interface CloudNextPlan {
   until: number | null;
 }
 
+/**
+ * How long the account keeps the files of its chats on the servers, counted
+ * from the last download: `days` applies now, `chosen` is the account's own
+ * choice (null: the plan's applies), `steps` what it may choose (sorted,
+ * holding `plan_days`), `max` the cap of the plan.
+ */
+export interface CloudRetention {
+  days: number;
+  chosen: number | null;
+  plan_days: number;
+  min: number;
+  max: number;
+  steps: number[];
+}
+
 /** `GET /cloud/v1/account` (cloud-api.md 4.3); `subscription` only after a key (4.2). */
 export interface CloudAccount {
   npub: string;
@@ -46,6 +61,8 @@ export interface CloudAccount {
   limits?: Record<string, number>;
   usage?: CloudAccountUsage | null;
   recovery?: CloudRecoveryInfo | null;
+  /** None from an older server: the page shows no choice. */
+  retention?: CloudRetention | null;
   last_seen_at?: number | null;
   server_time?: number | null;
   subscription?: { plan: string; since: number; until: number | null; source: string } | null;
@@ -261,6 +278,10 @@ export const cloudApi = {
   activateFree: () => call<CloudActivation>('cloud_activate_free'),
   redeem: (key: string) => call<CloudAccount>('cloud_redeem', { key }),
   refresh: () => call<CloudAccount | null>('cloud_account_refresh'),
+  /** The period the files of the chats are kept: one of `retention.steps`; answers the account as `refresh` does. */
+  retentionSet: (days: number) => call<CloudAccount | null>('cloud_retention_set', { days }),
+  /** Gives back the period of the plan. */
+  retentionReset: () => call<CloudAccount | null>('cloud_retention_reset'),
   limits: () => call<CloudLimits>('cloud_limits'),
   /** The plans on offer; a host that does not know the route fails, and the page shows no choice. */
   plans: () => call<CloudPlans>('cloud_plans'),
@@ -277,7 +298,7 @@ export const IDLE_ACTIVATION: CloudActivation = { phase: 'idle', attempts: 0, ex
 // In a plain browser no host is known: the page shows what it shows on a
 // product without the messenger's way to the project.
 const noHost: CloudError = { code: 'no_host', message: 'no host of Veydan Cloud is known on this device', request_id: null };
-mockCommand('cloud_status', {
+const noStatus = {
   configured: false,
   account: null,
   plan: null,
@@ -285,13 +306,73 @@ mockCommand('cloud_status', {
   kept: null,
   error: noHost,
   activation: IDLE_ACTIVATION,
-} satisfies CloudStatus);
+} satisfies CloudStatus;
+mockCommand('cloud_status', () => {
+  const mode = mockMode();
+  if (!mode) return noStatus;
+  mocked ??= mockAccount(mode);
+  return { configured: true, account: mocked, plan: mocked.plan, servers: 'veydan', kept: null, error: null, activation: IDLE_ACTIVATION } satisfies CloudStatus;
+});
 const refuse = () => {
   throw noHost;
 };
+
+// `?mock_cloud=1` (or `=suspended`, `=grace`) in a plain browser: an account of the plan "plus" with the
+// choice of the retention, so the page can be seen and worked in `make dev`.
+const MOCK_STEPS = [3, 7, 14, 30, 90, 180, 365];
+function mockAccount(mode: string): CloudAccount {
+  const suspended = mode === 'suspended';
+  const grace = mode === 'grace';
+  return {
+    npub: 'ab'.repeat(32),
+    state: suspended ? 'suspended' : grace ? 'grace' : 'paid',
+    plan: 'plus',
+    until: Math.floor(Date.now() / 1000) + 86400 * 120,
+    grace_until: grace ? Math.floor(Date.now() / 1000) + 86400 * 7 : null,
+    limits: {
+      'vault.files_bytes': 5 * 1024 ** 3,
+      'vault.text_bytes': 512 * 1024 ** 2,
+      'media.retention_days': 90,
+      'media.max_file_bytes': 100 * 1024 ** 2,
+    },
+    usage: { as_of: 1, vault: { files_bytes: 1.4 * 1024 ** 3, text_bytes: 12 * 1024 ** 2 }, media: { upload_today_bytes: 0, storage_bytes: 310 * 1024 ** 2 } },
+    recovery: { configured: true, k: 3, n: 5, generation: 1 },
+    retention: { days: 90, chosen: null, plan_days: 90, min: 3, max: 365, steps: MOCK_STEPS },
+  };
+}
+let mocked: CloudAccount | null = null;
+function mockMode(): string | null {
+  return typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('mock_cloud');
+}
+function mockSetRetention(days: number | null): CloudAccount {
+  const account = mocked!;
+  const r = account.retention!;
+  if (days !== null && !MOCK_STEPS.includes(days)) throw { code: 'bad_request', message: 'not a step', request_id: null };
+  if (days !== null && days > r.max) throw { code: 'plan_limit', message: 'media.retention_max_days', request_id: null };
+  const now = days ?? r.plan_days;
+  mocked = {
+    ...account,
+    limits: { ...account.limits, 'media.retention_days': now },
+    retention: { ...r, days: now, chosen: days === null || days === r.plan_days ? null : days },
+  };
+  return mocked;
+}
 mockCommand('cloud_activate_free', refuse);
 mockCommand('cloud_redeem', refuse);
-mockCommand('cloud_account_refresh', refuse);
+mockCommand('cloud_account_refresh', () => {
+  if (!mockMode()) throw noHost;
+  return (mocked ??= mockAccount(mockMode() ?? ''));
+});
+mockCommand('cloud_retention_set', (args: { days: number } | undefined) => {
+  if (!mockMode() || !mocked) throw noHost;
+  if (mocked.state === 'suspended') throw { code: 'suspended', message: 'suspended', request_id: null };
+  return mockSetRetention(args?.days ?? 0);
+});
+mockCommand('cloud_retention_reset', () => {
+  if (!mockMode() || !mocked) throw noHost;
+  if (mocked.state === 'suspended') throw { code: 'suspended', message: 'suspended', request_id: null };
+  return mockSetRetention(null);
+});
 mockCommand('cloud_delete_account', refuse);
 mockCommand('cloud_plans', refuse);
 mockCommand('cloud_limits', { plan: null, state: null, until: null, limits: {}, refreshed_at: null } satisfies CloudLimits);

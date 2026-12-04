@@ -104,6 +104,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("note_attachment_list", r2(crate::attachments::note_attachment_list)));
     v.push(("note_attachment_fetch", r6(crate::attachments::note_attachment_fetch)));
     v.push(("note_attachment_delete", r3(crate::attachments::note_attachment_delete)));
+    v.push(("note_attachment_keep", r3(crate::attachments::note_attachment_keep)));
     #[cfg(desktop)]
     v.push(("note_attachment_open", r3(crate::attachments::note_attachment_open)));
     v.push(("note_attachment_save", r5(crate::attachments::note_attachment_save)));

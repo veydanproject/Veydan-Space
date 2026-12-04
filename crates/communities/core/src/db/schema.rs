@@ -975,6 +975,16 @@ pub(crate) const MIGRATION_039: &str = r#"
 ALTER TABLE cm_sync ADD COLUMN hold_at INTEGER;
 "#;
 
+/// `040_known_mine`: whether a file known on the hosts (`cm_known_files`)
+/// went up from this device (1) or was fetched from someone else's message
+/// (0) (2026-12-04): a blob lives by the retention of the account that put
+/// it up, which may be the shortest, so a file of another is sent again by
+/// its chunks only within the window of that (`media::reuse_secs`). A row
+/// of before cannot tell and counts as another's.
+pub(crate) const MIGRATION_040: &str = r#"
+ALTER TABLE cm_known_files ADD COLUMN mine INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// The migrations of the database, oldest first.
 pub(crate) fn migrations() -> Migrator {
     Migrator::with_migrations(vec![
@@ -1016,5 +1026,6 @@ pub(crate) fn migrations() -> Migrator {
         Migration::new(37, Cow::Borrowed("own_wait"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_037), false),
         Migration::new(38, Cow::Borrowed("level_asks"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_038), false),
         Migration::new(39, Cow::Borrowed("sync_hold"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_039), false),
+        Migration::new(40, Cow::Borrowed("known_mine"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_040), false),
     ])
 }

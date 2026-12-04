@@ -416,6 +416,8 @@ impl ChannelService {
                 book: Arc::default(),
                 clock: clock.clone(),
                 cloud: Arc::default(),
+                retention_days: Arc::default(),
+                chunk_type: Arc::default(),
             },
             clock,
             signer,

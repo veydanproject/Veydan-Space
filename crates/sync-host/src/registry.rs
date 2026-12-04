@@ -711,6 +711,23 @@ impl Registry {
         synced
     }
 
+    /// Every registered type is in one of `gc::NO_V1_BLOBS` and
+    /// `gc::V1_BLOBS`, and in one only (spec 9.2, rule 2): for the registry
+    /// tests of each product, so whoever adds a type puts it on one side.
+    pub fn check_v1_classes(&self) -> Result<(), String> {
+        crate::gc::check_v1_classes(self)
+    }
+
+    /// No handler names a blob of format v1 for a type of
+    /// `gc::NO_V1_BLOBS`, whatever field of the payload hides one; the
+    /// handlers of `gc::V1_BLOBS` name the probe's (spec 9.2, rule 2). For
+    /// the registry tests of each product: a listed type that gains a blob
+    /// of format v1 fails in CI, not on a phone. Writes a small vault under
+    /// the temporary directory and removes it.
+    pub async fn check_no_v1_blob_refs(&self) -> Result<(), String> {
+        crate::gc::check_no_v1_blob_refs(self).await
+    }
+
     /// What this build syncs, as a hash (spec 9.2, rule 3): the same while
     /// the types and keys are, in whatever order the modules register them.
     pub fn fingerprint(&self) -> String {

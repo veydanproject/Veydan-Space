@@ -10,7 +10,7 @@
   import { page } from '$app/state';
   import Icon from '$lib/core/Icon.svelte';
   import {
-    api, formatError, onNoteRemote,
+    api, formatError, onNoteRemote, onAttachmentsChanged,
     type NavChild, type Note, type NoteAttachment, type NoteChip, type NoteListItem, type NoteTag,
   } from '$lib/notes/mobile/api';
   import { locale, t } from '$lib/core/mobile/i18n';
@@ -19,6 +19,8 @@
   import { onAttachmentTransfer } from '$lib/notes/attachmentTransfer';
   import { AttachmentUrls, attachmentHref } from '$lib/notes/mobile/markdown';
   import { markdownDestination, repairAttachmentLinks } from '$lib/notes/markdown';
+  import { stripAttachmentLinks } from '$lib/notes/attachmentLinks';
+  import { unresolveBlobSrc } from '$lib/notes/unresolveSrc';
   import { fmtDateTime, fmtSize, loadEditorMode, saveEditorMode, type EditorMode } from '$lib/notes/mobile/notes-editor';
   import { onKeyboard } from '$lib/core/mobile/keyboard';
   import { leave } from '$lib/core/ui/back';
@@ -522,6 +524,8 @@
       if (changedId !== id) return;
       void onRemoteNote();
     });
+    // Sync brought attachments of this note, or the device removed files that were no longer in a text.
+    const unAttachments = onAttachmentsChanged((changed) => { if (changed === null || changed === id) void loadAttachments(); });
     const unTransfer = onAttachmentTransfer((all) => {
       transfers = new Map([...all].filter(([, x]) => x.note_id === id));
       if ([...all.values()].some((x) => x.note_id === id && x.finished)) void loadAttachments();
@@ -534,6 +538,7 @@
     return () => {
       unRemote.then((f) => f());
       unTransfer.then((f) => f());
+      unAttachments.then((f) => f());
       document.removeEventListener('visibilitychange', onVisibility);
     };
   });
@@ -921,9 +926,34 @@
     }
   }
 
+  /** Keeps a file the device waits to remove; the list reloads and the line goes. */
+  async function keepAttachment(a: NoteAttachment) {
+    try {
+      await api.attachments.keep(id, a.name);
+    } catch (err) {
+      error = formatError(err);
+    }
+    await loadAttachments();
+  }
+
   async function removeAttachment(a: NoteAttachment) {
     if (!(await ask({ title: $t('notes_attach_delete_confirm', { name: a.name }) }))) return;
     try {
+      // The links go out of the text first, written through the normal save: a link left in
+      // the text would bring the file back from another device. A save that fails or is held
+      // (the failure is already on the page) keeps the text and the file as they were.
+      const before = content;
+      const stripped = stripAttachmentLinks(before, id, a.name);
+      if (stripped !== before) {
+        content = stripped;
+        onEdit();
+        await save();
+        if (queue.unsaved) {
+          content = before;
+          onEdit();
+          return;
+        }
+      }
       await api.attachments.delete(id, a.name);
       await loadAttachments();
     } catch (err) {
@@ -1213,6 +1243,7 @@
       autofocus={isNew}
       {content}
       {resolveSrc}
+      unresolveSrc={unresolveBlobSrc(() => id, () => thumbs)}
       {knownAttachments}
       placeholder={$t('notes_body_placeholder')}
       onchange={onRichChange}
@@ -1348,6 +1379,7 @@
   onremove={removeAttachment}
   onfetch={fetchAttachment}
   onsave={saveAttachment}
+  onkeep={keepAttachment}
 />
 <NoteConflictSheet
   open={sheet === 'conflict'}

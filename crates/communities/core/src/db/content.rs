@@ -689,31 +689,39 @@ pub async fn named_files(db: &Db) -> Result<Vec<String>> {
 }
 
 /// What a file was stored as on the hosts (its descriptor as JSON), by its
-/// plaintext hash and size; the latest store is kept (its blobs live
-/// longest), its time with it.
-pub async fn put_known_file(db: &Db, sha256: &str, size: i64, descriptor_json: &str, stored_at: i64) -> Result<()> {
+/// plaintext hash and size, and whether it went up from here (`mine`) or
+/// was fetched; the latest store is kept (its blobs live longest), its
+/// time and whose it is with it.
+pub async fn put_known_file(db: &Db, sha256: &str, size: i64, descriptor_json: &str, stored_at: i64, mine: bool) -> Result<()> {
     sqlx::query(
-        "INSERT INTO cm_known_files (sha256, size, descriptor_json, stored_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(sha256, size) DO UPDATE SET descriptor_json = excluded.descriptor_json, stored_at = excluded.stored_at WHERE excluded.stored_at > cm_known_files.stored_at",
+        "INSERT INTO cm_known_files (sha256, size, descriptor_json, stored_at, mine) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(sha256, size) DO UPDATE SET descriptor_json = excluded.descriptor_json, stored_at = excluded.stored_at, mine = excluded.mine
+         WHERE excluded.stored_at > cm_known_files.stored_at",
     )
     .bind(sha256)
     .bind(size)
     .bind(descriptor_json)
     .bind(stored_at)
+    .bind(mine)
     .execute(db.pool())
     .await
     .map_err(storage)?;
     Ok(())
 }
 
-/// The files known of `size` stored since `since`: (sha256, descriptor JSON).
-pub async fn known_files(db: &Db, size: i64, since: i64) -> Result<Vec<(String, String)>> {
-    sqlx::query_as::<_, (String, String)>("SELECT sha256, descriptor_json FROM cm_known_files WHERE size = ? AND stored_at >= ? ORDER BY stored_at DESC")
-        .bind(size)
-        .bind(since)
-        .fetch_all(db.pool())
-        .await
-        .map_err(storage)
+/// The files known of `size`, those that went up from here stored since
+/// `mine_since`, the others since `others_since`: (sha256, descriptor JSON).
+pub async fn known_files(db: &Db, size: i64, mine_since: i64, others_since: i64) -> Result<Vec<(String, String)>> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT sha256, descriptor_json FROM cm_known_files
+         WHERE size = ? AND stored_at >= CASE WHEN mine != 0 THEN ? ELSE ? END ORDER BY stored_at DESC",
+    )
+    .bind(size)
+    .bind(mine_since)
+    .bind(others_since)
+    .fetch_all(db.pool())
+    .await
+    .map_err(storage)
 }
 
 // ─── Read ───────────────────────────────────────────────────────────────────

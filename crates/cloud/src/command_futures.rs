@@ -76,6 +76,8 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("cloud_help_close", r1(crate::trustee::cloud_help_close::<tauri::Wry>)));
     v.push(("cloud_status", r1(crate::status::cloud_status::<tauri::Wry>)));
     v.push(("cloud_account_refresh", r1(crate::account::cloud_account_refresh::<tauri::Wry>)));
+    v.push(("cloud_retention_set", r2(crate::account::cloud_retention_set::<tauri::Wry>)));
+    v.push(("cloud_retention_reset", r1(crate::account::cloud_retention_reset::<tauri::Wry>)));
     v.push(("cloud_limits", r1(crate::account::cloud_limits::<tauri::Wry>)));
     v.push(("cloud_plans", r1(crate::account::cloud_plans::<tauri::Wry>)));
     v.push(("cloud_activate_free", r1(crate::activate::cloud_activate_free::<tauri::Wry>)));

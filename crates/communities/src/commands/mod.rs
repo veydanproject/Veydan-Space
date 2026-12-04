@@ -264,6 +264,25 @@ pub async fn channel_storage_plan(app: tauri::AppHandle) -> CmdResult<StoragePla
     Ok(storage_plan(days))
 }
 
+/// How long the hosts keep a file of the account at work, days, as the
+/// module `cloud` says (`Some(0)`: no limit): the free retention without
+/// an account of Veydan Cloud or without the module, `None` when it could
+/// not say.
+pub(crate) async fn media_retention_days(app: &tauri::AppHandle) -> Option<u64> {
+    let free = veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS;
+    match veydan_shell::seams::seam::<dyn veydan_shell::seams::CloudPlan, _, _>(app) {
+        Some(plan) => plan.media_retention_days().await.ok().map(|days| days.unwrap_or(free)),
+        None => Some(free),
+    }
+}
+
+/// The type the chunks of a file of mine go with, by `media_retention_days`
+/// (`None`: not known; the free days without an account): brief only for
+/// an account that keeps its media less than the free retention.
+pub(crate) fn chunk_type_of(days: Option<u64>) -> &'static str {
+    messenger_media::backend::chunk_type(days, veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS)
+}
+
 /// The plan by how long the account's media keeps a file (`None`: no
 /// account of Veydan Cloud; `Some(0)`: no limit).
 pub(crate) fn storage_plan(days: Option<u64>) -> StoragePlanView {
@@ -951,6 +970,12 @@ pub(crate) fn spawn_send(d: &Driver, keys: nostr::key::Keys, community_id: Strin
     let id = upload.clone();
     d.uploads.spawn(&id, async move {
         let sink = media_sink(&task, &community_id);
+        // How long a file stored once goes again as its chunks follows how
+        // long the hosts keep my files (`communities_core::media::reuse_secs`),
+        // and so does the type its chunks go with (brief below the free days).
+        let days = media_retention_days(&task.app).await;
+        task.service.set_media_retention_days(days);
+        task.service.set_media_chunk_type(chunk_type_of(days));
         match task.service.media_send(&keys, &upload, Some(&outgoing), &sink).await {
             Ok((_, outcome)) => {
                 // Sent: my post shows the file from where it went (a copy
@@ -1360,6 +1385,20 @@ mod tests {
         assert_eq!(storage_plan(None), StoragePlanView { free: true, retention_days: 14 });
         assert!(free(Some(14)) && free(Some(7)));
         assert!(!free(Some(0)) && !free(Some(90)));
+    }
+
+    /// The chunks of a file of mine are brief only for an account that keeps
+    /// its media above none and below the free days (`media_retention_days`
+    /// gives the free days without an account, `None` when not known).
+    #[test]
+    fn the_chunks_of_my_file_are_brief_only_below_the_free_days() {
+        use messenger_media::backend::{BRIEF_TYPE, CHUNK_TYPE};
+        for days in [3, 7, 13] {
+            assert_eq!(chunk_type_of(Some(days)), BRIEF_TYPE, "{days}");
+        }
+        for days in [Some(veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS), Some(365), Some(0), None] {
+            assert_eq!(chunk_type_of(days), CHUNK_TYPE, "{days:?}");
+        }
     }
 
     /// The cursor a page answers with comes back from the page as it went

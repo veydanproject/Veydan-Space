@@ -10,7 +10,8 @@
   import { notesStore } from '$lib/notes/store/notes.svelte';
   import { transferKey, transferPercent } from '$lib/notes/attachmentTransfer';
   import Icon from '$lib/core/Icon.svelte';
-  import { locale, t } from '$lib/core/i18n';
+  import { countKey, locale, t } from '$lib/core/i18n';
+  import { removalLeft } from '$lib/notes/pendingRemoval';
   import { mediaKindOf, mediaMimeOf } from '$lib/notes/media/kind';
   import { mediaT } from '$lib/notes/media/strings';
   import type { MediaKind } from '$lib/notes/media/types';
@@ -26,17 +27,21 @@
     error?: string | null;
     oninsert: (a: NoteAttachment) => void;
     onchanged: () => void;
+    /** Deletes the file; the editor takes its links out of the text first. */
+    onremove: (a: NoteAttachment) => Promise<void>;
     /** Opens the native file picker. */
     onpick: () => void;
     /** Opens the audio / video recorder. */
     onrecord: (kind: MediaKind) => void;
     /** Downloads a vault-only attachment. */
     onfetch: (a: NoteAttachment) => void;
+    /** Keeps a file that waits for automatic removal. */
+    onkeep: (a: NoteAttachment) => void;
   }
 
   let {
     noteId, baseDir, attachments, readonly = false, transfers = new Map(), error = null,
-    oninsert, onchanged, onpick, onrecord, onfetch,
+    oninsert, onchanged, onremove, onpick, onrecord, onfetch, onkeep,
   }: Props = $props();
 
   let gcResult = $state<string | null>(null);
@@ -113,9 +118,14 @@
     return `${(n / 1024 / 1024).toFixed(1)} MB`;
   }
 
-  async function remove(a: NoteAttachment) {
-    await api.notes.attachmentDelete(noteId, a.name);
-    onchanged();
+  const remove = (a: NoteAttachment) => onremove(a);
+
+  /** The second line of a file that waits for removal. */
+  function pendingLine(at: number): string {
+    const left = removalLeft(at, Date.now());
+    return left.today
+      ? $t('note_att_pending_today')
+      : $t(countKey('note_att_pending_days', left.days, $locale), { n: String(left.days) });
   }
 
   /** Remove attachments no note references (across all notes). */
@@ -216,6 +226,14 @@
             <button class="att-btn att-danger" title={$t('note_att_delete')} onclick={() => remove(a)}><Icon name="x" size={12} /></button>
           {/if}
         </li>
+        {#if a.auto_remove_at_ms !== null && a.auto_remove_at_ms !== undefined}
+          <li class="att-pending">
+            <span class="att-pending-text">{pendingLine(a.auto_remove_at_ms)}</span>
+            {#if !readonly}
+              <button class="att-keep" onclick={() => onkeep(a)}>{$t('note_att_keep')}</button>
+            {/if}
+          </li>
+        {/if}
         {#if kind && playing === a.name && playSrc}
           <li class="att-player">
             {#if kind === 'audio'}
@@ -306,6 +324,25 @@
   }
   .att-name:hover { text-decoration: underline; }
   .att-size { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-3); }
+  .att-pending {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0 0.2rem 0.2rem 1.5rem;
+    font-size: var(--fs-xs);
+    color: var(--text-3);
+  }
+  .att-pending-text { flex: 1; min-width: 0; }
+  .att-keep {
+    background: none;
+    border: none;
+    padding: 0.1rem 0.3rem;
+    border-radius: var(--radius-sm);
+    color: var(--accent-text);
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .att-keep:hover { background: var(--surface-2); text-decoration: underline; }
   .att-player { padding: 0.2rem 0.2rem 0.4rem; }
   .att-player audio { width: 100%; height: 32px; }
   .att-player video { width: 100%; max-height: 150px; border-radius: var(--radius-badge); background: #000; }

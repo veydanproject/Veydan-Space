@@ -274,7 +274,19 @@ fn account_of(plan: &str) -> Value {
                    "media": { "upload_today_bytes": 0, "storage_bytes": 7340032 } },
         "recovery": { "configured": false, "k": null, "n": null, "generation": null },
         "last_seen_at": now(), "server_time": now(),
+        "retention": { "days": 14, "chosen": null, "plan_days": 14, "min": 3, "max": 14,
+                       "steps": [3, 7, 14] },
     })
+}
+
+/// The account with the retention chosen as the server answers it: the
+/// limit follows the effective days.
+fn retained(mut account: Value, chosen: Option<u64>) -> Value {
+    let days = chosen.unwrap_or(14);
+    account["retention"]["chosen"] = json!(chosen);
+    account["retention"]["days"] = json!(days);
+    account["limits"]["media.retention_days"] = json!(days);
+    account
 }
 
 /// An account as the fake answers it now: `server_time` by its clock.
@@ -403,6 +415,32 @@ async fn answer(
                 );
             }
             refuse(404, "not_activated", json!({}))
+        }
+        ("PUT", "/cloud/v1/retention") | ("DELETE", "/cloud/v1/retention") => {
+            if let Err(r) = signed(&s) {
+                return r;
+            }
+            let Some(account) = s.account.clone() else {
+                return refuse(404, "not_activated", json!({}));
+            };
+            let chosen = if method == Method::PUT {
+                match json_body["days"].as_u64() {
+                    Some(d) if d > 14 && [3, 7, 14, 30, 90].contains(&d) => {
+                        return refuse(
+                            403,
+                            "plan_limit",
+                            json!({ "limit": "media.retention_max_days", "max": 14 }),
+                        )
+                    }
+                    Some(d) if [3, 7, 14].contains(&d) => Some(d),
+                    _ => return refuse(400, "bad_request", json!({})),
+                }
+            } else {
+                None
+            };
+            let account = retained(account, chosen);
+            s.account = Some(account.clone());
+            ok(200, timed(&s, &account))
         }
         ("PUT", "/cloud/v1/recovery/config") => match signed(&s) {
             Err(r) => r,

@@ -760,7 +760,7 @@
     "msg_media_err_server": "Lo storage è temporaneamente non disponibile.",
     "msg_media_err_rejected": "Lo storage ha rifiutato la richiesta.",
     "msg_media_err_file_not_found": "Il file non è più sul disco.",
-    "msg_media_err_not_found": "Il file non è più disponibile sullo storage.",
+    "msg_media_err_not_found": "Il file non è più conservato sul server: il periodo di conservazione è terminato.",
     "msg_media_err_chunk_hash_mismatch": "Il file è arrivato danneggiato. Riprova.",
     "msg_media_err_file_hash_mismatch": "Il file non corrisponde alla sua descrizione ed è stato scartato.",
     "msg_media_err_interrupted": "Il trasferimento è stato interrotto.",

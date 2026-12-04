@@ -393,15 +393,19 @@ pub trait Contacts: Send + Sync {
     fn approved(&self) -> SeamFuture<'_, Vec<ApprovedContact>>;
 }
 
-/// How long the free public media of the messenger keeps a file, days: a
-/// chat file of an account without Veydan Cloud (internal/communities-wire.md
-/// §9, the owner's rule of 2026-10-23).
+/// How long the free public media of the messenger keeps a file of a chat
+/// or a channel, days, counted from its last download through that server:
+/// the retention of an account without Veydan Cloud. Pictures (avatars,
+/// group pictures, covers) are kept 90 days; an account of Veydan Cloud
+/// chooses its own term, shorter or longer (`CloudPlan`), and below this
+/// one its files go up brief (`messenger_media::backend::chunk_type`).
 pub const FREE_MEDIA_RETENTION_DAYS: u64 = 14;
 
 /// What the account of the identity at work has of Veydan Cloud, as the
 /// module `cloud` keeps it on this device, for a module that stores for the
 /// user: the channels of communities keep their files on the free public
-/// media of the messenger unless the account has more.
+/// media of the messenger unless the account has more, and the files of
+/// both go up brief when it keeps them less.
 pub trait CloudPlan: Send + Sync {
     /// How long the account's media keeps a file, days: `None` without an
     /// account of Veydan Cloud for this identity (the free public media,

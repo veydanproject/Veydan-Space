@@ -433,6 +433,8 @@
   <div class="m-body">
   {#if filter.kind === 'trash'}
     <p class="m-hint">{$t('notes_trash_hint')}</p>
+    <!-- DS-STUB: the caption of the trash — no hint element in the design system; the phone's `.m-hint`. -->
+    <p class="m-hint">{$t('notes_trash_server_note')}</p>
   {:else if !selecting && !isMain}
     <p class="m-sub count">{countLabel(notes.length)}</p>
   {/if}

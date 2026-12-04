@@ -760,7 +760,7 @@
     "msg_media_err_server": "Nơi lưu trữ tạm thời không khả dụng.",
     "msg_media_err_rejected": "Nơi lưu trữ đã từ chối yêu cầu.",
     "msg_media_err_file_not_found": "Tệp không còn trên ổ đĩa.",
-    "msg_media_err_not_found": "Tệp không còn khả dụng trên nơi lưu trữ.",
+    "msg_media_err_not_found": "Tệp không còn được lưu trên máy chủ: thời hạn lưu trữ đã hết.",
     "msg_media_err_chunk_hash_mismatch": "Tệp đến bị hỏng. Hãy thử lại.",
     "msg_media_err_file_hash_mismatch": "Tệp không khớp với mô tả của nó và đã bị loại bỏ.",
     "msg_media_err_interrupted": "Quá trình truyền tệp đã bị gián đoạn.",

@@ -760,7 +760,7 @@
     "msg_media_err_server": "Penyimpanan untuk sementara tidak tersedia.",
     "msg_media_err_rejected": "Penyimpanan menolak permintaan.",
     "msg_media_err_file_not_found": "File sudah tidak ada di disk.",
-    "msg_media_err_not_found": "File sudah tidak tersedia di penyimpanan.",
+    "msg_media_err_not_found": "File tidak lagi disimpan di server: masa penyimpanannya telah berakhir.",
     "msg_media_err_chunk_hash_mismatch": "File tiba dalam keadaan rusak. Coba lagi.",
     "msg_media_err_file_hash_mismatch": "File tidak sesuai dengan deskripsinya dan telah dibuang.",
     "msg_media_err_interrupted": "Transfer terputus.",

@@ -24,7 +24,7 @@ use crate::blobs::BlobHosts;
 use async_trait::async_trait;
 use bytes::Bytes;
 use messenger_core::{MessengerError, Result};
-use messenger_media::backend::{BackendError, BackendResult};
+use messenger_media::backend::{BackendError, BackendResult, CHUNK_TYPE};
 use messenger_media::download::BlobFetcher;
 use messenger_media::BlobBackend;
 use nostr::key::Keys;
@@ -152,17 +152,22 @@ impl BlobBackend for HostsBackend {
         self.put_counted(sha256, bytes.into(), Arc::new(AtomicU64::new(0))).await
     }
 
-    /// To every host still in the file at once. The bytes counted are
-    /// those of the first of them: the copies leave side by side, and the
-    /// time left is that of one.
     async fn put_counted(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>) -> BackendResult<()> {
+        self.put_counted_typed(sha256, bytes, sent, CHUNK_TYPE).await
+    }
+
+    /// To every host still in the file at once, each with the type of the
+    /// chunk (`messenger_media::backend::chunk_type`). The bytes counted
+    /// are those of the first of them: the copies leave side by side, and
+    /// the time left is that of one.
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
         let targets = self.targets();
         if targets.len() < self.need {
             return Err(self.none_left());
         }
         let puts = targets.iter().enumerate().map(|(n, &i)| {
             let counter = if n == 0 { sent.clone() } else { Arc::new(AtomicU64::new(0)) };
-            self.backends[i].put_counted(sha256, bytes.clone(), counter)
+            self.backends[i].put_counted_typed(sha256, bytes.clone(), counter, content_type)
         });
         let results = futures_util::future::join_all(puts).await;
         let took = results.iter().filter(|r| r.is_ok()).count();
@@ -236,6 +241,15 @@ impl BlobBackend for SeamBackend {
 
     async fn put(&self, sha256: &str, bytes: Vec<u8>) -> BackendResult<()> {
         self.blobs.put_keyed(&self.signer, self.key.as_deref(), &self.host, sha256, &bytes).await.map_err(backend_error)
+    }
+
+    async fn put_counted_typed(&self, sha256: &str, bytes: Bytes, sent: Arc<AtomicU64>, content_type: &str) -> BackendResult<()> {
+        self.blobs
+            .put_typed_keyed(&self.signer, self.key.as_deref(), &self.host, sha256, &bytes, content_type)
+            .await
+            .map_err(backend_error)?;
+        sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn delete(&self, sha256: &str) -> BackendResult<()> {

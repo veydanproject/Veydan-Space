@@ -145,6 +145,17 @@ pub struct Env {
     /// The owner's Veydan Cloud as the app lends it (wire §9.2): where the
     /// keeper registers the keys of the staff; none, nothing is registered.
     pub cloud: Arc<std::sync::RwLock<Option<Arc<dyn crate::cloud_keys::CloudDelegates>>>>,
+    /// How long the hosts keep a file of the account at work, days, as the
+    /// app tells it (`ChannelService::set_media_retention_days`): `None`
+    /// while it is not known, `Some(0)` for no limit. A file stored once
+    /// is sent again by its chunks only within half of it
+    /// (`media::reuse_secs`).
+    pub retention_days: Arc<std::sync::RwLock<Option<u64>>>,
+    /// The type the chunks of a file of mine go with, as the app tells it
+    /// (`ChannelService::set_media_chunk_type`, by the same retention):
+    /// `None` until it does, when they go as bytes
+    /// (`messenger_media::backend::CHUNK_TYPE`).
+    pub chunk_type: Arc<std::sync::RwLock<Option<&'static str>>>,
 }
 
 impl Env {

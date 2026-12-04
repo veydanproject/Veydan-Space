@@ -5,6 +5,8 @@
 <script lang="ts">
   import Icon from '$lib/core/Icon.svelte';
   import { locale, t } from '$lib/core/mobile/i18n';
+  import { countKey } from '$lib/core/i18n';
+  import { removalLeft } from '$lib/notes/pendingRemoval';
   import { fmtDateTimeLong, fmtSize } from '$lib/notes/mobile/notes-editor';
   import type { NoteAttachment } from '$lib/notes/mobile/api';
   import type { AttachmentTransfer } from '$lib/notes/api';
@@ -31,11 +33,13 @@
     onfetch: (a: NoteAttachment) => void;
     /** System save dialog. */
     onsave: (a: NoteAttachment) => void;
+    /** Keeps a file that waits for automatic removal. */
+    onkeep: (a: NoteAttachment) => void;
   }
 
   let {
     open, attachments, thumbs, createdAt, updatedAt, folderLabel, tags, transfers = new Map(),
-    onclose, onfile, onimage, oninsert, onremove, oncancel, onfetch, onsave,
+    onclose, onfile, onimage, oninsert, onremove, oncancel, onfetch, onsave, onkeep,
   }: Props = $props();
 
   /** Attachment whose action menu is open. */
@@ -69,6 +73,14 @@
     if (x.error) return $t('note_att_transfer_failed', { error: x.error });
     const pct = transferPercent(x);
     return $t(x.direction === 'up' ? 'note_att_uploading' : 'note_att_downloading', { pct: pct === null ? '…' : `${pct}%` });
+  }
+
+  /** The second line of a file that waits for removal. */
+  function pendingLine(at: number): string {
+    const left = removalLeft(at, Date.now());
+    return left.today
+      ? $t('note_att_pending_today')
+      : $t(countKey('note_att_pending_days', left.days, $locale), { n: String(left.days) });
   }
 
   function act(fn: (a: NoteAttachment) => void) {
@@ -122,6 +134,12 @@
             </button>
           {/if}
         </div>
+        {#if a.auto_remove_at_ms !== null && a.auto_remove_at_ms !== undefined}
+          <div class="pending">
+            <span class="pending-text">{pendingLine(a.auto_remove_at_ms)}</span>
+            <button type="button" class="keep" onclick={() => onkeep(a)}>{$t('note_att_keep')}</button>
+          </div>
+        {/if}
       {/each}
       {#each pendingDownloads as x (x.name)}
         <div class="row">
@@ -225,6 +243,27 @@
   .row.busy .size { color: var(--accent-text); }
   .row.error .dot { background: var(--danger-text); }
   .row.error .size { color: var(--danger-text); }
+  .pending {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: -4px 0 0;
+    padding: 0 8px 0 16px;
+    font-size: var(--fs-xs);
+    color: var(--text-3);
+  }
+  .pending-text { flex: 1; min-width: 0; }
+  .keep {
+    flex-shrink: 0;
+    min-height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--accent-text);
+    font: inherit;
+    font-weight: var(--fw-semibold);
+  }
   .x.primary { background: var(--accent); color: var(--on-accent); }
   .danger { color: var(--danger-text); }
   .x {
