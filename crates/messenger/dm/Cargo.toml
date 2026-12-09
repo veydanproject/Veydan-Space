@@ -17,6 +17,7 @@ messenger-store.workspace = true
 messenger-contacts.workspace = true
 messenger-links.workspace = true
 messenger-richtext.workspace = true
+messenger-giftwrap.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -26,6 +27,12 @@ serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 ts-rs.workspace = true
+# The turn of the writers of a relation (`DmService::in_turn`).
+tokio = { workspace = true, features = ["sync", "rt"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The tests make post-quantum keys of their own (`AccountSecret::kem`).
+veydan-pq.workspace = true
+# The tests look at the bytes of the list under NIP-44.
+base64.workspace = true

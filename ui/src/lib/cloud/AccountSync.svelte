@@ -10,10 +10,13 @@
   import { SYNC_HREF } from '$lib/core/onboarding/setup';
   import { formatDateTime } from '$lib/core/utils';
   import NavRow from '$lib/core/ui/NavRow.svelte';
+  import DeviceList from '$lib/core/sync/DeviceList.svelte';
+  import { deviceRows, shortId } from '$lib/core/sync/devices';
   import RowList from '$lib/cloud/RowList.svelte';
+  import VaultCard from '$lib/cloud/VaultCard.svelte';
 
   /** The anchor of the block (`?section=sync` of the page «Account»); none inside the settings, whose own section is #sync. */
-  let { anchor = 'sync' }: { anchor?: string } = $props();
+  let { anchor = 'sync', onwords, visible = true }: { anchor?: string; onwords?: () => void; visible?: boolean } = $props();
 
   let status = $state<SyncStatus | null>(null);
   let cfg = $state<SyncConfig | null>(null);
@@ -45,8 +48,12 @@
         : '';
     return [where, when].filter(Boolean).join(' · ');
   });
+  let devicesOpen = $state(false);
   const devices = $derived(
-    (status?.joined ? status.storage_devices : []).map((d) => d.name || $t('settings_sync_device_unnamed')).join(', '),
+    deviceRows(status?.joined ? status.storage_devices : [])
+      .filter((r) => r.kind === 'device')
+      .map((r) => r.device.name || $t('settings_sync_dev_named', { id: shortId(r.device.id) }))
+      .join(', '),
   );
   /** What the last clean of the storage removed: the blobs and the chunked files, once a clean has run. */
   const freed = $derived(status?.joined && status.gc_last ? (status.blobs_removed_last_gc ?? 0) + (status.lf_removed_last_gc ?? 0) : null);
@@ -55,9 +62,14 @@
 <RowList label={$t('settings_sync_section')} id={anchor || undefined}>
   <NavRow variant="list" icon={status?.joined ? 'refresh-cw' : 'cloud'} title={$t('settings_sync_backend')} sub={line} href={SYNC_HREF} tone={status && !status.joined ? 'warn' : undefined} />
   {#if devices}
-    <NavRow variant="list" icon="smartphone" title={$t('settings_sync_storage_devices')} sub={devices} />
+    <NavRow variant="list" icon="smartphone" title={$t('settings_sync_storage_devices')} sub={devices} onclick={() => (devicesOpen = !devicesOpen)} />
+  {/if}
+  {#if devicesOpen && status?.joined}
+    <DeviceList devices={status.storage_devices} onstatus={(s) => (status = s)} />
   {/if}
   {#if freed !== null}
     <NavRow variant="list" icon="trash-2" title={$t('cloud_account_sync_freed')} sub={$t(countKey('cloud_account_sync_freed_n', freed, $locale), { n: String(freed) })} />
   {/if}
 </RowList>
+
+<VaultCard {onwords} {visible} />

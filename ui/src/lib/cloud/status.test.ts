@@ -3,7 +3,7 @@
 // Additional terms of the licence (its section 7): NOTICE.md
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { mockCommand } from '$lib/core/api';
+import { api, mockCommand } from '$lib/core/api';
 import { asCloudError, IDLE_ACTIVATION, type CloudAccount, type CloudStatus } from '$lib/cloud/api';
 import { activating, cloudPage, errorLine, failedStatus, statusLine } from '$lib/cloud/status.svelte';
 import { emptyDeleteForm, viewOf } from '$lib/cloud/account';
@@ -46,6 +46,19 @@ describe('the line of the cloud page', () => {
       request_id: null,
     });
     expect(errorLine(null)).toBe('');
+  });
+
+  it('keeps the code of an error of the app that carries nothing else', () => {
+    // What `messenger_identity_delete` refuses with: «[object Object]» before.
+    const unread = asCloudError({ code: 'secrets_unread' });
+    // The code keeps its words, never itself: a code on the screen is the bug.
+    expect(unread.code).toBe('secrets_unread');
+    expect(unread.message).not.toBe('secrets_unread');
+    expect(errorLine(unread)).not.toBe('secrets_unread');
+    // The codes the core has words for come with them, and the wait of the lock with its seconds.
+    expect(asCloudError({ code: 'vault_locked' }).code).toBe('vault_locked');
+    expect(asCloudError({ code: 'vault_locked' }).message).not.toBe('vault_locked');
+    expect(asCloudError({ code: 'lock_wait', message: '30' })).toEqual({ code: 'lock_wait', message: '30', request_id: null });
   });
 
   it('knows an activation under way', () => {
@@ -226,6 +239,42 @@ describe('the store of the cloud page', () => {
     await cloudPage.deleteAccount({ ...emptyDeleteForm(false), word: 'DELETE' });
     expect(tries).toBe(3);
     expect(cloudPage.error?.message).toBe(ERR_SYNC_RUNNING);
+  });
+
+  it('deletes nothing when the identity is to go from the device and a secret of it was never read', async () => {
+    let asked = 0;
+    let wiped = 0;
+    mockCommand('cloud_delete_account', () => {
+      asked++;
+      return { deleted_at: 1, receipt: '7K2M-ABCD-EFGH', shares_revoked: 0, from_card: false };
+    });
+    mockCommand('messenger_identity_delete', () => {
+      wiped++;
+    });
+    mockCommand('sync_get_config', { backend: 'folder' });
+    const before = await api.lock.status();
+    const lock = { enabled: true, locked: false, timeout_min: 5, vault: 'ok', kind: 'pin', hint: null, has_recovery: true, recovery_version: 2 };
+    mockCommand('lock_status', { ...lock, secrets_unread: true });
+    const form = { ...emptyDeleteForm(true), word: 'DELETE', secret: '4821', wipeDevice: true };
+    expect(await cloudPage.deleteAccount(form)).toBeNull();
+    expect([asked, wiped]).toEqual([0, 0]);
+    expect(cloudPage.error?.code).toBe('secrets_unread');
+    // The account alone may still go: the identity stays, nothing of it is touched.
+    expect((await cloudPage.deleteAccount({ ...form, wipeDevice: false }))?.receipt).toBe('7K2M-ABCD-EFGH');
+    expect([asked, wiped]).toEqual([1, 0]);
+    // Nothing unread: asked, then the identity goes.
+    mockCommand('lock_status', { ...lock, secrets_unread: false });
+    expect((await cloudPage.deleteAccount(form))?.receipt).toBe('7K2M-ABCD-EFGH');
+    expect([asked, wiped]).toEqual([2, 1]);
+    // A removal refused all the same is said by its code, not as «[object Object]».
+    mockCommand('messenger_identity_delete', () => {
+      throw { code: 'secrets_unread' };
+    });
+    await cloudPage.deleteAccount(form);
+    expect(cloudPage.error?.code).toBe('secrets_unread');
+    expect(cloudPage.error?.message).not.toBe('secrets_unread');
+    mockCommand('lock_status', before);
+    mockCommand('messenger_identity_delete', () => {});
   });
 
   it('keeps the word of a refused deletion', async () => {

@@ -16,6 +16,7 @@
   import { t } from '$lib/core/i18n';
   import { toast } from '$lib/core/ui/toast.svelte';
   import { messengerApi, messengerError, type MessengerMessage } from '../api';
+  import { pqCode } from '../pq/codes';
   import { keyboardOf, laterPress, waitingPress, PRESS_WAIT_S, type KeyButton, type Press } from './keyboard';
 
   interface Props { message: MessengerMessage }
@@ -51,12 +52,14 @@
       await messengerApi.press(m.id, b.d);
     } catch (e) {
       const why = messengerError(e);
+      const worded = pqCode(e) !== null;
       // Pressed a moment ago (another window of mine): it waits as if pressed here.
       if (/\bpress_pending\b/.test(why)) return;
       mine = null;
       // The runtime's words go to the log; the toast says it in the UI's language.
       console.warn('messenger_press refused:', why);
-      toast.error($t('msg_kb_press_failed'));
+      // The relays have not said whether a key of the bot is there: said as it is, the press is not sent by itself.
+      toast.error(worded ? why : $t('msg_kb_press_failed'));
     } finally {
       sending = false;
     }

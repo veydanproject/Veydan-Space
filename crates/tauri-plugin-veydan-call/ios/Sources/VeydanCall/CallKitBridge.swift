@@ -95,6 +95,8 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
   private var placeholder: String?
   /** The placeholders declined before their call was known: that call is declined once it is. */
   private var declinedPlaceholders: [String] = []
+  /** The placeholders that ran out of time before the app knew their push (`voipEnd` tells of them). */
+  private var lapsedPlaceholders: [String] = []
   /** The calls so declined: a ring of the app for one rings nothing, and declines it. */
   private let declined = RecentlyOver(keptMs: Int64(CallKitBridge.ringLimit * 1000))
   private let placeholders = PlaceholderGuard()
@@ -173,7 +175,9 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     limit?.cancel()
     let item = DispatchWorkItem { [weak self] in
       guard let self = self, self.phase == .ringing || self.phase == .answered else { return }
-      if self.placeholder != nil {
+      if let pushId = self.placeholder {
+        self.lapsedPlaceholders.append(pushId)
+        while self.lapsedPlaceholders.count > 4 { self.lapsedPlaceholders.removeFirst() }
         self.endPlaceholder(.failed, "no call took its place in time")
         return
       }
@@ -388,14 +392,37 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     adopt(called, ringFor: TimeInterval(limitMs) / 1000)
   }
 
-  /** The VoIP push `pushId` rings no call: its placeholder ends at once. */
-  func voipEnd(_ pushId: String, overAlready: Bool) {
+  /**
+   * The VoIP push `pushId` rings no call: its placeholder ends at once.
+   * Answers whether this push had a placeholder: it rang until now, or the
+   * person declined it, or it ran out of time before the app knew what
+   * the push was. Only then may the app tell the person that something
+   * came (`waits`); a push the guard ended at once (`PlaceholderGuard`,
+   * three placeholders that came to nothing a minute) never reaches the
+   * app, so no notice goes past the guard. A declined or lapsed
+   * placeholder that came to nothing counts in the guard as one that rang
+   * until now does: declining every placeholder does not keep the
+   * flood of pushes ringing.
+   */
+  @discardableResult
+  func voipEnd(_ pushId: String, overAlready: Bool, waits: Bool = false) -> Bool {
+    let declinedBefore = declinedPlaceholders.contains(pushId)
     declinedPlaceholders.removeAll { $0 == pushId }
-    guard placeholder == pushId else { return }
-    // Opened and found to be no call: what the guard counts. A placeholder
-    // that only ran out of time (a cold start, the PIN) is not counted.
+    let lapsedBefore = lapsedPlaceholders.contains(pushId)
+    lapsedPlaceholders.removeAll { $0 == pushId }
+    guard placeholder == pushId else {
+      guard declinedBefore || lapsedBefore else { return false }
+      if !overAlready { placeholders.cameToNothing(now: Clock.uptimeMs()) }
+      return true
+    }
+    // Opened and found to be no call, or a wrap that waits for the secret
+    // of the account (anybody who knows the key can make one and mark it
+    // as a call): what the guard counts. A call over here already is not.
     if !overAlready { placeholders.cameToNothing(now: Clock.uptimeMs()) }
-    endPlaceholder(overAlready ? .remoteEnded : .failed, "the app found no call to ring")
+    endPlaceholder(
+      overAlready ? .remoteEnded : .failed,
+      waits ? "what came waits for the secret of the account" : "the app found no call to ring")
+    return true
   }
 
   /**

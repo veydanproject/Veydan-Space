@@ -15,6 +15,7 @@
 //! - `emoji` — what may be sent as a reaction
 //! - `presence` — the kind and `d` tag of a presence beat
 //! - `relations` — the kind and `d` tags of the snapshot of my relations
+//! - `pqkey` — the kind of the key record of an account (post-quantum key)
 //!
 //! Rules (internal/messenger-spec.md §4.2): no Tauri, no application code, no
 //! protocol crates beyond plain types. Handlers never see relays; transport
@@ -27,6 +28,7 @@ pub mod error;
 pub mod inbound;
 pub mod keyboard;
 pub mod outbound;
+pub mod pqkey;
 pub mod presence;
 pub mod relations;
 pub mod traits;

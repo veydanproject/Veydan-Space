@@ -20,6 +20,7 @@
   import { t, locale, type Locale } from '$lib/core/mobile/i18n';
   import { LANGUAGES } from '$lib/core/i18n';
   import { loadDefaultApp, registry, saveDefaultApp } from '$lib/core/registry';
+  import { vaultResetNotes } from '$lib/core/module';
   import PickerSheet from '$lib/core/mobile/PickerSheet.svelte';
   import Dialog from '$lib/core/ui/Dialog.svelte';
   import BugReportDialog from '$lib/core/BugReportDialog.svelte';
@@ -57,7 +58,8 @@
   /** The sections whose data the demo set replaces and "Clear app data" deletes. */
   const dataList = $derived(demoModules.map((m) => $t(m.title)).join(', '));
   // What goes with the lock's key when the demo data replaces it: each module's own sentence.
-  const demoLosses = $derived(registry.active.flatMap((m) => (m.vaultResetNote ? [m.vaultResetNote] : [])));
+  // The demo data empties every box, of the modules switched off too.
+  const demoLosses = $derived(registry.modules.flatMap((m) => vaultResetNotes(m)));
   let demoBusy = $state(false);
   let clearBusy = $state(false);
   let pendingData = $state<'load' | 'clear' | null>(null);

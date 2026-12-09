@@ -32,11 +32,11 @@ use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, Tag, Ti
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
 use veydan_shell::seams::{
-    self, code, BotCards, Card, CloudError, Note, PeerNotes, SeamFuture, Signer, TempKey,
+    self, code, AnswerKey, BotCards, Card, CloudError, Note, PeerNotes, SeamFuture, Signer, TempKey,
     WireEvent, OWN_TYPES, PEER_TYPES, TO_KEY_TYPES,
 };
 use veydan_shell::seams::{CloudReach, Http, HttpRequest, HttpResponse};
-use veydan_shell::seams::{StorageHost, VaultHosts, DERIVE_LABELS, DERIVE_SALT};
+use veydan_shell::seams::{StorageHost, VaultHosts};
 use zeroize::Zeroizing;
 
 use crate::cloud_link::LinkWire;
@@ -58,9 +58,6 @@ const CARDS_QUEUE: usize = 32;
 /// How many ids of cards given out, and of cards dismissed, are kept in
 /// memory; the oldest are forgotten first.
 const CARDS_REMEMBERED: usize = 1024;
-
-/// The longest address a NIP-98 event is signed for.
-const MAX_URL: usize = 4096;
 
 /// Offers the six seams to the shell (Signer, PeerNotes, BotCards,
 /// DeviceLink, Http, VaultHosts). Called by the setup of the module.
@@ -84,6 +81,13 @@ pub(crate) fn offer(app: &AppHandle) {
     seams::provide(app, http);
     let vault: Arc<dyn VaultHosts> = Arc::new(ManifestVaultHosts { app: app.clone() });
     seams::provide(app, vault);
+    // The post-quantum secret of the account, for the device link and the
+    // escrow of the module `cloud`. Kept as its own state too: the commands
+    // and the forwarder of the runtime's events tell it of a change.
+    let pq = Arc::new(crate::pq_account::PqSeam::new(app.clone()));
+    app.manage(pq.clone());
+    let pq: Arc<dyn seams::PqAccount> = pq;
+    seams::provide(app, pq);
 }
 
 /// Unix seconds; a clock before 1970 is refused here rather than signed as
@@ -103,15 +107,12 @@ fn crypto(e: impl std::fmt::Display) -> CloudError {
     CloudError::new(code::CRYPTO, e.to_string())
 }
 
-/// What the runtime said, in the words of the seams.
+/// What the runtime said, in the words of the seams
+/// ([`crate::cloud_link::seam_error`]): never `crypto`, which the module
+/// `cloud` reads as a broken log of another device; the key of the
+/// identity that does not load here is `storage`.
 fn from_messenger(e: MessengerError) -> CloudError {
-    match e {
-        MessengerError::NotLoggedIn => {
-            CloudError::new(code::NO_IDENTITY, "no identity on this device")
-        }
-        MessengerError::SecretsLocked => CloudError::new(code::LOCKED, "the lock is closed"),
-        other => CloudError::new(code::CRYPTO, other.to_string()),
-    }
+    crate::cloud_link::seam_error(e, code::TRANSPORT)
 }
 
 /// A nostr key as the contract writes it: 64 hex, lower case, x-only.
@@ -129,7 +130,9 @@ fn key(hex: &str) -> Result<PublicKey, CloudError> {
 /// and a `salt` of 16 random hex characters: the server remembers the ids
 /// of the events it took, so two requests of one URL within one second
 /// (the page refreshed and read again) must be two events, not a replay
-/// of one. The server reads no such tag.
+/// of one. The server reads no such tag. What is signed for is the rule
+/// of every signer (`nip98_signs` of the shell): a method of letters, an
+/// http(s) address.
 pub fn nip98_event(
     keys: &Keys,
     method: &str,
@@ -137,13 +140,9 @@ pub fn nip98_event(
     payload_sha256: Option<[u8; 32]>,
     created_at: u64,
 ) -> Result<WireEvent, CloudError> {
-    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(bad_request("the method of a request is a word of letters"));
-    }
-    let scheme = url.starts_with("https://") || url.starts_with("http://");
-    if !scheme || url.len() > MAX_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(bad_request("the address of a request is an http(s) URL"));
-    }
+    // The rule of every signer, the fixed one of the tests of `veydan-cloud`
+    // too: a method of letters, an http(s) address.
+    veydan_shell::seams::nip98_signs(method, url)?;
     let salt = Keys::generate().secret_key().to_secret_hex()[..16].to_string();
     let mut tags = vec![
         Tag::parse(["u", url]).map_err(crypto)?,
@@ -308,20 +307,10 @@ impl Signer for IdentitySigner {
     }
 }
 
-/// HKDF-SHA256 of the nsec, salt [`DERIVE_SALT`], info `label` of
-/// [`DERIVE_LABELS`] (cloud-recovery.md §3); the nsec stays in `keys`.
+/// [`veydan_shell::seams::derive_from_nsec`] of the nsec in `keys`
+/// (cloud-recovery.md §3): the derivation the signer of a restore shares.
 pub fn derive_secret(keys: &Keys, label: &str) -> Result<Zeroizing<[u8; 32]>, CloudError> {
-    if !DERIVE_LABELS.contains(&label) {
-        return Err(bad_request(format!("no secret is derived for {label:?}")));
-    }
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(
-        Some(DERIVE_SALT.as_bytes()),
-        keys.secret_key().as_secret_bytes(),
-    );
-    let mut out = Zeroizing::new([0u8; 32]);
-    hk.expand(label.as_bytes(), out.as_mut_slice())
-        .map_err(|_| CloudError::new(code::CRYPTO, "the derivation failed"))?;
-    Ok(out)
+    veydan_shell::seams::derive_from_nsec(keys.secret_key().as_secret_bytes(), label)
 }
 
 /// [`VaultHosts`] over the manifest in use: `storage[]` for the region of
@@ -455,12 +444,13 @@ pub fn check_own(note: &Note) -> Result<(), CloudError> {
 }
 
 /// [`PeerNotes`] of the messenger. It checks what the contract asks of a
-/// note before it goes; the wrap of a note (`wrap_note` with `Wake::Nobody`
-/// and no copy to myself, `wrap_own` for my devices) and its place in the
-/// outbox belong to the runtime. The notes to a key T, listening as T and
-/// `device.link.done` go through [`LinkWire`] (stage C4); a note to a
-/// contact and `recovery.cancel` are refused with `not_supported` until
-/// the runtime gives the adapter a way to send them.
+/// note before it goes; the wrap of a note and its way to the relays
+/// belong to the runtime. A note to an approved contact goes through the
+/// runtime's notes to a peer (`cloud_notes`, `wrap_note` with
+/// `Wake::Nobody` and no copy to myself); the notes to a key T, listening
+/// as T, and the notes to my own devices (`device.link.done`,
+/// `recovery.cancel`: `send_own_note_now`, sealed to the key of my
+/// account) go through [`LinkWire`].
 pub struct ServiceNotes {
     wire: Arc<LinkWire>,
     /// The app whose runtime sends to a contact and hears from one
@@ -527,10 +517,52 @@ impl PeerNotes for ServiceNotes {
         }
     }
 
+    fn send_to_key_sealed<'a>(&'a self, note: Note, pubkey: &'a str, kem: &'a str) -> SeamFuture<'a, ()> {
+        match check_to_key(&note, pubkey) {
+            // A device link and the answer to a recovery request alone are
+            // sealed to a one-time key (internal/cloud-recovery.md 8.7).
+            Ok(()) if note.t != messenger_core::envelope::T_DEVICE_LINK && note.t != T_RECOVERY_ANSWER => {
+                refused(bad_request("only a device link or a recovery answer is sealed to a one-time key"))
+            }
+            Ok(()) => Box::pin(async move { self.wire.send_to_key_sealed(&note, pubkey, kem).await }),
+            Err(e) => refused(e),
+        }
+    }
+
     fn listen_as(&self, t: TempKey) -> SeamFuture<'_, mpsc::Receiver<Note>> {
         Box::pin(async move { self.wire.listen_as(t).await })
     }
+
+    fn seal_form<'a>(&'a self, peer: &'a str, wait: bool) -> SeamFuture<'a, bool> {
+        match (key(peer), &self.app) {
+            (Ok(_), Some(app)) => Box::pin(async move { crate::cloud_notes::seal_form(app, peer, wait).await }),
+            (Ok(_), None) => not_yet("tell the wrap of a note"),
+            (Err(e), _) => refused(e),
+        }
+    }
+
+    fn send_sealed<'a>(&'a self, note: Note, peer: &'a str, hybrid_only: bool) -> SeamFuture<'a, bool> {
+        match (check_to_peer(&note, peer), &self.app) {
+            (Ok(()), Some(app)) => {
+                Box::pin(async move { crate::cloud_notes::send_sealed(app, &note, peer, hybrid_only).await })
+            }
+            (Ok(()), None) => not_yet("send service notes"),
+            (Err(e), _) => refused(e),
+        }
+    }
+
+    fn offer_answer_key<'a>(&'a self, t: &'a TempKey, created_at: u64, expires_at: u64) -> SeamFuture<'a, ()> {
+        Box::pin(async move { self.wire.offer_answer_key(t, created_at, expires_at).await })
+    }
+
+    fn answer_key<'a>(&'a self, t_pub: &'a str) -> SeamFuture<'a, AnswerKey> {
+        Box::pin(async move { self.wire.answer_key(t_pub).await })
+    }
 }
+
+/// The note that brings a share back to the device that asks
+/// (messenger-wire.md §3).
+const T_RECOVERY_ANSWER: &str = "recovery.answer";
 
 /// Ids kept in the order they came, at most [`CARDS_REMEMBERED`].
 #[derive(Default)]
@@ -958,6 +990,37 @@ mod tests {
         assert!(server_accepts(&get, "GET", URL, b"", at).is_ok());
     }
 
+    /// The statement of a set of shares (`veydan-cloud`, `statement.rs`;
+    /// cloud-recovery.md §8.5) is signed by this very function, for the
+    /// address and the method the shell names for both: the event it makes
+    /// is a nostr event of the key whose signature holds, and of the form
+    /// `veydan-cloud` and vcloud read a statement by (`recovery_set_form`,
+    /// the very check of `statement::verify`) — each of `u`, `method` and
+    /// `payload` once, beside the salt. A word that is no address is
+    /// refused here, and the config of the trusted people would not be
+    /// written with it (row 122 of the plan).
+    #[test]
+    fn the_statement_of_a_set_of_shares_is_signed() {
+        use veydan_shell::seams::{recovery_set_form, NIP98_KIND, RECOVERY_SET_METHOD, RECOVERY_SET_URL};
+        let keys = Keys::generate();
+        let text = br#"{"v":1,"a statement":"as it is signed"}"#;
+        let made = nip98_event(&keys, RECOVERY_SET_METHOD, RECOVERY_SET_URL, Some(digest(text)), 1).expect("event");
+        assert_eq!((made.kind, made.pubkey.as_str()), (NIP98_KIND, keys.public_key().to_hex().as_str()));
+        let event: Event = serde_json::from_value(serde_json::to_value(&made).expect("json")).expect("a nostr event");
+        event.verify().expect("the id is of the fields and the signature holds");
+        assert_eq!(event.pubkey, keys.public_key());
+        assert_eq!(recovery_set_form(&made, &hex(&digest(text))), Ok(()));
+        assert_eq!(recovery_set_form(&made, &hex(&digest(b"another text"))), Err("the event is over another text"));
+        for name in ["u", "method", "salt", "payload"] {
+            assert_eq!(made.tags.iter().filter(|t| t[0] == name).count(), 1, "{name}");
+        }
+        // Not a request of ours: the server takes it for no method and no
+        // address it serves.
+        assert!(server_accepts(&made, "PUT", URL, text, 1).is_err());
+        let refused = nip98_event(&keys, RECOVERY_SET_METHOD, "veydan-recovery-set:1", None, 1).err().map(|e| e.code);
+        assert_eq!(refused.as_deref(), Some(code::BAD_REQUEST));
+    }
+
     #[test]
     fn a_nip98_event_is_not_signed_for_a_strange_request() {
         let keys = Keys::generate();
@@ -1084,12 +1147,37 @@ mod tests {
             .err()
             .map(|e| e.code);
         assert_eq!(later.as_deref(), Some(code::NOT_SUPPORTED));
+        // A cancel goes to the runtime, which is not there (row 153 of
+        // internal/pq-plan.md: it was refused as `not_supported`); one that
+        // names no request goes nowhere.
         let later = notes
             .send_own(note("recovery.cancel"))
             .await
             .err()
             .map(|e| e.code);
+        assert_eq!(later.as_deref(), Some(code::MESSENGER_STOPPED));
+        let nameless = Note::new("recovery.cancel", Map::new());
+        let later = notes.send_own(nameless).await.err().map(|e| e.code);
+        assert_eq!(later.as_deref(), Some(code::BAD_REQUEST));
+        // Sealed to a one-time key: a link and the answer to a recovery
+        // request go to the runtime, nothing else (cloud-recovery.md 8.7).
+        let mut answer = note("recovery.answer");
+        answer.expires_at = Some(now().expect("clock") + 600);
+        let to_runtime = notes.send_to_key_sealed(answer, &k, "a2V5").await.err().map(|e| e.code);
+        assert_eq!(to_runtime.as_deref(), Some(code::MESSENGER_STOPPED));
+        let refused = notes.send_to_key_sealed(note("recovery.share"), &k, "a2V5").await.err().map(|e| e.code);
+        assert_eq!(refused.as_deref(), Some(code::BAD_REQUEST));
+        // The wraps of the shares and the key of the answers ask the runtime.
+        let later = notes.send_sealed(note("recovery.share"), &k, true).await.err().map(|e| e.code);
         assert_eq!(later.as_deref(), Some(code::NOT_SUPPORTED));
+        let refused = notes.send_sealed(note("recovery.answer"), &k, true).await.err().map(|e| e.code);
+        assert_eq!(refused.as_deref(), Some(code::BAD_REQUEST));
+        let later = notes.seal_form(&k, true).await.err().map(|e| e.code);
+        assert_eq!(later.as_deref(), Some(code::NOT_SUPPORTED));
+        let no_kem = notes.offer_answer_key(&TempKey::generate().expect("key"), 1, 600).await.err().map(|e| e.code);
+        assert_eq!(no_kem.as_deref(), Some(code::BAD_REQUEST));
+        let later = notes.answer_key(&k).await.err().map(|e| e.code);
+        assert_eq!(later.as_deref(), Some(code::MESSENGER_STOPPED));
         let listen = notes
             .listen_as(TempKey::generate().expect("key"))
             .await

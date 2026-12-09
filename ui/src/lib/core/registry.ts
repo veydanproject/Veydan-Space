@@ -19,7 +19,9 @@ import { windowLabel } from './api';
 import { modulesStore } from './store/modules.svelte';
 import type {
   AccountSource,
+  DataSave,
   EntityViewDef,
+  LockRecoverWay,
   ModuleDef,
   ModuleId,
   NavItem,
@@ -181,6 +183,21 @@ class Registry {
   /** The answers of the module that owns the key of the account, where one is on. */
   account(): AccountSource | undefined {
     return this.active.find((m) => m.account)?.account;
+  }
+
+  /** The way of «Забыл пароль» beside the 12 words, where a module that is on gives one. */
+  lockRecover(): LockRecoverWay | undefined {
+    return this.active.find((m) => m.lockRecover)?.lockRecover;
+  }
+
+  /**
+   * The saves of this device's data the product's modules give the screen of
+   * an update (`ModuleDef.dataSave`), by their order: of every module of the
+   * product, switched on or off — what one switched off keeps stays on the
+   * device all the same.
+   */
+  dataSaves(): DataSave[] {
+    return this.defs.flatMap((m) => (m.dataSave ? [m.dataSave] : [])).sort((a, b) => a.order - b.order);
   }
 
   /** Overlays of one place, in their declared order (ties keep the registry order). */

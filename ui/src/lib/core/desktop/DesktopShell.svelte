@@ -34,6 +34,7 @@
   import LinkInbox from '$lib/core/links/LinkInbox.svelte';
   import { updaterStore } from '$lib/core/store/updater.svelte';
   import UpdateBanner from '$lib/core/desktop/UpdateBanner.svelte';
+  import UpdateRequiredBanner from '$lib/core/UpdateRequiredBanner.svelte';
   import { listen } from '@tauri-apps/api/event';
   import { syncStore } from '$lib/core/store/sync.svelte';
   import UIInspector from '$lib/core/inspector/UIInspector.svelte';
@@ -527,6 +528,8 @@
   <!-- A new data file: the first start (section 12), and what it left to set up. -->
   <Wizard />
   <SetupCard floating />
+  <!-- The network asks for an update (a block is the root layout's screen). -->
+  <UpdateRequiredBanner />
 {/if}
 <!-- The app's confirmation questions (ui/confirm.svelte.ts), above everything else. -->
 {#if !appLock.gated}

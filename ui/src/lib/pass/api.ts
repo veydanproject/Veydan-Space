@@ -38,7 +38,7 @@ export const api = {
     delete: (id: string) => call<void>('password_delete', { id }),
     reveal: (id: string, field: 'password' | 'note') => call<RevealedSecret>('password_reveal', { id, field }),
     copy: (id: string) => call<void>('password_copy', { id }),
-    vaultReset: (password: string) => call<void>('password_vault_reset', { password }),
+    vaultReset: (password: string, recoveryUnused: boolean) => call<void>('password_vault_reset', { password, recoveryUnused }),
   },
 
   totp: {

@@ -346,6 +346,28 @@ mod tests {
         assert_eq!(open(&data, &device, &mine(&server)), Unsealed::Open { data: inner });
     }
 
+    /// The seal of a private push stays NIP-44 (decision D9 of
+    /// internal/pq-plan.md): the server seals to the push key of the
+    /// device, which has no post-quantum key beside it, and the map inside
+    /// names an event, not its content. A blob in the hybrid form of the
+    /// gift wraps (first byte 0x50) is no seal of a push and is dropped.
+    #[test]
+    fn the_seal_of_a_private_push_is_nip44_and_a_hybrid_blob_is_dropped() {
+        let (server, device) = (Keys::generate(), Keys::generate());
+        let inner = map(&[("v", "2"), ("type", "dm"), ("event_id", &"ab".repeat(32)), ("relay", RELAY), ("trace", "x")]);
+        let data = seal(&server, &device, &inner);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&data["blob"]).unwrap()[0], 2, "NIP-44 v2");
+        assert_eq!(open(&data, &device, &mine(&server)), Unsealed::Open { data: inner.clone() });
+
+        let kem = veydan_pq::AccountSecret::from_bytes([9; 32]).kem();
+        let hybrid = veydan_pq::wrap::seal(server.secret_key(), &device.public_key().xonly().unwrap(), kem.public_key(), &serde_json::to_string(&inner).unwrap()).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(hybrid).unwrap();
+        assert_eq!(bytes[0], 0x50);
+        let mut touched = data.clone();
+        touched.insert("blob".into(), URL_SAFE_NO_PAD.encode(&bytes));
+        assert!(matches!(open(&touched, &device, &mine(&server)), Unsealed::Dropped { .. }));
+    }
+
     /// Without keys (a PIN on the app) a push is shown as «something came»
     /// only when a server of mine sealed it: a wake by a stranger, or by a
     /// server this device does not register at, is dropped before.

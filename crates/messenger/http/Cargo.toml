@@ -16,6 +16,8 @@ messenger-core.workspace = true
 messenger-vlink.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+# The key exchange of every handshake: the hybrid post-quantum one first.
+client-tls.workspace = true
 webpki-roots.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "net"] }
 # NIP-98: how a request to a server of the user proves who is asking.
@@ -27,6 +29,7 @@ hex.workspace = true
 getrandom.workspace = true
 
 [dev-dependencies]
+client-tls = { workspace = true, features = ["testing"] }
 messenger-vlink = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true

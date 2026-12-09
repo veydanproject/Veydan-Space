@@ -204,6 +204,16 @@ fn shape_parts<'a>(table: &'a Table, shape: &'a str) -> Option<(Vec<&'a str>, Ve
 /// old set takes the hash by the new one without an op: a new column with a
 /// default changes nothing; a row changed since goes out as before. The set
 /// is local and kept per entity; the vault format (spec 9.5) does not change.
+///
+/// The quiet column of the table (`Hooks::quiet`), when the old set had
+/// none such, is hashed at its default, 0, whatever the row holds: this
+/// device may have written it since the build that knows it started and
+/// before this first collect (the lock is told who holds its recovery at
+/// the first unlock), nothing else of the row changed, and a hash taken
+/// with the 1 in it would leave no difference — the word would never be
+/// published. Hashed at 0, the row differs by that column alone and goes
+/// out after the apply of the cycle, as any word of that column (review of
+/// pq/fork, round 3, A).
 async fn adopt_row_shape(db: &Pool<Sqlite>, table: &Table) -> CmdResult<()> {
     let entity = table.spec.entity;
     let key = shape_key(entity);
@@ -216,8 +226,9 @@ async fn adopt_row_shape(db: &Pool<Sqlite>, table: &Table) -> CmdResult<()> {
     if let Some(old) = kept.as_deref() {
         match shape_parts(table, old) {
             Some((columns, links)) => {
+                let quiet = table.hooks.quiet.filter(|quiet| !columns.contains(quiet));
                 match read_payloads(db, select_columns(table, &columns), &links, None).await {
-                    Ok(before) => rehash_unchanged(db, table, before).await?,
+                    Ok(before) => rehash_unchanged(db, table, before, quiet).await?,
                     Err(e) => eprintln!("sync: {entity} cannot be read as it synced before: {e}"),
                 }
             }
@@ -228,11 +239,13 @@ async fn adopt_row_shape(db: &Pool<Sqlite>, table: &Table) -> CmdResult<()> {
 }
 
 /// The new hash for each state whose row `before` (read by the old set)
-/// still matches what was synced.
+/// still matches what was synced; `quiet`: the quiet column of the table
+/// that the old set did not have, hashed at its default.
 async fn rehash_unchanged(
     db: &Pool<Sqlite>,
     table: &Table,
     before: Vec<(String, Value)>,
+    quiet: Option<&'static str>,
 ) -> CmdResult<()> {
     let before: HashMap<String, String> = before
         .into_iter()
@@ -241,7 +254,10 @@ async fn rehash_unchanged(
     let now: HashMap<String, String> = read_rows(db, table)
         .await?
         .into_iter()
-        .map(|(id, payload)| (id, payload_hash(&payload)))
+        .map(|(id, payload)| match quiet {
+            Some(column) => (id, payload_hash(&with_quiet(&payload, column, 0))),
+            None => (id, payload_hash(&payload)),
+        })
         .collect();
     for (id, mut st) in load_row_states(db, table.spec.entity).await? {
         if st.deleted || before.get(&id) != Some(&st.synced_hash) {
@@ -253,6 +269,128 @@ async fn rehash_unchanged(
         }
     }
     Ok(())
+}
+
+// ── The quiet column ─────────────────────────────────────────────────────────
+
+/// Before the collect of a cycle (review of pq/fork, round 4, G): a quiet
+/// column (`Hooks::quiet`) that the set of columns kept for a table does
+/// not have is new to this build, and the build before it dropped the
+/// column from every op it applied (`known_columns`) while its head moved
+/// past the op. The word of another device — «the account holds the
+/// recovery» — is in the logs then and not in the row, and nothing reads
+/// an op below the head again: a product without the Cloud module (Pass,
+/// Notes), which only this word tells, went on issuing words of the lock
+/// after it was updated. So the rows of that type are read again from the
+/// start of every log (`state::reread_quiet`, as for a type new to the
+/// registry), and the apply takes the column alone from the ops it has
+/// no other use for ([`take_quiet`]). Once: `adopt_row_shape` keeps the
+/// new set in the collect that follows.
+pub async fn reread_new_quiet(db: &Pool<Sqlite>, registry: &crate::Registry) -> CmdResult<()> {
+    for table in registry.tables().iter().filter(|table| table.push) {
+        let Some(quiet) = table.hooks.quiet else {
+            continue;
+        };
+        let Some(kept) = settings::get(db, &shape_key(table.spec.entity)).await else {
+            continue;
+        };
+        if kept != row_shape(table)
+            && shape_parts(table, &kept).is_some_and(|(columns, _)| !columns.contains(&quiet))
+        {
+            crate::state::reread_quiet(db, registry, table.spec.entity).await?;
+        }
+    }
+    Ok(())
+}
+
+/// While the logs are read again for a quiet column new to this build
+/// ([`reread_new_quiet`]): what `op`, which the row `st` is not behind,
+/// says of that column. The row as a whole is newer than the op and
+/// keeps every other value; the column takes the value of the newest op
+/// that carries it — an op of a sender that does not know the column
+/// left it as it was on every device that does (`upsert` writes the
+/// columns an op names), so the op at the head need not be the one.
+/// `known`: the HLC of the op the column of each row is known from; an
+/// older op read in a later cycle (a log that did not read at first)
+/// brings nothing. A row that differs here from what was synced is left
+/// alone: by the column — a word of this device, newer than any op read
+/// again; by anything else — the next collect publishes it.
+/// Whether the row was written.
+async fn take_quiet(
+    db: &Pool<Sqlite>,
+    table: &Table,
+    op: &Op,
+    st: &RowSyncState,
+    known: &mut BTreeMap<String, Hlc>,
+) -> CmdResult<Option<bool>> {
+    let Some(column) = table.hooks.quiet else {
+        return Ok(None);
+    };
+    let Some(value @ (0 | 1)) = op.payload.get(column).and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    if op.deleted || st.deleted || known.get(&st.id).is_some_and(|at| *at >= op.hlc) {
+        return Ok(None);
+    }
+    let Some(row) = read_row(db, table, &st.id).await? else {
+        return Ok(None);
+    };
+    if payload_hash(&row) != st.synced_hash {
+        return Ok(None);
+    }
+    known.insert(st.id.clone(), op.hlc.clone());
+    if row.get(column).and_then(Value::as_i64) == Some(value) {
+        return Ok(Some(false));
+    }
+    update_row(db, table, &st.id, &[(column, Value::from(value))]).await?;
+    let mut st = st.clone();
+    st.synced_hash = payload_hash(&with_quiet(&row, column, value));
+    save_row_state(db, &st).await?;
+    Ok(Some(true))
+}
+
+/// The quiet column of `table` (`Hooks::quiet`) in `row`, when it holds 0
+/// or 1: its name, and the other value.
+fn quiet_other(table: &Table, row: &Value) -> Option<(&'static str, i64)> {
+    let column = table.hooks.quiet?;
+    match row.get(column)?.as_i64()? {
+        value @ (0 | 1) => Some((column, 1 - value)),
+        _ => None,
+    }
+}
+
+/// `row` with its quiet column set to `value`.
+fn with_quiet(row: &Value, column: &str, value: i64) -> Value {
+    let mut other = row.clone();
+    if let Some(object) = other.as_object_mut() {
+        object.insert(column.into(), Value::from(value));
+    }
+    other
+}
+
+/// Whether `row` differs from what was synced (`synced_hash`) by its
+/// quiet column alone: with the other value there, it hashes as synced.
+fn quiet_only(table: &Table, row: &Value, synced_hash: &str) -> bool {
+    quiet_other(table, row)
+        .is_some_and(|(column, other)| payload_hash(&with_quiet(row, column, other)) == synced_hash)
+}
+
+/// The quiet column of the local row `id` when the row differs from what
+/// was synced by it alone: its name and the value that was synced.
+async fn quiet_pending(db: &Pool<Sqlite>, table: &Table, id: &str) -> CmdResult<Option<(&'static str, i64)>> {
+    if table.hooks.quiet.is_none() {
+        return Ok(None);
+    }
+    let Some(st) = load_row_state(db, table.spec.entity, id).await? else {
+        return Ok(None);
+    };
+    let Some(row) = read_row(db, table, id).await? else {
+        return Ok(None);
+    };
+    if st.deleted || !quiet_only(table, &row, &st.synced_hash) {
+        return Ok(None);
+    }
+    Ok(quiet_other(table, &row))
 }
 
 // ── Push ─────────────────────────────────────────────────────────────────────
@@ -276,6 +414,9 @@ fn make_op(table: &Table, id: &str, hlc: Hlc, payload: Value, deleted: bool) -> 
 struct Unsynced {
     /// `(id, payload, hash, never synced)` of the rows changed or new.
     rows: Vec<(String, Value, String, bool)>,
+    /// The ids among them of the rows that differ by their quiet column
+    /// alone (`Hooks::quiet`).
+    quiet: HashSet<String>,
     /// The states of the rows that disappeared since, when the table
     /// publishes deletes.
     gone: Vec<RowSyncState>,
@@ -288,6 +429,7 @@ async fn unsynced(db: &Pool<Sqlite>, table: &Table) -> CmdResult<Unsynced> {
     // tombstone would delete the value on every device (spec 9.2, rule 1).
     states.retain(|id, _| table.takes(id));
     let mut rows = Vec::new();
+    let mut quiet = HashSet::new();
     for (id, payload) in read_rows(db, table).await? {
         let hash = payload_hash(&payload);
         let prev = states.remove(&id);
@@ -297,6 +439,12 @@ async fn unsynced(db: &Pool<Sqlite>, table: &Table) -> CmdResult<Unsynced> {
         {
             continue;
         }
+        if prev
+            .as_ref()
+            .is_some_and(|s| !s.deleted && quiet_only(table, &payload, &s.synced_hash))
+        {
+            quiet.insert(id.clone());
+        }
         rows.push((id, payload, hash, prev.is_none()));
     }
     // Whatever is left in `states` has no row any more.
@@ -305,14 +453,14 @@ async fn unsynced(db: &Pool<Sqlite>, table: &Table) -> CmdResult<Unsynced> {
     } else {
         states.into_values().filter(|s| !s.deleted).collect()
     };
-    Ok(Unsynced { rows, gone })
+    Ok(Unsynced { rows, quiet, gone })
 }
 
 /// Whether the next collect may publish rows of `table`: one differs from
 /// what was synced, or disappeared. It writes nothing: a set of columns new
 /// to the states (`adopt_row_shape`) counts as a change.
 pub(crate) async fn unsent(db: &Pool<Sqlite>, table: &Table) -> CmdResult<bool> {
-    let Unsynced { rows, gone } = unsynced(db, table).await?;
+    let Unsynced { rows, gone, .. } = unsynced(db, table).await?;
     Ok(!rows.is_empty() || !gone.is_empty())
 }
 
@@ -321,14 +469,65 @@ pub(crate) async fn unsent(db: &Pool<Sqlite>, table: &Table) -> CmdResult<bool> 
 /// mirrors publish nothing. While the vault is read again for a new
 /// registry, `reread` holds what the registries before it took: a row of a
 /// type or setting key they did not take waits until the vault was read,
-/// since the vault may hold a newer value of it (spec 9.2, rule 3).
+/// since the vault may hold a newer value of it (spec 9.2, rule 3). A row
+/// that differs by its quiet column alone (`Hooks::quiet`) is left for
+/// [`collect_quiet`]: it goes out once the cycle read the vault.
 pub async fn collect_local_changes(
     core: &Core,
     clock: &mut HlcClock,
     tables: &[&Table],
     reread: Option<&[String]>,
 ) -> CmdResult<LocalChanges> {
+    collect_rows(core, clock, tables, reread, None).await
+}
+
+/// The rows of `tables` that differ from what was synced by their quiet
+/// column alone (`Hooks::quiet`), for the push a cycle makes after it
+/// applied what it pulled: each is the row as the vault has it now, with
+/// this device's word in that one column. Published by the collect before
+/// the pull, the row of a device that fell behind would win over what
+/// the others wrote since (the newest op wins, and a row goes whole).
+///
+/// `pulled`: the ops the cycle read. A row one of them is still to be
+/// applied to — an op of that row newer than the one the row stands at:
+/// it waits, its step failed — is not the vault's yet, and is left for
+/// the cycle that applies it. What waits of other rows keeps nothing in:
+/// an op that comes again every cycle would keep the word in for good.
+pub async fn collect_quiet(
+    core: &Core,
+    clock: &mut HlcClock,
+    tables: &[&Table],
+    reread: Option<&[String]>,
+    pulled: &[Op],
+) -> CmdResult<LocalChanges> {
+    collect_rows(core, clock, tables, reread, Some(pulled)).await
+}
+
+/// Whether an op among `pulled` is still to be applied to the row `id`
+/// of `entity`: one newer than the op the row stands at.
+async fn behind(db: &Pool<Sqlite>, entity: &str, id: &str, pulled: &[Op]) -> CmdResult<bool> {
+    let of_row: Vec<&Hlc> = pulled
+        .iter()
+        .filter(|op| op.entity_type == entity && op.entity_id == id)
+        .map(|op| &op.hlc)
+        .collect();
+    if of_row.is_empty() {
+        return Ok(false);
+    }
+    let head = load_row_state(db, entity, id).await?.and_then(|state| state.head_hlc);
+    Ok(of_row.into_iter().any(|hlc| head.as_ref().is_none_or(|head| head < hlc)))
+}
+
+/// [`collect_local_changes`], or with `pulled` [`collect_quiet`].
+async fn collect_rows(
+    core: &Core,
+    clock: &mut HlcClock,
+    tables: &[&Table],
+    reread: Option<&[String]>,
+    pulled: Option<&[Op]>,
+) -> CmdResult<LocalChanges> {
     let db = &core.db;
+    let quiet = pulled.is_some();
     let mut out = LocalChanges {
         ops: Vec::new(),
         states: Vec::new(),
@@ -337,11 +536,21 @@ pub async fn collect_local_changes(
     for table in tables.iter().filter(|t| t.push) {
         let spec = &table.spec;
         let waits = |id: &str| reread.is_some_and(|known| !took(known, spec.entity, id));
+        if quiet && table.hooks.quiet.is_none() {
+            continue;
+        }
         adopt_row_shape(db, table).await?;
-        let Unsynced { rows, gone } = unsynced(db, table).await?;
+        let Unsynced { rows, quiet: by_quiet, gone } = unsynced(db, table).await?;
+        // The rows that disappeared go with the collect before the pull.
+        let gone = if quiet { Vec::new() } else { gone };
         for (id, payload, hash, new) in rows {
-            if waits(&id) {
+            if waits(&id) || by_quiet.contains(&id) != quiet {
                 continue;
+            }
+            if let Some(pulled) = pulled {
+                if behind(db, spec.entity, &id, pulled).await? {
+                    continue;
+                }
             }
             if new {
                 if let Some(publish_new) = table.hooks.publish_new {
@@ -497,6 +706,7 @@ async fn upsert(
     payload: &mut Map<String, Value>,
     aliases: &mut HashMap<String, String>,
     hlc: Option<&Hlc>,
+    keep: Option<&'static str>,
 ) -> CmdResult<Upserted> {
     let spec = &table.spec;
     // Same unique key under another id: keep that row, absorb the remote id.
@@ -528,7 +738,7 @@ async fn upsert(
         payload,
         twin,
         aliases,
-        keep_local: Vec::new(),
+        keep_local: keep.into_iter().collect(),
         defaults: Vec::new(),
     };
     if let Some(before_upsert) = table.hooks.before_upsert {
@@ -775,6 +985,9 @@ pub(crate) async fn delete_row(
     if let (Deletion::Plain, Delete::Plain(extra)) = (&decision, &table.spec.delete) {
         delete_plain(&core.db, table, extra, id).await?;
     }
+    if let (Some(after_write), Deletion::Plain | Deletion::Done) = (table.hooks.after_write, &decision) {
+        after_write(host).await;
+    }
     Ok(decision)
 }
 
@@ -859,7 +1072,11 @@ async fn put_row_at(
     if !sanitize_payload(db, table, &mut payload).await? {
         return Ok(Put::Retry(format!("{entity} {id} waiting for parent")));
     }
-    let applied = match upsert(host, db, data_dir, table, id, &mut payload, aliases, hlc).await {
+    // What this device said of the row on its own word since the last
+    // sync stays (`Hooks::quiet`): the op brings every other column.
+    let quiet = quiet_pending(db, table, id).await?;
+    let keep = quiet.map(|(column, _)| column);
+    let applied = match upsert(host, db, data_dir, table, id, &mut payload, aliases, hlc, keep).await {
         Ok(v) => v,
         Err(e) if is_fk_error(&e) => {
             return Ok(Put::Retry(format!("{entity} {id}: {e}")));
@@ -873,9 +1090,25 @@ async fn put_row_at(
                 apply_links(db, table, &id, &payload).await?;
             }
             let synced_hash = match read_row(db, table, &id).await? {
-                Some(local) => payload_hash(&local),
+                // The quiet column kept its local value: what was synced
+                // is the row with the value the op names — or, from a
+                // sender that does not know the column, the one synced
+                // before —, so the row still differs by that column
+                // alone and goes out after the apply (`collect_quiet`).
+                Some(local) => match quiet.filter(|_| !kept && absorbed.is_none()) {
+                    Some((column, synced)) => {
+                        let theirs = payload.get(column).and_then(Value::as_i64).unwrap_or(synced);
+                        payload_hash(&with_quiet(&local, column, theirs))
+                    }
+                    None => payload_hash(&local),
+                },
                 None => payload_hash(&Value::Object(payload)),
             };
+            // After the hash of the row as it came: what the hook writes
+            // into the row is this device's, and the next collect publishes it.
+            if let Some(after_write) = table.hooks.after_write {
+                after_write(host).await;
+            }
             Ok(Put::Done {
                 id,
                 absorbed,
@@ -1084,6 +1317,8 @@ pub async fn apply_ops_except(
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut twins: BTreeMap<String, String> =
         settings::get_json(db, TWINS_KEY).await.unwrap_or_default();
+    // Set while the logs are read again for a quiet column (`take_quiet`).
+    let mut quiet = crate::state::quiet_reread(db).await;
     for op in pending {
         let table = table_of(&op.entity_type).expect("filtered");
         let spec = &table.spec;
@@ -1095,6 +1330,18 @@ pub async fn apply_ops_except(
             .map(|h| *h >= op.hlc)
             .unwrap_or(false)
         {
+            // Nothing of the row — but, read again for it, its quiet column.
+            if let (Some(known), Some(st)) = (quiet.as_mut(), prev.as_ref()) {
+                if let Some(of_type) = known.get_mut(spec.entity) {
+                    if let Some(written) = take_quiet(db, table, op, st, of_type).await? {
+                        crate::state::set_quiet_reread(db, known).await?;
+                        if written {
+                            after_row(core, table, id).await?;
+                            changed(&mut outcome, table, id);
+                        }
+                    }
+                }
+            }
             continue;
         }
         // A row edited here since it was last pushed or applied keeps its
@@ -1200,6 +1447,15 @@ pub async fn apply_ops_except(
                     st.id = applied_id.clone();
                     st.synced_hash = synced_hash;
                     save_row_state(db, &st).await?;
+                    // The quiet column is known from this op on: an older
+                    // one, read again later, says nothing of it.
+                    if let Some(known) = quiet.as_mut() {
+                        let names = table.hooks.quiet.is_some_and(|column| op.payload.get(column).is_some());
+                        if let Some(of_type) = known.get_mut(spec.entity).filter(|_| names) {
+                            of_type.insert(applied_id.clone(), op.hlc.clone());
+                            crate::state::set_quiet_reread(db, known).await?;
+                        }
+                    }
                 }
                 // Recorded before the state of the alias, op by op: an apply
                 // that stops halfway leaves no alias whose twin is unknown.
@@ -1316,7 +1572,9 @@ async fn delete_twin(
 /// tombstones.
 async fn changed_here(db: &Pool<Sqlite>, table: &Table, st: &RowSyncState) -> CmdResult<bool> {
     Ok(match read_row(db, table, &st.id).await? {
-        Some(row) => payload_hash(&row) != st.synced_hash,
+        // A row that differs by its quiet column alone is not edited
+        // here: the op is applied over it (`Hooks::quiet`).
+        Some(row) => payload_hash(&row) != st.synced_hash && !quiet_only(table, &row, &st.synced_hash),
         None => !matches!(table.spec.delete, Delete::Ignore),
     })
 }
@@ -1470,9 +1728,12 @@ mod tests {
     }
 
     async fn setup() -> (Core, Registry, tempfile::TempDir) {
+        setup_with(&[veydan_core::SCHEMA, crate::SCHEMA, THINGS]).await
+    }
+
+    async fn setup_with(schemas: &[Schema]) -> (Core, Registry, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let schemas = [veydan_core::SCHEMA, crate::SCHEMA, THINGS];
-        let pool = db::open(&dir.path().join(db::DB_FILE), &schemas)
+        let pool = db::open(&dir.path().join(db::DB_FILE), schemas)
             .await
             .unwrap();
         let mut registry = Registry::new();
@@ -2087,5 +2348,577 @@ mod tests {
         for st in states {
             save_row_state(db, st).await.unwrap();
         }
+    }
+
+    // ── The move to the successor of the vault (`join::move_to_successor`,
+    //    internal/cloud-recovery.md 14.3, 14.10) ───────────────────────────
+
+    use crate::config::{self, CloudCredentials, Successor, SyncConfig, CLOUD_SLOT_TURN};
+    use crate::SyncManager;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use veydan_sync::carry::{self, Book, Compare, NoLedger};
+    use veydan_sync::keys::MANIFEST_KEY;
+    use veydan_sync::rooted::catalogue_of;
+    use veydan_sync::{Engine, LocalDir, Manifest, RequestSigner, Rooted, SignFuture, Storage, Vmk};
+
+    /// The tables of the lock, as the shell gives them to a product.
+    const LOCK: Schema = Schema { module: "lock", steps: veydan_lock::SCHEMA_STEPS };
+
+    struct Signs;
+
+    impl RequestSigner for Signs {
+        fn authorization<'a>(&'a self, _: &'a str, _: &'a str, _: Option<[u8; 32]>, _: u64) -> SignFuture<'a> {
+            Box::pin(async { Ok("Nostr e30=".to_string()) })
+        }
+    }
+
+    /// The module `cloud` of the tests: it vouches for the successor it is
+    /// told to, and counts how often it is asked.
+    #[derive(Default)]
+    struct Vouches {
+        answer: Mutex<Option<(Vmk, Vec<String>, u32)>>,
+        asked: AtomicUsize,
+    }
+
+    impl CloudCredentials for Vouches {
+        fn signer(&self) -> Arc<dyn RequestSigner> {
+            Arc::new(Signs)
+        }
+        fn refresh_hosts(&self) -> BoxFuture<'_, CmdResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn passphrase(&self) -> BoxFuture<'_, CmdResult<zeroize::Zeroizing<String>>> {
+            Box::pin(async { Ok(zeroize::Zeroizing::new("derived".to_string())) })
+        }
+        fn successor<'a>(
+            &'a self,
+            _storage: &'a dyn Storage,
+            _manifest: &'a Manifest,
+            _from: &'a str,
+        ) -> BoxFuture<'a, CmdResult<Successor>> {
+            Box::pin(async move {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                match self.answer.lock().unwrap().clone() {
+                    Some((vmk, ancestors, moves)) => Ok(Successor { vmk, ancestors, moves }),
+                    None => Err(AppError::other("vault_needs_confirm")),
+                }
+            })
+        }
+    }
+
+    /// A device of the tests: its data, its sync, a storage that is a folder.
+    struct Device {
+        core: Core,
+        sync: SyncManager,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Device {
+        async fn new(storage: &Path) -> Device {
+            // A whole cycle reads every table of the plan: the key row of
+            // the lock too.
+            let (core, registry, dir) =
+                setup_with(&[veydan_core::SCHEMA, crate::SCHEMA, LOCK, THINGS]).await;
+            let cfg = SyncConfig {
+                enabled: true,
+                backend: "folder".into(),
+                folder_path: storage.to_string_lossy().into_owned(),
+                ..SyncConfig::default()
+            };
+            config::save_config(&core.db, &cfg).await.unwrap();
+            let sync = SyncManager::new(registry);
+            sync.mark_ready();
+            Device { core, sync, _dir: dir }
+        }
+
+        async fn bind(&self, vault_id: &str, vmk: &Vmk) {
+            crate::join::bind(&self.core.db, self.sync.registry(), vault_id, vmk).await.unwrap();
+        }
+
+        async fn cycle(&self) -> CmdResult<Vec<String>> {
+            crate::cycle(Host::States(&NoStates), &self.core, &self.sync).await
+        }
+
+        /// Two cycles: what the first applied or held back, the second sends.
+        async fn sync(&self) {
+            self.cycle().await.unwrap();
+            self.cycle().await.unwrap();
+        }
+
+        async fn run(&self, statement: &str) {
+            sqlx::query(sqlx::AssertSqlSafe(statement.to_string())).execute(&self.core.db).await.unwrap();
+        }
+
+        async fn things(&self) -> Vec<(String, String)> {
+            sqlx::query_as("SELECT id, name FROM things ORDER BY id").fetch_all(&self.core.db).await.unwrap()
+        }
+
+        async fn bound(&self) -> (String, String) {
+            let binding = config::load_binding(&self.core.db).await.unwrap();
+            (binding.vault_id, config::load_root(&self.core.db).await)
+        }
+    }
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect()
+    }
+
+    async fn everything(storage: &dyn Storage, prefix: &str) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for key in storage.list(prefix).await.unwrap() {
+            out.insert(key.clone(), storage.get(&key).await.unwrap().unwrap());
+        }
+        out
+    }
+
+    /// The old vault at the root of a folder with two devices on it, and
+    /// what makes it anew in a catalogue of the same folder.
+    struct Moving {
+        folder: tempfile::TempDir,
+        old: (String, Vmk),
+        new: (String, Vmk),
+        catalogue: String,
+        book: Book,
+        a: Device,
+        b: Device,
+        module: Arc<Vouches>,
+    }
+
+    impl Moving {
+        fn root(&self) -> LocalDir {
+            LocalDir::new(self.folder.path())
+        }
+
+        fn old_engine(&self) -> Engine {
+            Engine::with_key(Box::new(self.root()), &self.old.1, &self.old.0, "carry")
+        }
+
+        fn new_engine(&self) -> Engine {
+            let folder = Rooted::new(Arc::new(self.root()), &catalogue_of(&self.catalogue)).unwrap();
+            Engine::with_key(Box::new(folder), &self.new.1, &self.new.0, "carry")
+        }
+
+        /// Four things made on `a`, synced to both devices.
+        async fn new() -> Moving {
+            let folder = tempfile::tempdir().unwrap();
+            let (engine, vmk) =
+                Engine::create(Box::new(LocalDir::new(folder.path())), "of the old vault", "maker").await.unwrap();
+            let old = (engine.vault_id().to_string(), vmk);
+            let (a, b) = (Device::new(folder.path()).await, Device::new(folder.path()).await);
+            a.bind(&old.0, &old.1).await;
+            b.bind(&old.0, &old.1).await;
+            for n in 1..=4 {
+                a.run(&format!("INSERT INTO things (id, name) VALUES ('t-{n}', 'thing {n}')")).await;
+            }
+            a.sync().await;
+            b.sync().await;
+            assert_eq!(b.things().await.len(), 4);
+            // The new vault: its manifest in a catalogue, nothing else yet.
+            let catalogue = Manifest::new_vault_id();
+            let new_id = Manifest::new_vault_id();
+            let storage = Rooted::new(Arc::new(LocalDir::new(folder.path())), &catalogue_of(&catalogue)).unwrap();
+            let id = new_id.clone();
+            let (_, new_vmk) =
+                Engine::create_with(Box::new(storage), "carry", move || Manifest::create_with_id(&id, "of the new vault"))
+                    .await
+                    .unwrap();
+            let module = Arc::new(Vouches::default());
+            *module.answer.lock().unwrap() = Some((new_vmk.clone(), vec![old.0.clone()], 1));
+            Moving { folder, old, new: (new_id, new_vmk), catalogue, book: Book::default(), a, b, module }
+        }
+
+        /// One round of the carry, and the table of names.
+        async fn carry(&mut self) {
+            let (from, to) = (self.old_engine(), self.new_engine());
+            let round = carry::round(&from, &to, &mut self.book, &mut NoLedger, &mut |_| {}).await.unwrap();
+            assert!(round.broken.is_empty(), "{round:?}");
+            to.write_names(&self.book.table(None)).await.unwrap();
+        }
+
+        /// The one write of the switch: the manifest of the root becomes a
+        /// pointer to the catalogue, a manifest that opens with nothing.
+        async fn switch(&self) {
+            let (pointer, _) = Manifest::create_with_id(&self.catalogue, "thrown away").unwrap();
+            self.root().put(MANIFEST_KEY, &pointer.to_json().unwrap()).await.unwrap();
+        }
+
+        /// The latest of every thing in the new vault: its name, or none
+        /// for a tombstone.
+        async fn in_the_new_vault(&self) -> BTreeMap<String, Option<String>> {
+            let read = self.new_engine().read_every_log().await.unwrap();
+            assert!(read.broken.is_empty());
+            read.ops
+                .iter()
+                .filter(|op| op.entity_type == "thing")
+                .map(|op| (op.entity_id.clone(), (!op.deleted).then(|| op.payload["name"].as_str().unwrap().to_string())))
+                .collect()
+        }
+    }
+
+    fn named(rows: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        rows.iter().map(|(id, name)| (id.to_string(), name.map(str::to_string))).collect()
+    }
+
+    /// A cycle that runs when the app comes to stand still for an update
+    /// the network asks for stops at a step boundary: nothing goes out, and
+    /// what it did not send goes with the first cycle after the lift.
+    #[tokio::test]
+    async fn a_running_cycle_stops_when_the_app_stands_still_and_sends_it_all_after() {
+        let folder = tempfile::tempdir().unwrap();
+        let (engine, vmk) =
+            Engine::create(Box::new(LocalDir::new(folder.path())), "a vault", "maker").await.unwrap();
+        let id = engine.vault_id().to_string();
+        let (a, b) = (Device::new(folder.path()).await, Device::new(folder.path()).await);
+        a.bind(&id, &vmk).await;
+        b.bind(&id, &vmk).await;
+        a.run("INSERT INTO things (id, name) VALUES ('t-1', 'one')").await;
+        let before = everything(&LocalDir::new(folder.path()), "devices/").await;
+
+        a.sync.stand_still(true);
+        let stopped = a.cycle().await.unwrap_err();
+        assert!(stopped.to_string().contains(crate::STILL_FOR_UPDATE), "{stopped}");
+        assert_eq!(everything(&LocalDir::new(folder.path()), "devices/").await, before, "nothing sent");
+
+        // The pull of a cycle under way gives way at once.
+        let pull = tokio::time::timeout(std::time::Duration::from_secs(5), a.sync.stood_still());
+        pull.await.expect("a standing app wakes the pull at once");
+
+        a.sync.stand_still(false);
+        a.sync().await;
+        b.sync().await;
+        assert_eq!(b.things().await, pairs(&[("t-1", "one")]));
+    }
+
+    /// A cycle that came past its pull when the app stood still for an
+    /// update: the collection, the card of this device and the list of
+    /// devices wait — nothing more goes to the storage.
+    #[tokio::test]
+    async fn the_end_of_a_cycle_leaves_the_storage_alone_while_the_app_stands_still() {
+        let folder = tempfile::tempdir().unwrap();
+        let (engine, _vmk) =
+            Engine::create(Box::new(LocalDir::new(folder.path())), "a vault", "maker").await.unwrap();
+        let device = Device::new(folder.path()).await;
+        let cfg = SyncConfig { device_name: "laptop".into(), ..SyncConfig::default() };
+        let named = |cards: Vec<(String, String)>| cards.iter().any(|(_, name)| name == "laptop");
+        let host = Host::States(&NoStates);
+        let (db, registry) = (&device.core.db, device.sync.registry());
+        let mut warnings = Vec::new();
+        device.sync.stand_still(true);
+        crate::cycle::housekeeping(&host, &engine, db, registry, &device.sync, &cfg, true, &mut warnings)
+            .await
+            .unwrap();
+        assert!(!named(engine.list_device_cards().await.unwrap()), "no card goes out");
+        assert!(settings::get(db, "sync_devices").await.is_none());
+
+        device.sync.stand_still(false);
+        crate::cycle::housekeeping(&host, &engine, db, registry, &device.sync, &cfg, true, &mut warnings)
+            .await
+            .unwrap();
+        assert!(named(engine.list_device_cards().await.unwrap()));
+        assert!(settings::get(&device.core.db, "sync_devices").await.is_some());
+    }
+
+    /// The pull waits for the app to stand still, woken from elsewhere: the
+    /// wait is pending when polled, and the stand-still wakes it.
+    #[tokio::test]
+    async fn the_pull_is_woken_when_the_app_comes_to_stand_still() {
+        let sync = SyncManager::new(Registry::new());
+        let waiting = sync.stood_still();
+        tokio::pin!(waiting);
+        let pending = tokio::select! {
+            biased;
+            _ = &mut waiting => false,
+            _ = std::future::ready(()) => true,
+        };
+        assert!(pending, "nothing stands still yet");
+        sync.stand_still(true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.unwrap();
+    }
+
+    /// An edit, a deletion and a new row made before the switch and not
+    /// sent reach the successor; the device stays the device it was.
+    #[tokio::test]
+    async fn a_follower_keeps_its_unsynced_edits() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let mut m = Moving::new().await;
+        config::register_sync_cloud_credentials(m.module.clone());
+        m.b.run("UPDATE things SET name = 'three, by b' WHERE id = 't-3'").await;
+        m.b.sync().await;
+        m.carry().await;
+        assert_eq!(carry::verify(&m.old_engine(), &m.new_engine(), &m.book, Compare::Same).await.unwrap(), Vec::<String>::new());
+        // Not sent: `a` has not run a cycle since.
+        m.a.run("UPDATE things SET name = 'one, by a' WHERE id = 't-1'").await;
+        m.a.run("DELETE FROM things WHERE id = 't-2'").await;
+        m.a.run("INSERT INTO things (id, name) VALUES ('t-5', 'thing 5')").await;
+        let device = config::device_id(&m.a.core.db).await.unwrap();
+        m.switch().await;
+        let old_objects = everything(&m.root(), "devices/").await;
+        // A mark of the module on the vault before goes with the move.
+        settings::set(&m.a.core.db, config::PQ_UNVERIFIED_KEY, "{}").await.unwrap();
+        // A forget goes along, without the times of the server of the vault
+        // before (`devices::rebased_forgot`).
+        let forgot = veydan_sync::Forgot { id: "dead".into(), at: 5, seq: Some(3), card_at: Some(4), written: Some(9) };
+        settings::set_json(&m.a.core.db, crate::devices::FORGOT_KEY, std::slice::from_ref(&forgot)).await.unwrap();
+
+        m.a.sync().await;
+        assert_eq!(
+            crate::devices::load_forgot(&m.a.core.db).await,
+            vec![veydan_sync::Forgot { written: None, ..forgot }],
+            "the forget goes along, told there by the seq and the card"
+        );
+        assert_eq!(m.a.bound().await, (m.new.0.clone(), m.catalogue.clone()));
+        assert_eq!(settings::get(&m.a.core.db, config::PQ_UNVERIFIED_KEY).await, None, "the mark of the vault before");
+        assert_eq!(config::device_id(&m.a.core.db).await.unwrap(), device, "the device keeps its id");
+        let past = config::load_past(&m.a.core.db).await;
+        assert_eq!(past.bound, [m.old.0.clone(), m.new.0.clone()]);
+        assert_eq!(past.superseded, [m.old.0.clone()]);
+        assert_eq!(m.module.asked.load(Ordering::SeqCst), 1, "asked once: the next cycle finds the vault in its place");
+        let expected = [("t-1", "one, by a"), ("t-3", "three, by b"), ("t-4", "thing 4"), ("t-5", "thing 5")];
+        assert_eq!(m.a.things().await, pairs(&expected));
+        assert_eq!(
+            m.in_the_new_vault().await,
+            named(&[
+                ("t-1", Some("one, by a")),
+                ("t-2", None),
+                ("t-3", Some("three, by b")),
+                ("t-4", Some("thing 4")),
+                ("t-5", Some("thing 5")),
+            ])
+        );
+        // Nothing went to the old vault after the switch.
+        assert_eq!(everything(&m.root(), "devices/").await, old_objects);
+        // The other device follows and has the same.
+        m.b.sync().await;
+        assert_eq!(m.b.bound().await, (m.new.0.clone(), m.catalogue.clone()));
+        assert_eq!(m.b.things().await, pairs(&expected));
+        assert_eq!(everything(&m.root(), "devices/").await, old_objects);
+        // The first device's log goes on in the successor under its id.
+        let logs = m.root().list(&format!("{}/devices/{device}/log/", catalogue_of(&m.catalogue))).await.unwrap();
+        assert_eq!(logs.len(), 2, "the file carried and the one written after the move: {logs:?}");
+        config::unregister_sync_cloud_credentials();
+    }
+
+    /// A file a device wrote to the old vault after the last round of the
+    /// carry. One way it reaches the successor is the creator's next round
+    /// (the tail); the other, when the old vault is already gone, is the
+    /// device itself: a row it knows to be newer than the successor has it
+    /// is published again.
+    #[tokio::test]
+    async fn a_chunk_written_to_the_old_vault_after_the_switch_is_not_lost() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let expected = [("t-1", "one, by a"), ("t-2", "thing 2"), ("t-3", "three, by b")];
+        let in_the_vault = named(&[
+            ("t-1", Some("one, by a")),
+            ("t-2", Some("thing 2")),
+            ("t-3", Some("three, by b")),
+            ("t-4", None),
+        ]);
+        for by_the_tail in [true, false] {
+            let mut m = Moving::new().await;
+            config::register_sync_cloud_credentials(m.module.clone());
+            m.carry().await;
+            // After the last round, both devices write to the old vault.
+            m.a.run("UPDATE things SET name = 'one, by a' WHERE id = 't-1'").await;
+            m.a.sync().await;
+            m.b.run("UPDATE things SET name = 'three, by b' WHERE id = 't-3'").await;
+            m.b.run("DELETE FROM things WHERE id = 't-4'").await;
+            m.b.sync().await;
+            m.switch().await;
+            assert_eq!(m.in_the_new_vault().await.get("t-1"), Some(&Some("thing 1".to_string())), "the successor is behind");
+            if by_the_tail {
+                m.carry().await;
+                assert_eq!(m.in_the_new_vault().await, in_the_vault, "by the tail");
+            } else {
+                // The old vault is deleted before any device has moved.
+                let root = m.root();
+                for key in root.list("devices/").await.unwrap() {
+                    root.delete(&key).await.unwrap();
+                }
+            }
+            m.a.sync().await;
+            m.b.sync().await;
+            m.a.sync().await;
+            assert_eq!(m.a.bound().await.0, m.new.0);
+            assert_eq!(m.b.bound().await.0, m.new.0);
+            assert_eq!(m.in_the_new_vault().await, in_the_vault, "by the tail: {by_the_tail}");
+            assert_eq!(m.a.things().await, pairs(&expected), "by the tail: {by_the_tail}");
+            assert_eq!(m.b.things().await, pairs(&expected), "by the tail: {by_the_tail}");
+            config::unregister_sync_cloud_credentials();
+        }
+    }
+
+    /// A device only moves forward (C3): a root that points back, to a
+    /// vault that does not name the device's own among its ancestors, or to
+    /// one made anew no more times than its own ends the cycle with the
+    /// word, the binding and the states as they were and no write anywhere.
+    /// A successor whose read stops at a broken file of a log is not moved
+    /// to: the cycle ends with the word, the binding and the states stay,
+    /// nothing is written; once it reads whole the device moves (third
+    /// review, D3).
+    #[tokio::test]
+    async fn a_device_does_not_move_to_a_successor_that_does_not_read_whole() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let mut m = Moving::new().await;
+        config::register_sync_cloud_credentials(m.module.clone());
+        m.carry().await;
+        m.switch().await;
+        let logs = format!("{}/devices/", catalogue_of(&m.catalogue));
+        let key = everything(&m.root(), &logs)
+            .await
+            .into_keys()
+            .find(|k| k.contains("/log/"))
+            .expect("a file of a log in the new vault");
+        let whole = m.root().get(&key).await.unwrap().unwrap();
+        m.root().put(&key, b"not a file of a log").await.unwrap();
+        let written = everything(&m.root(), "").await;
+        let bound = m.a.bound().await;
+        let word = m.a.cycle().await.map_err(|e| e.to_string()).unwrap_err();
+        assert!(word.contains(config::WORD_SUCCESSOR_UNREAD), "{word}");
+        assert_eq!(m.a.bound().await, bound);
+        assert_eq!(bound.0, m.old.0);
+        assert_eq!(everything(&m.root(), "").await, written, "nothing is written");
+        // Whole again: the device moves.
+        m.root().put(&key, &whole).await.unwrap();
+        m.a.sync().await;
+        assert_eq!(m.a.bound().await.0, m.new.0);
+    }
+
+    /// A successor that never reads whole is waited for as the first read
+    /// after a join is — 5 cycles here — and then the word is
+    /// `vault_successor_broken`: no move with a loss, the binding and what
+    /// was changed here stay, and the successor is read again once a day,
+    /// not every cycle (fourth review, finding 7).
+    #[tokio::test]
+    async fn a_successor_that_never_reads_whole_is_waited_for_a_bounded_time() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let mut m = Moving::new().await;
+        config::register_sync_cloud_credentials(m.module.clone());
+        m.carry().await;
+        m.switch().await;
+        let logs = format!("{}/devices/", catalogue_of(&m.catalogue));
+        let key = everything(&m.root(), &logs)
+            .await
+            .into_keys()
+            .find(|k| k.contains("/log/"))
+            .expect("a file of a log in the new vault");
+        let whole = m.root().get(&key).await.unwrap().unwrap();
+        m.root().put(&key, b"not a file of a log").await.unwrap();
+        let written = everything(&m.root(), "").await;
+        let words = words_of_cycles(&m, 6).await;
+        assert!(words[..4].iter().all(|w| w.contains(config::WORD_SUCCESSOR_UNREAD)), "{words:?}");
+        assert!(words[4..].iter().all(|w| w.contains(config::WORD_SUCCESSOR_BROKEN)), "{words:?}");
+        assert_eq!(m.a.bound().await.0, m.old.0, "no move with a loss");
+        assert_eq!(everything(&m.root(), "").await, written, "nothing is written");
+        // Whole again, within the day: not read yet.
+        m.root().put(&key, &whole).await.unwrap();
+        let word = m.a.cycle().await.map_err(|e| e.to_string()).unwrap_err();
+        assert!(word.contains(config::WORD_SUCCESSOR_BROKEN), "{word}");
+        assert_eq!(m.a.bound().await.0, m.old.0);
+        // A day later it is read, and the device moves.
+        let db = &m.a.core.db;
+        let mut unread: crate::join::Unread = settings::get_json(db, crate::join::SUCCESSOR_UNREAD).await.unwrap();
+        unread.last_ms -= 25 * 3600 * 1000;
+        settings::set_json(db, crate::join::SUCCESSOR_UNREAD, &unread).await.unwrap();
+        m.a.sync().await;
+        assert_eq!(m.a.bound().await.0, m.new.0);
+        assert_eq!(settings::get(db, crate::join::SUCCESSOR_UNREAD).await, None);
+    }
+
+    /// The words of `n` cycles of device A.
+    async fn words_of_cycles(m: &Moving, n: usize) -> Vec<String> {
+        let mut words = Vec::new();
+        for _ in 0..n {
+            words.push(m.a.cycle().await.map_err(|e| e.to_string()).unwrap_err());
+        }
+        words
+    }
+
+    #[tokio::test]
+    async fn a_device_never_moves_back() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let mut m = Moving::new().await;
+        config::register_sync_cloud_credentials(m.module.clone());
+        m.carry().await;
+        m.switch().await;
+        m.a.sync().await;
+        let bound = m.a.bound().await;
+        assert_eq!(bound.0, m.new.0);
+        let db = &m.a.core.db;
+        let states = || async {
+            let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+                "SELECT entity_type, entity_id, head_hlc, synced_hash, deleted FROM sync_row_state ORDER BY 1, 2",
+            )
+            .fetch_all(db)
+            .await
+            .unwrap();
+            rows
+        };
+        let kept = states().await;
+        let asked = m.module.asked.load(Ordering::SeqCst);
+        let refused = |e: AppError| e.to_string();
+
+        // The root as it was before the move: the manifest of the old vault.
+        let (old_manifest, _) = Manifest::create_with_id(&m.old.0, "of the old vault").unwrap();
+        m.root().put(MANIFEST_KEY, &old_manifest.to_json().unwrap()).await.unwrap();
+        let word = m.a.cycle().await.map_err(refused).unwrap_err();
+        assert!(word.contains("vault id mismatch"), "{word}");
+
+        // A catalogue that holds the old vault, pointed to, and a module
+        // that would vouch for anything: refused before it is asked.
+        let back = Manifest::new_vault_id();
+        let folder = Rooted::new(Arc::new(m.root()), &catalogue_of(&back)).unwrap();
+        folder.put(MANIFEST_KEY, &old_manifest.to_json().unwrap()).await.unwrap();
+        let (pointer, _) = Manifest::create_with_id(&back, "thrown away").unwrap();
+        m.root().put(MANIFEST_KEY, &pointer.to_json().unwrap()).await.unwrap();
+        *m.module.answer.lock().unwrap() = Some((m.old.1.clone(), vec![m.new.0.clone()], 2));
+        let word = m.a.cycle().await.map_err(refused).unwrap_err();
+        assert!(word.contains(config::WORD_ROLLED_BACK), "{word}");
+        assert_eq!(m.module.asked.load(Ordering::SeqCst), asked, "a vault behind the device is not even opened");
+
+        // A vault the device never saw, in the catalogue the root points to.
+        let third = Manifest::new_vault_id();
+        let (third_manifest, third_vmk) = Manifest::create_with_id(&third, "of a third vault").unwrap();
+        folder.put(MANIFEST_KEY, &third_manifest.to_json().unwrap()).await.unwrap();
+        let cases: [(&str, Vec<String>, u32); 4] = [
+            ("its ancestors do not name the vault of the device", vec![m.old.0.clone()], 1),
+            ("made anew no more times than the vault of the device", vec![m.new.0.clone()], 1),
+            ("a counter that is not the number of its ancestors", vec![m.new.0.clone(), m.old.0.clone()], 5),
+            ("no ancestors at all", Vec::new(), 2),
+        ];
+        let written = everything(&m.root(), "").await;
+        for (case, ancestors, moves) in cases {
+            *m.module.answer.lock().unwrap() = Some((third_vmk.clone(), ancestors, moves));
+            let word = m.a.cycle().await.map_err(refused).unwrap_err();
+            assert!(word.contains(config::WORD_ROLLED_BACK), "{case}: {word}");
+            assert_eq!(m.a.bound().await, bound, "{case}");
+            assert_eq!(states().await, kept, "{case}");
+            assert_eq!(everything(&m.root(), "").await, written, "{case}: nothing is written");
+        }
+        // The module does not vouch (the device cannot open it): its word.
+        *m.module.answer.lock().unwrap() = None;
+        let word = m.a.cycle().await.map_err(refused).unwrap_err();
+        assert!(word.contains("vault_needs_confirm"), "{word}");
+        assert_eq!((m.a.bound().await, states().await), (bound.clone(), kept.clone()));
+
+        // No road binds the device to a vault it knows to be behind it.
+        let binding = config::VaultBinding { vault_id: m.old.0.clone(), vmk_b64: m.old.1.to_base64() };
+        let word = config::save_binding(db, &binding).await.map_err(refused).unwrap_err();
+        assert!(word.contains(config::WORD_ROLLED_BACK), "{word}");
+        assert_eq!(m.a.bound().await, bound);
+        // The past outlives a leave.
+        let past = config::load_past(db).await;
+        crate::join::leave(db, m.a.sync.registry()).await.unwrap();
+        assert_eq!(config::load_past(db).await, past);
+        assert!(config::save_binding(db, &binding).await.is_err());
+
+        // The root put right, the other device is where it was: it goes on.
+        *m.module.answer.lock().unwrap() = Some((m.new.1.clone(), vec![m.old.0.clone()], 1));
+        m.switch().await;
+        m.b.sync().await;
+        assert_eq!(m.b.bound().await.0, m.new.0);
+        config::unregister_sync_cloud_credentials();
     }
 }

@@ -368,6 +368,9 @@ async fn a_full_call_on_the_fake_engine() {
     assert_eq!(alice.sent.lock().unwrap().len(), 2, "to the peer and to myself");
     assert!(bob.calls.current().await.is_some());
     assert_eq!(bob.records().await[0].outcome, None);
+    // The key exchange is not known before the media is connected.
+    w.engine.set_post_quantum(Some(true));
+    assert_eq!(alice.calls.post_quantum().await, None);
 
     w.advance(3).await;
     bob.calls.accept(&view.call_id).await.unwrap();
@@ -385,6 +388,12 @@ async fn a_full_call_on_the_fake_engine() {
     assert_eq!(b.remote_sdps, vec!["fake-offer:1:0"]);
     assert_eq!(a.remote_candidates.len(), 1);
     assert_eq!(b.remote_candidates.len(), 1);
+    // Connected: what the engine says of its key exchange, as it says it.
+    for p in [alice, bob] {
+        assert_eq!(p.calls.post_quantum().await, Some(true), "{}", p.name);
+    }
+    w.engine.set_post_quantum(Some(false));
+    assert_eq!(alice.calls.post_quantum().await, Some(false));
 
     alice.calls.set_mute(true).await.unwrap();
     w.settle().await;
@@ -397,6 +406,7 @@ async fn a_full_call_on_the_fake_engine() {
     for p in [alice, bob] {
         assert_eq!(p.ended(), vec![(view.call_id.clone(), "ended".to_string())], "{}", p.name);
         assert!(p.calls.current().await.is_none());
+        assert_eq!(p.calls.post_quantum().await, None, "no call: {}", p.name);
         let rows = p.records().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome.as_deref(), Some("ended"));
@@ -2284,6 +2294,63 @@ async fn a_call_hidden_on_one_device_goes_from_the_others() {
     w.settle().await;
     assert_eq!(linux.journal().await, vec![after.call_id.clone()]);
     assert_eq!(phone.journal().await, vec![after.call_id.clone()]);
+}
+
+/// A call often ends while a signal is handled — under the gate of the
+/// ingress, where events go one at a time — and the note of it to my
+/// other devices is sealed to the key of my own account, which a device
+/// that does not know its record yet asks the relays for and waits
+/// (decision D23 of internal/pq-plan.md). The handler does not wait with
+/// it: the note is sealed outside, nothing of it leaves under NIP-44
+/// before the answer, and the notes leave in the order they were made
+/// (task По, round 2, of internal/pq-plan.md).
+#[tokio::test]
+async fn the_note_of_a_call_ended_by_a_signal_is_sealed_outside_its_handler_and_the_notes_keep_their_order() {
+    let w = World::new(&[("alice-linux", None), ("alice-phone", Some(0)), ("bob", None)], false).await;
+    let (linux, phone, bob) = (w.p(0), w.p(1), w.p(2));
+    /// A test that would wait for ever fails instead.
+    async fn in_time<T>(what: &str, work: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), work).await.unwrap_or_else(|_| panic!("{what}: waits for the relays"))
+    }
+    let notes = |from: &Party| -> Vec<String> {
+        from.wraps_to(phone).iter().filter_map(|e| type_of(&phone.keys, e)).filter(|t| t.starts_with("own.")).collect()
+    };
+    w.advance(1).await;
+    let call = linux.calls.start(&bob.pk(), Media::Audio).await.unwrap();
+    w.settle().await;
+
+    // From here the relays say nothing of the key record of the account.
+    let silent = messenger_testkit::StalledPq::new();
+    linux.dm.set_pq(silent.clone());
+    // Bob's word ends the call inside the handler of the computer: the
+    // world settles only when that handler has come back.
+    bob.calls.decline(&call.call_id).await.unwrap();
+    in_time("the handler of the signal that ends the call", w.settle()).await;
+    assert!(linux.ended().iter().any(|(id, _)| *id == call.call_id), "the call is over on the computer: {:?}", linux.ended());
+    in_time("the seal of the note", async {
+        while silent.waited() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(silent.waited(), 1, "the seal of the note waits for the answer, outside the handler");
+    assert!(notes(linux).is_empty(), "and nothing of it left under NIP-44 meanwhile");
+
+    // More notes behind it: the journal cleared, then one call hidden.
+    w.advance(1).await;
+    in_time("clearing the journal", linux.calls.hide_all()).await.unwrap();
+    in_time("hiding a call", linux.calls.hide(std::slice::from_ref(&call.call_id))).await.unwrap();
+    in_time("the world", w.settle()).await;
+    assert_eq!(silent.waited(), 1, "one note at a time: the others wait behind the first");
+    assert!(notes(linux).is_empty());
+    assert!(linux.journal().await.is_empty(), "the journal of this device did not wait");
+
+    // The answer comes (the account has no key): the notes leave as made.
+    silent.let_go();
+    in_time("the world", w.settle()).await;
+    assert_eq!(notes(linux), vec!["own.call", "own.call_hide", "own.call_hide"]);
+    assert!(repo::get(&phone.store, &call.call_id).await.unwrap().is_some(), "the phone has the call on record");
+    assert!(phone.journal().await.is_empty(), "and out of its journal");
 }
 
 #[tokio::test]

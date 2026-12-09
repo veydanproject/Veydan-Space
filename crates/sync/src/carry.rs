@@ -1,0 +1,970 @@
+// SPDX-FileCopyrightText: 2026 Veydan Project
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
+
+//! The carry of a vault into another vault under another master key
+//! (internal/cloud-recovery.md 14.3): every object of the vault `from` is
+//! opened with its keys and sealed with the keys of the vault `to`. The
+//! formats are those of the engine, byte for byte; nothing here is a
+//! format of its own.
+//!
+//! - The log goes file by file under the same numbers. `prev_hash` is the
+//!   hash of the sealed file before it, so it is counted anew from the
+//!   bytes of `to`. A snapshot names the hash of a file a compaction has
+//!   deleted: no reader compares it with a file, only with `prev_hash` of
+//!   the file after the snapshot, so the snapshot keeps it and the first
+//!   file after it is chained to it. A compaction made in `from` between
+//!   two rounds is repeated in `to`.
+//! - The names of blobs and the ids of the chunks, manifests and files of
+//!   large files are keyed by the vault: they are made anew under the keys
+//!   of `to`, and every string of an op that is the name of an object
+//!   carried is replaced by its new name ([`Book`]).
+//! - The time and the author of an op (its HLC) do not change.
+//!
+//! A round ([`round`]) carries what `from` holds that `to` does not, and may
+//! be run again at any moment: an object is written before the book says
+//! so, and a write that finds its object there is the same write. A log of
+//! `from` that stops at a broken file stops the round before anything is
+//! written ([`Round::broken`]): a reader sees such a log up to the break,
+//! and a carry up to the break would drop the rest in silence.
+//!
+//! [`verify`] reads both vaults from scratch, as a device that joins reads
+//! them, and says where they differ.
+
+use crate::engine::{is_broken, Engine};
+use crate::envelope::{self, Kind};
+use crate::large_files::crypto::{self, CHUNKS_PREFIX, MANIFESTS_PREFIX};
+use crate::large_files::MAX_CHUNK_SIZE;
+use crate::log::{
+    blob_key, chunk_ident, chunk_key, device_from_key, seq_from_key, snapshot_ident, snapshot_key, Chunk, Op,
+    Snapshot,
+};
+use crate::names::Names;
+use crate::{sha256_hex, Result, SyncError};
+use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Sha256;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The kinds of the names of a [`Book`].
+pub mod kind {
+    /// A chunk of a large file.
+    pub const CHUNK: &str = "c";
+    /// The manifest of a large file.
+    pub const MANIFEST: &str = "m";
+    /// The id of a large file (no object has it for a name).
+    pub const FILE: &str = "f";
+    /// A blob.
+    pub const BLOB: &str = "b";
+}
+
+/// The prefix of the id of the log [`carry_left`] makes up: no device
+/// stands behind it, and the list of devices and the look of a start anew
+/// tell it by the id (platform-spec 9.8).
+pub const CARRIED_PREFIX: &str = "carried-";
+
+/// The new name of an object carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Name {
+    /// A word of [`kind`].
+    pub kind: String,
+    pub new: String,
+}
+
+/// What a carry knows between its rounds. The caller keeps it
+/// ([`Ledger`]); lost, the carry is started again into another vault.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Book {
+    /// The name under `from` → the name under `to`.
+    pub names: BTreeMap<String, Name>,
+    /// The file each device's log was carried up to.
+    pub carried: BTreeMap<String, u64>,
+    /// The devices that go on with their log in `to` themselves: their
+    /// log is not carried any further.
+    pub left: BTreeSet<String>,
+}
+
+impl Book {
+    fn new_name(&self, old: &str) -> Option<&str> {
+        self.names.get(old).map(|n| n.new.as_str())
+    }
+
+    /// The table a device that moves needs (`names.bin`): the names of the
+    /// blobs and the ids of the manifests and files, with the table of the
+    /// vault before (`earlier`, the `names.bin` of `from`) led through it:
+    /// what an ancestor called `a` and `from` called `b` is here what `b`
+    /// is here.
+    pub fn table(&self, earlier: Option<&Names>) -> Names {
+        let mut out = Names::default();
+        let kept = |n: &&Name| n.kind != kind::CHUNK;
+        if let Some(earlier) = earlier {
+            for (ancient, old) in &earlier.names {
+                if let Some(name) = self.names.get(old).filter(kept) {
+                    out.names.insert(ancient.clone(), name.new.clone());
+                }
+            }
+        }
+        for (old, name) in self.names.iter().filter(|(_, n)| kept(n)) {
+            out.names.insert(old.clone(), name.new.clone());
+        }
+        out
+    }
+}
+
+/// Where the caller keeps the [`Book`]: each call follows a write into
+/// `to` that succeeded. An error stops the round.
+#[async_trait]
+pub trait Ledger: Send {
+    async fn name(&mut self, old: &str, name: &Name) -> Result<()>;
+    async fn carried(&mut self, device: &str, seq: u64) -> Result<()>;
+    async fn left(&mut self, device: &str) -> Result<()>;
+}
+
+/// A ledger that keeps nothing: the book in memory is all there is.
+pub struct NoLedger;
+
+#[async_trait]
+impl Ledger for NoLedger {
+    async fn name(&mut self, _old: &str, _name: &Name) -> Result<()> {
+        Ok(())
+    }
+    async fn carried(&mut self, _device: &str, _seq: u64) -> Result<()> {
+        Ok(())
+    }
+    async fn left(&mut self, _device: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// What one round did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Round {
+    /// Objects and log files written into `to` by this round.
+    pub written: u64,
+    /// Objects and log files of `from` this round looked at.
+    pub total: u64,
+    /// The logs of `from` that stop at a broken file, and why. Not empty:
+    /// nothing was written.
+    pub broken: Vec<(String, String)>,
+    /// Objects of `from` that do not open with its keys (a file cut short,
+    /// a manifest whose chunks are gone): not carried; a reader of `from`
+    /// cannot read them either.
+    pub unreadable: Vec<String>,
+}
+
+/// What of one device's log a round found to carry.
+struct LogPlan {
+    device: String,
+    /// The snapshot of `from`, when `to` has none as far.
+    snapshot: Option<Snapshot>,
+    /// The files past what the book says was carried.
+    chunks: Vec<Chunk>,
+}
+
+fn is_name(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Replaces every string of `value` that is the name of an object carried
+/// by its new name. A key of an object is never a name.
+pub fn rewrite(value: &mut Value, book: &Book) {
+    match value {
+        Value::String(text) => {
+            if is_name(text) {
+                if let Some(new) = book.new_name(text) {
+                    *text = new.to_string();
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| rewrite(v, book)),
+        Value::Object(map) => map.values_mut().for_each(|v| rewrite(v, book)),
+        _ => {}
+    }
+}
+
+fn rewritten(mut ops: Vec<Op>, book: &Book) -> Vec<Op> {
+    for op in &mut ops {
+        rewrite(&mut op.payload, book);
+    }
+    ops
+}
+
+/// The strings of `value` that look like names, into `out`.
+fn names_in(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::String(text) if is_name(text) => {
+            out.insert(text.clone());
+        }
+        Value::Array(items) => items.iter().for_each(|v| names_in(v, out)),
+        Value::Object(map) => map.values().for_each(|v| names_in(v, out)),
+        _ => {}
+    }
+}
+
+fn blob_name(engine: &Engine, data: &[u8]) -> String {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&engine.keys.id).expect("any key length is valid");
+    mac.update(data);
+    hex::encode(&mac.finalize().into_bytes()[..])
+}
+
+fn seqs_of(listing: &[String], device: &str) -> Vec<u64> {
+    let prefix = format!("devices/{device}/log/");
+    let mut seqs: Vec<u64> =
+        listing.iter().filter(|k| k.starts_with(&prefix)).filter_map(|k| seq_from_key(k)).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs
+}
+
+fn devices_of(listing: &[String]) -> BTreeSet<String> {
+    listing.iter().filter_map(|k| device_from_key(k)).map(str::to_string).collect()
+}
+
+/// A listed object that does not read: a client of the storage may still
+/// be delivering it. The round ends and is run again.
+fn not_readable(key: &str) -> SyncError {
+    SyncError::Storage(format!("{key} listed but not readable"))
+}
+
+fn name_key(device: &str) -> String {
+    format!("devices/{device}/name.bin")
+}
+
+fn name_ident(device: &str) -> String {
+    format!("device-name/{device}")
+}
+
+/// The files of `device`'s log in `from` past what was carried, read as a
+/// reader reads them: in a chain from the snapshot. A file that is listed
+/// and does not read, or is missing before a listed one, is an error of
+/// the storage (a client may still be delivering it); a file that does not
+/// open or does not continue the chain is `Err` of the content
+/// ([`is_broken`]).
+async fn plan_log(from: &Engine, to: &Engine, device: &str, listing: &[String], book: &Book) -> Result<LogPlan> {
+    let carried = book.carried.get(device).copied().unwrap_or(0);
+    let seqs = seqs_of(listing, device);
+    let snapshot = from.read_snapshot(device).await?;
+    let base = snapshot.as_ref().map(|s| s.up_to_seq).unwrap_or(0);
+    let start = carried.max(base);
+    // What the file after `start` must be chained to.
+    let mut head = if start == base {
+        snapshot.as_ref().map(|s| s.head_hash.clone()).unwrap_or_default()
+    } else {
+        let key = chunk_key(device, start);
+        let bytes = from
+            .storage
+            .get(&key)
+            .await?
+            .ok_or_else(|| SyncError::Storage(format!("chunk {key} was carried and is not there")))?;
+        sha256_hex(&bytes)
+    };
+    let mut chunks = Vec::new();
+    for (seq, next) in seqs.into_iter().filter(|s| *s > start).zip(start + 1..) {
+        if seq != next {
+            return Err(SyncError::Storage(format!("chunk {next} of {device} is not there yet")));
+        }
+        let key = chunk_key(device, seq);
+        let bytes = from
+            .storage
+            .get(&key)
+            .await?
+            .ok_or_else(|| SyncError::Storage(format!("chunk {key} listed but not readable")))?;
+        let chunk = from.open_chunk(device, seq, &bytes)?;
+        if chunk.seq != seq {
+            return Err(SyncError::Integrity(format!("chunk {seq} carries seq {}", chunk.seq)));
+        }
+        if chunk.prev_hash != head {
+            return Err(SyncError::Integrity(format!("chain break at {device}/{seq}")));
+        }
+        head = sha256_hex(&bytes);
+        chunks.push(chunk);
+    }
+    let snapshot = match (snapshot, to.read_snapshot(device).await?) {
+        (Some(theirs), Some(ours)) if ours.up_to_seq >= theirs.up_to_seq => None,
+        (theirs, _) => theirs,
+    };
+    Ok(LogPlan { device: device.to_string(), snapshot, chunks })
+}
+
+async fn carry_chunks(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    round: &mut Round,
+    tick: &mut (dyn FnMut(&Round) + Send),
+) -> Result<()> {
+    let listing = from.storage.list(CHUNKS_PREFIX).await?;
+    for key in listing {
+        let Some(id) = key.strip_prefix(CHUNKS_PREFIX).filter(|id| is_name(id)) else {
+            continue;
+        };
+        round.total += 1;
+        if book.names.contains_key(id) {
+            continue;
+        }
+        let bytes = from.storage.get(&key).await?.ok_or_else(|| not_readable(&key))?;
+        let max = usize::try_from(MAX_CHUNK_SIZE).unwrap_or(usize::MAX);
+        let plain = match envelope::open_limited(&from.keys.lf_chunk, &from.vault_id, Kind::LfChunk, id, &bytes, max) {
+            Ok(plain) if crypto::chunk_id(&from.keys, &plain) == id => plain,
+            Ok(_) => {
+                round.unreadable.push(key);
+                continue;
+            }
+            Err(e) if is_broken(&e) => {
+                round.unreadable.push(key);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let new = crypto::chunk_id(&to.keys, &plain);
+        let sealed = crypto::seal_chunk(&to.keys, &to.vault_id, &new, &plain)?;
+        to.storage.put_if_absent(&crypto::chunk_key(&new), &sealed).await?;
+        let name = Name { kind: kind::CHUNK.into(), new };
+        ledger.name(id, &name).await?;
+        book.names.insert(id.to_string(), name);
+        round.written += 1;
+        tick(round);
+    }
+    Ok(())
+}
+
+async fn carry_manifests(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    round: &mut Round,
+    tick: &mut (dyn FnMut(&Round) + Send),
+) -> Result<()> {
+    let listing = from.storage.list(MANIFESTS_PREFIX).await?;
+    for key in listing {
+        let Some(id) = key.strip_prefix(MANIFESTS_PREFIX).filter(|id| is_name(id)) else {
+            continue;
+        };
+        round.total += 1;
+        if book.names.contains_key(id) {
+            continue;
+        }
+        let bytes = from.storage.get(&key).await?.ok_or_else(|| not_readable(&key))?;
+        let mut manifest = match crypto::open_manifest(&from.keys, &from.vault_id, id, &bytes) {
+            Ok(manifest) => manifest,
+            Err(e) if is_broken(&e) => {
+                round.unreadable.push(key);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        // A manifest whose chunk is not in `from` names a file nobody can
+        // read there: it has no id under the keys of `to`.
+        let mut whole = true;
+        for chunk in &mut manifest.chunks {
+            match book.names.get(&chunk.id).filter(|n| n.kind == kind::CHUNK) {
+                Some(name) => chunk.id = name.new.clone(),
+                None => whole = false,
+            }
+        }
+        if !whole {
+            round.unreadable.push(key);
+            continue;
+        }
+        let old_file = manifest.file_id.clone();
+        let ids: Vec<String> = manifest.chunks.iter().map(|c| c.id.clone()).collect();
+        manifest.file_id = crypto::file_id(&to.keys, &ids);
+        let (new, sealed) = crypto::seal_manifest(&to.keys, &to.vault_id, &manifest)?;
+        to.storage.put_if_absent(&crypto::manifest_key(&new), &sealed).await?;
+        let file = Name { kind: kind::FILE.into(), new: manifest.file_id.clone() };
+        ledger.name(&old_file, &file).await?;
+        book.names.insert(old_file, file);
+        let name = Name { kind: kind::MANIFEST.into(), new };
+        ledger.name(id, &name).await?;
+        book.names.insert(id.to_string(), name);
+        round.written += 1;
+        tick(round);
+    }
+    Ok(())
+}
+
+/// The plaintext of a blob with the names it holds replaced, when it is
+/// JSON that names objects of `from`; `None` while one of them is a blob
+/// still to carry (`waiting`). A name is the same length as its
+/// replacement, so the bytes around it stay as they are.
+fn blob_rewritten(plain: &[u8], book: &Book, waiting: Option<&BTreeSet<String>>) -> Option<Vec<u8>> {
+    let starts_json = plain.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{' || *b == b'[');
+    if !starts_json {
+        return Some(plain.to_vec());
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(plain) else {
+        return Some(plain.to_vec());
+    };
+    let mut found = BTreeSet::new();
+    names_in(&value, &mut found);
+    if waiting.is_some_and(|w| found.iter().any(|name| w.contains(name) && !book.names.contains_key(name))) {
+        return None;
+    }
+    let mut out = plain.to_vec();
+    for old in found {
+        let Some(new) = book.new_name(&old) else {
+            continue;
+        };
+        let (needle, with) = (format!("\"{old}\""), format!("\"{new}\""));
+        let mut at = 0;
+        while let Some(pos) = out[at..].windows(needle.len()).position(|w| w == needle.as_bytes()) {
+            out[at + pos..at + pos + needle.len()].copy_from_slice(with.as_bytes());
+            at += pos + needle.len();
+        }
+    }
+    Some(out)
+}
+
+async fn carry_blobs(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    round: &mut Round,
+    tick: &mut (dyn FnMut(&Round) + Send),
+) -> Result<()> {
+    let listing = from.list_blobs().await?;
+    round.total += listing.len() as u64;
+    let mut waiting: BTreeSet<String> =
+        listing.iter().filter(|name| is_name(name) && !book.names.contains_key(*name)).cloned().collect();
+    // A blob that names blobs goes after them: passes until one carries
+    // nothing; what is left then names something that is not there, and
+    // goes as it is.
+    let mut last = false;
+    while !waiting.is_empty() {
+        let mut carried = Vec::new();
+        for old in &waiting {
+            let bytes = from.storage.get(&blob_key(old)).await?.ok_or_else(|| not_readable(&blob_key(old)))?;
+            let plain = match envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, old, &bytes) {
+                Ok(plain) => plain,
+                Err(e) if is_broken(&e) => {
+                    round.unreadable.push(blob_key(old));
+                    carried.push(old.clone());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // A blob does not name itself: its name is made of its bytes.
+            let Some(plain) = blob_rewritten(&plain, book, (!last).then_some(&waiting)) else {
+                continue;
+            };
+            let new = blob_name(to, &plain);
+            let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &new, &plain)?;
+            to.storage.put_if_absent(&blob_key(&new), &sealed).await?;
+            let name = Name { kind: kind::BLOB.into(), new };
+            ledger.name(old, &name).await?;
+            book.names.insert(old.clone(), name);
+            carried.push(old.clone());
+            round.written += 1;
+            tick(round);
+        }
+        last = carried.is_empty();
+        for old in carried {
+            waiting.remove(&old);
+        }
+    }
+    Ok(())
+}
+
+/// The name of a device (`name.bin`), when `to` has none or another.
+async fn carry_name(from: &Engine, to: &Engine, device: &str) -> Result<()> {
+    let Some(bytes) = from.storage.get(&name_key(device)).await? else {
+        return Ok(());
+    };
+    let Ok(name) = envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, &name_ident(device), &bytes) else {
+        return Ok(());
+    };
+    if let Some(theirs) = to.storage.get(&name_key(device)).await? {
+        let same = envelope::open(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(device), &theirs)
+            .is_ok_and(|have| have == name);
+        if same {
+            return Ok(());
+        }
+    }
+    let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(device), &name)?;
+    to.storage.put(&name_key(device), &sealed).await
+}
+
+/// Writes what `plan` holds into the log of its device in `to`. After the
+/// switch (`after`) devices write their own logs in `to`: nothing there is
+/// written over or deleted, only files are added where there are none; a
+/// device whose log went on there by itself, or was folded in `from` past
+/// what was carried, is left for good — it publishes its rows itself when
+/// it moves (internal/cloud-recovery.md 14.3, third review, D2).
+async fn carry_log(
+    to: &Engine,
+    plan: LogPlan,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    round: &mut Round,
+    tick: &mut (dyn FnMut(&Round) + Send),
+    after: bool,
+) -> Result<()> {
+    let device = plan.device.as_str();
+    let mut carried = book.carried.get(device).copied().unwrap_or(0);
+    if after {
+        let folded_there = to.read_snapshot(device).await?.is_some_and(|s| s.up_to_seq > carried);
+        if plan.snapshot.is_some() || folded_there {
+            ledger.left(device).await?;
+            book.left.insert(device.to_string());
+            return Ok(());
+        }
+    }
+    if let Some(snapshot) = plan.snapshot.filter(|_| !after) {
+        // The file the snapshot ends at, when `to` has it, is what the
+        // files after it there are chained to.
+        let head_hash = match to.storage.get(&chunk_key(device, snapshot.up_to_seq)).await? {
+            Some(bytes) if carried >= snapshot.up_to_seq => sha256_hex(&bytes),
+            _ => snapshot.head_hash,
+        };
+        let ours = Snapshot { up_to_seq: snapshot.up_to_seq, head_hash, ops: rewritten(snapshot.ops, book) };
+        let sealed = envelope::seal(
+            &to.keys.log,
+            &to.vault_id,
+            Kind::Snapshot,
+            &snapshot_ident(device),
+            &serde_json::to_vec(&ours)?,
+        )?;
+        to.storage.put(&snapshot_key(device), &sealed).await?;
+        round.written += 1;
+    }
+    // The files a snapshot of `to` covers go, as a compaction deletes
+    // them: after the snapshot is there, and again by a round that finds
+    // them left by one that broke off.
+    let snapshot = to.read_snapshot(device).await?;
+    let base = snapshot.as_ref().map(|s| s.up_to_seq).unwrap_or(0);
+    // The snapshot stands for every file up to its own: also one a round
+    // put there before its book heard of it.
+    if base > carried {
+        carried = base;
+        ledger.carried(device, carried).await?;
+        book.carried.insert(device.to_string(), carried);
+    }
+    if base > 0 && !after {
+        for seq in seqs_of(&to.storage.list(&format!("devices/{device}/log/")).await?, device) {
+            if seq <= base {
+                to.storage.delete(&chunk_key(device, seq)).await?;
+            }
+        }
+    }
+    if plan.chunks.is_empty() {
+        return Ok(());
+    }
+    // What the next file is chained to: the file before it in `to`, or
+    // the snapshot that ends there.
+    let mut head = if carried == base {
+        snapshot.map(|s| s.head_hash).unwrap_or_default()
+    } else {
+        let key = chunk_key(device, carried);
+        let bytes = to
+            .storage
+            .get(&key)
+            .await?
+            .ok_or_else(|| SyncError::Storage(format!("chunk {key} was carried and is not in the new vault")))?;
+        sha256_hex(&bytes)
+    };
+    for chunk in plan.chunks {
+        let seq = chunk.seq;
+        if seq <= carried {
+            continue;
+        }
+        let ours = Chunk { prev_hash: head.clone(), seq, ops: rewritten(chunk.ops, book) };
+        let sealed = envelope::seal(
+            &to.keys.log,
+            &to.vault_id,
+            Kind::Chunk,
+            &chunk_ident(device, seq),
+            &serde_json::to_vec(&ours)?,
+        )?;
+        let key = chunk_key(device, seq);
+        head = if to.storage.put_if_absent(&key, &sealed).await? {
+            round.written += 1;
+            sha256_hex(&sealed)
+        } else {
+            // The slot is taken: by this carry, whose book did not hear of
+            // it, or by the device itself, which has moved and goes on
+            // with its log here. Its own files are not carried over it.
+            let theirs = to.storage.get(&key).await?;
+            let same = match theirs.as_deref().map(|bytes| to.open_chunk(device, seq, bytes)) {
+                Some(Ok(there)) => {
+                    there.prev_hash == ours.prev_hash
+                        && serde_json::to_vec(&there.ops)? == serde_json::to_vec(&ours.ops)?
+                }
+                _ => false,
+            };
+            match theirs {
+                Some(bytes) if same => sha256_hex(&bytes),
+                _ => {
+                    ledger.left(device).await?;
+                    book.left.insert(device.to_string());
+                    return Ok(());
+                }
+            }
+        };
+        carried = seq;
+        ledger.carried(device, carried).await?;
+        book.carried.insert(device.to_string(), carried);
+        tick(round);
+    }
+    Ok(())
+}
+
+/// One round of the carry of `from` into `to`, before the switch: nobody
+/// but the carry writes into `to`. `tick` hears of every write, for a
+/// progress line.
+pub async fn round(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    tick: &mut (dyn FnMut(&Round) + Send),
+) -> Result<Round> {
+    run(from, to, book, ledger, tick, false).await
+}
+
+/// A round after the switch (the tail): devices that moved write their own
+/// logs into `to`, so the round only adds files where there are none and
+/// leaves alone every device whose log went on there or was folded in
+/// `from` since the carry ([`carry_log`]).
+pub async fn tail(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    tick: &mut (dyn FnMut(&Round) + Send),
+) -> Result<Round> {
+    run(from, to, book, ledger, tick, true).await
+}
+
+async fn run(
+    from: &Engine,
+    to: &Engine,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    tick: &mut (dyn FnMut(&Round) + Send),
+    after: bool,
+) -> Result<Round> {
+    let mut round = Round::default();
+    // The new files of the logs first: an object a file names was put
+    // before the file was, so the listings below hold it.
+    let listing = from.storage.list("devices/").await?;
+    let mut plans = Vec::new();
+    for device in devices_of(&listing) {
+        if book.left.contains(&device) {
+            continue;
+        }
+        match plan_log(from, to, &device, &listing, book).await {
+            Ok(plan) => {
+                round.total += plan.chunks.len() as u64 + u64::from(plan.snapshot.is_some());
+                plans.push(plan);
+            }
+            Err(e) if is_broken(&e) => round.broken.push((device, e.to_string())),
+            Err(e) => return Err(e),
+        }
+    }
+    if !round.broken.is_empty() {
+        return Ok(round);
+    }
+    carry_chunks(from, to, book, ledger, &mut round, tick).await?;
+    carry_manifests(from, to, book, ledger, &mut round, tick).await?;
+    carry_blobs(from, to, book, ledger, &mut round, tick).await?;
+    for plan in plans {
+        carry_name(from, to, &plan.device).await?;
+        carry_log(to, plan, book, ledger, &mut round, tick, after).await?;
+    }
+    Ok(round)
+}
+
+/// Before the deletion of `from`, when a round left a device (D2) that
+/// did not come back: the rows of `from` that `to` does not hold as new —
+/// what such a device wrote into `from` past what was carried — go into
+/// `to` as one file of the log of a new device id, with their own clocks
+/// and the names of the table (internal/cloud-recovery.md 14.3, fourth
+/// review, finding 6). Readers take them by their clocks as any log; a
+/// device that comes back later publishes what is newer over them. The id
+/// of that log, or none when nothing was lacking.
+pub async fn carry_left(from: &Engine, to: &Engine, book: &Book) -> Result<Option<String>> {
+    if book.left.is_empty() {
+        return Ok(None);
+    }
+    let (old, new) = (from.read_every_log().await?, to.read_every_log().await?);
+    let key = |op: &Op| (op.entity_type.clone(), op.entity_id.clone());
+    let there: BTreeMap<(String, String), crate::Hlc> = new.ops.iter().map(|op| (key(op), op.hlc.clone())).collect();
+    let lacking: Vec<Op> = rewritten(old.ops, book)
+        .into_iter()
+        .filter(|op| there.get(&key(op)).is_none_or(|hlc| *hlc < op.hlc))
+        .collect();
+    if lacking.is_empty() {
+        return Ok(None);
+    }
+    // A row that names an object of `from` the carry never took would name
+    // in `to` what is not there, and [`verify`] does not look at names the
+    // book does not know: refused, nothing written (fifth review, H). An
+    // object that does not open in `from` no round could carry and no
+    // reader of `from` reads: the row goes as `from` holds it (sixth
+    // review, 5).
+    let blobs = from.list_blobs().await?;
+    let mut manifests = BTreeSet::new();
+    for listed in from.storage.list(MANIFESTS_PREFIX).await? {
+        if let Some(id) = listed.strip_prefix(MANIFESTS_PREFIX).filter(|id| is_name(id)) {
+            manifests.insert(id.to_string());
+        }
+    }
+    for op in &lacking {
+        let mut named = BTreeSet::new();
+        names_in(&op.payload, &mut named);
+        for name in named.iter().filter(|name| !book.names.contains_key(*name)) {
+            let opens = match (blobs.contains(name), manifests.contains(name)) {
+                (true, _) => blob_opens(from, name).await?,
+                (_, true) => manifest_opens(from, book, name).await?,
+                _ => false,
+            };
+            if opens {
+                return Err(SyncError::Format(format!(
+                    "{}/{} names {name} of the old vault, which was not carried",
+                    op.entity_type, op.entity_id
+                )));
+            }
+        }
+    }
+    // What the carry took may be gone from `to` since: its collector took
+    // an object no row there names after its day of grace, and the rows
+    // that name it were only in `from`. Put again before the row that
+    // names it (seventh review, F8).
+    // The rows are under the new names already: back to the old ones.
+    let mut named = BTreeSet::new();
+    for op in &lacking {
+        names_in(&op.payload, &mut named);
+    }
+    let old_of: BTreeMap<&str, &str> = book.names.iter().map(|(old, n)| (n.new.as_str(), old.as_str())).collect();
+    let named = named.iter().filter_map(|new| old_of.get(new.as_str())).map(|old| old.to_string()).collect();
+    bring_back(from, to, book, named).await?;
+    let device = format!("{CARRIED_PREFIX}{}", crate::random_hex(8));
+    let chunk = Chunk { prev_hash: String::new(), seq: 1, ops: lacking };
+    let sealed = envelope::seal(
+        &to.keys.log,
+        &to.vault_id,
+        Kind::Chunk,
+        &chunk_ident(&device, 1),
+        &serde_json::to_vec(&chunk)?,
+    )?;
+    to.storage.put_if_absent(&chunk_key(&device, 1), &sealed).await?;
+    // Its name: the names of the devices left whose rows it carries, from
+    // their cards in `from`, so the list of devices says whose rows these
+    // are; none of them named, no card, as before (fifth review, I).
+    let mut names = Vec::new();
+    for left in &book.left {
+        if let Ok(Some(name)) = from.read_device_name(left).await {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if !names.is_empty() {
+        let card = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(&device), names.join(", ").as_bytes())?;
+        to.storage.put(&name_key(&device), &card).await?;
+    }
+    Ok(Some(device))
+}
+
+/// The objects of `from` named by their old names in `named` that the book
+/// says were carried and `to` no longer holds, put into `to` again as a
+/// round put them: a blob with the blobs it names, a manifest with its
+/// chunks. One that no longer comes out under the name the book has is
+/// refused: a row would name what is not there.
+async fn bring_back(from: &Engine, to: &Engine, book: &Book, mut named: BTreeSet<String>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut blobs: Option<BTreeSet<String>> = None;
+    while let Some(old) = named.pop_first() {
+        if !seen.insert(old.clone()) {
+            continue;
+        }
+        let Some(name) = book.names.get(&old) else {
+            continue;
+        };
+        let changed = |what: &str| {
+            SyncError::Format(format!("{what} {old} of the old vault no longer comes out as {} in the new", name.new))
+        };
+        match name.kind.as_str() {
+            kind::BLOB => {
+                if blobs.is_none() {
+                    blobs = Some(to.list_blobs().await?.into_iter().collect());
+                }
+                if blobs.as_ref().is_some_and(|b| b.contains(&name.new)) {
+                    continue;
+                }
+                let bytes = from.storage.get(&blob_key(&old)).await?.ok_or_else(|| not_readable(&blob_key(&old)))?;
+                let plain = envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, &old, &bytes)?;
+                if let Ok(value) = serde_json::from_slice::<Value>(&plain) {
+                    names_in(&value, &mut named);
+                }
+                let plain = blob_rewritten(&plain, book, None).unwrap_or(plain);
+                if blob_name(to, &plain) != name.new {
+                    return Err(changed("blob"));
+                }
+                let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &name.new, &plain)?;
+                to.storage.put_if_absent(&blob_key(&name.new), &sealed).await?;
+            }
+            kind::MANIFEST => {
+                let bytes = from.storage.get(&crypto::manifest_key(&old)).await?;
+                let bytes = bytes.ok_or_else(|| not_readable(&crypto::manifest_key(&old)))?;
+                let mut manifest = crypto::open_manifest(&from.keys, &from.vault_id, &old, &bytes)?;
+                for chunk in &mut manifest.chunks {
+                    let new = book.names.get(&chunk.id).filter(|n| n.kind == kind::CHUNK).ok_or_else(|| changed("manifest"))?;
+                    if !to.storage.exists(&crypto::chunk_key(&new.new)).await? {
+                        let key = crypto::chunk_key(&chunk.id);
+                        let sealed = from.storage.get(&key).await?.ok_or_else(|| not_readable(&key))?;
+                        let max = usize::try_from(MAX_CHUNK_SIZE).unwrap_or(usize::MAX);
+                        let plain =
+                            envelope::open_limited(&from.keys.lf_chunk, &from.vault_id, Kind::LfChunk, &chunk.id, &sealed, max)?;
+                        if crypto::chunk_id(&to.keys, &plain) != new.new {
+                            return Err(changed("chunk"));
+                        }
+                        let sealed = crypto::seal_chunk(&to.keys, &to.vault_id, &new.new, &plain)?;
+                        to.storage.put_if_absent(&crypto::chunk_key(&new.new), &sealed).await?;
+                    }
+                    chunk.id = new.new.clone();
+                }
+                if to.storage.exists(&crypto::manifest_key(&name.new)).await? {
+                    continue;
+                }
+                let ids: Vec<String> = manifest.chunks.iter().map(|c| c.id.clone()).collect();
+                manifest.file_id = crypto::file_id(&to.keys, &ids);
+                let (new, sealed) = crypto::seal_manifest(&to.keys, &to.vault_id, &manifest)?;
+                if new != name.new {
+                    return Err(changed("manifest"));
+                }
+                to.storage.put_if_absent(&crypto::manifest_key(&new), &sealed).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the blob `name` of `from` opens with its keys, as a round
+/// opens it.
+async fn blob_opens(from: &Engine, name: &str) -> Result<bool> {
+    let Some(bytes) = from.storage.get(&blob_key(name)).await? else {
+        return Ok(false);
+    };
+    match envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, name, &bytes) {
+        Ok(_) => Ok(true),
+        Err(e) if is_broken(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the manifest `id` of `from` opens with its keys and every chunk
+/// it names was carried: what a round takes.
+async fn manifest_opens(from: &Engine, book: &Book, id: &str) -> Result<bool> {
+    let Some(bytes) = from.storage.get(&crypto::manifest_key(id)).await? else {
+        return Ok(false);
+    };
+    match crypto::open_manifest(&from.keys, &from.vault_id, id, &bytes) {
+        Ok(manifest) => {
+            Ok(manifest.chunks.iter().all(|c| book.names.get(&c.id).is_some_and(|n| n.kind == kind::CHUNK)))
+        }
+        Err(e) if is_broken(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// How [`verify`] compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compare {
+    /// Before the switch: nobody but the carry has written into `to`. The
+    /// latest op of every row is the same, and each device's log has the
+    /// same files.
+    Same,
+    /// After the switch: devices write into `to`. Every row of `from` is
+    /// in `to` as it was or newer.
+    NotOlder,
+}
+
+/// `from` and `to` read from scratch, as a device that joins reads them,
+/// and where `to` is not `from` under the names of `book`: an empty list
+/// is «nothing is lost». Every object the latest ops of `to` name, of
+/// those the carry made, is checked to be there; the manifest of a large
+/// file is opened and its chunks are looked for.
+pub async fn verify(from: &Engine, to: &Engine, book: &Book, compare: Compare) -> Result<Vec<String>> {
+    let mut wrong = Vec::new();
+    let (old, new) = (from.read_every_log().await?, to.read_every_log().await?);
+    for (device, why) in old.broken.iter().chain(&new.broken) {
+        wrong.push(format!("the log of {device} is broken: {why}"));
+    }
+    let key = |op: &Op| (op.entity_type.clone(), op.entity_id.clone());
+    let there: BTreeMap<(String, String), &Op> = new.ops.iter().map(|op| (key(op), op)).collect();
+    for op in rewritten(old.ops.clone(), book) {
+        let row = format!("{}/{}", op.entity_type, op.entity_id);
+        match there.get(&key(&op)) {
+            None => wrong.push(format!("{row} is not in the new vault")),
+            Some(ours) if ours.hlc < op.hlc => wrong.push(format!("{row} is older in the new vault")),
+            Some(ours) if ours.hlc == op.hlc && (ours.deleted != op.deleted || ours.payload != op.payload) => {
+                wrong.push(format!("{row} differs in the new vault"))
+            }
+            Some(ours) if ours.hlc > op.hlc && compare == Compare::Same => {
+                wrong.push(format!("{row} is newer in the new vault"))
+            }
+            Some(_) => {}
+        }
+    }
+    if compare == Compare::Same {
+        if new.ops.len() != old.ops.len() {
+            wrong.push(format!("{} rows in the new vault, {} in the old", new.ops.len(), old.ops.len()));
+        }
+        let (theirs, ours) = (from.storage.list("devices/").await?, to.storage.list("devices/").await?);
+        for device in devices_of(&theirs).union(&devices_of(&ours)) {
+            let has_snapshot = |listing: &[String]| listing.contains(&snapshot_key(device));
+            if seqs_of(&theirs, device) != seqs_of(&ours, device) || has_snapshot(&theirs) != has_snapshot(&ours) {
+                wrong.push(format!("the log of {device} has other files in the new vault"));
+            }
+        }
+    }
+    // What the rows of the new vault name.
+    let made: BTreeMap<&str, &str> = book.names.values().map(|n| (n.new.as_str(), n.kind.as_str())).collect();
+    let blobs = to.list_blobs().await?;
+    let list = |keys: Vec<String>, prefix: &str| -> BTreeSet<String> {
+        keys.iter().filter_map(|k| k.strip_prefix(prefix)).map(str::to_string).collect()
+    };
+    let manifests = list(to.storage.list(MANIFESTS_PREFIX).await?, MANIFESTS_PREFIX);
+    let chunks = list(to.storage.list(CHUNKS_PREFIX).await?, CHUNKS_PREFIX);
+    let mut seen = BTreeSet::new();
+    for op in new.ops.iter().filter(|op| !op.deleted) {
+        let mut named = BTreeSet::new();
+        names_in(&op.payload, &mut named);
+        for name in named {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let row = format!("{}/{}", op.entity_type, op.entity_id);
+            if book.names.contains_key(&name) {
+                wrong.push(format!("{row} names {name} by its old name"));
+            }
+            match made.get(name.as_str()).copied() {
+                Some(kind::BLOB) if !blobs.contains(&name) => wrong.push(format!("{row}: blob {name} is not there")),
+                Some(kind::MANIFEST) if !manifests.contains(&name) => {
+                    wrong.push(format!("{row}: manifest {name} is not there"))
+                }
+                Some(kind::MANIFEST) => {
+                    let bytes = to.storage.get(&crypto::manifest_key(&name)).await?.unwrap_or_default();
+                    match crypto::open_manifest(&to.keys, &to.vault_id, &name, &bytes) {
+                        Ok(manifest) => {
+                            if let Some(chunk) = manifest.chunks.iter().find(|c| !chunks.contains(&c.id)) {
+                                wrong.push(format!("{row}: chunk {} of {name} is not there", chunk.id));
+                            }
+                        }
+                        Err(e) => wrong.push(format!("{row}: manifest {name} does not open: {e}")),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(wrong)
+}

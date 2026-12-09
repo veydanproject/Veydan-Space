@@ -20,7 +20,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 use veydan_core::{AppError, BoxFuture, CmdResult, Core};
 use veydan_shell::seams::{
-    code, CloudError, CloudReach, Http, HttpRequest, Signer, VaultHosts, WireEvent,
+    code, CloudError, CloudReach, Http, HttpRequest, PqAccount, Signer, VaultHosts, WireEvent,
     SYNC_VAULT_PASSPHRASE,
 };
 use veydan_shell::sync_config::{self, CloudCredentials};
@@ -55,12 +55,21 @@ fn authorization(event: &WireEvent) -> Result<String, SyncError> {
     Ok(format!("Nostr {}", B64.encode(json)))
 }
 
-/// A refusal of a seam in the words of sync: a broken signature is
-/// `Crypto`, the rest (no identity, the lock closed, the messenger
-/// stopped) is `Auth`, never retried.
+/// A refusal of a seam in the words of sync, with its code first
+/// (`<code>: …`, read by [`says`]). A broken signature is `Crypto`. A
+/// failure of this device's own keeping of the key (`storage`: the secret
+/// of the identity is missing, or is not of the identity) is `Disk`: it is
+/// of this device, not of the server — no network that is back mends it,
+/// so it is never a pause `offline` of a re-creation (which stops with an
+/// error of the data file instead, `recreate::of_storage`), and it says
+/// nothing of the object asked for (not `engine::is_broken`). The rest —
+/// the lock closed (`locked`, the pause `locked` of a re-creation), no
+/// identity, the messenger stopped — is `Auth`, never retried.
 fn sync_error(e: CloudError) -> SyncError {
     if e.is(code::CRYPTO) {
         SyncError::Crypto(e.to_string())
+    } else if e.is(code::STORAGE) {
+        SyncError::Disk(e.to_string())
     } else {
         SyncError::Auth(e.to_string())
     }
@@ -70,9 +79,47 @@ fn sync_error(e: CloudError) -> SyncError {
 /// a seam of the messenger that is not there yet means it has not started.
 const NOT_STARTED: &str = "the messenger has not started yet";
 
+/// The word of a request of the storage that the identity of this device
+/// would sign as another account than the one the storage was opened for
+/// ([`IdentityRequests::of_account`]): nothing is sent.
+pub const OTHER_ACCOUNT: &str = "vault_other_account";
+
+/// Whether a failure of the storage says `word` of the seams or of this
+/// file first (`<word>: …`, as [`sync_error`] writes a refusal of a seam).
+pub(crate) fn says(e: &SyncError, word: &str) -> bool {
+    match e {
+        SyncError::Auth(m) | SyncError::Crypto(m) | SyncError::Disk(m) => {
+            m.strip_prefix(word).is_some_and(|rest| rest.starts_with(": "))
+        }
+        _ => false,
+    }
+}
+
 /// [`RequestSigner`] over the messenger's [`Signer`].
 pub struct IdentityRequests {
     signer: Option<Arc<dyn Signer>>,
+    /// The one account (its public key, hex) the requests are signed as;
+    /// none: whoever the identity of the device is now.
+    only: Option<String>,
+}
+
+impl IdentityRequests {
+    /// Signs as the identity of the device, whoever it is at each request:
+    /// the storage of the cycles of sync, which follows the signer.
+    pub fn new(signer: Option<Arc<dyn Signer>>) -> Self {
+        Self { signer, only: None }
+    }
+
+    /// Signs only as the account `npub` (hex): every request — every try
+    /// of one, the storage signs each anew — is refused with
+    /// [`OTHER_ACCOUNT`] once the identity of the device is another key,
+    /// and nothing is sent. The storage of a re-creation of the vault: its
+    /// writes and deletions are of the account that began it, and the
+    /// identity may be replaced between two tries of one request
+    /// (internal/pq-plan.md §11, rows 116 and 132).
+    pub fn of_account(signer: Option<Arc<dyn Signer>>, npub: &str) -> Self {
+        Self { signer, only: Some(npub.to_string()) }
+    }
 }
 
 impl RequestSigner for IdentityRequests {
@@ -91,9 +138,29 @@ impl RequestSigner for IdentityRequests {
                 .nip98_at(method, url, payload_sha256, created_at)
                 .await
                 .map_err(sync_error)?;
+            // The key that signed this very event, not the one the device
+            // had a moment ago.
+            if self.only.as_ref().is_some_and(|only| *only != event.pubkey) {
+                return Err(SyncError::Auth(format!(
+                    "{OTHER_ACCOUNT}: the identity of this device is not the account this storage was opened for"
+                )));
+            }
             authorization(&event)
         })
     }
+}
+
+/// The storage of the config whose backend `cloud` signs only as the
+/// account `npub` ([`IdentityRequests::of_account`]), over the signer of
+/// the messenger; a storage of the user's own signs nothing and is built
+/// as always.
+pub fn storage_of_account(
+    cfg: &sync_config::SyncConfig,
+    signer: Option<Arc<dyn Signer>>,
+    npub: &str,
+) -> CmdResult<Box<dyn veydan_sync::Storage>> {
+    let signs: Arc<dyn RequestSigner> = Arc::new(IdentityRequests::of_account(signer, npub));
+    sync_config::build_storage_signed(cfg, Some(signs))
 }
 
 /// [`VaultTransport`] over the messenger's way to the hosts of `storage[]`
@@ -163,6 +230,22 @@ impl<R: Runtime> Credentials<R> {
         veydan_shell::seam::<dyn Signer, _, _>(&self.app)
     }
 
+    /// The signer, or the words of a messenger that has not started.
+    fn started(&self) -> CmdResult<Arc<dyn Signer>> {
+        self.signer_seam()
+            .ok_or_else(|| AppError::other(format!("{}: {NOT_STARTED}", code::MESSENGER_STOPPED)))
+    }
+
+    fn pq_seam(&self) -> Option<Arc<dyn PqAccount>> {
+        veydan_shell::seam::<dyn PqAccount, _, _>(&self.app)
+    }
+
+    fn core(&self) -> CmdResult<tauri::State<'_, Core>> {
+        self.app
+            .try_state::<Core>()
+            .ok_or_else(|| AppError::other("the data file is not open"))
+    }
+
     /// The `public_url`s of `storage[]` for this device, in the order to try.
     async fn hosts(&self) -> Result<Vec<String>, CloudError> {
         let seam = veydan_shell::seam::<dyn VaultHosts, _, _>(&self.app)
@@ -192,9 +275,7 @@ impl<R: Runtime> Credentials<R> {
 
 impl<R: Runtime> CloudCredentials for Credentials<R> {
     fn signer(&self) -> Arc<dyn RequestSigner> {
-        Arc::new(IdentityRequests {
-            signer: self.signer_seam(),
-        })
+        Arc::new(IdentityRequests::new(self.signer_seam()))
     }
 
     fn refresh_hosts(&self) -> BoxFuture<'_, CmdResult<()>> {
@@ -237,14 +318,91 @@ impl<R: Runtime> CloudCredentials for Credentials<R> {
 
     fn passphrase(&self) -> BoxFuture<'_, CmdResult<Zeroizing<String>>> {
         Box::pin(async move {
-            let signer = self.signer_seam().ok_or_else(|| {
-                AppError::other(format!("{}: {NOT_STARTED}", code::MESSENGER_STOPPED))
-            })?;
+            let signer = self.started()?;
             let okm = signer
                 .derive_secret(SYNC_VAULT_PASSPHRASE)
                 .await
                 .map_err(app_error)?;
             Ok(passphrase_of(&okm))
+        })
+    }
+
+    /// The passphrases of what the device holds, v2 of the secret of the
+    /// account first (`vault::unlock`, internal/cloud-recovery.md 14.2).
+    fn unlock<'a>(
+        &'a self,
+        storage: &'a dyn veydan_sync::Storage,
+        manifest: &'a veydan_sync::Manifest,
+        ask: sync_config::Ask,
+    ) -> BoxFuture<'a, CmdResult<veydan_sync::Vmk>> {
+        Box::pin(async move {
+            let (signer, pq, core) = (self.started()?, self.pq_seam(), self.core()?);
+            let sources =
+                crate::vault::Sources { db: &core.db, signer: signer.as_ref(), pq: pq.as_deref() };
+            crate::vault::unlock(&sources, storage, manifest, ask).await
+        })
+    }
+
+    /// The vault made anew from the vault of this device, when its origin
+    /// says so under the seal of the secret of the account
+    /// (`vault::successor`, 14.3).
+    fn successor<'a>(
+        &'a self,
+        storage: &'a dyn veydan_sync::Storage,
+        manifest: &'a veydan_sync::Manifest,
+        from: &'a str,
+    ) -> BoxFuture<'a, CmdResult<sync_config::Successor>> {
+        Box::pin(async move {
+            let (signer, pq, core) = (self.started()?, self.pq_seam(), self.core()?);
+            let sources =
+                crate::vault::Sources { db: &core.db, signer: signer.as_ref(), pq: pq.as_deref() };
+            let found = crate::vault::successor(&sources, storage, manifest, from).await;
+            // The vault of this device was replaced, not moved — or the
+            // vault the root points to does not open here, and may be one:
+            // the device stays, and says in its vault that it is there —
+            // the one object it writes (`anew::mark_old`, 14.13).
+            if found.is_err() && crate::anew::noted(&core.db, from).await.is_some() {
+                if let Ok(npub) = signer.pubkey().await {
+                    let cfg = sync_config::load_config(&core.db).await;
+                    if let Ok(raw) = storage_of_account(&cfg, Some(signer.clone()), &npub) {
+                        crate::anew::mark_old(&core.db, raw, from).await;
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    /// A vault joined while the relays were silent is asked about again
+    /// (`vault::check_bound`, 14.2).
+    /// The mark is read first: a vault without one needs no messenger
+    /// (sixth review, 4).
+    fn check_bound<'a>(
+        &'a self,
+        vault_id: &'a str,
+        storage: &'a dyn veydan_sync::Storage,
+        ask: bool,
+    ) -> BoxFuture<'a, CmdResult<()>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            if !crate::vault::is_marked(&core.db, vault_id).await {
+                return Ok(());
+            }
+            let (signer, pq) = (self.started()?, self.pq_seam());
+            let sources =
+                crate::vault::Sources { db: &core.db, signer: signer.as_ref(), pq: pq.as_deref() };
+            crate::vault::check_bound(&sources, vault_id, Some(storage), ask).await
+        })
+    }
+
+    /// Under the passphrase v2 for a holder of the secret; refused for a
+    /// device to be confirmed (`vault::new_vault`, 14.4).
+    fn new_vault(&self) -> BoxFuture<'_, CmdResult<sync_config::VaultMaker>> {
+        Box::pin(async move {
+            let (signer, pq, core) = (self.started()?, self.pq_seam(), self.core()?);
+            let sources =
+                crate::vault::Sources { db: &core.db, signer: signer.as_ref(), pq: pq.as_deref() };
+            crate::vault::new_vault(&sources).await
         })
     }
 }
@@ -427,6 +585,12 @@ pub async fn cloud_usage<R: Runtime>(app: AppHandle<R>) -> Result<CloudUsage, Cl
     let api = veydan_shell::seam::<dyn CloudApi, _, _>(&app)
         .ok_or_else(|| CloudError::new(code::NO_HOST, "Veydan Cloud is not in this product"))?;
     let usage = api.usage().await?;
+    // Whether the server is ready for a re-creation of the vault (14.6,
+    // `server_ready` of `cloud_vault_status`).
+    if let Some(core) = app.try_state::<Core>() {
+        let layout = usage.layout.to_string();
+        let _ = veydan_core::settings::set(&core.db, crate::recreate::LAYOUT_KEY, &layout).await;
+    }
     let (pools, level, categories) = summarize(&usage);
     let (profile_files_estimate, on_cloud) = match app.try_state::<Core>() {
         Some(core) => {

@@ -66,14 +66,41 @@ pub async fn enqueue(store: &Store, local_id: &str, out: &Outbound, now: i64, ex
     Ok(())
 }
 
+/// Several rows at once, in the order given, all of them or none: what
+/// belongs together (the pages of key envelopes of a group operation and
+/// the operation that names them) is never half queued by a crash between
+/// two of them.
+pub async fn enqueue_all(store: &Store, rows: &[(String, &Outbound)], now: i64, expires_at: Option<i64>) -> Result<()> {
+    let mut tx = store.pool().begin().await.map_err(storage)?;
+    for (local_id, out) in rows {
+        sqlx::query(
+            "INSERT INTO msg_outbox (local_id, outbound_json, state, attempts, next_retry_at, last_error, created_at, updated_at, expires_at, rejections)
+             VALUES (?, ?, ?, 0, ?, NULL, ?, ?, ?, 0)",
+        )
+        .bind(local_id)
+        .bind(serde_json::to_string(out)?)
+        .bind(STATE_QUEUED)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    }
+    tx.commit().await.map_err(storage)
+}
+
 /// Rows that should be (re)tried now: queued or failed with a due retry
 /// time, plus `publishing` rows older than `stale_after` (crashed mid-send).
+/// Oldest first, and those of one second in the order they were queued:
+/// what was queued together (`enqueue_all`) is tried in its order.
 pub async fn due(store: &Store, now: i64, stale_after: i64) -> Result<Vec<OutboxRow>> {
     sqlx::query_as::<_, OutboxRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM msg_outbox
          WHERE (state IN ('queued', 'failed') AND next_retry_at <= ?)
             OR (state = 'publishing' AND updated_at <= ?)
-         ORDER BY created_at ASC LIMIT 100"
+         ORDER BY created_at ASC, rowid ASC LIMIT 100"
     )))
     .bind(now)
     .bind(now - stale_after)

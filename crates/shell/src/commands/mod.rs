@@ -56,6 +56,13 @@ pub(crate) const SECONDARY: &[&str] = &[
     "clipboard_write_text",
     "sync_status",
     "media_grant_access",
+    // The update the network asks for (14.8): every window obeys it and
+    // its screen works in every window.
+    "update_required",
+    "update_required_open",
+    "update_required_check",
+    "update_required_shown",
+    "update_required_busy",
 ];
 
 /// The settings of the tray are shared between desktops.
@@ -105,6 +112,11 @@ fn commands() -> Module {
             crate::shares::shares_forget,
             crate::update::update_check,
             crate::update::update_open,
+            crate::required::update_required,
+            crate::required::update_required_open,
+            crate::required::update_required_check,
+            crate::required::update_required_shown,
+            crate::required::update_required_busy,
             #[cfg(desktop)]
             crate::updater::updater_check,
             #[cfg(desktop)]
@@ -127,6 +139,7 @@ fn commands() -> Module {
             crate::lock::lock_recover_keep,
             crate::lock::vault_replaced_keys,
             crate::lock::vault_replaced_keys_open,
+            crate::lock::vault_replaced_keys_give_up,
             crate::demo::demo_seed,
             crate::demo::app_clear_data,
             veydan_sync_host::commands::sync_get_config,
@@ -138,6 +151,7 @@ fn commands() -> Module {
             veydan_sync_host::commands::sync_change_storage,
             veydan_sync_host::commands::sync_change_passphrase,
             veydan_sync_host::commands::sync_status,
+            veydan_sync_host::commands::sync_device_forget,
             veydan_sync_host::commands::sync_debug_get,
             veydan_sync_host::commands::sync_debug_set,
             veydan_sync_host::commands::sync_debug_clear,

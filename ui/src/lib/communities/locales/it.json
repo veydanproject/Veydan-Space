@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "Anche le chiavi dei canali su questo dispositivo verranno eliminate. Se questo dispositivo è il custode di uno dei tuoi canali, ripristina il custode nella pagina del canale: i suoi lettori riceveranno nuove chiavi.",
     "chan_module": "Canali",
     "chan_title": "Canale",
     "chan_nav": "Canali",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "L’altro dispositivo è perso — ripristina qui",
     "chan_keeper_emergency_cta": "Ripristina",
     "chan_keeper_emergency_confirm": "Ripristinare qui il custode senza l’altro dispositivo? Ogni lettore riceve nuove chiavi e il dispositivo perso non potrà più distribuirle. Fallo solo se quel dispositivo è perso o rotto.",
+    "chan_keeper_lost": "Le chiavi del custode su questo dispositivo sono andate perse: i nuovi lettori attendono e le chiavi non cambiano. Ripristina qui il custode.",
+    "chan_keeper_lost_confirm": "Ripristinare il custode su questo dispositivo? Ogni lettore riceve nuove chiavi; chi è stato rimosso o bandito resta fuori.",
     "chan_member_transfer": "Cedi il canale",
     "chan_transfer_confirm": "Cedere il canale a {name}? Quando accetta diventa proprietario e tu amministratore; il suo dispositivo diventa custode e i lettori passano alle sue chiavi entro una settimana.",
     "chan_transfer_cta": "Cedi",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "Rifiuta: {name}",
     "chan_level_req_refuse_hint": "Il lettore riceverà il rifiuto con il tuo motivo. I suoi livelli non cambiano.",
     "chan_level_req_reason": "Motivo (facoltativo)",
-    "chan_err_not_found": "Il file non è più disponibile sullo storage."
+    "chan_err_not_found": "Il file non è più disponibile sullo storage.",
+    "chan_err_pq_peer_key_unknown": "Non inviato: non è stato possibile verificare se questa persona ha la chiave di protezione. Il testo resta. Riprova quando la connessione tornerà.",
+    "chan_err_pq_own_key_unknown": "Non ancora inviato: la tua app non è riuscita a verificare la tua chiave di protezione con la rete. Il testo resta; riprova tra un momento.",
+    "chan_err_pq_needs_confirm": "Questo dispositivo non è ancora confermato. Confermalo da un altro dispositivo, con la copia di sicurezza della chiave o con le 12 parole.",
+    "chan_err_pq_relays_unreachable": "Nessuna risposta dalla rete. Controlla la connessione e riprova.",
+    "chan_err_pq_unreadable": "La chiave di protezione salvata su questo dispositivo non è leggibile. Conferma di nuovo questo dispositivo.",
+    "chan_err_pq_off": "Questo account non ha una chiave di protezione, quindi non c'è nulla da rifare o da trasmettere."
   },
   "mobile": {}
 }

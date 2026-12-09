@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Немає",
     "pw_field_tags": "Теги",
     "pw_btn_generate": "Згенерувати",
-    "pw_btn_reveal": "Показати",
-    "pw_btn_hide": "Приховати",
     "pw_autohide_in": "Сховається через {n} с",
     "pw_delete_confirm": "Видалити пароль «{name}»?",
     "pw_discard_confirm": "Скасувати зміни?",

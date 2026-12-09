@@ -22,7 +22,9 @@ pub mod cloud_seams;
 pub mod cloud_link;
 /// The service notes of the module cloud to and from the contacts, and its seam `Contacts`.
 pub mod cloud_notes;
+pub mod pq_account;
 mod commands;
+mod manifest_bridge;
 mod media_server;
 /// The messenger's relays and identity lent to the module `communities`.
 mod net_lend;
@@ -58,6 +60,14 @@ pub fn module() -> Module {
                 commands::messenger_identity_import,
                 commands::messenger_identity_export,
                 commands::messenger_identity_delete,
+                commands::pq::messenger_identity_import_backup,
+                commands::pq::messenger_pq_status,
+                commands::pq::messenger_pq_enable,
+                commands::pq::messenger_pq_reset,
+                commands::pq::messenger_pq_take_backup,
+                commands::pq::messenger_pq_chat_mark,
+                commands::pq::messenger_pq_group_mark,
+                commands::pq::messenger_pq_key_changes,
                 commands::messenger_relays_list,
                 commands::messenger_relays_add,
                 commands::messenger_relays_remove,
@@ -289,10 +299,12 @@ pub fn module() -> Module {
 
 fn setup(app: &mut tauri::App) -> SetupResult {
     // Two rustls providers are linked (host: aws-lc-rs, nostr-sdk: ring).
-    // Pick the host's one for the whole process before the runtime makes a
-    // TLS handshake; nothing that runs before the setup of the messenger
-    // does. A second call (already installed) is not an error worth reporting.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // The host's one for the whole process before the runtime makes a TLS
+    // handshake, the hybrid post-quantum key exchange first: the shell has
+    // installed it already, and then this changes nothing.
+    client_tls::install_default();
+    eprintln!("{}", client_tls::default_line("messenger"));
+    debug_assert!(client_tls::default_is_hybrid_first(), "the default TLS provider of the process offers X25519MLKEM768 first");
     // Push notifications of the messenger (FCM on Android, APNs on iOS);
     // see commands/push.rs. The messenger's start already talks to the plugin.
     #[cfg(mobile)]
@@ -338,6 +350,12 @@ fn setup(app: &mut tauri::App) -> SetupResult {
     cloud_seams::offer(app.handle());
     // The relays and the identity at work, for the channels (net_lend.rs).
     net_lend::offer(app.handle());
+    // The manifest alone through a bridge, for the shell under the screen of
+    // a block (manifest_bridge.rs).
+    manifest_bridge::offer(
+        app.handle(),
+        commands::config_at(core.app_data_dir.join(commands::DATA_SUBDIR)),
+    );
     #[cfg(mobile)]
     eprintln!("messenger setup: done");
     Ok(())

@@ -190,11 +190,18 @@
   }
   /* A narrow card breaks the key between its halves only (three groups each). */
   .code .half { display: inline-block; white-space: nowrap; }
-  /* The 12 words in three columns, numbered, large enough to copy by hand. */
+  /*
+   * The 12 words in three columns, numbered, large enough to copy by hand.
+   * A column is never narrower than a word of 8 letters (the longest of
+   * BIP-39) with its number: a card too narrow for three of them (a phone
+   * inside the lock card) shows two, never a word over the border.
+   */
   .words {
+    --words-gap: var(--sp-3);
+    --word-min: 11ch;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 6px var(--sp-3);
+    grid-template-columns: repeat(auto-fit, minmax(max(var(--word-min), (100% - 2 * var(--words-gap)) / 3), 1fr));
+    gap: 6px var(--words-gap);
     margin: 0;
     padding: var(--sp-3);
     list-style: none;
@@ -206,7 +213,7 @@
     color: var(--text);
     user-select: all;
   }
-  .mobile .words { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); font-size: var(--fs-body); }
+  .mobile .words { --words-gap: var(--sp-2); row-gap: var(--sp-2); font-size: var(--fs-body); }
   .words li { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
   .words .num { min-width: 1.6em; font-size: var(--fs-xs); font-weight: var(--fw-normal); color: var(--text-3); text-align: right; }
   .ack-text { flex: 1; min-width: 0; font-size: var(--fs-sm); color: var(--text); }

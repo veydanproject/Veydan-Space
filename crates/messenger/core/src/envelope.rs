@@ -213,6 +213,14 @@ pub const KIND_GROUP_TYPING: u16 = 20009;
 /// opens the link of a group older than that term found no `create` to
 /// build the journal on (2026-12-02). Messages stay kind 9.
 pub const KIND_GROUP_JOURNAL: u16 = 1009;
+/// A page of the key envelopes of one operation of a group, sealed as a
+/// group event is: the envelopes of an operation too large for one event
+/// travel apart from it, and the operation names the pages by their event
+/// ids (internal/messenger-wire.md §4, «Страницы конвертов»). A kind of
+/// its own, kept for ever like the journal and never part of the
+/// subscription of a group: a device asks for the one page that holds its
+/// envelope, by id, when it needs the key.
+pub const KIND_GROUP_KEY_PAGE: u16 = 1010;
 /// `{"t":"device.link","blob":"<base64>"}` — the nsec of the old device in
 /// its inner wrap, to the temporary key T of a new one: a note to a key
 /// that is not a contact (internal/messenger-wire.md §3, "Восстановление

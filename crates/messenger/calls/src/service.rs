@@ -95,7 +95,7 @@ use messenger_core::envelope::KIND_OWN_RUMOR;
 use messenger_core::traits::UiEvent;
 use messenger_core::{Clock, Context, DmInbound, Effect, Envelope, MessengerError, PubKey, Result};
 use messenger_dm::peer::to_my_devices;
-use messenger_dm::wrap::{wrap_expiring, wrap_note_as, wrap_own_on, Wake};
+use messenger_dm::wrap::Wake;
 use messenger_dm::{DmPeer, DmService};
 use messenger_store::{calls as repo, settings, Store};
 use nostr::key::Keys;
@@ -395,10 +395,66 @@ enum Followup {
     Accept(String),
 }
 
+/// A note of the journal for my other devices, not sealed yet.
+struct OwnNote {
+    keys: Keys,
+    content: String,
+    created_at: i64,
+    server: Option<String>,
+}
+
+/// The notes of the journal for my other devices (`own.call`,
+/// `own.call_hide`), sealed outside whoever made them.
+///
+/// A note is made where a call ends, and a call often ends while a signal
+/// is handled: under the gate of the ingress, where events go one at a
+/// time and nothing may wait for a relay. The seal of a note to my own
+/// account does wait — once and bounded, for a relay's word of the record
+/// of the account, on a device that does not know its key yet (decision
+/// D23 of internal/pq-plan.md, `DmService::seal_to_me`) — and sealing it
+/// without that word would send it under NIP-44 from the very device the
+/// decision is about. So the maker leaves the note here and goes on; one
+/// task at a time seals what is kept, in the order it was made, and hands
+/// the wrap to the outlet. The order among the notes stays; a signal to
+/// the peer made after a note may leave before it, which nothing reads.
+/// A note kept when the process ends is not sent: the other device has
+/// the call from its own signals, or from the next note of this one.
+struct OwnNotes {
+    dm: DmService,
+    outlet: mpsc::UnboundedSender<Effect>,
+    kept: std::sync::Mutex<VecDeque<OwnNote>>,
+    sealing: Mutex<()>,
+}
+
+impl OwnNotes {
+    fn tell(self: &Arc<Self>, note: OwnNote) {
+        self.kept.lock().unwrap().push_back(note);
+        let notes = self.clone();
+        tokio::spawn(async move { notes.seal().await });
+    }
+
+    /// Seals and sends what is kept, the oldest first; one caller at a
+    /// time, so a note never overtakes the one before it.
+    async fn seal(&self) {
+        let _one = self.sealing.lock().await;
+        loop {
+            let Some(note) = self.kept.lock().unwrap().pop_front() else { return };
+            let server = note.server.as_deref();
+            let effect = match self.dm.wrap_own_on(&note.keys, &note.content, note.created_at, server).await {
+                Ok(event) => Effect::Send(to_my_devices(server, event)),
+                Err(e) => error_event(&e),
+            };
+            let _ = self.outlet.send(effect);
+        }
+    }
+}
+
 struct Inner {
     store: Store,
     dm: DmService,
     feed: Feed,
+    /// The notes to my other devices on their way out ([`OwnNotes`]).
+    own: Arc<OwnNotes>,
     engine: Arc<dyn MediaEngine>,
     servers: Arc<dyn ServerSets>,
     nodes: NodeClient,
@@ -426,10 +482,12 @@ impl CallService {
     ) -> (Self, mpsc::UnboundedReceiver<Effect>) {
         let (outlet, rx) = mpsc::unbounded_channel();
         let feed = Feed::new(store.clone(), dm.clone());
+        let own = Arc::new(OwnNotes { dm: dm.clone(), outlet: outlet.clone(), kept: Default::default(), sealing: Mutex::new(()) });
         let inner = Inner {
             store,
             dm,
             feed,
+            own,
             engine,
             servers,
             nodes,
@@ -569,6 +627,15 @@ impl CallService {
     pub async fn video_frames(&self, track: VideoTrack) -> Option<broadcast::Receiver<Arc<VideoFrame>>> {
         let st = self.inner.state.lock().await;
         st.current.as_ref()?.session.as_ref()?.video_frames(track)
+    }
+
+    /// Whether the encryption of the call under way rests on a
+    /// post-quantum key exchange ([`Session::post_quantum`]), for a mark
+    /// on a connected call; `None` without a call, before its media is
+    /// connected, or when the engine cannot tell.
+    pub async fn post_quantum(&self) -> Option<bool> {
+        let st = self.inner.state.lock().await;
+        st.current.as_ref()?.session.as_ref()?.post_quantum().await
     }
 
     /// A frame the platform captured, as my video (the camera of a phone).
@@ -1138,13 +1205,13 @@ impl Inner {
         let now = self.clock.now().secs();
         let content = signal.to_envelope().encode();
         let wrapped = match signal {
-            Signal::Invite { restart: false, .. } => wrap_expiring(&keys, peer, &content, now, now + INVITE_EXPIRATION_SECS),
+            Signal::Invite { restart: false, .. } => self.dm.wrap_expiring(&keys, peer, &content, now, now + INVITE_EXPIRATION_SECS).await,
             _ => {
                 let ends_mine = matches!(signal, Signal::Answer { .. } | Signal::Decline { .. } | Signal::Busy { .. } | Signal::End { .. });
                 let ends_theirs = matches!(signal, Signal::Decline { .. } | Signal::Busy { .. } | Signal::End { .. });
                 let word = |ends: bool| if ends { Wake::CallEnd } else { Wake::Nobody };
                 let mine = self_copy.then_some(word(ends_mine));
-                wrap_note_as(&keys, peer, &content, now, Some(now + NOTE_EXPIRATION_SECS), word(ends_theirs), mine)
+                self.dm.wrap_note_as(&keys, peer, &content, now, Some(now + NOTE_EXPIRATION_SECS), word(ends_theirs), mine).await
             }
         };
         let w = match wrapped {
@@ -2111,10 +2178,10 @@ impl Inner {
     /// what it says; a call that ended before the journal was cleared is
     /// out of it at once.
     async fn finish(&self, view: &CallView, outcome: Outcome, at: i64) -> Result<Vec<Effect>> {
-        let mut effects = self.feed.finish(view, outcome, at).await?;
+        let effects = self.feed.finish(view, outcome, at).await?;
         if !effects.is_empty() {
             repo::hide_if_cleared(&self.store, &view.call_id, self.clock.now().secs()).await?;
-            effects.extend(self.tell_devices(&view.call_id).await);
+            self.tell_devices(&view.call_id).await;
         }
         Ok(effects)
     }
@@ -2122,32 +2189,31 @@ impl Inner {
     /// Another word of a closed record (`Feed::correct`), told to my other
     /// devices too.
     async fn correct(&self, call_id: &str, outcome: Outcome) -> Result<Vec<Effect>> {
-        let mut effects = self.feed.correct(call_id, outcome).await?;
+        let effects = self.feed.correct(call_id, outcome).await?;
         if !effects.is_empty() {
-            effects.extend(self.tell_devices(call_id).await);
+            self.tell_devices(call_id).await;
         }
         Ok(effects)
     }
 
     /// `own.call` of the record, for my other devices: by the way of its
     /// chat (my home relays, or the private server alone). Nothing for a
-    /// record under way or of a group call, nor without the keys.
-    async fn tell_devices(&self, call_id: &str) -> Vec<Effect> {
-        let Ok(Some(row)) = self.feed.get(call_id).await else { return vec![] };
-        let (Some(note), Ok(keys)) = (CallNote::of(&row), self.signer()) else { return vec![] };
-        let server = note.server.as_deref();
-        match wrap_own_on(&keys, &note.to_envelope().encode(), self.clock.now().secs(), server) {
-            Ok(event) => vec![Effect::Send(to_my_devices(server, event))],
-            Err(e) => vec![error_event(&e)],
-        }
+    /// record under way or of a group call, nor without the keys. The
+    /// note says what the record says now and is sealed outside this
+    /// call ([`OwnNotes`]): a signal that ends a call is handled under the
+    /// gate of the ingress, and the seal may wait for a relay.
+    async fn tell_devices(&self, call_id: &str) {
+        let Ok(Some(row)) = self.feed.get(call_id).await else { return };
+        let (Some(note), Ok(keys)) = (CallNote::of(&row), self.signer()) else { return };
+        let (content, server) = (note.to_envelope().encode(), note.server.clone());
+        self.own.tell(OwnNote { keys, content, created_at: self.clock.now().secs(), server });
     }
 
+    /// `own.call_hide`, by the same way out as `own.call`, so that the
+    /// two leave in the order they were made.
     fn tell_hide(&self, note: &HideNote, now: i64) {
         let Ok(keys) = self.signer() else { return };
-        match messenger_dm::wrap::wrap_own(&keys, &note.to_envelope().encode(), now) {
-            Ok(event) => self.emit(vec![Effect::Send(to_my_devices(None, event))]),
-            Err(e) => self.emit(vec![error_event(&e)]),
-        }
+        self.own.tell(OwnNote { keys, content: note.to_envelope().encode(), created_at: now, server: None });
     }
 
     /// My other device's record of a call: made here when there is none

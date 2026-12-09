@@ -11,6 +11,7 @@
   import { get } from 'svelte/store';
   import { product } from '$lib/core/product';
   import { answerWithin, isMobileOs, retryOnce, START_TIMEOUT_MS, started as startWorked, wrongPlatform } from '$lib/core/start';
+  import { updateRequired } from '$lib/core/store/update-required.svelte';
 
   let { children }: { children: Snippet } = $props();
 
@@ -58,13 +59,44 @@
       }
     }
     // The language's files too: the shell opens in its language, not in English first.
+    // What the network asks of this build too (heard first, then asked): a block
+    // known now shows its screen, not the shell first.
     const [{ default: Shell }] = await Promise.all([
       import('virtual:veydan-modules/shell'),
       registry.load(),
       loadLocaleFiles(get(locale)),
+      updateRequired.start(),
     ]);
     return { Shell };
   }
+
+  /**
+   * The screen of an update the network asks for with `block`, in place of the
+   * shell (store/update-required): on a computer inside the window's frame.
+   */
+  async function blockView() {
+    const [{ default: Screen }, Frame] = await Promise.all([
+      import('$lib/core/UpdateRequiredScreen.svelte'),
+      isMobile ? null : import('$lib/core/desktop/WindowFrame.svelte').then((m) => m.default),
+    ]);
+    return { Screen, Frame };
+  }
+  const blocked = $derived(updateRequired.blocked ? blockView() : null);
+
+  // Once the app is on the screen, the shell holds a block for a safe moment:
+  // a call, an editor, anything half typed stays (store/update-required). The
+  // shell hears what the page shows — the modules that talk to the network
+  // stop with the screen of the update — and what each window is in the
+  // middle of.
+  let shellReady = $state(false);
+  $effect(() => {
+    if (!shellReady) return;
+    if (updateRequired.blocked) updateRequired.markScreen();
+    else updateRequired.markShown();
+  });
+  $effect(() => {
+    if (shellReady) updateRequired.watch();
+  });
 
   // A start that is not answered in time, or fails, reloads the page once;
   // a second failure shows a screen with a retry instead of a blank page.
@@ -81,10 +113,23 @@
   }
 
   const started = startOrSayWhy();
+  void started.then((view) => {
+    shellReady = 'Shell' in view;
+  });
 </script>
 
 {#await started then view}
-  {#if 'Shell' in view}
+  {#if 'Shell' in view && blocked}
+    {#await blocked then block}
+      {#if block.Frame}
+        <block.Frame title={product.name}>
+          <block.Screen framed />
+        </block.Frame>
+      {:else}
+        <block.Screen />
+      {/if}
+    {/await}
+  {:else if 'Shell' in view}
     <view.Shell>{@render children()}</view.Shell>
   {:else if view.Frame}
     <view.Frame title={product.name}>

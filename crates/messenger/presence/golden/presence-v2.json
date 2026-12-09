@@ -1,0 +1,44 @@
+{
+  "note": "Golden set of the keys of presence and focus of an account with the post-quantum protection (internal/messenger-wire.md \u00a78, \u00ab\u041a\u043b\u044e\u0447\u0438 \u043f\u0440\u0438 \u0437\u0430\u0449\u0438\u0442\u0435\u00bb). Fixed inputs: the account and the secret of crates/recovery/golden/vault-pass-v2.json. k_pq is the label presence/1 of the account secret (HKDF-SHA256 of it, salt veydan-pq); k_cl the 32 bytes of the key of before, HMAC-SHA256 keyed by the context of the purpose (veydan-presence-v1, veydan-focus-v1, veydan-focus-content-v1) over the nsec and the epoch (u32, little-endian); okm = HKDF-SHA256(salt veydan-presence/2, ikm k_pq || k_cl, info 0x02 || purpose (1 presence, 2 focus, 3 focus content) || npub || generation (u32, big-endian) || epoch (u32, big-endian)). A signing key whose okm is no scalar of secp256k1 takes a counter byte 1, 2, ... after info; none of these needs one. Changes only with a version of the construction. Recomputed by other code: python3 crates/messenger/presence/golden/check-openssl.py",
+  "version": 2,
+  "inputs": {
+    "nsec_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "npub_hex": "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+    "pqs_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "generation": 3
+  },
+  "k_pq_hex": "8e12dd40d50014dbafcbd167276b29b80385ac3e483c4560f8544a8a5efe0b71",
+  "vectors": [
+    {
+      "purpose": "presence",
+      "epoch": 0,
+      "k_cl_hex": "94b6972c269d20c8aab06afb81024d1a64546e10b7ab5e01db725932642379cd",
+      "info_hex": "020124653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c0000000300000000",
+      "okm_hex": "227236ceed248527bbfb976ce66b70c0477673813024db5c0ffd8fa94ec1eabe",
+      "public_hex": "e261369906564806fba1a0c99f8915238829c4b65a3cf45f815afeaafd98773c"
+    },
+    {
+      "purpose": "presence",
+      "epoch": 5,
+      "k_cl_hex": "e99c644a2ab8d5dbf3366d7a7f47d9a51c43723c094511c85eecfa1d1a58257e",
+      "info_hex": "020124653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c0000000300000005",
+      "okm_hex": "929eafefd7bb799c530d230a0e2fcf94938345545427bb2e3509925313cd2281",
+      "public_hex": "ff6b2062da40857dce7c4501b5e023e3c57f56a5c9bd754e2fb5006009d2d394"
+    },
+    {
+      "purpose": "focus",
+      "epoch": 0,
+      "k_cl_hex": "0fef42f02777a1eca08097f27032390bfdbd3af2a279c91e6c30c7acde83d886",
+      "info_hex": "020224653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c0000000300000000",
+      "okm_hex": "2d9fb4d12e8646e6f424cef1e24702b13b83a003e27a00e5a1669c7f7698b983",
+      "public_hex": "e9de88c6b46a36c024dbed0d85e96a63bb12a497053a7ec7f616e944c1f94ee6"
+    },
+    {
+      "purpose": "focus-content",
+      "epoch": 0,
+      "k_cl_hex": "76c1415ecc7153fad4f261b0d4099f2130fe0d1e776d215c56870220b692bb6e",
+      "info_hex": "020324653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c0000000300000000",
+      "okm_hex": "b034b235a18a52279181e836401c2cff70a6ca3158e598a437713e5f857a980e"
+    }
+  ]
+}

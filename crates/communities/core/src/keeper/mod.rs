@@ -156,12 +156,26 @@ pub struct Env {
     /// `None` until it does, when they go as bytes
     /// (`messenger_media::backend::CHUNK_TYPE`).
     pub chunk_type: Arc<std::sync::RwLock<Option<&'static str>>>,
+    /// The post-quantum keys of the messenger every note is sealed to and
+    /// opened with (`ChannelService::set_pq`, internal/pq-plan.md task 6):
+    /// none in the tools, whose notes go under NIP-44.
+    pub pq: Arc<std::sync::RwLock<crate::notes::Pq>>,
 }
 
 impl Env {
     /// The Cloud lent to the keepers, if any.
     pub fn cloud(&self) -> Option<Arc<dyn crate::cloud_keys::CloudDelegates>> {
         self.cloud.read().ok().and_then(|c| c.clone())
+    }
+
+    /// The keyring of the messenger, read at the moment of a wrap.
+    pub fn pq(&self) -> crate::notes::Pq {
+        self.pq.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The post-quantum keys this device opens hybrid wraps with now.
+    pub fn held(&self) -> Option<Arc<crate::notes::Held>> {
+        self.pq().and_then(|pq| pq.held())
     }
 }
 
@@ -584,10 +598,16 @@ impl Keeper {
     /// their place and get new bundles when they ask.
     pub async fn load(env: Env, state: &ChannelState, now: i64) -> Result<Self> {
         let cid = state.community_id.clone();
-        if rows::keeper(&env.db, &cid).await?.is_none() {
+        let Some(row) = rows::keeper(&env.db, &cid).await? else {
             return Err(invalid("this channel is not kept here"));
-        }
-        let keys = secrets::keeper_keys(env.secrets.as_ref(), &cid).await?.ok_or_else(|| MessengerError::SecretMissing(secrets::keeper_name(&cid)))?;
+        };
+        // The key of another series under the same name (a take of the
+        // keeper by this very device, wire §15) is not this keeper's: its
+        // own is gone as much as a key that is missing.
+        let keys = secrets::keeper_keys(env.secrets.as_ref(), &cid)
+            .await?
+            .filter(|k| k.public_key().to_hex() == row.keeper_pubkey)
+            .ok_or_else(|| MessengerError::SecretMissing(secrets::keeper_name(&cid)))?;
         let root = secrets::root(env.secrets.as_ref(), &cid).await?;
         let mut k = Keeper {
             env,

@@ -218,6 +218,10 @@ export const ERROR_KEYS = {
   confirm_required: 'cloud_err_confirm',
   no_identity: 'cloud_err_no_identity',
   messenger_stopped: 'cloud_err_messenger_stopped',
+  // The keys of this device did not load: it may have had a PIN before (row 109).
+  storage: 'cloud_err_storage',
+  secrets_unread: 'pw_err_secrets_unread',
+  vault_unsupported: 'pw_err_vault_unsupported',
 } as const;
 
 export type CloudErrorKey = (typeof ERROR_KEYS)[keyof typeof ERROR_KEYS];

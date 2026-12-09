@@ -36,6 +36,11 @@ pub const UI_EVENT_CHANNEL_OUTBOX: &str = "channel.outbox";
 /// still sent again.
 pub const FAILED_AFTER_ATTEMPTS: i64 = 6;
 
+/// The longest wait between two tries of a note that waits for the word
+/// of the relays (`row_failed`): a row that has waited longer than this
+/// is looked at once in this many seconds.
+pub const WORD_MAX_WAIT_SECS: i64 = 60;
+
 /// What a pass of the worker did.
 #[derive(Debug, Default)]
 pub struct Flushed {
@@ -57,6 +62,17 @@ fn state_event(row: &OutboxRow, state: &str, error: Option<&str>) -> Option<UiEv
         payload["error"] = serde_json::Value::String(e.to_string());
     }
     Some(UiEvent { name: UI_EVENT_CHANNEL_OUTBOX.into(), payload })
+}
+
+/// Why a note was not built, for its row: the refusal of a note the
+/// relays have said nothing for yet is its code alone
+/// (`pq_peer_key_unknown`, `pq_own_key_unknown`), as the page of the
+/// messenger knows it.
+fn no_word(e: messenger_core::MessengerError) -> String {
+    match e {
+        messenger_core::MessengerError::Invalid(code) if code == crate::notes::PEER_KEY_UNKNOWN || code == crate::notes::OWN_KEY_UNKNOWN => code,
+        e => e.to_string(),
+    }
 }
 
 /// Why no relay took an event.
@@ -149,15 +165,31 @@ impl ChannelService {
 
     /// A note wrapped anew (a new date) with `keys`: to its recipient's
     /// inbox, with the relays hinted; without a recipient, to my own.
+    /// Sealed to the post-quantum key the messenger holds of the recipient
+    /// (internal/pq-plan.md, task 6): a seal that fails is the failure of
+    /// the row, tried again on its schedule, never a NIP-44 wrap. Every
+    /// note goes by the word of the relays about its recipient
+    /// (`notes::note_by_word`, `notes::own_note`; row 138 of §11 of the
+    /// plan, round 4), whoever signs it: the keeper's `channel.issue`
+    /// carries the keys of the channel and the secret of its link, a
+    /// person's note the words they typed. NIP-44 only when the relays
+    /// said that the recipient has no key record; while they have said
+    /// nothing the row does not go and is tried again after the first
+    /// wait every time (`row_failed`: it waits, it has not failed), the
+    /// messenger asking behind it. The first
+    /// row into a silence waits the few seconds of a question; the rows
+    /// after it in that minute are refused at once (the gap of the notes
+    /// of the messenger), so a turn that answers many holds nobody up.
     async fn send_note_row(&self, keys: &Keys, row: &OutboxRow, now: i64) -> std::result::Result<(), String> {
         let hint_relays: Vec<RelayUrl> = row.hint_json.as_deref().and_then(|h| serde_json::from_str::<Vec<String>>(h).ok()).unwrap_or_default().iter().filter_map(|r| RelayUrl::parse(r)).collect();
+        let pq = self.env.pq();
         let (to, out) = match row.recipient.as_deref().and_then(PubKey::parse) {
             Some(to) => {
-                let event = crate::notes::wrap_note(keys, &to, &row.payload, now).map_err(|e| e.to_string())?;
+                let event = crate::notes::note_by_word(&pq, keys, &to, &row.payload, now).await.map_err(no_word)?;
                 (Some(to.clone()), Outbound::PublishToInbox { recipient: to, event, hint_relays })
             }
             None => {
-                let event = crate::notes::wrap_own(keys, &row.payload, now).map_err(|e| e.to_string())?;
+                let event = crate::notes::own_note(&pq, keys, &row.payload, now).await.map_err(no_word)?;
                 (None, Outbound::PublishOwn { event })
             }
         };
@@ -201,8 +233,37 @@ impl ChannelService {
     }
 
     /// A row did not go out: its next time, twice as far each time, and
-    /// what the page is told.
+    /// what the page is told. A note that waits for the word of the
+    /// relays (`notes::is_no_word`: its row carries the code alone) is no
+    /// failure of the row: its tries are not counted and its label is as
+    /// it was. The try is a look at what the messenger holds (it asks
+    /// the relays itself, and no more often than its own gap of the
+    /// notes), and nothing here hears the messenger say that the word
+    /// came, so a wait that grew to ten minutes kept the keys of a
+    /// channel from a member that long after their record was heard (row
+    /// 138 of §11 of internal/pq-plan.md, round 5). The wait is the age
+    /// of the row, no shorter than the first wait and no longer than
+    /// [`WORD_MAX_WAIT_SECS`] (round 7): a word that is on its way is
+    /// met by the first tries, and a long silence — a keeper that
+    /// answers many, relays that say nothing for hours — rewrites every
+    /// waiting row once a minute, not every fifteen seconds. The age is
+    /// read off the row as it is: nothing is counted for it.
     async fn row_failed(&self, row: &OutboxRow, why: &str, now: i64, out: &mut Flushed) -> Result<()> {
+        if why == crate::notes::PEER_KEY_UNKNOWN || why == crate::notes::OWN_KEY_UNKNOWN {
+            let wait = now.saturating_sub(row.created_at).clamp(OWED_FIRST_WAIT_SECS, WORD_MAX_WAIT_SECS);
+            db::outbox::retry_later(&self.env.db, row.seq, row.attempts, now + wait, &row.state, Some(why)).await?;
+            if row.error.as_deref() != Some(why) {
+                if let Some(e) = state_event(row, &row.state, Some(why)) {
+                    out.ui.push(e);
+                }
+                self.say(&format!(
+                    "outbox {}: a {} waits for the word of the relays ({why}), tried again in {wait} s and at most {WORD_MAX_WAIT_SECS} s apart",
+                    short(&row.community_id),
+                    what(row)
+                ));
+            }
+            return Ok(());
+        }
         let attempts = row.attempts + 1;
         let shift = u32::try_from(row.attempts.clamp(0, 16)).unwrap_or(16);
         let next_at = now + OWED_FIRST_WAIT_SECS.saturating_mul(1i64 << shift).min(OWED_MAX_WAIT_SECS);

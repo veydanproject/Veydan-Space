@@ -34,6 +34,7 @@ import { sharedStore } from "./content/shared/sharedStore.svelte";
 import { netStore } from "./net/netStore.svelte";
 import { bugEvent } from './shared/bugEvent';
 import { archiveStore } from "./archive/archiveStore.svelte";
+import { pqStore } from "./pq/pqStore.svelte";
 import { callNodesStore } from "./net/callNodesStore.svelte";
 import { usageStore } from "./shared/emoji/usageStore.svelte";
 import { uiPrefs } from "./shared/uiPrefs.svelte";
@@ -147,6 +148,8 @@ class MessengerStore {
           netStore.load().catch(() => {});
           // The restore of the archive under way, its size and months: the banner, the card.
           archiveStore.load().catch(() => {});
+          // The protection of the account: the mandatory screen, the strip of an unconfirmed device, the marks.
+          pqStore.load(identity.pubkey).catch(() => {});
           // Popular emoji come from every device of mine: reactions and the picker start from them.
           usageStore.load().catch(() => {});
           // How wide I made the panes, the same on every computer of mine.
@@ -184,6 +187,7 @@ class MessengerStore {
         sharedStore.reset();
         netStore.reset();
         archiveStore.reset();
+        pqStore.reset();
         callNodesStore.reset();
         usageStore.reset();
         uiPrefs.reset();
@@ -230,6 +234,7 @@ class MessengerStore {
     linkStore.reset();
     sharedStore.reset();
     netStore.reset();
+    pqStore.reset();
     callNodesStore.reset();
     usageStore.reset();
     uiPrefs.reset();
@@ -257,6 +262,7 @@ class MessengerStore {
         inviteStore.handleEvent(ev);
         groupStore.handleEvent(ev);
         archiveStore.handleEvent(ev);
+        pqStore.handleEvent(ev);
       }));
       return;
     }
@@ -276,6 +282,7 @@ class MessengerStore {
         sharedStore.handleEvent(e.payload);
         netStore.handleEvent(e.payload);
         archiveStore.handleEvent(e.payload);
+        pqStore.handleEvent(e.payload);
         usageStore.handleEvent(e.payload);
         uiPrefs.handleEvent(e.payload);
         presenceStore.handleEvent(e.payload);

@@ -74,16 +74,19 @@ async fn wraps_for(url: &str, who: &PubKey) -> usize {
 /// reaction marks it owed, and it rides the next flush of receipts, up to
 /// two seconds later: a slow run finds it at home, a fast one not yet).
 /// What is left is named, so that a failure says what reached the relay.
+/// A wrap is opened with the keys and the secret of the account `rt`
+/// holds (the secret: on the device of the app).
 async fn wraps_but_own_state(url: &str, rt: &MessengerRuntime) -> Vec<String> {
     use messenger_core::envelope::{KIND_OWN_RUMOR, T_OWN_EMOJI, T_OWN_PRESENCE};
     let keys = rt.session_keys().await.unwrap();
+    let kem = rt.identity().pq().await.unwrap().map(|pq| pq.secret.kem());
     let filter = serde_json::json!({ "kinds": [1059], "#p": [keys.public_key().to_hex()] });
     on_relay(url, filter)
         .await
         .into_iter()
         .filter_map(|w| {
             let Ok(ev) = serde_json::from_value::<nostr::prelude::Event>(w.clone()) else { return Some(format!("unreadable {w}")) };
-            let Ok(u) = nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&keys, &ev) else {
+            let Ok(u) = messenger_giftwrap::open(&keys, kem.as_ref(), &ev) else {
                 return Some(format!("not opened {}", ev.id));
             };
             let kind = u.rumor.kind.as_u16();
@@ -94,10 +97,29 @@ async fn wraps_but_own_state(url: &str, rt: &MessengerRuntime) -> Vec<String> {
         .collect()
 }
 
-/// A runtime on the home relay with the private server, logged in.
+/// The type of every envelope the relay `url` holds for `rt`, opened
+/// with the keys and the secret `rt` holds, and whether its wrap was the
+/// hybrid one.
+async fn forms(url: &str, rt: &MessengerRuntime) -> Vec<(String, bool)> {
+    let keys = rt.session_keys().await.unwrap();
+    let kem = rt.identity().pq().await.unwrap().map(|pq| pq.secret.kem());
+    let filter = serde_json::json!({ "kinds": [1059], "#p": [keys.public_key().to_hex()] });
+    let mut out = Vec::new();
+    for w in on_relay(url, filter).await {
+        let ev: nostr::prelude::Event = serde_json::from_value(w).unwrap();
+        let opened = messenger_giftwrap::open(&keys, kem.as_ref(), &ev).expect("a wrap to me opens");
+        out.push((messenger_core::Envelope::parse(&opened.rumor.content).unwrap().t, opened.hybrid));
+    }
+    out
+}
+
+/// A runtime on the home relay with the private server, logged in: of the
+/// world without the layer ([`crate::testing::log_in`]) or, with
+/// `protected`, the device of the app ([`crate::testing::log_in_protected`]).
 async fn device(
     home: &str,
     private: &str,
+    protected: bool,
 ) -> (tempfile::TempDir, MessengerRuntime, PubKey, String) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = MessengerConfig::new(dir.path().join("messenger"));
@@ -115,10 +137,31 @@ async fn device(
         .await
         .unwrap();
     assert_eq!(id, servers::id_of(private));
-    crate::testing::log_in(&rt).await;
-    assert!(rt.refresh_signer().await.unwrap());
+    if protected {
+        crate::testing::log_in_protected(&rt, &[]).await;
+    } else {
+        crate::testing::log_in(&rt).await;
+        assert!(rt.refresh_signer().await.unwrap());
+    }
     connected(&*rt.relays().pool().await).await;
     let me = rt.session_pubkey().await.unwrap();
+    if protected {
+        // My key record goes to the private server after the home set, by
+        // the outbox (`PqKeys::copies`), and `log_in_protected` waits for
+        // the home set alone. A peer that asks the server before it is
+        // there is told «no record» and writes to me under NIP-44, as to
+        // an account without the layer (decision D5): the first text of
+        // the chat needs it there.
+        use crate::pqkeys::tests::{my_secret, records_on, until};
+        let key = my_secret(&rt).await.public_key().clone();
+        until("my key record is on the private server", || async {
+            records_on(private, &me)
+                .await
+                .iter()
+                .any(|(_, k)| *k == key)
+        })
+        .await;
+    }
     (dir, rt, me, id)
 }
 
@@ -157,6 +200,19 @@ async fn mode_when(rt: &MessengerRuntime, peer: &str, want: &str) -> String {
 
 #[tokio::test]
 async fn a_private_chat_never_reaches_the_home_relay() {
+    private_chat_on_its_server(false).await;
+}
+
+/// Row 188 of §11 of internal/pq-plan.md: the same on two devices of the
+/// app. What carries words — the texts, the reaction, the edit, the
+/// taking back — goes in hybrid wraps on the server as at home, where in
+/// the world without the layer it goes under NIP-44.
+#[tokio::test]
+async fn on_the_devices_of_the_app_a_private_chat_goes_in_hybrid_wraps() {
+    private_chat_on_its_server(true).await;
+}
+
+async fn private_chat_on_its_server(protected: bool) {
     let home = messenger_testkit::local_relay().await;
     let home_url = home.url().await.as_str_without_trailing_slash().to_string();
     let private = messenger_testkit::local_relay().await;
@@ -166,8 +222,8 @@ async fn a_private_chat_never_reaches_the_home_relay() {
         .as_str_without_trailing_slash()
         .to_string();
 
-    let (_a, alice, alice_pk, s1) = device(&home_url, &private_url).await;
-    let (_b, bob, bob_pk, _) = device(&home_url, &private_url).await;
+    let (_a, alice, alice_pk, s1) = device(&home_url, &private_url, protected).await;
+    let (_b, bob, bob_pk, _) = device(&home_url, &private_url, protected).await;
     let (alice_on_s1, bob_on_s1) = (
         format!("{}@{s1}", alice_pk.as_hex()),
         format!("{}@{s1}", bob_pk.as_hex()),
@@ -185,6 +241,9 @@ async fn a_private_chat_never_reaches_the_home_relay() {
     );
 
     // A first text on the server: a request in the private chat there.
+    // Alice has met no key of Bob's anywhere: on the devices of the app
+    // her first text finds it on the server, the one relay she asks.
+    assert!(alice.pq.held(&bob_pk, &alice_pk).await.unwrap().is_none());
     let sent = alice
         .dm_send_text(&bob_on_s1, "hello on s1", None)
         .await
@@ -353,6 +412,18 @@ async fn a_private_chat_never_reaches_the_home_relay() {
         vec!["hello on s1, edited", "back on s1", ""],
         "the private chat is as it was, its deletion too"
     );
+    // What carries words went in the form of the world of the test, on
+    // the server and at home.
+    use messenger_core::envelope::{T_DELETE, T_EDIT, T_REACTION, T_TEXT};
+    for url in [&private_url, &home_url] {
+        let (to_alice, to_bob) = (forms(url, &alice).await, forms(url, &bob).await);
+        for (t, hybrid) in to_alice.iter().chain(&to_bob) {
+            if [T_TEXT, T_EDIT, T_DELETE, T_REACTION].contains(&t.as_str()) {
+                assert_eq!(*hybrid, protected, "{t} on {url}: {to_alice:?} {to_bob:?}");
+            }
+        }
+    }
+    assert!(forms(&private_url, &bob).await.iter().any(|(t, _)| t == T_EDIT), "an edit went by the server");
     alice.shutdown().await;
     bob.shutdown().await;
 }
@@ -454,7 +525,7 @@ async fn a_private_server_reaches_my_other_device_and_so_does_its_removal() {
         .as_str_without_trailing_slash()
         .to_string();
 
-    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url).await;
+    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url, false).await;
     let (_a1, alice1, alice_pk) = plain_device(&home_url, None).await;
     let nsec = alice1
         .identity()
@@ -567,7 +638,7 @@ async fn a_group_of_a_private_server_never_reaches_the_home_relay() {
         .await;
 
     let (_a, a, _a_pk) = home_device(&home_url).await;
-    let (_b, b, _b_pk, s1) = device(&home_url, &private_url).await;
+    let (_b, b, _b_pk, s1) = device(&home_url, &private_url, false).await;
     b.server_put_private(&PrivateServerInput {
         relay_url: private_url.clone(),
         name: Some("S1".into()),
@@ -689,7 +760,7 @@ async fn a_server_card_in_a_home_chat_opens_a_private_chat_on_both_sides() {
         .to_string();
 
     let (_a, alice, alice_pk) = home_device(&home_url).await;
-    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url).await;
+    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url, false).await;
 
     // A full chat at home first.
     alice
@@ -803,7 +874,7 @@ async fn a_link_with_the_card_of_its_server_leads_there() {
         .to_string();
 
     let (_a, alice, alice_pk) = home_device(&home_url).await;
-    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url).await;
+    let (_b, bob, bob_pk, s1) = device(&home_url, &private_url, false).await;
     let alice_on_s1 = format!("{}@{s1}", alice_pk.as_hex());
     let bob_on_s1 = format!("{}@{s1}", bob_pk.as_hex());
 
@@ -1138,8 +1209,8 @@ async fn a_server_put_in_again_brings_its_history_back() {
         .await
         .as_str_without_trailing_slash()
         .to_string();
-    let (_a, alice, alice_pk, s1) = device(&home_url, &private_url).await;
-    let (_b, bob, bob_pk, _) = device(&home_url, &private_url).await;
+    let (_a, alice, alice_pk, s1) = device(&home_url, &private_url, false).await;
+    let (_b, bob, bob_pk, _) = device(&home_url, &private_url, false).await;
     alice
         .dm_send_text(&format!("{}@{s1}", bob_pk.as_hex()), "kept on s1", None)
         .await

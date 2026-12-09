@@ -10,6 +10,8 @@
 
 export const translations = {
   en: {
+    // What goes with what the lock keeps (ModuleDef.vaultResetNote): the give-up of what is closed and the demo data.
+    chan_vault_gone: 'The keys of channels on this device are deleted too. If this device is the keeper of one of your channels, recover the keeper on the channel\'s page: its readers get new keys.',
     chan_module: 'Channels',
     chan_title: 'Channel',
     chan_nav: 'Channels',
@@ -223,6 +225,8 @@ export const translations = {
     chan_keeper_emergency: 'The other device is lost — recover here',
     chan_keeper_emergency_cta: 'Recover',
     chan_keeper_emergency_confirm: 'Recover the keeper here without your other device? Every reader gets new keys, and the lost device can hand out none any more. Do this only if that device is lost or broken.',
+    chan_keeper_lost: 'The keeper\'s keys on this device are lost: new readers wait and keys are not changed. Recover the keeper here.',
+    chan_keeper_lost_confirm: 'Recover the keeper on this device? Every reader gets new keys; those you removed or banned stay out.',
     chan_member_transfer: 'Hand the channel over',
     chan_transfer_confirm: 'Hand the channel over to {name}? Once they accept, they become the owner and you an admin; their device becomes the keeper, and the readers move to their keys within a week.',
     chan_transfer_cta: 'Hand over',
@@ -673,8 +677,15 @@ export const translations = {
     chan_level_req_refuse_title: 'Refuse: {name}',
     chan_level_req_refuse_hint: 'The reader gets the refusal with your reason. Their levels stay as they are.',
     chan_level_req_reason: 'Reason (not required)',
+    chan_err_pq_peer_key_unknown: 'Not sent: it could not be checked whether this person has the protection key. Your text is kept. Try again when the connection is back.',
+    chan_err_pq_own_key_unknown: 'Not sent yet: your app could not confirm your own protection key with the network. Your text is kept; try again in a moment.',
+    chan_err_pq_needs_confirm: 'This device is not confirmed yet. Confirm it from another device, with the key backup or with the 12 words.',
+    chan_err_pq_relays_unreachable: 'No answer from the network. Check your connection and try again.',
+    chan_err_pq_unreadable: 'The protection key kept on this device can\'t be read. Confirm this device again.',
+    chan_err_pq_off: 'This account has no protection key, so there is nothing to make anew or hand on.',
   },
   ru: {
+    chan_vault_gone: 'Ключи каналов на этом устройстве тоже будут удалены. Если это устройство — хранитель вашего канала, восстановите хранителя на странице канала: читатели получат новые ключи.',
     chan_module: 'Каналы',
     chan_title: 'Канал',
     chan_nav: 'Каналы',
@@ -888,6 +899,8 @@ export const translations = {
     chan_keeper_emergency: 'Другое устройство потеряно — восстановить здесь',
     chan_keeper_emergency_cta: 'Восстановить',
     chan_keeper_emergency_confirm: 'Восстановить хранителя здесь без другого устройства? Все читатели получат новые ключи, а потерянное устройство больше не сможет их раздавать. Только если то устройство потеряно или сломано.',
+    chan_keeper_lost: 'Ключи хранителя на этом устройстве потеряны: новые читатели ждут, ключи не меняются. Восстановите хранителя здесь.',
+    chan_keeper_lost_confirm: 'Восстановить хранителя на этом устройстве? Все читатели получат новые ключи; удалённые и заблокированные не вернутся.',
     chan_member_transfer: 'Передать канал',
     chan_transfer_confirm: 'Передать канал? Новым владельцем станет {name}, когда примет, а вы — администратором; хранителем станет его устройство, а читатели за неделю перейдут на его ключи.',
     chan_transfer_cta: 'Передать',
@@ -1338,6 +1351,12 @@ export const translations = {
     chan_level_req_refuse_title: 'Отказать: {name}',
     chan_level_req_refuse_hint: 'Читатель получит отказ с вашей причиной. Его уровни не изменятся.',
     chan_level_req_reason: 'Причина (необязательно)',
+    chan_err_pq_peer_key_unknown: 'Не отправлено: не удалось проверить, есть ли у этого человека ключ защиты. Текст сохранён. Попробуйте снова, когда связь вернётся.',
+    chan_err_pq_own_key_unknown: 'Пока не отправлено: приложению не удалось проверить в сети ваш собственный ключ защиты. Текст сохранён, попробуйте через минуту.',
+    chan_err_pq_needs_confirm: 'Это устройство ещё не подтверждено. Подтвердите его с другого устройства, резервной копией ключа или 12 словами.',
+    chan_err_pq_relays_unreachable: 'Сеть не отвечает. Проверьте соединение и попробуйте снова.',
+    chan_err_pq_unreadable: 'Ключ защиты, который хранится на этом устройстве, не читается. Подтвердите это устройство заново.',
+    chan_err_pq_off: 'У этого аккаунта нет ключа защиты, поэтому нечего ни создавать заново, ни передавать.',
   },
   mobile: { en: {}, ru: {} },
 } as const;

@@ -123,6 +123,44 @@ pub async fn set_needs_update(store: &Store, id: &str, needs_update: bool) -> Re
     Ok(())
 }
 
+/// The setting that marks the acceptance of `who` (hex) to `group_id` whose
+/// admission was put off out of the gate of the ingress
+/// (`GroupService::put_off_mark`): under the settings of the group, so it
+/// goes with them when its server is removed (`servers::forget_group_in`)
+/// and with the group when it is forgotten ([`delete`]).
+pub fn admit_put_off_key(group_id: &str, who: &str) -> String {
+    format!("group.{group_id}.admit_put_off.{who}")
+}
+
+/// The marks of put-off admissions ([`admit_put_off_key`]) whose accepted
+/// invitation is no longer kept: taken off, as nothing is left to honour.
+/// How many.
+pub async fn forget_put_off_orphans(store: &Store) -> Result<u64> {
+    let done = sqlx::query(
+        "DELETE FROM msg_settings
+         WHERE substr(key, 1, 6) = 'group.' AND instr(key, '.admit_put_off.') > 0
+           AND NOT EXISTS (
+             SELECT 1 FROM msg_group_invites i
+             WHERE i.direction = 'out' AND i.status = 'accepted'
+               AND msg_settings.key = 'group.' || i.group_id || '.admit_put_off.' || i.peer)",
+    )
+    .execute(store.pool())
+    .await
+    .map_err(storage)?;
+    Ok(done.rows_affected())
+}
+
+/// The marks of put-off admissions of `group_id` ([`admit_put_off_key`]).
+async fn forget_put_off_in(db: &mut sqlx::SqliteConnection, group_id: &str) -> Result<()> {
+    let prefix = format!("group.{group_id}.admit_put_off.");
+    sqlx::query("DELETE FROM msg_settings WHERE substr(key, 1, length(?1)) = ?1")
+        .bind(prefix)
+        .execute(&mut *db)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 /// Forget a group on this device: cache, log, keys list, pending, chat.
 pub async fn delete(store: &Store, id: &str) -> Result<()> {
     let mut tx = store.pool().begin().await.map_err(storage)?;
@@ -136,6 +174,7 @@ pub async fn delete(store: &Store, id: &str) -> Result<()> {
     ] {
         sqlx::query(sql).bind(id).execute(&mut *tx).await.map_err(storage)?;
     }
+    forget_put_off_in(&mut tx, id).await?;
     let chat = group_chat_id(id);
     crate::search::forget_chat_in(&mut tx, &chat).await?;
     sqlx::query("DELETE FROM msg_messages WHERE chat_id = ?").bind(&chat).execute(&mut *tx).await.map_err(storage)?;
@@ -426,6 +465,16 @@ pub async fn delete_pending(store: &Store, event_id: &str) -> Result<()> {
 
 /// How much waits in the buckets of a group whose name starts with
 /// `prefix`: rows, and bytes of ciphertext.
+/// The buckets of the group that hold something: the ids of the keys
+/// events wait for, and the named ones.
+pub async fn pending_buckets(store: &Store, group_id: &str) -> Result<Vec<String>> {
+    sqlx::query_scalar::<_, String>("SELECT DISTINCT key_id FROM msg_group_pending WHERE group_id = ?")
+        .bind(group_id)
+        .fetch_all(store.pool())
+        .await
+        .map_err(storage)
+}
+
 pub async fn pending_prefix_size(store: &Store, group_id: &str, prefix: &str) -> Result<(i64, i64)> {
     sqlx::query_as::<_, (i64, i64)>(
         "SELECT COUNT(*), COALESCE(SUM(length(ciphertext)), 0) FROM msg_group_pending
@@ -525,6 +574,29 @@ pub async fn invites(store: &Store, direction: &str, statuses: &[&str]) -> Resul
     .await
     .map_err(storage)?;
     Ok(all.into_iter().filter(|i| statuses.is_empty() || statuses.contains(&i.status.as_str())).collect())
+}
+
+/// [`set_invite_status`] of an acceptance whose admission was put off,
+/// with its mark ([`admit_put_off_key`] of `group_id` and `who`, valued
+/// `invite_id`) in one transaction: the sweep of orphan marks
+/// ([`forget_put_off_orphans`]) never sees the mark without the acceptance
+/// (the fourth re-review of the branch, F4).
+pub async fn set_invite_status_put_off(store: &Store, invite_id: &str, status: &str, group_id: &str, who: &str) -> Result<()> {
+    let mut tx = store.pool().begin().await.map_err(storage)?;
+    sqlx::query("INSERT INTO msg_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(admit_put_off_key(group_id, who))
+        .bind(invite_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    sqlx::query("UPDATE msg_group_invites SET status = ?, updated_at = ? WHERE invite_id = ?")
+        .bind(status)
+        .bind(crate::now())
+        .bind(invite_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+    tx.commit().await.map_err(storage)
 }
 
 pub async fn set_invite_status(store: &Store, invite_id: &str, status: &str) -> Result<()> {

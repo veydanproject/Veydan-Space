@@ -3,6 +3,7 @@
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
+  import { restoresText } from '../pq/logic';
   import { drafts, draftsLoaded, markdownDrafts, setDraft } from '../shared/drafts.svelte';
   import { applyMark, markOfKey, type Mark } from './format';
   import { commandsFor, stepRow, typedCommand } from './bot-commands';
@@ -650,7 +651,9 @@
     try {
       await onsend(value, fmt);
     } catch {
-      if (!text && !wasEditing) {
+      // A refused edit keeps its mode (the parent holds `editing`): its text comes back to it; a send that was
+      // an edit and is not any longer (it was cancelled meanwhile) puts nothing back.
+      if (restoresText(text, wasEditing, !!editing)) {
         text = value;
         md = fmt === 'md';
       }

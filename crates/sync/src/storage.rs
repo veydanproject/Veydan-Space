@@ -184,12 +184,15 @@ pub async fn send_retry(build: impl Fn() -> reqwest::RequestBuilder) -> Result<r
 }
 
 /// Android has no usable system root store for rustls without a Java bridge.
+/// The provider is named here, not taken from the process: aws-lc-rs with
+/// the hybrid post-quantum key exchange first (`client_tls::provider`).
 #[cfg(target_os = "android")]
 fn android_tls_config() -> rustls::ClientConfig {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg = rustls::ClientConfig::builder()
+    let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(client_tls::provider()))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs speaks TLS 1.2 and 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -205,6 +208,15 @@ fn android_tls_config() -> rustls::ClientConfig {
 pub trait Storage: Send + Sync {
     /// All keys under `prefix`, recursively.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// [`Self::list`] with the time each object was last written, unix
+    /// seconds, as the storage tells it; `None` from a storage that tells
+    /// no such time (every adapter but the one that says otherwise, and a
+    /// host of Veydan Cloud from before the answer): the caller then has
+    /// to do without, never to take «no time» for «not written».
+    async fn list_dated(&self, prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+        let _ = prefix;
+        Ok(None)
+    }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     /// Atomic on the storage side: readers never observe a partial object.
     async fn put(&self, key: &str, data: &[u8]) -> Result<()>;

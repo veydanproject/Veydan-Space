@@ -2,14 +2,32 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms of the licence (its section 7): NOTICE.md
 
+import { get } from 'svelte/store';
 import type { AppError } from '$lib/core/types';
 import languageList from '$lib/core/languages.json';
+import { t } from '$lib/core/i18n';
+import { lockWaitSeconds, passwordErrorKey } from '$lib/core/password-error';
 
+/** The words of a failure: for an error of the lock that has its own text
+ *  (`vault_locked`, `key_changed`… and `lock_wait`, whose message is the
+ *  number of seconds its text is filled with), that text; else the message
+ *  of the backend, or the code — never «[object Object]». */
 export function formatError(e: unknown): string {
+  const wait = lockWaitSeconds(e);
+  if (wait !== null) return get(t)('lock_wait', { n: wait });
+  const key = passwordErrorKey(e);
+  if (key) return get(t)(key);
   if (e != null && typeof e === 'object' && 'message' in e) {
     return (e as AppError).message;
   }
+  if (e != null && typeof e === 'object' && 'code' in e) return String((e as AppError).code);
   return String(e);
+}
+
+/** The words under a field whose secret did not open the lock: the wait
+ *  after wrong secrets with its seconds, else «wrong PIN or password». */
+export function unlockErrorText(e: unknown): string {
+  return lockWaitSeconds(e) === null ? get(t)('lock_wrong') : formatError(e);
 }
 
 /** True when the backend error carries the given `AppError.code`. */

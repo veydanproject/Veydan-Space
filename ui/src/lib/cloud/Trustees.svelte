@@ -17,9 +17,17 @@
   import Actions from '$lib/cloud/Actions.svelte';
   import Avatar from '$lib/cloud/Avatar.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
-  import { daysBetween, healthKey, MAX_PEOPLE, MIN_PEOPLE, socialErrorKey, TrusteesStore } from '$lib/cloud/social.svelte';
+  import ReissueForShares from '$lib/cloud/ReissueForShares.svelte';
+  import { cloudApi, type CloudRecoveryKeyStatus } from '$lib/cloud/api';
+  import { forcesReissue, needsReissueFirst } from '$lib/cloud/accessWords';
+  import { daysBetween, MAX_PEOPLE, MIN_PEOPLE, sharesSent, showsDelivery, socialErrorKey, staleNotice, trusteeMark, TrusteesStore } from '$lib/cloud/social.svelte';
 
   const store = new TrusteesStore();
+  /** The words in force carry the secret of the account: new words «for the trusted people» come first (D25). Read on entering only: it is not an alarm. */
+  let recovery = $state<CloudRecoveryKeyStatus | null>(null);
+  let reissueFirst = $state(false);
+  /** The screen of the new words is open: forced while no set stands, offered (with a way back) while one does. */
+  let reissueOpen = $state(false);
   let picking = $state(false);
   let confirmingOff = $state(false);
   let saved = $state(false);
@@ -30,13 +38,19 @@
     const key = socialErrorKey(store.error);
     return key ? $t(key) : (store.error?.message ?? '');
   });
+  const stale = $derived(staleNotice(store.status));
   const n = $derived(store.chosen.length);
   const ks = $derived(Array.from({ length: Math.max(0, n - 1) }, (_, i) => i + 2));
 
   onMount(() => {
-    void store.load().then(() => {
-      if (!store.status.configured) startPicking();
-    });
+    void (async () => {
+      recovery = await cloudApi.recoveryStatus().catch(() => null);
+      reissueFirst = needsReissueFirst(recovery, null);
+      await store.load();
+      // Only the picker of a first set waits for the new words; a set that stands keeps its list, Check, Replace and Turn off.
+      if (forcesReissue(recovery, store.status.configured)) reissueOpen = true;
+      else if (!store.status.configured) startPicking();
+    })();
     void store.listen().then((s) => (stop = s));
   });
   onDestroy(() => stop?.());
@@ -51,7 +65,21 @@
     if (await store.save()) {
       picking = false;
       saved = true;
+    } else if (needsReissueFirst(null, store.error)) {
+      // The setup was refused although the status did not say so: the same step, then the people again.
+      store.error = null;
+      reissueFirst = true;
+      reissueOpen = true;
     }
+  }
+
+  /** The new words are in force: a first set is picked under them; a set that stands was already given its new shares in place, so the list comes back. */
+  async function reissued() {
+    recovery = await cloudApi.recoveryStatus().catch(() => null);
+    reissueFirst = false;
+    reissueOpen = false;
+    if (!store.status.configured) startPicking();
+    else picking = false;
   }
 
   async function turnOff() {
@@ -63,7 +91,9 @@
   }
 </script>
 
-{#if picking}
+{#if reissueOpen}
+  <ReissueForShares ondone={reissued} onback={store.status.configured ? () => { reissueOpen = false; picking = false; } : undefined} />
+{:else if picking}
   <p class="text">{$t('cloud_trustees_intro', { k: String(store.k) })}</p>
   {#if store.approved.length < MIN_PEOPLE}
     <Notice tone="warn">{$t('cloud_trustees_none_approved')}</Notice>
@@ -111,33 +141,55 @@
     </button>
   </Actions>
 {:else}
-  {#if saved}<Notice tone="ok">{$t('cloud_trustees_saved')}</Notice>{/if}
+  {#if reissueFirst}
+    <!-- A quiet offer: the set stands, and nothing here is blocked by it. -->
+    <Notice tone="info">{$t('cloud_trustees_reissue_note')}
+      {#snippet action()}<button class="btn btn-ghost btn-sm" type="button" onclick={() => (reissueOpen = true)}>{$t('cloud_vault_remedy_reissue_go')}</button>{/snippet}
+    </Notice>
+  {/if}
+  {#if stale}
+    <!-- A set that nothing is sent for: why, and the way on the contract allows (turn off again, or set up again). -->
+    <Notice tone="warn">{$t(stale.key)}{#if stale.hint}{' '}{$t('cloud_trustees_stale_hint')}{/if}
+      {#snippet action()}
+        {#if stale.action === 'disable'}
+          <button class="btn btn-ghost btn-sm" type="button" disabled={store.busy} onclick={() => (confirmingOff = true)}>{$t('cloud_trustees_disable')}</button>
+        {:else}
+          <button class="btn btn-ghost btn-sm" type="button" disabled={store.busy} onclick={startPicking}>{$t('cloud_trustees_missing')}</button>
+        {/if}
+      {/snippet}
+    </Notice>
+  {/if}
+  {#if saved && sharesSent(store.status)}<Notice tone="ok">{$t('cloud_trustees_saved')}</Notice>{/if}
   <div class="summary">
     <div class="stat">
       <span class="value">{$t('cloud_trustees_k_of_n', { k: String(store.status.k), n: String(store.status.n) })}</span>
       <span class="label">{$t('cloud_trustees_stat_need')}</span>
     </div>
-    <div class="stat">
-      <span class="value" class:bad={store.status.acked < store.status.n}>{store.status.acked}/{store.status.n}</span>
-      <span class="label">{$t('cloud_trustees_stat_delivered')}</span>
-    </div>
-    <div class="stat">
-      <span class="value">{store.status.checked_at !== null ? `${store.status.alive}/${store.status.n}` : '—'}</span>
-      <span class="label">
-        {store.status.checked_at !== null ? $t('cloud_trustees_checked', { days: String(daysBetween(store.status.checked_at, now)) }) : $t('cloud_trustees_stat_unchecked')}
-      </span>
-    </div>
+    {#if showsDelivery(store.status)}
+      <div class="stat">
+        <span class="value" class:bad={store.status.acked < store.status.n}>{store.status.acked}/{store.status.n}</span>
+        <span class="label">{$t('cloud_trustees_stat_delivered')}</span>
+      </div>
+      <div class="stat">
+        <span class="value">{store.status.checked_at !== null ? `${store.status.alive}/${store.status.n}` : '—'}</span>
+        <span class="label">
+          {store.status.checked_at !== null ? $t('cloud_trustees_checked', { days: String(daysBetween(store.status.checked_at, now)) }) : $t('cloud_trustees_stat_unchecked')}
+        </span>
+      </div>
+    {/if}
   </div>
   <ul class="people">
     {#each store.status.people as p (p.pubkey)}
-      {@const bad = p.health === 'not_delivered' || p.health === 'unconfirmed'}
+      {@const mark = trusteeMark(store.status, p)}
       <li class="person">
         <Avatar name={p.name} />
         <div class="id">
           <span class="name">{p.name}</span>
-          <Pill tone={bad ? 'bad' : p.health === 'alive' ? 'ok' : 'neutral'}>
-            {$t(healthKey(p.health))}{#if p.checked_at !== null} · {dateOf(p.checked_at, $locale)}{/if}
-          </Pill>
+          {#if mark}
+            <Pill tone={mark.tone}>
+              {$t(mark.key)}{#if p.checked_at !== null} · {dateOf(p.checked_at, $locale)}{/if}
+            </Pill>
+          {/if}
         </div>
         <button class="btn btn-ghost btn-sm" type="button" disabled={store.busy} onclick={() => { store.replace(p.pubkey); picking = true; }}>
           {$t('cloud_trustees_replace')}

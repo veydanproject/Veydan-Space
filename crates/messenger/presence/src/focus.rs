@@ -24,6 +24,7 @@
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use hmac::{Hmac, KeyInit, Mac};
+use crate::key::{Form, Purpose};
 use messenger_core::outbound::WireEvent;
 use messenger_core::{EventId, MessengerError, PubKey, Result};
 use nostr::key::Keys;
@@ -99,6 +100,19 @@ impl FocusKeys {
         mac.update(&epoch.to_le_bytes());
         let content = ConversationKey::new(mac.finalize().into_bytes().into());
         Self { signing, content }
+    }
+
+    /// The keys of `epoch` in `form`: [`Self::derive`] for the classical
+    /// one; for the hybrid one (an account with the post-quantum
+    /// protection, internal/messenger-wire.md §8 «Ключи при защите») the
+    /// HKDF of the half of the account secret and the key of before, the
+    /// signing key with purpose 2 (and the counter byte should it be no
+    /// scalar), the content key with purpose 3, taken whole.
+    pub fn derive_in(keys: &Keys, form: &Form, epoch: u32) -> Self {
+        let Form::Hybrid(half) = form else { return Self::derive(keys, epoch) };
+        let signing = crate::key::signing_key(Purpose::Focus, KEY_CONTEXT, keys, form, epoch);
+        let bytes = crate::key::hybrid_bytes(Purpose::FocusContent, CONTENT_CONTEXT, keys, half, epoch, None);
+        Self { signing, content: ConversationKey::new(*bytes) }
     }
 
     /// The key the event is signed by: what a subscription names as the
@@ -347,6 +361,29 @@ mod tests {
     /// that is, HMAC-SHA256 keyed by the ASCII of the context over 32
     /// bytes 0x01 and the epoch as four bytes little endian. Both signing
     /// keys are below the order of the curve, so no counter byte is added.
+    #[test]
+    fn the_hybrid_keys_are_fixed() {
+        let (keys, half, g) = crate::key::tests::golden();
+        let form = Form::Hybrid(half);
+        let focus = FocusKeys::derive_in(&keys, &form, 0);
+        let signing = crate::key::tests::vector(&g, "focus", 0);
+        assert_eq!(focus.signing.secret_key().to_secret_hex(), signing["okm_hex"].as_str().unwrap());
+        assert_eq!(focus.public_key().to_hex(), signing["public_hex"].as_str().unwrap());
+        let content = crate::key::tests::vector(&g, "focus-content", 0);
+        assert_eq!(hex::encode(focus.content.as_bytes()), content["okm_hex"].as_str().unwrap());
+        // The classical form is the keys of before.
+        let before = FocusKeys::derive(&keys, 0);
+        let classical = FocusKeys::derive_in(&keys, &Form::Classical, 0);
+        assert_eq!(classical.public_key(), before.public_key());
+        assert_eq!(classical.content.as_bytes(), before.content.as_bytes());
+        assert_ne!(focus.public_key(), before.public_key());
+        // What one form seals the other does not open.
+        let event = build(&focus, Some("dm:ab"), 1_759_700_000).unwrap();
+        let parsed = parse(&event.json).unwrap();
+        assert!(open(&before, &parsed).is_err());
+        assert_eq!(open(&focus, &parsed).unwrap().chat.as_deref(), Some("dm:ab"));
+    }
+
     #[test]
     fn the_way_the_keys_are_made_is_fixed() {
         let f0 = FocusKeys::derive(&me(), 0);

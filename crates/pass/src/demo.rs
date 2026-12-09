@@ -11,6 +11,7 @@
 //! is seeded only where the product has the owner of its kind ([`bindable`]).
 
 use chrono::Utc;
+use sqlx::SqliteConnection;
 use tauri::{AppHandle, Manager, Runtime};
 use veydan_core::{AppError, BoxFuture, CmdResult, Core};
 use veydan_lock::{Lock, SecretKey};
@@ -26,9 +27,23 @@ pub(crate) fn seed<R: Runtime>(
         let now = Utc::now().to_rfc3339();
         seed_totp(&core, &now).await?;
         seed_bulk_totp(&core, &now).await?;
-        let (key, vault_id) = app.state::<Lock>().require_open()?;
-        seed_passwords(&core, ru, &key, &vault_id, &now).await?;
-        seed_extra_passwords(&core, ru, &key, &vault_id, &now).await
+        // The entries go in one write transaction under the key of the row,
+        // as a created entry does: a key in memory behind the row follows
+        // it once (review round 8, item 6).
+        let lock = app.state::<Lock>();
+        for attempt in 0..2 {
+            let (key, vault_id) = lock.require_open()?;
+            let Some(mut tx) = crate::passwords::under_key(&core, &vault_id).await? else {
+                if attempt == 0 {
+                    lock.refresh_after_sync().await;
+                }
+                continue;
+            };
+            seed_passwords(&core, &mut tx, ru, &key, &vault_id, &now).await?;
+            seed_extra_passwords(&core, &mut tx, ru, &key, &vault_id, &now).await?;
+            return tx.commit().await.map_err(AppError::db);
+        }
+        Err(AppError::KeyChanged)
     })
 }
 
@@ -474,6 +489,7 @@ struct Entry<'a> {
 
 async fn insert_password(
     core: &Core,
+    tx: &mut SqliteConnection,
     key: &SecretKey,
     vault_id: &str,
     entry: Entry<'_>,
@@ -512,7 +528,7 @@ async fn insert_password(
     .bind(vault_id)
     .bind(now)
     .bind(now)
-    .execute(&core.db)
+    .execute(&mut *tx)
     .await
     .map_err(AppError::db)?;
     Ok(())
@@ -521,6 +537,7 @@ async fn insert_password(
 /// Encrypted entries linked to profiles, workspaces, TOTP and notes.
 async fn seed_passwords(
     core: &Core,
+    tx: &mut SqliteConnection,
     ru: bool,
     key: &SecretKey,
     vault_id: &str,
@@ -539,7 +556,7 @@ async fn seed_passwords(
             totp_ids: entry.totp_ids.iter().map(|s| s.to_string()).collect(),
             tags,
         };
-        insert_password(core, key, vault_id, stored, now).await?;
+        insert_password(core, tx, key, vault_id, stored, now).await?;
     }
     Ok(())
 }
@@ -600,6 +617,7 @@ const EXTRA_LABELS: &[&str] = &[
 /// More entries spread over the workspaces, profiles, TOTP entries and notes.
 async fn seed_extra_passwords(
     core: &Core,
+    tx: &mut SqliteConnection,
     ru: bool,
     key: &SecretKey,
     vault_id: &str,
@@ -607,7 +625,7 @@ async fn seed_extra_passwords(
 ) -> CmdResult<()> {
     let note_ids = live_notes();
     let totp_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM totp_entries ORDER BY id")
-        .fetch_all(&core.db)
+        .fetch_all(&mut *tx)
         .await
         .map_err(AppError::db)?;
     let mut profile_ids: Vec<String> = PROFILES
@@ -666,7 +684,7 @@ async fn seed_extra_passwords(
             totp_ids: linked,
             tags,
         };
-        insert_password(core, key, vault_id, stored, now).await?;
+        insert_password(core, tx, key, vault_id, stored, now).await?;
     }
     Ok(())
 }
@@ -712,6 +730,30 @@ mod tests {
         for table in ["totp_entries", "passwords", "password_history"] {
             assert_eq!(count(&core, table).await, 0, "{table}");
         }
+    }
+
+    /// Review round 8, item 6: the demo entries land under the key of the
+    /// row when another lock over the data file put a new key there while
+    /// this one still holds the old.
+    #[tokio::test]
+    async fn the_demo_entries_are_seeded_under_the_key_of_the_row() {
+        let (app, _dir) = testing::app().await;
+        let core = app.state::<Core>();
+        let lock = app.state::<Lock>();
+        let (_, before) = lock.ensure_key().await.unwrap();
+        let other = Lock::with_key_users(core.db.clone(), vec![crate::passwords::KEY_USER]);
+        other.open_default().await.unwrap();
+        other.wipe().await.unwrap();
+        let (_, now) = other.ensure_key().await.unwrap();
+        assert_ne!(before, now);
+        assert_eq!(lock.require_open().unwrap().1, before, "this lock is behind");
+
+        seed(app.handle().clone(), "en".into()).await.unwrap();
+        let under: Vec<String> = sqlx::query_scalar("SELECT DISTINCT vault_id FROM passwords")
+            .fetch_all(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(under, vec![now]);
     }
 
     /// Pass alone owns no workspaces, profiles or notes: its demo entries do

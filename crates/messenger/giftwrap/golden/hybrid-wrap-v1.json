@@ -1,0 +1,29 @@
+{
+  "sender_pubkey": "f6bc1c6c65288e70d094b17c1daa8e62f5392422c26582372a0843b29aae15e9",
+  "content_chars": 2908,
+  "kem_public_base64_sha256": "e38989c41b232aaaf1420926bc95620a3b2079d946ab3fe596774ccc2ebb0c64",
+  "note": "A hybrid gift wrap (kind 1059, outer layer veydan_pq::wrap, first byte 0x50) made once by messenger-giftwrap. The keys of the author and of the receiver and the post-quantum secret of the receiver are sha256 of the labels in src/tests.rs (golden_keys): nothing here is secret. Changes only with the format. Regenerate: cargo test --manifest-path crates/messenger/Cargo.toml -p messenger-giftwrap write_the_golden -- --ignored",
+  "receiver_pubkey": "c65470b9a9782067ba6d840b756902aa1e3a5ffd5aa22ffde2a248e54a1b3285",
+  "rumor_content": "{\"t\":\"text\",\"text\":\"The golden message of the hybrid wrap.\"}",
+  "rumor_created_at": 1796000000,
+  "rumor_id": "cb245607862eafc1e4f344aa3d0c8ff099345f7a0d544a87db3e92f494ba33a8",
+  "rumor_kind": 14,
+  "wrap": {
+    "content": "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",
+    "created_at": 1796415967,
+    "id": "14f35276dc6ead7ed1afd7b82856ab11971227c582f9283353ba7ebc72486720",
+    "kind": 1059,
+    "pubkey": "4d451e41887eeb28e1a75c46547ff5993077dddbfba33090435fd0422c1e9387",
+    "sig": "fdb23a87d509aa5c9c248ecd34bbed5ff45f3f837022c91e2d018479393a1353fedbf75bfe109c2308b28c42779aa580d2837ac23bcb9956bfbebea0d6237ff4",
+    "tags": [
+      [
+        "silent",
+        "1"
+      ],
+      [
+        "p",
+        "c65470b9a9782067ba6d840b756902aa1e3a5ffd5aa22ffde2a248e54a1b3285"
+      ]
+    ]
+  }
+}

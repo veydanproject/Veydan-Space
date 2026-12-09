@@ -215,6 +215,12 @@ impl Net {
         }
     }
 
+    /// Whether the rule names `host` as one of the project's, whichever
+    /// way it goes now (a bridge in use or not).
+    pub fn names(&self, host: &str) -> bool {
+        self.inner.state.read().expect("net state").hosts.contains(&host.to_ascii_lowercase())
+    }
+
     pub fn is_active(&self) -> bool {
         let state = self.inner.state.read().expect("net state");
         state.active && state.client.is_some()

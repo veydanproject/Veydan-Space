@@ -23,6 +23,7 @@ import CallWatcher from '../calls/CallWatcher.svelte';
 import IncomingLink from '../incoming/IncomingLink.svelte';
 import ShareIn from '../share/ShareIn.svelte';
 import ArchiveGate from '../archive/ArchiveGate.svelte';
+import PqRequired from '../pq/PqRequired.svelte';
 import MobileDialogs from '../mobile/MobileDialogs.svelte';
 
 /**
@@ -102,6 +103,8 @@ export const module: ModuleDef = {
     { id: 'share-in', component: ShareIn, place: 'window' },
     // The first screen after a restore or a linking, while the newest months of the archive come back.
     { id: 'archive-gate', component: ArchiveGate, place: 'window' },
+    // After the update to post-quantum protection: the one screen every account deals with (pq/PqRequired.svelte).
+    { id: 'pq-required', component: PqRequired, place: 'window' },
     // The report and the servers' dialogs, outside the frames: a wide window shows two, folding takes one away.
     { id: 'dialogs', component: MobileDialogs, place: 'window' },
   ],

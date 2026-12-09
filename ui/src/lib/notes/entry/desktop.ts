@@ -17,6 +17,7 @@ import WorkspaceNotesDrawer from '$lib/notes/desktop/WorkspaceNotesDrawer.svelte
 import ProxyNotes from '$lib/notes/desktop/ProxyNotes.svelte';
 import SshNotes from '$lib/notes/desktop/SshNotes.svelte';
 import { NOTES_WINDOWS } from '$lib/notes/window';
+import { notesSave } from '$lib/notes/desktop/save';
 
 export const module: ModuleDef = {
   ...common,
@@ -38,4 +39,6 @@ export const module: ModuleDef = {
     { id: 'notes', scope: 'proxy', as: 'inline', title: 'notes_label', icon: 'notes', order: 10, component: ProxyNotes },
     { id: 'notes', scope: 'ssh', as: 'inline', title: 'notes_label', icon: 'notes', order: 10, component: SshNotes },
   ],
+  // Every note into a ZIP: the save of the screen of an update the network asks for (14.8).
+  dataSave: notesSave,
 };

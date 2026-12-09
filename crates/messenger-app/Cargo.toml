@@ -34,9 +34,12 @@ tracing = { version = "0.1", features = ["log"] }
 # A file saved to a content:// URI on Android goes through the fs plugin.
 tauri-plugin-fs = "2"
 # The process holds two rustls crypto providers (aws-lc-rs from the host
-# tree, ring from nostr-sdk) and rustls refuses to guess; the setup of the
-# module installs aws-lc-rs explicitly.
+# tree, ring from nostr-sdk) and rustls refuses to guess; the shell installs
+# aws-lc-rs with the hybrid post-quantum key exchange first, and so do the
+# setup of the module and the entries of the push process (client-tls), in
+# case they run first. rustls itself: the random source of the media server.
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+client-tls = { path = "../client-tls" }
 # Errors, settings, the data directory.
 veydan-core = { path = "../core" }
 # The module contract and the services of the host: the product, the unread
@@ -59,9 +62,7 @@ messenger-http = { path = "../messenger/http" }
 # The seams of the module cloud (src/cloud_seams.rs): NIP-98 and NIP-44 with
 # the keys the identity service loads; the version of the messenger's workspace.
 nostr = { version = "0.45", default-features = false, features = ["std", "nip44", "os-rng"] }
-# derive_secret of the seam Signer: HKDF of the nsec for one purpose
-# (cloud-recovery.md §3), on every platform.
-hkdf = "0.13"
+# sha256 of what the seams carry, on every platform.
 sha2 = "0.11"
 # The archive of the conversation in the sync storage (src/sync/): the types
 # and the seams of the archive, the engine of sync and its large files, the

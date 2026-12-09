@@ -8,6 +8,7 @@
   import { t } from '$lib/core/i18n';
   import { isMobile } from '$lib/core/platform';
   import { appLock } from '$lib/core/lock/store.svelte';
+  import { unlockErrorText } from '$lib/core/utils';
 
   interface Props {
     open: boolean;
@@ -19,6 +20,8 @@
 
   let password = $state('');
   let wrong = $state(false);
+  /** The words of the refusal: a wrong secret, or the wait after wrong ones (`lock_wait`). */
+  let wrongText = $state('');
   let busy = $state(false);
 
   $effect(() => {
@@ -39,8 +42,9 @@
       await appLock.unlock(password);
       close();
       onunlocked();
-    } catch {
+    } catch (e) {
       wrong = true;
+      wrongText = unlockErrorText(e);
       password = '';
     } finally {
       busy = false;
@@ -62,7 +66,7 @@
       autocapitalize="off"
       spellcheck="false"
     />
-    {#if wrong}<p class="error-msg">{$t('lock_wrong')}</p>{/if}
+    {#if wrong}<p class="error-msg">{wrongText || $t('lock_wrong')}</p>{/if}
     <button class="btn btn-primary" type="submit" disabled={!password || busy}>{$t('lock_unlock')}</button>
   </form>
 {/snippet}

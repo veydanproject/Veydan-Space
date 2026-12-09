@@ -22,6 +22,13 @@ pub struct MessengerConfig {
     /// message. None: no key is a bot.
     #[serde(default)]
     pub bot_pubkey: Option<String>,
+    /// The post-quantum protection of the account turns on by itself
+    /// while a session runs (internal/pq-plan.md, decision D27;
+    /// messenger-wire.md §2a, «Включается само»): the app. A bot, a tool
+    /// and the share extension leave it to their own word
+    /// (`MessengerRuntime::pq_enable`).
+    #[serde(default)]
+    pub pq_auto: bool,
 }
 
 fn yes() -> bool {
@@ -30,7 +37,13 @@ fn yes() -> bool {
 
 impl MessengerConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { data_dir: data_dir.into(), resume_transfers: true, bot_pubkey: None }
+        Self { data_dir: data_dir.into(), resume_transfers: true, bot_pubkey: None, pq_auto: false }
+    }
+
+    /// See `pq_auto`.
+    pub fn with_pq_auto(mut self) -> Self {
+        self.pq_auto = true;
+        self
     }
 
     /// See `bot_pubkey`.

@@ -27,6 +27,7 @@ import {
   type VideoQuality,
 } from '../api';
 import { groupCallStore } from './groupCallStore.svelte';
+import { registerBusy } from '$lib/core/ui/busy';
 
 /** How long the screen shows how a call ended. */
 export const ENDED_SHOWN_MS = 2500;
@@ -583,3 +584,6 @@ function readConfirm(): boolean {
 }
 
 export const callStore = new CallStore();
+
+// A call under way, ringing included: the update the network asks for waits for its end (core/ui/busy).
+registerBusy('call', () => !!callStore.call && callStore.call.phase !== 'ended');

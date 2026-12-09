@@ -42,7 +42,7 @@ async fn profile(who: &Party, whose: &Party, bot: bool) {
 
 /// A bot and a person who knows it is one, and a text with buttons from
 /// the bot that reached the person.
-async fn bot_and_person() -> (Party, Party, Prepared) {
+pub(super) async fn bot_and_person() -> (Party, Party, Prepared) {
     let bot = Party::new().await;
     let person = Party::new().await;
     profile(&person, &bot, true).await;

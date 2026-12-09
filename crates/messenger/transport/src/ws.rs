@@ -9,10 +9,19 @@
 //! connection. This transport asks `messenger-vlink` which way the relay is
 //! reached:
 //!
-//! - directly: the transport of `nostr-sdk` does it, as it always did;
+//! - directly: the stream comes from this machine (happy eyeballs, as the
+//!   transport of `nostr-sdk` connects), and the rest is as through a
+//!   bridge — TLS of the messenger's own configuration, not the default
+//!   provider of the process, which a program embedding the messenger (a
+//!   bot on the SDK) may have installed without the hybrid post-quantum
+//!   key exchange; the limits of the library's reading stay as they were;
 //! - through a bridge: the stream comes from the bridge, TLS to the relay
 //!   is spoken over it with the same roots as every HTTPS request of the
 //!   messenger, and the websocket is opened on top.
+//!
+//! A SOCKS proxy `nostr-sdk` would hand the transport (none: the pool
+//! sets none, the way through a bridge is the messenger's own) is left to
+//! the transport of `nostr-sdk`.
 //!
 //! Every connection, either way, is kept on a list ([`Sockets`]): after the
 //! device slept, a socket may look open and carry nothing, and only a ping
@@ -46,7 +55,21 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+/// What a relay of the project is told of the client.
 const USER_AGENT: &str = "veydan-messenger";
+
+/// What any other relay is told: what the transport of `nostr-sdk` tells
+/// (its own `USER_AGENT`, which it does not export; the version is the one
+/// the lock holds, checked by a test), so that a stranger's relay learns
+/// no more of a client of Veydan than it did.
+const FOREIGN_USER_AGENT: &str = "nostr-sdk/0.45.7";
+
+/// Whether `host` is one of the project's: of its domain, or named by the
+/// rule of the bridges (the hosts of the manifest).
+fn project_host(net: &Net, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "veydan.net" || host.ends_with(".veydan.net") || net.names(&host)
+}
 
 /// The largest message of a relay that is read, other than negentropy:
 /// twice the largest event the relays of the project store (`maxEventSize`
@@ -119,6 +142,7 @@ impl WebSocketTransport for BridgedTransport {
             let made = async {
                 match url.host_str() {
                     Some(host) if self.net.route(host) == Route::Bridge => self.through_bridge(url, host).await,
+                    Some(host) if proxy.is_none() => self.directly(url, host).await,
                     _ => DefaultWebsocketTransport.connect(url, proxy).await,
                 }
             };
@@ -444,10 +468,10 @@ pub(crate) fn base_of(url: &str) -> String {
 
 /// The size of a message past its limit, and the limit: a negentropy
 /// message has [`MAX_NEGENTROPY_BYTES`], any other [`MAX_MESSAGE_BYTES`].
-/// The transport of `nostr-sdk` (the direct way) reads a message whole
-/// under the limits of its library, so the cut is made here, before the
-/// message is parsed; a socket opened here (through a bridge) reads no
-/// message past [`MAX_BRIDGED_READ_BYTES`] at all.
+/// The direct way reads a message whole under the limits of the library,
+/// so the cut is made here, before the message is parsed; a socket opened
+/// through a bridge reads no message past [`MAX_BRIDGED_READ_BYTES`] at
+/// all.
 fn oversized(message: &Message) -> Option<(usize, usize)> {
     let (size, limit) = match message {
         Message::Text(text) if negentropy(text) => (text.len(), MAX_NEGENTROPY_BYTES),
@@ -510,28 +534,57 @@ impl Sink<Message> for Shared {
 
 impl BridgedTransport {
     async fn through_bridge(&self, url: &Url, host: &str) -> Connected {
-        let secure = match url.scheme() {
-            "wss" => true,
-            "ws" => false,
-            other => return Err(Error::transport(format!("not a websocket address: {other}"))),
-        };
-        let port = url.port_or_known_default().unwrap_or(if secure { 443 } else { 80 });
-        let mut request = url.as_str().into_client_request().map_err(Error::transport)?;
-        request.headers_mut().insert("user-agent", HeaderValue::from_static(USER_AGENT));
-
+        let (secure, port) = way_of(url)?;
         let stream = self.net.open(host, port).await.map_err(Error::transport)?;
-        if !secure {
-            let (socket, _) = tokio_tungstenite::client_async_with_config(request, stream, Some(limits())).await.map_err(Error::transport)?;
-            return Ok(halves(socket));
-        }
         // The relay's own certificate is checked here, end to end: what the
         // bridge and the hub carry is this TLS, which they cannot open.
-        let config = messenger_http::tls_config().map_err(Error::transport)?;
-        let name = ServerName::try_from(host.to_string()).map_err(Error::transport)?;
-        let tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await.map_err(Error::transport)?;
-        let (socket, _) = tokio_tungstenite::client_async_with_config(request, tls, Some(limits())).await.map_err(Error::transport)?;
-        Ok(halves(socket))
+        websocket(url, host, secure, stream, Some(limits()), USER_AGENT).await
     }
+
+    /// The direct way: the stream from this machine, the TLS of the
+    /// messenger over it, whatever the default provider of the process is
+    /// (`messenger_http::tls_config`: the hybrid post-quantum key exchange
+    /// first). The reading limits of the library, as the transport of
+    /// `nostr-sdk` had them: the cut is made by [`MAX_MESSAGE_BYTES`]. The
+    /// messenger's name to a relay of the project alone
+    /// ([`project_host`]).
+    async fn directly(&self, url: &Url, host: &str) -> Connected {
+        let (secure, port) = way_of(url)?;
+        let stream = tokio_happy_eyeballs::connect(format!("{host}:{port}")).await.map_err(Error::transport)?;
+        let agent = if project_host(&self.net, host) { USER_AGENT } else { FOREIGN_USER_AGENT };
+        websocket(url, host, secure, stream, None, agent).await
+    }
+}
+
+/// Whether `url` is a secure websocket's, and its port.
+fn way_of(url: &Url) -> Result<(bool, u16), Error> {
+    let secure = match url.scheme() {
+        "wss" => true,
+        "ws" => false,
+        other => return Err(Error::transport(format!("not a websocket address: {other}"))),
+    };
+    Ok((secure, url.port_or_known_default().unwrap_or(if secure { 443 } else { 80 })))
+}
+
+/// The websocket of `url` over `stream`: TLS of the messenger
+/// (`messenger_http::tls_config`) when `secure`, the relay's certificate
+/// checked against the bundled roots.
+async fn websocket<S>(url: &Url, host: &str, secure: bool, stream: S, config: Option<WebSocketConfig>, agent: &'static str) -> Connected
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut request = url.as_str().into_client_request().map_err(Error::transport)?;
+    request.headers_mut().insert("user-agent", HeaderValue::from_static(agent));
+    if !secure {
+        let (socket, _) = tokio_tungstenite::client_async_with_config(request, stream, config).await.map_err(Error::transport)?;
+        return Ok(halves(socket));
+    }
+    let tls = messenger_http::tls_config().map_err(Error::transport)?;
+    // An address written as a number is named so, without its brackets.
+    let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_string()).map_err(Error::transport)?;
+    let tls = TlsConnector::from(Arc::new(tls)).connect(name, stream).await.map_err(Error::transport)?;
+    let (socket, _) = tokio_tungstenite::client_async_with_config(request, tls, config).await.map_err(Error::transport)?;
+    Ok(halves(socket))
 }
 
 /// The two halves `nostr-sdk` wants, speaking its message type.
@@ -646,6 +699,63 @@ mod tests {
         assert_eq!(text(stream.next().await), "after", "past its own limit a NEG-MSG is dropped too");
         assert!(!negentropy(&event_of(100)) && !negentropy(r#"["EVENT","NEG-"]"#));
         assert_eq!(oversized(&Message::Ping(vec![0; MAX_MESSAGE_BYTES + 1])), None, "control frames are the library's");
+    }
+
+    /// The direct way speaks the TLS of the messenger
+    /// (`messenger_http::tls_config`), whatever the default of the process
+    /// is: it offers the hybrid first, and the relay agrees on it (the
+    /// connection then stops at the certificate of the test server). The
+    /// default of another provider is `tests/direct_tls.rs`, a process of
+    /// its own.
+    #[tokio::test]
+    async fn the_direct_websocket_of_a_relay_offers_the_hybrid_first() {
+        let (addr, server) = client_tls::testing::serve(client_tls::testing::hybrid_server());
+        let url = Url::parse(&format!("wss://{addr}")).unwrap();
+        assert!(BridgedTransport::new(Net::new()).connect(&url, None).await.is_err(), "no root signs the test server");
+        let server = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
+        assert_eq!(server.side.group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(server.hello.unwrap().groups, client_tls::GROUPS);
+    }
+
+    /// What a relay is told of the client (`User-Agent`): a relay of the
+    /// project hears the messenger's name; any other relay what the
+    /// transport of `nostr-sdk` always told it, so that no new mark tells
+    /// a client of Veydan to a stranger's relay.
+    #[tokio::test]
+    async fn the_name_of_the_client_goes_to_the_relays_of_the_project_alone() {
+        use tokio::io::AsyncReadExt;
+        let net = Net::new();
+        let hosts = std::collections::BTreeSet::from(["localhost".to_string()]);
+        net.configure(messenger_vlink::NetConfig { active: false, hosts, bridges: vec![] }).await.unwrap();
+        let transport = BridgedTransport::new(net);
+        for (host, told) in [("127.0.0.1", FOREIGN_USER_AGENT), ("localhost", USER_AGENT)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                String::from_utf8_lossy(&request).to_ascii_lowercase()
+            });
+            let url = Url::parse(&format!("ws://{host}:{port}")).unwrap();
+            assert!(transport.connect(&url, None).await.is_err(), "the server answers nothing");
+            let request = server.await.unwrap();
+            assert!(request.contains(&format!("user-agent: {}\r\n", told.to_ascii_lowercase())), "{host}: {request}");
+        }
+        assert!(project_host(&Net::new(), "relay.veydan.net") && project_host(&Net::new(), "veydan.net"));
+        assert!(!project_host(&Net::new(), "veydan.net.example") && !project_host(&Net::new(), "notveydan.net"));
+        // What nostr-sdk tells: its name and the version the lock holds.
+        let lock = include_str!("../../Cargo.lock");
+        let at = lock.find("name = \"nostr-sdk\"\nversion = \"").expect("nostr-sdk in the lock") + "name = \"nostr-sdk\"\nversion = \"".len();
+        let version = &lock[at..at + lock[at..].find('"').unwrap()];
+        assert_eq!(FOREIGN_USER_AGENT, format!("nostr-sdk/{version}"));
     }
 
     #[test]

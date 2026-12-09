@@ -74,8 +74,6 @@
     "pw_field_totp_none": "无",
     "pw_field_tags": "标签",
     "pw_btn_generate": "生成",
-    "pw_btn_reveal": "显示",
-    "pw_btn_hide": "隐藏",
     "pw_autohide_in": "{n} 秒后隐藏",
     "pw_delete_confirm": "删除密码“{name}”？",
     "pw_discard_confirm": "要放弃更改吗？",

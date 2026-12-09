@@ -14,8 +14,10 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bip39::{Language, Mnemonic};
 use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
 use secp256k1::{Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::kdf;
@@ -27,6 +29,13 @@ pub const HKDF_SALT: &[u8] = b"veydan-recovery";
 /// The salt and the info of the sync-vault passphrase, derived from the nsec.
 pub const CLOUD_SALT: &[u8] = b"veydan-cloud";
 pub const SYNC_VAULT_PASSPHRASE_INFO: &[u8] = b"sync-vault-passphrase/1";
+/// The passphrase v2 of the sync vault (`internal/cloud-recovery.md` 14.2):
+/// the salt, which carries the label and its version, and the first byte
+/// of the `info`, the version of the construction.
+pub const VAULT_PASS_V2_SALT: &[u8] = b"veydan-vault-pass/2";
+pub const VAULT_PASS_V2_VERSION: u8 = 0x02;
+/// Bytes of the id of a vault: it is written as 32 hex characters.
+pub const VAULT_ID_LEN: usize = 16;
 /// Bytes a derivation yields.
 pub const DERIVED_LEN: usize = 32;
 /// Draws of the random source before `generate` gives up: a draw fails
@@ -239,6 +248,15 @@ fn word_indices(entropy: &[u8; RK_LEN]) -> Zeroizing<[u16; RK_WORDS]> {
     out
 }
 
+/// The label `vault/1` of the post-quantum secret `pqs`, as `crates/pq`
+/// derives it: the half of the passphrase v2 of the sync vault that comes
+/// of the secret, for a device that holds the secret only as an escrow or a
+/// link brought it, before the messenger takes it (a restore that follows
+/// the vault made anew, internal/cloud-recovery.md 14.5 (г)).
+pub fn vault_key(pqs: &[u8; 32]) -> Zeroizing<[u8; DERIVED_LEN]> {
+    hkdf(pqs, b"veydan-pq", b"vault/1")
+}
+
 pub(crate) fn hkdf(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; DERIVED_LEN]> {
     let mut out = Zeroizing::new([0u8; DERIVED_LEN]);
     // 32 bytes is far below the 255 * 32 HKDF-SHA256 allows: expand cannot fail.
@@ -317,8 +335,109 @@ pub fn npub_of(nsec: &[u8; 32]) -> Option<[u8; 32]> {
 /// base64 of HKDF-SHA256(nsec, salt `veydan-cloud`, info
 /// `sync-vault-passphrase/1`). The manifest of the vault does not change.
 pub fn sync_vault_passphrase(nsec: &[u8; 32]) -> Zeroizing<String> {
-    let okm = hkdf(nsec, CLOUD_SALT, SYNC_VAULT_PASSPHRASE_INFO);
+    let okm = sync_vault_classical(nsec);
     Zeroizing::new(B64.encode(okm.as_slice()))
+}
+
+/// The 32 bytes the passphrase v1 is the base64 of: the classical half of
+/// the passphrase v2.
+pub fn sync_vault_classical(nsec: &[u8; 32]) -> Zeroizing<[u8; DERIVED_LEN]> {
+    hkdf(nsec, CLOUD_SALT, SYNC_VAULT_PASSPHRASE_INFO)
+}
+
+/// The id of a vault as the 16 bytes its 32 hex characters spell; `None`
+/// for any other text. A vault of the backend `cloud` is made by the sync
+/// engine, which names it so; an id of another form has no passphrase v2.
+pub fn vault_id_bytes(vault_id: &str) -> Option<[u8; VAULT_ID_LEN]> {
+    if vault_id.len() != 2 * VAULT_ID_LEN {
+        return None;
+    }
+    let mut out = [0u8; VAULT_ID_LEN];
+    hex::decode_to_slice(vault_id, &mut out).ok()?;
+    Some(out)
+}
+
+/// The passphrase v2 of the `cloud` sync vault of an account that has a
+/// post-quantum secret (`internal/cloud-recovery.md` 14.2): base64 of
+///
+/// ```text
+/// HKDF-SHA256(salt = "veydan-vault-pass/2",
+///             ikm  = k_pq ‖ k_cl,                                  32 + 32
+///             info = 0x02 ‖ npub ‖ generation (u32, big-endian) ‖ vault id,
+///             32 bytes)
+/// ```
+///
+/// `k_pq` is the label `vault/1` of the secret of that generation, `k_cl`
+/// the output of the passphrase v1 ([`sync_vault_classical`]): neither the
+/// nsec nor the secret is an input here, both stay in the messenger. The
+/// post-quantum half comes first and everything public is in `info`, as in
+/// the combiner of `crates/pq`: the passphrase is a secret while either
+/// half is. The manifest of the vault does not change: it is told from a
+/// vault under the passphrase v1 by trying that one.
+pub fn sync_vault_passphrase_v2(
+    k_pq: &[u8; DERIVED_LEN],
+    k_cl: &[u8; DERIVED_LEN],
+    npub: &[u8; 32],
+    generation: u32,
+    vault_id: &[u8; VAULT_ID_LEN],
+) -> Zeroizing<String> {
+    let mut ikm = Zeroizing::new([0u8; 2 * DERIVED_LEN]);
+    ikm[..DERIVED_LEN].copy_from_slice(k_pq);
+    ikm[DERIVED_LEN..].copy_from_slice(k_cl);
+    let mut info = Vec::with_capacity(1 + 32 + 4 + VAULT_ID_LEN);
+    info.push(VAULT_PASS_V2_VERSION);
+    info.extend_from_slice(npub);
+    info.extend_from_slice(&generation.to_be_bytes());
+    info.extend_from_slice(vault_id);
+    let okm = hkdf(ikm.as_slice(), VAULT_PASS_V2_SALT, &info);
+    Zeroizing::new(B64.encode(okm.as_slice()))
+}
+
+/// Salt and version byte of the seal of a vault's origin.
+const VAULT_ORIGIN_SALT: &[u8] = b"veydan-vault-origin/1";
+const VAULT_ORIGIN_VERSION: u8 = 0x01;
+
+/// The seal of the origin of a Veydan Cloud sync vault
+/// (internal/cloud-recovery.md 14.2): what a vault says of itself — its
+/// kind, the vaults it was carried over from, how many times it was made
+/// anew, the ways round its passphrase — is vouched for by the secret of
+/// the account, not by the key of the vault alone.
+///
+/// ```text
+/// key = HKDF-SHA256(salt "veydan-vault-origin/1", ikm = k_pq,
+///                   info = 0x01 ‖ npub ‖ generation (u32, big-endian), 32 bytes)
+/// mac = HMAC-SHA256(key, claim)
+/// ```
+///
+/// `k_pq` is the label `vault/1` of the secret of that generation, as for
+/// the passphrase v2 (another salt keeps the two apart); `claim` the bytes
+/// `veydan_sync::origin::Origin::claim` writes.
+pub fn vault_origin_seal(k_pq: &[u8; DERIVED_LEN], npub: &[u8; 32], generation: u32, claim: &[u8]) -> [u8; 32] {
+    let mut info = Vec::with_capacity(1 + 32 + 4);
+    info.push(VAULT_ORIGIN_VERSION);
+    info.extend_from_slice(npub);
+    info.extend_from_slice(&generation.to_be_bytes());
+    let key = hkdf(k_pq, VAULT_ORIGIN_SALT, &info);
+    let mut out = [0u8; 32];
+    // A key of 32 bytes is one HMAC takes: `new_from_slice` cannot fail.
+    if let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_slice()) {
+        mac.update(claim);
+        out.copy_from_slice(&mac.finalize().into_bytes());
+    }
+    out
+}
+
+/// Whether `mac` is the seal of `claim` ([`vault_origin_seal`]), compared
+/// in constant time.
+pub fn vault_origin_sealed(
+    k_pq: &[u8; DERIVED_LEN],
+    npub: &[u8; 32],
+    generation: u32,
+    claim: &[u8],
+    mac: &[u8],
+) -> bool {
+    let made = vault_origin_seal(k_pq, npub, generation, claim);
+    made.as_slice().ct_eq(mac).into()
 }
 
 #[cfg(test)]
@@ -485,5 +604,148 @@ mod tests {
             hkdf(&nsec, b"veydan-cloud", b"sync-vault-passphrase/1").to_vec()
         );
         assert_ne!(sync_vault_passphrase(&[0x43u8; 32]), a);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct VaultPassGolden {
+        inputs: VaultPassInputs,
+        k_cl_hex: String,
+        k_pq_hex: String,
+        passphrase_v1: String,
+        vectors: Vec<VaultPassVector>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct VaultPassInputs {
+        nsec_hex: String,
+        pqs_hex: String,
+        npub_hex: String,
+        vault_id: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct VaultPassVector {
+        generation: u32,
+        okm_hex: String,
+        passphrase: String,
+    }
+
+    fn arr<const N: usize>(hex_text: &str) -> [u8; N] {
+        let mut out = [0u8; N];
+        hex::decode_to_slice(hex_text, &mut out).unwrap();
+        out
+    }
+
+    /// `golden/vault-pass-v2.json`: the construction by its fixed vectors,
+    /// and that each of the five inputs changes the passphrase.
+    #[test]
+    fn vault_pass_v2_vectors() {
+        let g: VaultPassGolden = serde_json::from_str(include_str!("../golden/vault-pass-v2.json")).unwrap();
+        let nsec: [u8; 32] = arr(&g.inputs.nsec_hex);
+        let pqs: [u8; 32] = arr(&g.inputs.pqs_hex);
+        let npub: [u8; 32] = arr(&g.inputs.npub_hex);
+        assert_eq!(npub_of(&nsec).unwrap(), npub);
+        let vault = vault_id_bytes(&g.inputs.vault_id).unwrap();
+
+        // The two halves: the output of the passphrase v1, and the label
+        // `vault/1` of the secret as `crates/pq` derives it.
+        let k_cl = sync_vault_classical(&nsec);
+        assert_eq!(hex::encode(k_cl.as_slice()), g.k_cl_hex);
+        assert_eq!(sync_vault_passphrase(&nsec).as_str(), g.passphrase_v1);
+        let k_pq = vault_key(&pqs);
+        assert_eq!(hex::encode(k_pq.as_slice()), g.k_pq_hex);
+
+        assert!(g.vectors.iter().any(|v| v.generation == 1));
+        // A generation whose bytes tell the two byte orders apart.
+        assert!(g.vectors.iter().any(|v| v.generation == 65536));
+        for v in &g.vectors {
+            let made = sync_vault_passphrase_v2(&k_pq, &k_cl, &npub, v.generation, &vault);
+            assert_eq!(made.as_str(), v.passphrase, "generation {}", v.generation);
+            assert_eq!(hex::encode(B64.decode(made.as_str()).unwrap()), v.okm_hex);
+            assert_eq!(made.len(), 44);
+            assert_ne!(made.as_str(), g.passphrase_v1);
+        }
+
+        let base = sync_vault_passphrase_v2(&k_pq, &k_cl, &npub, 1, &vault);
+        let mut other = *k_pq;
+        other[0] ^= 1;
+        assert_ne!(sync_vault_passphrase_v2(&other, &k_cl, &npub, 1, &vault), base);
+        let mut other = *k_cl;
+        other[31] ^= 1;
+        assert_ne!(sync_vault_passphrase_v2(&k_pq, &other, &npub, 1, &vault), base);
+        let mut other = npub;
+        other[7] ^= 1;
+        assert_ne!(sync_vault_passphrase_v2(&k_pq, &k_cl, &other, 1, &vault), base);
+        assert_ne!(sync_vault_passphrase_v2(&k_pq, &k_cl, &npub, 2, &vault), base);
+        let mut other = vault;
+        other[15] ^= 1;
+        assert_ne!(sync_vault_passphrase_v2(&k_pq, &k_cl, &npub, 1, &other), base);
+        // The halves do not commute.
+        assert_ne!(sync_vault_passphrase_v2(&k_cl, &k_pq, &npub, 1, &vault), base);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OriginSealGolden {
+        inputs: OriginSealInputs,
+        k_pq_hex: String,
+        vectors: Vec<OriginSealVector>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OriginSealInputs {
+        pqs_hex: String,
+        npub_hex: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OriginSealVector {
+        generation: u32,
+        claim_hex: String,
+        mac_hex: String,
+    }
+
+    /// `golden/vault-origin-seal.json`: the seal by its fixed vectors, and
+    /// that the secret, the account, the generation and every byte of the
+    /// claim change it.
+    #[test]
+    fn vault_origin_seal_vectors() {
+        let g: OriginSealGolden = serde_json::from_str(include_str!("../golden/vault-origin-seal.json")).unwrap();
+        let pqs: [u8; 32] = arr(&g.inputs.pqs_hex);
+        let npub: [u8; 32] = arr(&g.inputs.npub_hex);
+        let k_pq = vault_key(&pqs);
+        assert_eq!(hex::encode(k_pq.as_slice()), g.k_pq_hex);
+        assert!(g.vectors.iter().any(|v| v.generation == 65536));
+        for v in &g.vectors {
+            let claim = hex::decode(&v.claim_hex).unwrap();
+            let mac = vault_origin_seal(&k_pq, &npub, v.generation, &claim);
+            assert_eq!(hex::encode(mac), v.mac_hex, "generation {}", v.generation);
+            assert!(vault_origin_sealed(&k_pq, &npub, v.generation, &claim, &mac));
+            assert!(!vault_origin_sealed(&k_pq, &npub, v.generation, &claim, &mac[..31]));
+            assert!(!vault_origin_sealed(&k_pq, &npub, v.generation + 1, &claim, &mac));
+            let mut other = *k_pq;
+            other[0] ^= 1;
+            assert!(!vault_origin_sealed(&other, &npub, v.generation, &claim, &mac));
+            let mut other = npub;
+            other[31] ^= 1;
+            assert!(!vault_origin_sealed(&k_pq, &other, v.generation, &claim, &mac));
+            for at in 0..claim.len() {
+                let mut other = claim.clone();
+                other[at] ^= 1;
+                assert!(!vault_origin_sealed(&k_pq, &npub, v.generation, &other, &mac), "byte {at}");
+            }
+        }
+        // The key of the seal is not the passphrase of the vault.
+        let v = &g.vectors[0];
+        let k_cl = [0u8; 32];
+        let passphrase = sync_vault_passphrase_v2(&k_pq, &k_cl, &npub, v.generation, &[0u8; 16]);
+        assert_ne!(hex::encode(B64.decode(passphrase.as_str()).unwrap()), v.mac_hex);
+    }
+
+    #[test]
+    fn vault_id_is_32_hex_characters() {
+        assert_eq!(vault_id_bytes("000102030405060708090a0b0c0d0e0f").unwrap()[15], 0x0f);
+        assert!(vault_id_bytes("3f2a9c1e-5b7d-4e8a-9c0b-1d2e3f4a5b6c").is_none());
+        assert!(vault_id_bytes("0001").is_none());
+        assert!(vault_id_bytes("zz0102030405060708090a0b0c0d0e0f").is_none());
     }
 }

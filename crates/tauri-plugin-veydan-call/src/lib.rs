@@ -264,6 +264,11 @@ pub enum VoipEnd {
     Failed,
     /// The call it rang for is over already.
     RemoteEnded,
+    /// What came waits for the post-quantum secret of the account
+    /// (`messenger_notify::Plain::waits`): a call or a message, nobody here
+    /// knows. The placeholder ends and a notice says that something came,
+    /// as the push handler of Android shows it.
+    Waits,
 }
 
 #[cfg(target_os = "ios")]

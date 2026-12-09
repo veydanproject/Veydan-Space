@@ -17,8 +17,13 @@
 //! - `marks`: the marks of moderation (hide, unhide, approve, reject),
 //!   whether one is in force by the journal now, and what the marks about
 //!   one message add up to.
+//! - `pages`: the key envelopes of an operation too large for one event,
+//!   cut into pages the operation names.
 //! - `log`: the set of operations of a group, its linear order, the
 //!   resulting state, and whether the current key can still be trusted.
+//! - `pq`: the post-quantum care of the key of a private group: hybrid
+//!   envelopes, the mark «группа защищена», the request of a key that
+//!   never came.
 //!
 //! Everything in this crate is pure: no network, no storage, no clock.
 //! Signatures are checked where operations enter (the wire layer); here an
@@ -30,6 +35,8 @@ pub mod marks;
 pub mod media;
 pub mod moderation;
 pub mod op;
+pub mod pages;
+pub mod pq;
 pub mod qr;
 pub mod roles;
 pub mod schedule;
@@ -39,13 +46,15 @@ pub mod inbound;
 mod scenarios;
 pub mod service;
 pub mod state;
+pub mod vault;
 pub mod wire;
 
 pub use keys::{GroupKey, GroupLink, LinkSecret};
 pub use log::{Insert, KeyStatus, OpLog};
-pub use op::{GroupKind, JoinProof, KeyId, Op, OpBody, OpId, PostMode, Premod, Schedule, OP_VERSION};
+pub use op::{GroupKind, JoinProof, KeyId, Op, OpBody, OpId, PageRef, PostMode, Premod, Schedule, OP_VERSION};
 pub use roles::{permits, Action, Role};
-pub use handler::{GroupDmHandler, GroupHandler, Signal, Signals};
+pub use handler::{GroupDmHandler, GroupHandler, GroupPqKeyHandler, Signal, Signals};
+pub use pq::{GroupPq, GroupPqView, UI_EVENT_GROUP_PQ};
 pub use service::{GroupCallSink, GroupService, GroupView, InviteView, JoinRequestView, JournalHeal, KeyView, MemberView, Outcome, UI_EVENT_GROUP_PRESS};
 pub use marks::{ModNote, Review, REASON_SPAM};
 pub use moderation::{LogLine, QueueLine, UI_EVENT_GROUP_MODERATION, UI_EVENT_GROUP_QUEUE};

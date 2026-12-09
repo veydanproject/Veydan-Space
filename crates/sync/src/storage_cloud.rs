@@ -224,6 +224,11 @@ struct ErrorFields {
 struct ListPage {
     keys: Vec<String>,
     next: Option<String>,
+    /// With `modified=1`: when each key of `keys` was last written, unix
+    /// seconds, in their order (§5.1); a host of before the answer sends
+    /// none.
+    #[serde(default)]
+    modified: Option<Vec<Option<u64>>>,
 }
 
 /// An answer read to its end.
@@ -639,6 +644,45 @@ impl Storage for CloudStorage {
         }
     }
 
+    /// The listing with `modified=1` (§5.1). A host that does not send
+    /// the times of every key of a page — one of before the answer — is a
+    /// storage that tells none: `None`, whatever the other pages said.
+    async fn list_dated(&self, prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut path = format!("/v1/o?prefix={}&modified=1", encode_key(prefix));
+            if let Some(a) = &after {
+                path.push_str(&format!("&after={}", encode_key(a)));
+            }
+            let answer = self
+                .send(&Request { method: Method::GET, path, body: None, if_none_match: false, what: "list" })
+                .await?;
+            if answer.status != StatusCode::OK {
+                return Err(fail(&answer, "list"));
+            }
+            let page: ListPage = serde_json::from_slice(&answer.body)?;
+            let Some(modified) = page.modified.filter(|m| m.len() == page.keys.len()) else {
+                return Ok(None);
+            };
+            for (key, at) in page.keys.into_iter().zip(modified) {
+                let Some(at) = at else {
+                    return Ok(None);
+                };
+                if !is_noise_key(&key) {
+                    out.push((key, at));
+                }
+            }
+            match page.next {
+                None => return Ok(Some(out)),
+                Some(next) if next.is_empty() || after.as_deref() >= Some(next.as_str()) => {
+                    return Err(SyncError::Storage(format!("list {prefix}: the next page does not move on")))
+                }
+                Some(next) => after = Some(next),
+            }
+        }
+    }
+
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let answer = self.object(Method::GET, key, "get").await?;
         match answer.status {
@@ -768,6 +812,9 @@ mod tests {
         refuse: &'static str,
         /// Every request that reached the fake, `METHOD path?query`.
         log: Vec<String>,
+        /// When each object was last written, as a host that answers
+        /// `modified=1` tells it; none: a host of before the answer.
+        modified: Option<BTreeMap<String, u64>>,
     }
 
     type Shared = Arc<Mutex<Vault>>;
@@ -907,7 +954,10 @@ mod tests {
             let next = (rest.len() > page)
                 .then(|| keys.last().map(|k| k.to_string()))
                 .flatten();
-            let body = json!({ "keys": keys, "next": next });
+            let mut body = json!({ "keys": keys, "next": next });
+            if let (Some(at), Some(_)) = (&v.modified, query(&uri, "modified")) {
+                body["modified"] = json!(keys.iter().map(|k| at.get(*k).copied()).collect::<Vec<_>>());
+            }
             return (
                 Code::OK,
                 [("content-type", "application/json")],
@@ -1044,6 +1094,42 @@ mod tests {
             .log
             .iter()
             .any(|l| l.starts_with("PUT /vault/v1/o/blobs/a%20b%25%2B")));
+    }
+
+    #[tokio::test]
+    async fn the_dated_list_tells_when_each_object_was_written_or_that_the_host_does_not() {
+        let mut objects = BTreeMap::new();
+        let mut modified = BTreeMap::new();
+        for (at, k) in ["devices/0a/log/00000001.bin", "devices/0a/log/00000002.bin", "devices/0a/.DS_Store", "devices/0b/log/00000001.bin"]
+            .into_iter()
+            .enumerate()
+        {
+            objects.insert(k.to_string(), b"x".to_vec());
+            modified.insert(k.to_string(), 1_796_400_000 + at as u64);
+        }
+        // A host of before the answer: the listing tells no time at all.
+        let (host, shared) = serve(Vault { objects: objects.clone(), page: 2, ..Default::default() }).await;
+        let s = storage(&[host]);
+        assert_eq!(s.list_dated("devices/").await.unwrap(), None);
+        assert!(shared.lock().unwrap().log.iter().any(|l| l.contains("modified=1")), "the times are asked for");
+        // A host that tells: every page, the noise dropped.
+        let (host, shared) =
+            serve(Vault { objects: objects.clone(), page: 2, modified: Some(modified.clone()), ..Default::default() }).await;
+        let s = storage(&[host]);
+        assert_eq!(
+            s.list_dated("devices/").await.unwrap(),
+            Some(vec![
+                ("devices/0a/log/00000001.bin".to_string(), 1_796_400_000),
+                ("devices/0a/log/00000002.bin".to_string(), 1_796_400_001),
+                ("devices/0b/log/00000001.bin".to_string(), 1_796_400_003),
+            ])
+        );
+        // One object without a time is «the host does not tell», never a
+        // listing with that object left out.
+        shared.lock().unwrap().modified.as_mut().unwrap().remove("devices/0b/log/00000001.bin");
+        assert_eq!(s.list_dated("devices/").await.unwrap(), None);
+        // The plain listing is the one of before.
+        assert_eq!(s.list("devices/").await.unwrap().len(), 3);
     }
 
     #[tokio::test]

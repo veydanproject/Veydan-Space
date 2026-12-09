@@ -166,6 +166,18 @@ pub struct MessageView {
     /// pressed again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressed: Option<Pressed>,
+    /// In a direct chat: how the gift wrap of the message was sealed
+    /// (internal/messenger-wire.md §0, «Вид обёртки у сообщения»).
+    /// `classical`: its words travelled under NIP-44 alone — the wrap that
+    /// brought it, a second copy or an edit of it; of mine, a copy this
+    /// device made (the peer's or my own) or the copy another device of
+    /// mine sent me. `hybrid`: the wrap that brought it was the hybrid one
+    /// (ML-KEM-768 beside the npub); of mine, made here: both copies were.
+    /// Absent: not known (written before this was kept, read again from
+    /// the archive, mine from another device with a hybrid copy to me), and
+    /// always in a group. The screen marks a `classical` message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<String>,
 }
 
 fn review_ok() -> String {
@@ -220,6 +232,7 @@ impl MessageView {
             fwd,
             kb: None,
             pressed: None,
+            seal: Some(r.seal).filter(|s| !s.is_empty()),
         }
     }
 }

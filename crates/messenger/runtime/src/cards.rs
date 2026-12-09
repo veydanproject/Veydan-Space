@@ -20,7 +20,6 @@ use crate::MessengerRuntime;
 use messenger_contacts::{ContactCard, ProfileView};
 use messenger_core::traits::{SystemClock, UiEvent};
 use messenger_core::{Clock, Envelope, MessengerError, Outbound, PubKey, Result};
-use messenger_dm::wrap::wrap_own;
 use messenger_dm::{DmService, MessageView, UI_EVENT_CONTACT_PRIVATE_UPDATED, UI_EVENT_DM_UPDATED};
 use messenger_ingress::Outbox;
 use messenger_store::dm_routes;
@@ -52,13 +51,13 @@ pub struct ContactPrivateView {
 /// `DmService::own_profile_due`). `true` when one was queued.
 pub(crate) async fn send_own_profile_if_due(dm: &DmService, outbox: &Outbox, keys: &Keys, now: i64) -> Result<bool> {
     let Some(note) = dm.own_profile_due(now).await? else { return Ok(false) };
-    queue_own(outbox, keys, &note, now).await?;
+    queue_own(dm, outbox, keys, &note, now).await?;
     dm.own_profile_sent(now).await?;
     Ok(true)
 }
 
-async fn queue_own(outbox: &Outbox, keys: &Keys, note: &Envelope, now: i64) -> Result<()> {
-    let event = wrap_own(keys, &note.encode(), now)?;
+async fn queue_own(dm: &DmService, outbox: &Outbox, keys: &Keys, note: &Envelope, now: i64) -> Result<()> {
+    let event = dm.wrap_own(keys, &note.encode(), now).await?;
     outbox.enqueue(Outbound::PublishOwn { event }).await?;
     Ok(())
 }
@@ -103,7 +102,7 @@ impl MessengerRuntime {
         let queued = match self.session_keys().await {
             Ok(keys) => {
                 let now = SystemClock.now().secs();
-                match queue_own(&self.outbox, &keys, &note, now).await {
+                match queue_own(&self.dm, &self.outbox, &keys, &note, now).await {
                     Ok(()) => {
                         self.dm.own_profile_sent(now).await?;
                         self.outbox.kick();

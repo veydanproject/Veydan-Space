@@ -8,7 +8,8 @@
 //! publisher of that list + a loop that sends the receipts this device
 //! owes + the presence loop (`crate::presence`) + the keeper of my avatar
 //! (`crate::avatars`) + the follower of profiles (`crate::meta`) + the
-//! keeper of the queue of requests (`crate::moderation`). It exists only
+//! keeper of the queue of requests (`crate::moderation`) + the keeper of
+//! my post-quantum key record (`crate::pqkeys`). It exists only
 //! while the runtime holds signing keys; the runtime restarts it when the
 //! signer or the relay pool changes.
 
@@ -104,6 +105,11 @@ pub struct Session {
     steps: Arc<Ingress>,
     /// Runs the catch-ups again when the pool calls for it (`resync_loop`).
     resync: JoinHandle<()>,
+    /// Publishes my key record and tells the state of this device (`crate::pqkeys`).
+    pq: JoinHandle<()>,
+    /// Follows the form of this device's own keys of presence and focus
+    /// (`crate::pqkeys::ownform`).
+    form: JoinHandle<()>,
 }
 
 impl Session {
@@ -120,10 +126,12 @@ impl Session {
         dispatcher: Arc<Dispatcher>,
         dm: DmService,
         groups: GroupService,
+        group_driver: crate::groups::GroupsDriver,
         presence: Arc<crate::presence::PresenceDriver>,
         avatars: crate::avatars::Avatars,
         meta: crate::meta::MetaFollow,
         archive: Arc<ArchiveBridge>,
+        pq: Arc<crate::pqkeys::PqKeys>,
     ) -> Result<Self> {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let started_at = clock.now();
@@ -146,10 +154,15 @@ impl Session {
         // The archive hears of every event kept, and replays through the
         // same steps while this session runs.
         let kept: Arc<dyn KeptSink> = archive.clone();
-        let ingress = IngressLoop::spawn(pool.events(), store.clone(), Some(keys.clone()), dispatcher, ctx, sink, Some(kept));
+        let ingress = IngressLoop::spawn(pool.events(), store.clone(), Some(keys.clone()), pq.slot(), dispatcher, ctx, sink, Some(kept));
         let steps = ingress.ingress();
         archive.attach(steps.clone(), me.clone());
 
+        // The form of this device's own keys, before the presence loop
+        // takes it (internal/messenger-wire.md §8 «Ключи при защите»).
+        let form_slot = presence.own_form_slot();
+        let seen = crate::pqkeys::ownform::at_start(&pq, &form_slot, &me).await;
+        let form = tokio::spawn(crate::pqkeys::ownform::form_loop(pq.clone(), form_slot, me.clone(), seen));
         let receipts = tokio::spawn(crate::receipts::receipt_loop(dm.clone(), groups.clone(), outbox.clone(), keys.clone()));
         let presence = tokio::spawn(crate::presence::presence_loop(presence, pool.clone(), keys.clone()));
         let requests = tokio::spawn(crate::moderation::sweep_loop(
@@ -159,6 +172,7 @@ impl Session {
             crate::moderation::SWEEP_WAIT_FOR_HISTORY,
             crate::moderation::SWEEP_EVERY,
         ));
+        let pq = tokio::spawn(crate::pqkeys::pq_loop(pq, keys.clone(), steps.clone()));
         let access = tokio::spawn(crate::private::access::denied_loop(pool.access_signals(), store.clone(), ui.clone()));
         let pump = tokio::spawn(pump_loop(store.clone(), pool.clone(), outbox.clone(), dm.clone(), ui.clone()));
         let quiet = pool.clone();
@@ -187,14 +201,14 @@ impl Session {
             pool,
             keys.clone(),
             dm,
-            groups,
+            group_driver,
             outbox,
             me,
             started_at,
             ui,
             archive.clone(),
         ));
-        Ok(Self { keys, started_at, ingress, pump, inbox, relations, receipts, presence, avatars, meta, requests, access, archive, steps, resync })
+        Ok(Self { keys, started_at, ingress, pump, inbox, relations, receipts, presence, avatars, meta, requests, access, archive, steps, resync, pq, form })
     }
 
     /// Whether the keeper of the queue of requests is still running.
@@ -220,6 +234,8 @@ impl Session {
         self.requests.abort();
         self.access.abort();
         self.resync.abort();
+        self.pq.abort();
+        self.form.abort();
     }
 }
 
@@ -276,10 +292,14 @@ async fn pump_loop(store: Store, pool: Arc<RelayPool>, outbox: Outbox, dm: DmSer
 pub(crate) async fn dm_local_set(store: &Store, server: Option<&str>, since: i64) -> Vec<SyncItem> {
     use messenger_core::EventSource;
     let private: std::collections::HashSet<String> = crate::scopes::private_servers(store).await.into_iter().collect();
+    // The hybrid wraps that wait for the post-quantum secret
+    // (`msg_pq_pending`) are held too: a relay is not asked for them again.
+    let waiting = messenger_store::pq_pending::items_since_with_source(store, since).await.unwrap_or_default();
     events_raw::items_since_with_source(store, 1059, since)
         .await
         .unwrap_or_default()
         .into_iter()
+        .chain(waiting)
         .filter(|(_, _, source)| {
             let of = match source {
                 Some(EventSource::Relay { url } | EventSource::Sync { url }) => Some(messenger_store::servers::id_of(url.as_str())),

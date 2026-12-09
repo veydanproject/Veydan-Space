@@ -225,6 +225,14 @@ handing: boolean,
  */
 has_root: boolean, 
 /**
+ * The keeper kept here lost its secrets (its key, or the root its
+ * rows need, gone from the secret store of this device: a reset of
+ * the vault, the lock's give-up): it lets nobody in and changes no key
+ * any more, and `kept_here` is false. The owner recovers it on this
+ * device (`channel_keeper_take` with `emergency`, wire §15).
+ */
+secrets_lost: boolean, 
+/**
  * What a blob host said when it last refused a blob of the keeper kept
  * here, until every host takes them again: «Хранилище отказало: …».
  */

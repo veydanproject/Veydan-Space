@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { FormMark, registerBusy, typedRecently } from '$lib/core/ui/busy';
   import Icon from '$lib/core/Icon.svelte';
   import PasswordForm from '$lib/pass/mobile/PasswordForm.svelte';
   import { api } from '$lib/pass/api';
@@ -27,6 +28,11 @@
   let totp = $state<TotpEntry[]>([]);
   let error = $state('');
   let saving = $state(false);
+  /** What the form holds, against the empty form it was opened as. */
+  const form = new FormMark(() => ({
+    title, username, url, password, note, totpIds, addTotp, totpName, totpIssuer, totpSecret, tags,
+  }));
+  form.mark();
 
   $effect(() => {
     api.totp.list().then((list) => (totp = list)).catch(() => {});
@@ -73,6 +79,10 @@
       saving = false;
     }
   }
+
+  // Changed since it was opened, or typed in lately: the update the network asks for does not take
+  // the screen from it (core/ui/busy) — the form does not save on its own.
+  $effect(() => registerBusy('editor', () => form.dirty() || typedRecently()));
 </script>
 
 <div class="m-page">

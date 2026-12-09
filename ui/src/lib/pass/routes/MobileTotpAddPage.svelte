@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { FormMark, registerBusy, typedRecently } from '$lib/core/ui/busy';
   import { page } from '$app/state';
   import Icon from '$lib/core/Icon.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
@@ -41,6 +42,9 @@
   let noteIds = $state<string[]>([]);
   let error = $state('');
   let saving = $state(false);
+  /** What the form holds, against what it was opened with (a scanned link included). */
+  const form = new FormMark(() => ({ name, issuer, secret, algorithm, digits, period, uri, tags, noteIds }));
+  form.mark();
   // The field the error is about: its line goes under it; any other above the button.
   const errField = $derived(
     !error ? '' : error === $t('totp_error_name') ? 'name' : error === $t('totp_error_secret') ? 'secret' : error === $t('totp_error_invalid') && mode === 'uri' ? 'uri' : '',
@@ -89,6 +93,10 @@
       saving = false;
     }
   }
+
+  // Changed since it was opened, or typed in lately: the update the network asks for does not take
+  // the screen from it (core/ui/busy) — the form does not save on its own.
+  $effect(() => registerBusy('editor', () => form.dirty() || typedRecently()));
 </script>
 
 <div class="m-page">

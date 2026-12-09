@@ -209,26 +209,32 @@ is_package() { grep -q "^[^	]*	$1	-	" <<<"$root_deps"$'\n'"$messenger_deps"; }
 #    its types, its grammar of links and the routes of its pool; the engine
 #    makes the cover of a channel as the messenger makes the picture of a
 #    group (crates/messenger/avatar) and brings a phone's HEIC photo to a
-#    JPEG as a chat does (crates/messenger/media). The product names the
+#    JPEG as a chat does (crates/messenger/media). The engine seals and
+#    opens its notes by the one builder of the messenger's gift wraps
+#    (crates/messenger/giftwrap) and, through it, the post-quantum half of
+#    a seal (crates/pq, which the engine's tests and the module's take as a
+#    dev-dependency for the secret of an account; pq-plan.md, task 6). The product names the
 #    push, the call and the gallery plugins itself: tauri-build finds the Android library of a plugin
 #    through the direct dependencies of the product.
 MATRIX='
 crates/build-cfg                 veydan-build-cfg          lib      no
 crates/lock                      veydan-lock               lib      no
 crates/share-ext                 veydan-share-ext          lib      no   crates/lock crates/messenger/core crates/messenger/runtime
-crates/sync                      veydan-sync               lib      no
+crates/sync                      veydan-sync               lib      no   crates/client-tls
 crates/recovery                  veydan-recovery           lib      no
 crates/desktop-notify            desktop-notify            lib      no
 crates/keydist                   keydist                   lib      no
+crates/pq                        veydan-pq                 lib      no
 crates/sqlite-gate               sqlite-gate               lib      no
-crates/communities/core          communities-core          lib      no   crates/keydist crates/sqlite-gate crates/messenger/avatar crates/messenger/core crates/messenger/links crates/messenger/media crates/messenger/richtext
+crates/client-tls                client-tls                lib      no
+crates/communities/core          communities-core          lib      no   crates/keydist crates/sqlite-gate crates/pq crates/messenger/avatar crates/messenger/core crates/messenger/giftwrap crates/messenger/links crates/messenger/media crates/messenger/richtext
 crates/core                      veydan-core               lib      yes  crates/build-cfg crates/lock crates/sqlite-gate
 crates/sync-host                 veydan-sync-host          lib      yes  crates/build-cfg crates/core crates/lock crates/sync
-crates/shell                     veydan-shell              lib      yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/sqlite-gate
+crates/shell                     veydan-shell              lib      yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/sqlite-gate crates/client-tls
 crates/pass                      veydan-pass               module   yes  crates/build-cfg crates/core crates/lock crates/sync-host crates/shell
 crates/notes                     veydan-notes              module   yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/shell
-crates/messenger-app             veydan-messenger-app      module   yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/shell crates/messenger/core crates/messenger/archive crates/messenger/runtime crates/messenger/notify crates/messenger/http crates/messenger/store crates/messenger/media crates/desktop-notify crates/tauri-plugin-veydan-push crates/tauri-plugin-veydan-call crates/tauri-plugin-veydan-media
-crates/communities               veydan-communities        module   yes  crates/build-cfg crates/core crates/lock crates/shell crates/communities/core crates/messenger/core crates/messenger/links crates/messenger/media crates/messenger/transport crates/tauri-plugin-veydan-push crates/tauri-plugin-veydan-media
+crates/messenger-app             veydan-messenger-app      module   yes  crates/build-cfg crates/core crates/lock crates/sync crates/sync-host crates/shell crates/client-tls crates/messenger/core crates/messenger/archive crates/messenger/runtime crates/messenger/notify crates/messenger/http crates/messenger/store crates/messenger/media crates/desktop-notify crates/tauri-plugin-veydan-push crates/tauri-plugin-veydan-call crates/tauri-plugin-veydan-media
+crates/communities               veydan-communities        module   yes  crates/build-cfg crates/core crates/lock crates/shell crates/pq crates/communities/core crates/messenger/core crates/messenger/links crates/messenger/media crates/messenger/transport crates/tauri-plugin-veydan-push crates/tauri-plugin-veydan-media
 crates/tor                       veydan-tor                module   yes  crates/build-cfg crates/core crates/shell
 crates/cloud                     veydan-cloud              module   yes  crates/build-cfg crates/core crates/shell crates/sync crates/recovery crates/lock crates/sync-host
 crates/tauri-plugin-veydan-push  tauri-plugin-veydan-push  plugin   yes  crates/build-cfg
@@ -385,10 +391,10 @@ done <<<"$product_plugins"
 #    module; where it would mislead, the command is named here one by one.
 owner() {
   case "$1" in
-    app_start_error|host_info|open_url|clipboard_write_text|update_supported|update_check|update_open|updater_check|updater_install|app_relaunch|window_minimize|media_grant_access) echo shell ;;
+    app_start_error|host_info|open_url|clipboard_write_text|update_supported|update_check|update_open|update_required|update_required_open|update_required_check|update_required_shown|update_required_busy|updater_check|updater_install|app_relaunch|window_minimize|media_grant_access) echo shell ;;
     tray_*|app_locale_*|modules_*|labels_*|chrome_*|files_*|shares_*) echo shell ;;
     demo_seed|app_clear_data) echo shell ;;
-    lock_*|vault_replaced_keys|vault_replaced_keys_open) echo shell ;;
+    lock_*|vault_replaced_keys|vault_replaced_keys_open|vault_replaced_keys_give_up) echo shell ;;
     sync_conflict_get|sync_conflict_resolve|sync_attachment_cancel) echo notes ;;
     sync_profile_files_take_remote|sync_profile_files_push_mine) echo browser ;;
     sync_*) echo shell ;;
@@ -482,7 +488,13 @@ scan_tables
 #    the key distribution of the platform, crates/keydist (platform-spec.md 6.1,
 #    communities-keydist.md); the store and the media take the gate that
 #    closes their connections and lets their file locks go before an
-#    iPhone freezes the app, crates/sqlite-gate.
+#    iPhone freezes the app, crates/sqlite-gate; the HTTP and the transport
+#    take the crypto providers of the TLS a client opens (the hybrid
+#    post-quantum key exchange first), crates/client-tls.
+#    The crates that seal and open to a person (giftwrap, the one place a
+#    gift wrap is built and opened; dm, ingress, groups, notify, runtime)
+#    take the post-quantum half of a seal, crates/pq, and so does identity,
+#    which keeps the post-quantum secret of the account beside its key.
 #    Nothing else of VLink, and no other crate, may follow.
 #    The crate in crates/messenger/<x> is the package messenger-<x>.
 #    Per-crate allow-list of dependencies inside the messenger:
@@ -498,9 +510,12 @@ allowed() {
     store)     echo "messenger-core messenger-richtext" ;;
     transport) echo "messenger-core messenger-http messenger-vlink" ;;
     identity)  echo "messenger-core messenger-store" ;;
-    ingress)   echo "messenger-core messenger-store messenger-identity" ;;
+    # giftwrap: the seal and the opening of a gift wrap, both forms; it
+    # takes nostr and crates/pq, nothing of the messenger.
+    giftwrap)  echo "" ;;
+    ingress)   echo "messenger-core messenger-store messenger-identity messenger-giftwrap" ;;
     contacts)  echo "messenger-core messenger-store messenger-http messenger-richtext messenger-avatar" ;;
-    dm)        echo "messenger-core messenger-store messenger-contacts messenger-links messenger-richtext" ;;
+    dm)        echo "messenger-core messenger-store messenger-contacts messenger-links messenger-richtext messenger-giftwrap" ;;
     media)     echo "messenger-core messenger-store messenger-http messenger-avatar" ;;
     groups)    echo "messenger-core messenger-store messenger-media messenger-dm messenger-links messenger-contacts messenger-richtext" ;;
     push)      echo "messenger-core messenger-http" ;;
@@ -508,14 +523,14 @@ allowed() {
     # open with a conversation key (the focus content, the blob of a sealed
     # push); evidence itself takes no crate of the messenger, no cycle.
     presence)  echo "messenger-core messenger-store messenger-evidence" ;;
-    notify)    echo "messenger-core messenger-store messenger-ingress messenger-contacts messenger-dm messenger-groups messenger-media messenger-transport messenger-vlink messenger-presence messenger-evidence" ;;
+    notify)    echo "messenger-core messenger-store messenger-ingress messenger-contacts messenger-dm messenger-groups messenger-media messenger-transport messenger-vlink messenger-presence messenger-evidence messenger-giftwrap" ;;
     calls)     echo "messenger-core messenger-store messenger-dm messenger-vlink" ;;
-    runtime)   echo "messenger-core messenger-store messenger-transport messenger-identity messenger-ingress messenger-contacts messenger-dm messenger-media messenger-groups messenger-links messenger-preview messenger-push messenger-notify messenger-vlink messenger-http messenger-presence messenger-richtext messenger-avatar messenger-calls messenger-rtc messenger-evidence messenger-archive" ;;
+    runtime)   echo "messenger-core messenger-store messenger-transport messenger-identity messenger-ingress messenger-contacts messenger-dm messenger-media messenger-groups messenger-links messenger-preview messenger-push messenger-notify messenger-vlink messenger-http messenger-presence messenger-richtext messenger-avatar messenger-calls messenger-rtc messenger-evidence messenger-archive messenger-giftwrap" ;;
     # The archive of the conversation in the sync storage: types and pure
     # logic; the handler of the sync entities is in messenger-app
     # (messenger-spec.md 4.2, messenger-archive-plan.md).
     archive)   echo "messenger-core messenger-store" ;;
-    testkit)   echo "messenger-core messenger-store messenger-runtime messenger-notify messenger-dm messenger-groups messenger-vlink messenger-calls messenger-rtc" ;;
+    testkit)   echo "messenger-core messenger-store messenger-runtime messenger-notify messenger-dm messenger-groups messenger-vlink messenger-calls messenger-rtc messenger-giftwrap" ;;
     rtc)       echo "messenger-core messenger-calls" ;;
     # The audit stand: a program of checks over real runtimes, shipped in
     # no product; it takes the runtime and the testkit as a host would.
@@ -536,6 +551,9 @@ allowed() {
   fi
   if is_tauri "$dep"; then say "$crate: depends on $dep ($kind)"; fi
   case "$dep" in
+    # The pure crate of the post-quantum seal is no crate of the host: its
+    # path is checked below (crates/pq).
+    veydan-pq) ;;
     veydan-*|veydanspace) say "$crate: depends on $dep, a crate of the host" ;;
   esac
   case "$path" in
@@ -560,6 +578,16 @@ allowed() {
     crates/sqlite-gate)
       case "$crate" in
         store|media) ;;
+        *) say "$crate: path dependency outside crates/messenger ('$path')" ;;
+      esac ;;
+    crates/client-tls)
+      case "$crate" in
+        http|transport) ;;
+        *) say "$crate: path dependency outside crates/messenger ('$path')" ;;
+      esac ;;
+    crates/pq)
+      case "$crate" in
+        identity|giftwrap|dm|ingress|groups|notify|runtime) ;;
         *) say "$crate: path dependency outside crates/messenger ('$path')" ;;
       esac ;;
     *) say "$crate: path dependency outside crates/messenger ('$path')" ;;

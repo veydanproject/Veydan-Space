@@ -178,6 +178,61 @@ export interface OnboardingStep {
   visible?: () => boolean;
 }
 
+/**
+ * What a way of «Забыл пароль» another module gives the lock screen is
+ * given (`ModuleDef.lockRecover`). It draws its own steps inside the card of
+ * the recovery and reaches the lock only through its own commands.
+ */
+export interface LockRecoverProps {
+  /** Back to the 12 words of the lock's own way. */
+  onback: () => void;
+  /**
+   * The lock is open: the 12 words, shown once more to be written down
+   * (the key did not change), and a line the module adds under them.
+   */
+  onunlocked: (words: string, note: string | null) => void;
+}
+
+/**
+ * A way of «Забыл пароль» for a lock whose second wrap is the 12 words: the
+ * trusted people of the cloud put the words together. The core offers it
+ * under the field of the words and opens it again on the locked screen
+ * while a request of it runs on this device.
+ */
+export interface LockRecoverWay {
+  /** The link under the field of the words; a key of the desktop dictionary, which the lock screen reads on both platforms. */
+  title: TranslationKey;
+  component: Component<LockRecoverProps>;
+  /** Whether a request of this way runs on this device and the screen should show it. */
+  running: () => Promise<boolean>;
+  /** The lock opened another way: what runs is let go. */
+  forget: () => Promise<void>;
+}
+
+/**
+ * A save of this device's data a module offers the screen of an update the
+ * network asks for (platform-spec 14.8, core/UpdateRequiredExport): the save
+ * the product already has, through the module's own commands, so that the
+ * core names none of them (17.1). The screen offers the first of the
+ * product's saves, by `order`, that is ready. Both of now are commands of a
+ * computer — the backup of Space (10), the export of the notes (20) — and are
+ * given by `entry/desktop.ts` alone.
+ */
+export interface DataSave {
+  /** The button, named by what it does; a key of the desktop dictionary. */
+  title: TranslationKey;
+  order: number;
+  /** Whether it can save now (the backup: a folder and a passphrase set up). Default: it can; a failure is a no. */
+  ready?: () => Promise<boolean>;
+  /** The save, with the lock open: the path of what it wrote, '' when the person turned back. */
+  run: () => Promise<string>;
+  /**
+   * It holds the module's own data alone (the notes): where the product keeps
+   * passwords or chats too, the screen says that they are not in it.
+   */
+  part?: boolean;
+}
+
 /** Who the account of the product is on this device. */
 export interface AccountProfile {
   npub: string;
@@ -483,17 +538,38 @@ export interface ModuleDef {
    */
   bug?: BugSender;
   /**
-   * The last resort of the lock form when the synced vault cannot be opened:
-   * the owner of the key's data deletes it and the lock gets a new key under
-   * the same secret (section 8; pass: `password_vault_reset`). Offered only
-   * where a module provides it.
+   * The last resort of the lock form when the synced vault cannot be opened
+   * (a mismatch): the lock gets a new key under the same secret, carries
+   * there what a key at hand reads, and the owner of the key's data deletes
+   * the entries nothing reads — on every device, since the deletes sync
+   * (section 8; pass: `password_vault_reset`). Offered only where a module
+   * provides it; the lock refuses it for a vault it opens
+   * (`ERR_NOT_MISMATCH`, 2026-12-09) and, while the vault has a recovery
+   * key that would read what goes, without `recoveryUnused`, the person's
+   * word that it is not to be had (`recovery_unused`).
    */
-  vaultReset?: (secret: string) => Promise<void>;
+  vaultReset?: (secret: string, recoveryUnused: boolean) => Promise<void>;
   /**
-   * A paragraph the confirmation of that reset adds: what of this module goes
-   * with the key (the messenger's key on this device).
+   * The boxes of the lock this module keeps values in (`messenger`,
+   * `communities`, `cloud`, `recovery_shares`): the give-up names what the
+   * module loses when one of them is among those the lock says would lose
+   * values (`LockStatus.give_up_boxes`), whether or not the module is
+   * switched on — the boxes stay with it off (platform-spec 8).
    */
-  vaultResetNote?: Key;
+  vaultBoxes?: readonly string[];
+  /**
+   * A paragraph of what of this module goes when its boxes of the vault
+   * (`vaultBoxes`) are given up: the give-up of the locked screen
+   * (`LockRescue`) and the demo wipe show these notes. The reset of the
+   * vault does not: it deletes no box value (what nothing reads refuses it
+   * until the give-up), so its confirmation only says that the other keys
+   * stay. The messenger: its key on this device; Communities: the keys of
+   * channels; Veydan Cloud: the 12 words and the shares kept for friends. A
+   * function gives the paragraphs for the boxes that lose values (`lost`)
+   * as the module's state has them now (the messenger: whether a copy of
+   * its protection key is kept, D19); read with `vaultResetNotes`.
+   */
+  vaultResetNote?: Key | ((lost: readonly string[]) => Key[]);
 
   // Stage 8 additions (platform-spec 18.1): what the shells needed beyond 11.1.
 
@@ -610,4 +686,21 @@ export interface ModuleDef {
   setup?: SetupItem[];
   /** The module owns the key of the product's account and answers for it. */
   account?: AccountSource;
+  /** A way of «Забыл пароль» on the lock screen beside the 12 words. */
+  lockRecover?: LockRecoverWay;
+  /** Desktop: the save of this device's data on the screen of an update the network asks for (14.8). */
+  dataSave?: DataSave;
+}
+
+/**
+ * The paragraphs of what a module loses when the boxes of the vault are given up (`ModuleDef.vaultResetNote`), as
+ * of now. `lost`: the boxes that would lose values (`LockStatus.give_up_boxes`) — none of the module's
+ * (`ModuleDef.vaultBoxes`) among them, it loses nothing; left out, every box goes (the demo data).
+ */
+export function vaultResetNotes(m: Pick<ModuleDef, 'vaultResetNote' | 'vaultBoxes'>, lost?: readonly string[]): Key[] {
+  const own = m.vaultBoxes ?? [];
+  const going = lost ? own.filter((b) => lost.includes(b)) : own;
+  if (lost && going.length === 0) return [];
+  const note = m.vaultResetNote;
+  return typeof note === 'function' ? note(going) : note ? [note] : [];
 }

@@ -18,6 +18,8 @@
 //!   (and `VEYDAN_TEST_RELAY_KEY`), for a test that only needs a URL.
 //! - [`open_dm`]: a gift wrap opened into the `DmInbound` ingress would
 //!   make of it, for tests that pass wraps between parties.
+//! - [`StalledPq`]: a source of post-quantum keys whose relays stay
+//!   silent, for a service that must not wait for them.
 //!
 //! The `messenger-cli` binary (src/bin) drives `MessengerRuntime` headless.
 
@@ -36,7 +38,6 @@ use messenger_core::outbound::WireEvent;
 use messenger_core::traits::RelayStatusSnapshot;
 use messenger_core::{Ack, DmInbound, EventId, EventSource, MessengerError, Outbound, PubKey, RawEvent, RelayUrl, Result, SecretStore, Timestamp, Transport};
 use nostr::key::Keys;
-use nostr::nips::nip59::UnwrappedGift;
 use nostr::prelude::Event;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -44,24 +45,82 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 /// In-memory `SecretStore`. `locked()` makes every access fail with
-/// `SecretsLocked`, mirroring a host whose vault is closed.
+/// `SecretsLocked`, mirroring a host whose vault is closed;
+/// [`Self::fail_next_get`] makes one read fail as the database of the
+/// host's vault does when it is busy (`Storage`);
+/// [`Self::spoil`] makes a value one no key of the vault decrypts
+/// (`Crypto`, every read, until it is written again or [`Self::heal`]ed);
+/// [`Self::fail_every_get`] makes every read fail with `Storage`;
+/// [`Self::before_next_put`] runs something inside the next write, before
+/// the value is stored — what else happens on the device meanwhile.
 #[derive(Default)]
 pub struct MemorySecretStore {
     unlocked: Mutex<bool>,
     map: Mutex<HashMap<String, Vec<u8>>>,
+    /// Keys whose next read fails, once each.
+    failing: Mutex<Vec<String>>,
+    /// Keys whose value is there and does not decrypt.
+    spoilt: Mutex<Vec<String>>,
+    /// Every read fails with `Storage`.
+    every_get_fails: Mutex<bool>,
+    /// Runs inside the next write, before the value is stored.
+    before_put: Mutex<Option<BeforePut>>,
 }
+
+type BeforePut = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 impl MemorySecretStore {
     pub fn unlocked() -> Self {
-        Self { unlocked: Mutex::new(true), map: Mutex::default() }
+        Self { unlocked: Mutex::new(true), ..Self::default() }
     }
 
     pub fn locked() -> Self {
-        Self { unlocked: Mutex::new(false), map: Mutex::default() }
+        Self::default()
     }
 
     pub fn set_unlocked(&self, on: bool) {
         *self.unlocked.lock().unwrap() = on;
+    }
+
+    /// The next read of `key` fails with `Storage`, as a read of the
+    /// host's vault does when its database cannot answer
+    /// (`HostSecretStore`: `veydan_lock::Error::Db`); the one after it
+    /// reads again.
+    pub fn fail_next_get(&self, key: &str) {
+        self.failing.lock().unwrap().push(key.to_string());
+    }
+
+    /// The next write waits for `meanwhile` before it stores its value: a
+    /// write of the host's vault takes its time, and other work of the
+    /// device (a removal of the identity by the watcher of the lock) runs
+    /// beside it.
+    pub fn before_next_put<F>(&self, meanwhile: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        *self.before_put.lock().unwrap() = Some(Box::new(move || Box::pin(meanwhile())));
+    }
+
+    /// The value under `key` is there and no longer decrypts, as an entry
+    /// of the host's vault does whose ciphertext or key went bad
+    /// (`HostSecretStore`: `veydan_lock::Error::DecryptFailed`, told as
+    /// `Crypto`): every read fails so until the key is written again.
+    pub fn spoil(&self, key: &str) {
+        self.map.lock().unwrap().entry(key.to_string()).or_default();
+        self.spoilt.lock().unwrap().push(key.to_string());
+    }
+
+    /// The spoilt value under `key` reads again, as it was, with no write
+    /// of the messenger: what the host's vault does when it moves a value
+    /// to its open key (`veydan_lock::Lock::open_replaced_keys`).
+    pub fn heal(&self, key: &str) {
+        self.spoilt.lock().unwrap().retain(|k| k != key);
+    }
+
+    /// While `on`, every read fails with `Storage`, as the database of the
+    /// host's vault does when it cannot answer.
+    pub fn fail_every_get(&self, on: bool) {
+        *self.every_get_fails.lock().unwrap() = on;
     }
 
     fn guard(&self) -> Result<()> {
@@ -77,17 +136,36 @@ impl MemorySecretStore {
 impl SecretStore for MemorySecretStore {
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.guard()?;
+        if *self.every_get_fails.lock().unwrap() {
+            return Err(MessengerError::Storage("database is locked".into()));
+        }
+        {
+            let mut failing = self.failing.lock().unwrap();
+            if let Some(at) = failing.iter().position(|k| k == key) {
+                failing.remove(at);
+                return Err(MessengerError::Storage("database is locked".into()));
+            }
+        }
+        if self.spoilt.lock().unwrap().iter().any(|k| k == key) {
+            return Err(MessengerError::Crypto("could not decrypt this entry".into()));
+        }
         Ok(self.map.lock().unwrap().get(key).cloned().map(Zeroizing::new))
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
         self.guard()?;
+        let meanwhile = self.before_put.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile().await;
+        }
+        self.spoilt.lock().unwrap().retain(|k| k != key);
         self.map.lock().unwrap().insert(key.to_string(), value.to_vec());
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
         self.guard()?;
+        self.spoilt.lock().unwrap().retain(|k| k != key);
         self.map.lock().unwrap().remove(key);
         Ok(())
     }
@@ -106,8 +184,14 @@ pub fn wrap_recipients(event: &WireEvent) -> Vec<PubKey> {
 /// Open a gift wrap with `keys` into what ingress would hand the DM
 /// handlers. `None` when the wrap is not addressed to these keys.
 pub fn open_dm(keys: &Keys, event: &WireEvent, via_sync: bool) -> Option<DmInbound> {
+    open_dm_with(keys, None, event, via_sync)
+}
+
+/// [`open_dm`] on a device that holds the post-quantum secret `kem`: a
+/// wrap under the hybrid seal opens too. By the opener ingress uses.
+pub fn open_dm_with(keys: &Keys, kem: Option<&messenger_giftwrap::KemSecret>, event: &WireEvent, via_sync: bool) -> Option<DmInbound> {
     let ev: Event = serde_json::from_value(event.json.clone()).ok()?;
-    let u = UnwrappedGift::from_gift_wrap(keys, &ev).ok()?;
+    let u = messenger_giftwrap::open(keys, kem, &ev).ok()?;
     let mut rumor = u.rumor.clone();
     rumor.ensure_id();
     let url = RelayUrl::parse("wss://r.example").unwrap();
@@ -137,7 +221,56 @@ pub fn open_dm(keys: &Keys, event: &WireEvent, via_sync: bool) -> Option<DmInbou
             .filter_map(|t| t.as_slice().get(1))
             .next()
             .cloned(),
+        hybrid: u.hybrid,
     })
+}
+
+/// A source of post-quantum keys (`messenger_dm::PqDirectory`) of a
+/// device that does not know the key record of its own account yet and
+/// whose relays say nothing: whoever asks for that key and is ready to
+/// wait (`Ask::Wait`) is kept until [`StalledPq::let_go`], and is then
+/// told the account has none. It holds no key of anybody, and a question
+/// that does not wait is answered at once.
+#[derive(Default)]
+pub struct StalledPq {
+    waiting: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::Notify,
+    let_go: std::sync::atomic::AtomicBool,
+}
+
+impl StalledPq {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// How many questions about the own key came ready to wait.
+    pub fn waited(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The relays answered: everybody kept goes on, and nobody is kept
+    /// from now on.
+    pub fn let_go(&self) {
+        self.let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.open.notify_waiters();
+    }
+}
+
+#[async_trait::async_trait]
+impl messenger_dm::PqDirectory for StalledPq {
+    async fn key_of(&self, me: &PubKey, whom: &PubKey, _server: Option<&str>, ask: messenger_dm::Ask) -> messenger_core::Result<Option<messenger_giftwrap::KemPublicKey>> {
+        if whom != me || ask == messenger_dm::Ask::Held {
+            return Ok(None);
+        }
+        self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let opened = self.open.notified();
+            if self.let_go.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(None);
+            }
+            opened.await;
+        }
+    }
 }
 
 /// Records outbound traffic and feeds inbound events on demand.

@@ -57,7 +57,7 @@ impl Phone {
     /// The app stored this message itself (it was running when it came).
     async fn app_received(&self, event: &serde_json::Value) {
         let raw = raw(event);
-        let messenger_core::Inbound::Dm(dm) = messenger_ingress::classify(&raw, Some(&self.keys)) else { panic!("a dm") };
+        let messenger_core::Inbound::Dm(dm) = messenger_ingress::classify(&raw, Some(&self.keys), None) else { panic!("a dm") };
         self.dm.apply_inbound(dm, &self.ctx()).await.unwrap();
     }
 
@@ -229,7 +229,7 @@ async fn a_stranger_is_a_request_once_and_nothing_the_second_time() {
     // The app holds the second one back, hidden, until the old episode ends:
     // a copy of a held row is stored but was never shown, so the push is quiet too.
     phone.app_received(&second).await;
-    let messenger_core::Inbound::Dm(held) = messenger_ingress::classify(&raw(&second), Some(&phone.keys)) else { panic!("a dm") };
+    let messenger_core::Inbound::Dm(held) = messenger_ingress::classify(&raw(&second), Some(&phone.keys), None) else { panic!("a dm") };
     let row = messenger_store::messages::get(&phone.store, held.rumor_id.as_hex()).await.unwrap();
     assert!(row.is_some_and(|r| r.is_hidden), "the second message is stored, hidden");
     assert_eq!(quiet(phone.describe(dm_push(&second)).await), Reason::NotForMe);
@@ -269,7 +269,7 @@ async fn what_a_stranger_may_not_say_before_an_answer_is_quiet() {
     assert_eq!(quiet(phone.describe(dm_push(&request)).await), Reason::Request, "a thousand characters still go");
     // An edit or a delete of the request, which the app drops unstored.
     phone.app_received(&request).await;
-    let messenger_core::Inbound::Dm(stored) = messenger_ingress::classify(&raw(&request), Some(&phone.keys)) else { panic!("a dm") };
+    let messenger_core::Inbound::Dm(stored) = messenger_ingress::classify(&raw(&request), Some(&phone.keys), None) else { panic!("a dm") };
     let id = stored.rumor_id.as_hex().to_string();
     for envelope in [Envelope::edit(&id, "see https://evil.example"), Envelope::edit(&id, "plain"), Envelope::delete(&id)] {
         let event = dm_from(&stranger, &phone, &envelope, 1_000_001);
@@ -338,6 +338,241 @@ async fn blocked_muted_and_my_own_messages() {
         .unwrap()
         .json;
     assert_eq!(quiet(phone.describe(dm_push(&mine)).await), Reason::Own);
+}
+
+/// A message under the hybrid seal (internal/messenger-wire.md §0,
+/// «Внешний слой обёртки») is told as any other when the bundle carries
+/// the post-quantum secret of the account or one it replaced; with no
+/// key that opens it, on a device that holds no secret or is to be
+/// confirmed, the phone says that something came, without a word of it,
+/// and leaves nothing for the app: the app keeps the wrap to wait when a
+/// relay brings it. On a device that holds the secret of its account a
+/// hybrid wrap its keys do not open is nothing, as a NIP-44 wrap that
+/// does not open is: anyone can publish one (task По, round 2, of
+/// internal/pq-plan.md).
+#[tokio::test]
+async fn a_hybrid_message_is_told_with_the_secret_in_the_bundle_and_as_something_that_came_without_it() {
+    use messenger_dm::wrap::{wrap_as_to, wrap_expiring_to, SealTo};
+    let phone = Phone::new().await;
+    let alice = Keys::generate();
+    befriend(&phone, &alice, "Al").await;
+    phone.app_received(&dm_from(&alice, &phone, &Envelope::control("dm_accept"), 999_999)).await;
+    let pq = veydan_pq::PqIdentity { secret: veydan_pq::AccountSecret::from_bytes([7; 32]), generation: 1 };
+    let other = veydan_pq::PqIdentity { secret: veydan_pq::AccountSecret::from_bytes([8; 32]), generation: 2 };
+    let to = SealTo { peer: Some(pq.secret.kem().public_key().clone()), me: None };
+    let event = wrap_as_to(&alice, phone.me(), &Envelope::text("for the two keys").encode(), now(), None, Wake::Peer, &to).unwrap().to_peer.json;
+    assert!(event["content"].as_str().unwrap().starts_with('U'), "the hybrid outer layer");
+    let inbox = MessengerConfig::new(phone.dir.path().join("messenger")).push_inbox_dir();
+
+    // No secret in the bundle: something came, of a chat nobody can
+    // name, and nothing is left.
+    let said = plain(phone.describe(dm_push(&event)).await);
+    assert_eq!((said.kind, said.chat, said.title), (messenger_notify::ChatKind::Dm, None, None));
+    assert!(said.waits, "the phone is told it is a wrap that waits for the secret");
+    // A secret of another generation on a device the app knew is to be
+    // confirmed (`pq_state` «wait»): the same.
+    let stale = phone.bundle().await.with_pq(Some(&other));
+    let waiting = stale.clone().with_pq_state(Some(messenger_notify::PQ_STATE_WAIT));
+    let said = plain(phone.describe_with(&waiting, dm_push(&event)).await);
+    assert_eq!((said.kind, said.chat, said.title), (messenger_notify::ChatKind::Dm, None, None));
+    assert!(messenger_ingress::push_inbox::take(&inbox).is_empty(), "a wrap that did not open is not left as a message shown");
+    // The same secret on a device that holds the secret of its account
+    // as far as the app knew: what its keys do not open is nothing. So
+    // is a wrap a stranger sealed to a key nobody holds, for the bundle
+    // that opens the real one; a word this build does not know changes
+    // neither answer.
+    assert_eq!(quiet(phone.describe_with(&stale, dm_push(&event)).await), Reason::Invalid);
+    assert_eq!(quiet(phone.describe_with(&stale.clone().with_pq_state(Some("later")), dm_push(&event)).await), Reason::Invalid);
+    assert!(plain(phone.describe_with(&phone.bundle().await.with_pq_state(Some("later")), dm_push(&event)).await).chat.is_none());
+    let stranger = Keys::generate();
+    let nobody = SealTo { peer: Some(veydan_pq::AccountSecret::from_bytes([9; 32]).kem().public_key().clone()), me: None };
+    let junk = wrap_as_to(&stranger, phone.me(), &Envelope::text("junk").encode(), now(), None, Wake::Peer, &nobody).unwrap().to_peer.json;
+    let ready = phone.bundle().await.with_pq(Some(&pq)).with_pq_earlier(std::slice::from_ref(&other));
+    assert_eq!(quiet(phone.describe_with(&ready, dm_push(&junk)).await), Reason::Invalid);
+    assert!(plain(phone.describe(dm_push(&junk)).await).chat.is_none(), "a device without the secret cannot tell it from a message");
+    assert!(messenger_ingress::push_inbox::take(&inbox).is_empty());
+
+    let with = phone.bundle().await.with_pq(Some(&pq));
+    let notice = shown(phone.describe_with(&with, dm_push(&event)).await);
+    assert_eq!(notice.body, Some(Body::Text { text: "for the two keys".into() }));
+    assert_eq!(notice.title, "Al");
+    // Sealed to the key of the secret this one replaced (decision D21).
+    let replaced = phone.bundle().await.with_pq(Some(&other)).with_pq_earlier(std::slice::from_ref(&pq));
+    assert_eq!(shown(phone.describe_with(&replaced, dm_push(&event)).await).body, Some(Body::Text { text: "for the two keys".into() }));
+    messenger_ingress::push_inbox::take(&inbox);
+
+    // A NIP-44 message is told with or without the secret.
+    let classic = dm_from(&alice, &phone, &Envelope::text("as before"), now());
+    assert_eq!(shown(phone.describe_with(&with, dm_push(&classic)).await).body, Some(Body::Text { text: "as before".into() }));
+    assert_eq!(shown(phone.describe(dm_push(&classic)).await).body, Some(Body::Text { text: "as before".into() }));
+
+    // A call under the hybrid seal rings with the secret.
+    let invite = Envelope::call_invite("0123456789abcdef0123456789abcdef", "audio", "v=0", vec![], false);
+    let ring = wrap_expiring_to(&alice, phone.me(), &invite.encode(), now(), now() + 60, &to).unwrap().to_peer.json;
+    let call = || push_with(&[("type", "dm"), ("call", "1"), ("event", &ring.to_string())]);
+    assert!(matches!(phone.describe_with(&with, call()).await, Outcome::Call(_)));
+    messenger_ingress::push_inbox::take(&inbox);
+    // Without the secret nobody knows it is a call, or whose: something
+    // came, under any settings, and nothing rings. The answer says it is
+    // a wrap that waits for the secret, so the phone shows that something came where it
+    // would drop a push marked as a call that it could not open.
+    for said in [
+        plain(phone.describe(call()).await),
+        plain(phone.describe_with(&waiting, call()).await),
+        plain(phone.describe_with(&KeyBundle::for_calls_only(&phone.keys), call()).await),
+    ] {
+        assert!(said.chat.is_none());
+        assert!(said.waits, "a call push in a wrap that waits for the secret is told so");
+        let json = serde_json::to_value(Outcome::Plain(said)).unwrap();
+        assert_eq!((json["outcome"].as_str(), json["waits"].as_bool()), (Some("plain"), Some(true)), "the phone reads the mark");
+    }
+    // With a secret that does not open it, on a device that holds the
+    // secret of its account, it is nothing.
+    assert_eq!(quiet(phone.describe_with(&stale, call()).await), Reason::Invalid);
+    assert!(plain(phone.describe_with(&KeyBundle::for_calls_only(&phone.keys), dm_push(&event)).await).chat.is_none());
+    assert!(messenger_ingress::push_inbox::take(&inbox).is_empty());
+}
+
+/// Row 152 of internal/pq-plan.md: the push server marks the end of a
+/// ringing as a call too (`["call", "0"]` on the outside), so a device
+/// whose keys do not open the hybrid wrap — no secret of the account, or
+/// one to be confirmed — was told «something came» for the end of every
+/// call, as it is for a ring it cannot read. The outside says it is an
+/// end: that is quiet, whatever the settings, and the ring beside it
+/// still says that something came; a device that opens the end stops its
+/// ringing as ever. The same with a push of an old server (no word of its
+/// own about an end) or without the mark of a call.
+#[tokio::test]
+async fn a_call_end_in_a_hybrid_wrap_this_device_cannot_open_says_nothing() {
+    use messenger_dm::wrap::{wrap_expiring_to, wrap_note_as_to, SealTo};
+    let phone = Phone::new().await;
+    let alice = Keys::generate();
+    befriend(&phone, &alice, "Al").await;
+    phone
+        .app_received(&dm_from(
+            &alice,
+            &phone,
+            &Envelope::control("dm_accept"),
+            999_999,
+        ))
+        .await;
+    let pq = veydan_pq::PqIdentity {
+        secret: veydan_pq::AccountSecret::from_bytes([7; 32]),
+        generation: 1,
+    };
+    let kem = pq.secret.kem().public_key().clone();
+    let id = "0123456789abcdef0123456789abcdef";
+    let at = now();
+    // Alice's end of her call, sealed to my key; and the copy of my own
+    // answer for my other devices, sealed to the key of my account.
+    let to_me = SealTo {
+        peer: Some(kem.clone()),
+        me: None,
+    };
+    let theirs = wrap_note_as_to(
+        &alice,
+        phone.me(),
+        &Envelope::call_end(id, "ended", None).encode(),
+        at,
+        Some(at + 300),
+        Wake::CallEnd,
+        None,
+        &to_me,
+    )
+    .unwrap()
+    .to_peer
+    .json;
+    let mine_to = SealTo {
+        peer: None,
+        me: Some(kem.clone()),
+    };
+    let mine = wrap_note_as_to(
+        &phone.keys,
+        pk(&alice),
+        &Envelope::call_answer(id, "v=0", vec![]).encode(),
+        at,
+        Some(at + 300),
+        Wake::Nobody,
+        Some(Wake::CallEnd),
+        &mine_to,
+    )
+    .unwrap()
+    .to_self
+    .unwrap()
+    .json;
+    let invite = Envelope::call_invite(id, "audio", "v=0", vec![], false);
+    let ring = wrap_expiring_to(&alice, phone.me(), &invite.encode(), at, at + 60, &to_me)
+        .unwrap()
+        .to_peer
+        .json;
+    for event in [&theirs, &mine, &ring] {
+        assert!(
+            event["content"].as_str().unwrap().starts_with('U'),
+            "the hybrid outer layer"
+        );
+    }
+    let marked = |event: &serde_json::Value| {
+        push_with(&[("type", "dm"), ("call", "1"), ("event", &event.to_string())])
+    };
+    let waiting = phone
+        .bundle()
+        .await
+        .with_pq_state(Some(messenger_notify::PQ_STATE_WAIT));
+    let other = veydan_pq::PqIdentity {
+        secret: veydan_pq::AccountSecret::from_bytes([8; 32]),
+        generation: 2,
+    };
+    let stale_waiting = phone
+        .bundle()
+        .await
+        .with_pq(Some(&other))
+        .with_pq_state(Some(messenger_notify::PQ_STATE_WAIT));
+    let calls_only = KeyBundle::for_calls_only(&phone.keys);
+    for bundle in [
+        phone.bundle().await,
+        waiting,
+        stale_waiting,
+        calls_only.clone(),
+    ] {
+        for end in [&theirs, &mine] {
+            assert_eq!(
+                quiet(phone.describe_with(&bundle, marked(end)).await),
+                Reason::NotAMessage,
+                "a marked push of an end"
+            );
+        }
+        // The ring beside it is still something that came.
+        assert!(plain(phone.describe_with(&bundle, marked(&ring)).await).waits);
+    }
+    // A push without the mark is opened where messages are, and its end
+    // is quiet the same (with keys for calls alone it is not opened).
+    for end in [&theirs, &mine] {
+        assert_eq!(
+            quiet(phone.describe(dm_push(end)).await),
+            Reason::NotAMessage
+        );
+    }
+    // Under «no content» too.
+    Settings {
+        content: Content::None,
+        lockscreen_hidden: true,
+    }
+    .save(&phone.store)
+    .await
+    .unwrap();
+    assert_eq!(
+        quiet(phone.describe(marked(&theirs)).await),
+        Reason::NotAMessage
+    );
+    assert!(plain(phone.describe(marked(&ring)).await).waits);
+    Settings::default().save(&phone.store).await.unwrap();
+    // With the secret the end opens and stops the ringing, as ever.
+    let with = phone.bundle().await.with_pq(Some(&pq));
+    for end in [&theirs, &mine] {
+        assert!(
+            matches!(phone.describe_with(&with, marked(end)).await, Outcome::CallEnd(e) if e.call_id == id)
+        );
+    }
 }
 
 #[tokio::test]
@@ -597,6 +832,7 @@ async fn my_own_group_message_edits_and_unknown_keys() {
     let other = messenger_groups::GroupKey::generate().unwrap();
     let sealed = group_message(&gid, &other, &bob, &Envelope::text("?"), 1_000_002);
     let p = plain(phone.describe(group_push(&gid, &sealed)).await);
+    assert!(!p.waits, "a group key this device lacks is no wrap that waits for the secret");
     assert_eq!(p.title.as_deref(), Some("Пуш-тест"));
     assert_eq!(p.chat.as_deref(), Some(format!("group:{gid}").as_str()));
 }

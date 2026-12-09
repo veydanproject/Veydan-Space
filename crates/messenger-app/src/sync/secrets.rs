@@ -17,8 +17,9 @@
 //!
 //! A deletion is an op with `deleted` and the payload `{}`. It is sent only
 //! for a group forgotten here (`ArchiveSync::forget_scope`), never because a
-//! secret is missing from the box: a box emptied by a reset of the lock
-//! must not take the keys from the other devices.
+//! secret is missing from the box: a box emptied by giving up what nothing
+//! reads, or by the demo data, must not take the keys from the other
+//! devices (a reset of the vault carries the box to its new key).
 //!
 //! Apply puts a secret the box lacks and never overwrites one it has, and
 //! tells the runtime of a key put (`group_secret_arrived`: the messages

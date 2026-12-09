@@ -1290,6 +1290,16 @@ mod tests {
     }
 
     #[test]
+    fn a_call_node_is_called_with_the_hybrid_post_quantum_key_exchange_first() {
+        // The pinned provider of the nodes: a node of this version agrees
+        // on the hybrid (its own tests: services/call, the control port),
+        // an older one on X25519 in the same round trip.
+        let config = client_config(BridgeId::of_key(b"a node")).unwrap();
+        let groups: Vec<rustls::NamedGroup> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, pin::GROUPS);
+    }
+
+    #[test]
     fn credentials_become_ice_servers() {
         let c = creds(&["stun:203.0.113.7:3478", "turn:203.0.113.7:3478?transport=udp", "turns:203.0.113.7:443?transport=tcp"]);
         let servers = ice_servers_of(&c);

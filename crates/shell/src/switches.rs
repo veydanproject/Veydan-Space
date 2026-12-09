@@ -155,6 +155,23 @@ fn plan(
     Ok(change)
 }
 
+/// The answer of a switch refused while the update the network asks for
+/// stands in place of the app.
+pub(crate) const STILL_FOR_UPDATE: &str = "update_required";
+
+/// The modules [`Shell::start_modules`] starts: those on, in the order of
+/// the list; none while the app stands still for an update (`still`).
+fn starting<'a>(
+    parts: &'a [Part],
+    off: &BTreeSet<&'static str>,
+    still: bool,
+) -> impl Iterator<Item = &'a Part> + 'a {
+    let off = off.clone();
+    parts
+        .iter()
+        .filter(move |part| !still && is_on(parts, &off, part.id))
+}
+
 /// The modules off after a change from `before` to `after` in which the
 /// modules `failed` did not start: each module switched on goes back off
 /// when it, or a module that follows it, is among them.
@@ -265,6 +282,11 @@ impl Shell {
         if change.starting.is_empty() && change.stopping.is_empty() {
             return Ok(());
         }
+        // No module starts while the update the network asks for stands in
+        // place of the app (`required::follow`).
+        if !change.starting.is_empty() && crate::required::stands_still(&self.app) {
+            return Err(AppError::Other(STILL_FOR_UPDATE.into()));
+        }
         self.keep(off.clone()).await?;
         for index in &change.stopping {
             self.parts[*index].run_stop(&self.app).await;
@@ -345,15 +367,23 @@ impl Shell {
     /// Run `Module::start` of every module that is on, in the order of the
     /// list, once the app is set up. A module that fails does not keep the
     /// others from starting.
+    /// None while the update the network asks for stands in place of the
+    /// app (`required::follow`).
     pub(crate) async fn start_modules(&self) {
-        for part in &self.parts {
-            if !self.module_enabled(part.id) {
-                continue;
-            }
+        let off = self.switches.off();
+        let still = crate::required::stands_still(&self.app);
+        for part in starting(&self.parts, &off, still) {
             if let Err(e) = part.run_start(&self.app).await {
                 eprintln!("{}: start failed: {e}", part.id);
             }
         }
+    }
+
+    /// The update the network asks for stands in place of the app: the
+    /// modules stand still (`required::follow`), and a module's `stop` stops
+    /// all it runs, as on the way out; nothing of it starts.
+    pub fn stands_still(&self) -> bool {
+        crate::required::stands_still(&self.app)
     }
 
     /// The app is on its way out: `stop` then stops what a module that is
@@ -453,6 +483,21 @@ mod tests {
         // A module that follows one the product lacks is not on.
         let lonely = vec![part("capture", Switch::Follows("notes"))];
         assert!(!is_on(&lonely, &BTreeSet::new(), "capture"));
+    }
+
+    /// What `Shell::start_modules` starts: the modules on, in the order of
+    /// the list, and none while the app stands still for an update.
+    #[test]
+    fn no_module_starts_while_the_app_stands_still_for_an_update() {
+        let parts = space();
+        let off = set(&["notes", "messenger"]);
+        let ids = |still| {
+            starting(&parts, &off, still)
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), ["shell", "pass", "browser", "ssh", "backup"]);
+        assert!(ids(true).is_empty());
     }
 
     /// The setting as `get_json` reads it.

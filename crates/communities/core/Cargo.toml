@@ -27,6 +27,10 @@ messenger-media = { path = "../../messenger/media" }
 # The cover of a channel made as the picture of a group is: a square
 # JPEG of its center, from pixels alone.
 messenger-avatar = { path = "../../messenger/avatar" }
+# The one builder and opener of a gift wrap (both forms, NIP-44 and the
+# hybrid post-quantum one) and the keyring the messenger lends: every note
+# of the channels is sealed and opened there (internal/pq-plan.md, task 6).
+messenger-giftwrap = { path = "../../messenger/giftwrap" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -80,5 +84,7 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+# The post-quantum secret of an account in the tests (`testkit`).
+veydan-pq = { path = "../../pq" }
 tempfile = "3"
 zeroize = "1"

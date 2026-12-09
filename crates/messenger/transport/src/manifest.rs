@@ -26,7 +26,7 @@ use messenger_core::{MessengerError, PubKey, RelayUrl, Result};
 use messenger_vlink::BridgeRef;
 use nostr::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const FORMAT: &str = "veydan-messenger-manifest";
 pub const VERSION: u32 = 1;
@@ -101,6 +101,172 @@ pub struct Manifest {
     /// is written, and signed, as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned_groups: Vec<String>,
+    /// The versions of the apps the network asks to be updated
+    /// (internal/messenger-wire.md §1, «Обязательное обновление»): a list
+    /// of `{product, platform?, below, level, url?}`. Kept as it came, any
+    /// JSON at all: it is read by the shell of every product
+    /// (`crates/shell/src/required.rs`), which ignores an entry it cannot
+    /// read, so a mistake in it never makes a client refuse the manifest.
+    /// Here it is only carried, so that `sign` writes it as the document
+    /// had it, and checked there ([`check_updates`]): the tooling refuses
+    /// to sign an entry the apps would ignore. Absent in manifests written
+    /// before it, and left out when absent, so that such a manifest is
+    /// written, and signed, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<serde_json::Value>,
+}
+
+/// The products an entry of [`Manifest::updates`] may name.
+pub const UPDATE_PRODUCTS: [&str; 4] = ["space", "notes", "pass", "chat"];
+/// The platforms an entry of [`Manifest::updates`] may name.
+pub const UPDATE_PLATFORMS: [&str; 3] = ["desktop", "android", "ios"];
+/// The levels of an entry of [`Manifest::updates`].
+pub const UPDATE_LEVELS: [&str; 2] = ["block", "warn"];
+
+/// A `below` the apps read: exactly what `semver::Version::parse` takes
+/// (no `v`, no space, no leading zero), as `crates/shell/src/required.rs`.
+fn semver_shaped(text: &str) -> bool {
+    semver::Version::parse(text).is_ok()
+}
+
+/// The hosts of the project that serve its pages and downloads: the site
+/// and the web cabinet, not the hosts of the network (media, relays, push),
+/// which serve what users upload.
+pub const PROJECT_PAGE_HOSTS: [&str; 3] = ["veydan.net", "www.veydan.net", "my.veydan.net"];
+
+/// An address the button of an update may open: `https://`, no control
+/// character, no space or backslash, a host of lower-case letters, digits,
+/// dots and dashes alone (no user, no port), and that host a store (the App
+/// Store, Google Play), GitHub for the releases of a repository of the
+/// project (`/veydanproject/<repo>/releases` and below) or a page host of
+/// the project ([`PROJECT_PAGE_HOSTS`]). The same as
+/// `veydan_shell::required::allowed_url`.
+pub fn allowed_update_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return false;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    if host.is_empty()
+        || !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    match host {
+        "apps.apple.com" | "play.google.com" => true,
+        "github.com" => github_releases(path),
+        other => PROJECT_PAGE_HOSTS.contains(&other),
+    }
+}
+
+/// `/veydanproject/<repo>/releases`, or below it: a repository of the
+/// project, no `..` and nothing escaped.
+fn github_releases(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/veydanproject/") else {
+        return false;
+    };
+    let (repo, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let repo_ok = !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    let releases = rest == "releases"
+        || rest.starts_with("releases/")
+        || rest.starts_with("releases?")
+        || rest.starts_with("releases#");
+    repo_ok && releases && !path.contains("..") && !path.contains('%')
+}
+
+/// The released versions `manifest-sign --released` names:
+/// `space=5.3.0,chat=5.3.0` (a product of [`UPDATE_PRODUCTS`] once each).
+pub fn parse_released(text: &str) -> std::result::Result<BTreeMap<String, semver::Version>, String> {
+    let mut released = BTreeMap::new();
+    for pair in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (product, version) = pair.split_once('=').ok_or_else(|| format!("'{pair}' is not product=X.Y.Z"))?;
+        if !UPDATE_PRODUCTS.contains(&product) {
+            return Err(format!("'{product}' is not one of {UPDATE_PRODUCTS:?}"));
+        }
+        let version = semver::Version::parse(version).map_err(|e| format!("'{version}' of {product}: {e}"))?;
+        if released.insert(product.to_string(), version).is_some() {
+            return Err(format!("{product} is named twice"));
+        }
+    }
+    Ok(released)
+}
+
+/// The entries of `updates` that would ask for a version nobody can have:
+/// a `below` above the last released version of its product (`released`,
+/// what the owner names when signing), or a product he did not name. A
+/// block below a version not released yet locks everybody out with no
+/// update to take.
+pub fn check_released(updates: &serde_json::Value, released: &BTreeMap<String, semver::Version>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, entry) in updates.as_array().into_iter().flatten().enumerate() {
+        let product = entry.get("product").and_then(|p| p.as_str()).unwrap_or("");
+        let Some(below) = entry.get("below").and_then(|b| b.as_str()).and_then(|b| semver::Version::parse(b).ok()) else {
+            continue;
+        };
+        match released.get(product) {
+            None => problems.push(format!("updates[{i}]: no released version of {product} named (--released {product}=X.Y.Z)")),
+            Some(top) if below.cmp_precedence(top).is_gt() => problems.push(format!(
+                "updates[{i}]: below {below} is above the released {product} {top}: nobody could update to it"
+            )),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
+/// What is wrong with the entries of [`Manifest::updates`], one sentence a
+/// mistake; empty when every entry would be obeyed. The apps read the same
+/// rules (`crates/shell/src/required.rs`) and skip what this names.
+pub fn check_updates(updates: &serde_json::Value) -> Vec<String> {
+    let Some(entries) = updates.as_array() else {
+        return vec!["updates is not a list".into()];
+    };
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry.as_object() else {
+            problems.push(format!("updates[{i}] is not an object"));
+            continue;
+        };
+        let text = |key: &str| entry.get(key).and_then(|v| v.as_str());
+        let product = text("product").unwrap_or("");
+        if !UPDATE_PRODUCTS.contains(&product) {
+            problems.push(format!("updates[{i}]: product '{product}' is not one of {UPDATE_PRODUCTS:?}"));
+        }
+        let platform = match entry.get("platform") {
+            None => None,
+            Some(p) => match p.as_str() {
+                Some(p) if UPDATE_PLATFORMS.contains(&p) => Some(p),
+                _ => {
+                    problems.push(format!("updates[{i}]: platform {p} is not one of {UPDATE_PLATFORMS:?}"));
+                    None
+                }
+            },
+        };
+        let below = text("below").unwrap_or("");
+        if !semver_shaped(below) {
+            problems.push(format!("updates[{i}]: below '{below}' is not a version X.Y.Z[-pre] as semver writes it"));
+        }
+        let level = text("level").unwrap_or("");
+        if !UPDATE_LEVELS.contains(&level) {
+            problems.push(format!("updates[{i}]: level '{level}' is not one of {UPDATE_LEVELS:?}"));
+        }
+        if let Some(url) = entry.get("url") {
+            if !url.as_str().is_some_and(allowed_update_url) {
+                problems.push(format!("updates[{i}]: url {url} is not an https address of the project or a store"));
+            }
+        }
+        if !seen.insert((product.to_string(), platform.map(str::to_string))) {
+            problems.push(format!("updates[{i}]: a second entry of {product} {}: the apps take the first", platform.unwrap_or("(every platform)")));
+        }
+    }
+    problems
 }
 
 /// The longest id of a group [`Manifest::banned_groups`] may name: the
@@ -333,6 +499,14 @@ impl Manifest {
     /// and by the operator tooling later.
     pub fn sign(&self, keys: &Keys) -> Result<String> {
         self.validate()?;
+        // Only here, not in `validate`: a client that cannot read an entry
+        // skips it and keeps the manifest; the tooling refuses to sign one.
+        if let Some(updates) = &self.updates {
+            let problems = check_updates(updates);
+            if !problems.is_empty() {
+                return Err(MessengerError::Invalid(problems.join("; ")));
+            }
+        }
         let content = serde_json::to_string(self)?;
         let event = EventBuilder::new(Kind::from(MANIFEST_KIND), content)
             .tag(Tag::identifier(MANIFEST_D))
@@ -767,6 +941,7 @@ mod tests {
             bridges: vec![],
             banned_keys: vec![],
             banned_groups: vec![],
+            updates: None,
         }
     }
 
@@ -850,6 +1025,172 @@ mod tests {
             bad(&[], &[&bridge, &bridge.replace(":443", ":8443")]),
             "the same id twice"
         );
+    }
+
+    /// The `updates` of the document, as the owner writes them.
+    fn updates_json() -> serde_json::Value {
+        serde_json::json!([
+            { "product": "space", "below": "5.3.0", "level": "block" },
+            { "product": "space", "platform": "ios", "below": "5.3.0-rc.2", "level": "warn", "url": "https://apps.apple.com/app/id1" },
+            { "product": "notes", "below": "5.0.15", "level": "warn" }
+        ])
+    }
+
+    #[test]
+    fn updates_are_carried_as_they_came_and_old_manifests_have_none() {
+        // A manifest written before the field reads, with none, and is
+        // written again as the same document: its signature still holds.
+        let old = serde_json::to_string(&sample()).unwrap();
+        assert!(!old.contains("updates"));
+        let read = Manifest::parse_content(&old).unwrap();
+        assert_eq!(read.updates, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+
+        // Signed by the tooling: the entries come back as they were written,
+        // and they are under the signature.
+        let mut m = sample();
+        m.updates = Some(updates_json());
+        assert!(check_updates(&updates_json()).is_empty());
+        let keys = Keys::generate();
+        let signed = m.sign(&keys).unwrap();
+        let back = Manifest::parse_signed(&signed, Some(&keys.public_key().to_hex())).unwrap();
+        assert_eq!(back.updates, Some(updates_json()));
+        let changed = signed.replace("5.0.15", "5.0.16");
+        assert_ne!(changed, signed);
+        assert!(Manifest::parse_signed(&changed, None).is_err(), "the entries are signed");
+    }
+
+    /// A client never refuses a manifest for its `updates`: whatever it
+    /// holds, the relays and the rest are taken (the shell skips what it
+    /// cannot read). Only the tooling refuses to sign it.
+    #[test]
+    fn a_manifest_with_updates_a_client_cannot_read_is_still_taken() {
+        for updates in [
+            serde_json::json!("block everything"),
+            serde_json::json!({ "space": "5.3.0" }),
+            serde_json::json!([1, null, { "product": 7 }, { "product": "space", "below": "soon", "level": "block" }]),
+            serde_json::json!([{ "product": "drive", "below": "1.0.0", "level": "block" }]),
+            serde_json::json!([{ "product": "space", "platform": "web", "below": "1.0.0", "level": "block" }]),
+            serde_json::json!([{ "product": "space", "below": "5.3.0", "level": "nag" }]),
+            serde_json::json!(null),
+        ] {
+            let mut doc = serde_json::to_value(sample()).unwrap();
+            doc["updates"] = updates.clone();
+            let m = Manifest::parse_content(&doc.to_string()).unwrap_or_else(|e| panic!("{updates}: {e}"));
+            assert_eq!(m.relays, sample().relays);
+            if !updates.is_null() {
+                let mut to_sign = m.clone();
+                to_sign.updates = Some(updates.clone());
+                let refused = to_sign.sign(&Keys::generate()).unwrap_err().to_string();
+                assert!(refused.contains("updates"), "{updates}: {refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tooling_names_every_entry_the_apps_would_skip() {
+        let problems = check_updates(&serde_json::json!([
+            { "product": "space", "below": "5.3", "level": "block" },
+            { "product": "notes", "platform": "android", "below": "05.3.0", "level": "block" },
+            { "product": "chat", "below": "5.3.0", "level": "block", "url": "http://plain.example" },
+            { "product": "pass", "platform": "ios", "below": "5.3.0-rc.1", "level": "warn" },
+            { "product": "pass", "platform": "ios", "below": "5.4.0", "level": "block" },
+            { "product": "notes", "below": "v5.0.15+build.7", "level": "warn" }
+        ]));
+        assert_eq!(problems.len(), 5, "{problems:?}");
+        assert!(problems[0].starts_with("updates[0]: below '5.3'"));
+        assert!(problems[1].starts_with("updates[1]: below '05.3.0'"));
+        assert!(problems[2].starts_with("updates[2]: url"));
+        assert!(problems[3].starts_with("updates[4]: a second entry of pass ios"));
+        assert!(problems[4].starts_with("updates[5]: below 'v5.0.15+build.7'"), "no v: the apps skip it");
+        assert!(semver_shaped("5.3.0") && semver_shaped("5.3.0-rc.2") && semver_shaped("0.0.0-alpha-1+x.y"));
+        assert!(!semver_shaped("5.3.0-") && !semver_shaped("5.3.0-rc..1") && !semver_shaped("5.3.x"));
+    }
+
+    /// `below` is what `semver::Version::parse` reads, nothing more: the
+    /// apps skip the rest, so the tooling refuses it.
+    #[test]
+    fn below_is_exactly_what_semver_reads() {
+        for bad in ["v5.3.0", " 5.3.0", "5.3.0 ", "5.3.0-rc.01", "99999999999999999999.0.0", "5.3.0+"] {
+            assert!(!semver_shaped(bad), "{bad:?}");
+            assert_eq!(check_updates(&serde_json::json!([{ "product": "space", "below": bad, "level": "block" }])).len(), 1, "{bad:?}");
+        }
+        for good in ["5.3.0", "5.3.0-rc.2+007", "0.0.0-x-y.1"] {
+            assert!(semver_shaped(good), "{good:?}");
+        }
+    }
+
+    /// The button opens an https address of the project or of a store only.
+    #[test]
+    fn an_update_url_is_an_https_address_of_the_project_or_a_store() {
+        for good in [
+            "https://apps.apple.com/app/veydan/id123",
+            "https://play.google.com/store/apps/details?id=net.veydan.mobile",
+            "https://github.com/veydanproject/Veydan-Space/releases/latest",
+            "https://github.com/veydanproject/Veydan-Notes/releases",
+            "https://github.com/veydanproject/Veydan-Pass/releases?q=5.3",
+            "https://veydan.net/download",
+            "https://www.veydan.net/space#top",
+            "https://my.veydan.net/",
+        ] {
+            assert!(allowed_update_url(good), "{good}");
+        }
+        for bad in [
+            "http://veydan.net/",
+            // Only the page hosts: not those of what users upload, not git.
+            "https://eu-1-media.veydan.net/space.apk",
+            "https://git.veydan.net/veydanproject/monorepo",
+            "https://Get.Veydan.net/space",
+            "https://VEYDAN.NET/",
+            // Only the releases of a repository of the project.
+            "https://github.com/veydanproject/Veydan-Space",
+            "https://github.com/veydanproject/Veydan-Space/raw/main/x.apk",
+            "https://github.com/veydanproject/releases",
+            "https://github.com/veydanproject/../releases",
+            "https://github.com/veydanproject/Veydan-Space/releases/../../x",
+            "https://veydan.net.evil.example/",
+            "https://evilveydan.net/",
+            "https://github.com/someone/Veydan-Space",
+            "https://github.com/veydanproject/../someone/x",
+            "https://github.com/veydanproject/%2E%2E/someone/x",
+            "https://veydan.net@evil.example/",
+            "https://veydan.net:8443/",
+            "https://veydan.net/a\nb",
+            "https://veydan.net/a\u{7}b",
+            "https://veydan.net/a b",
+            "https://veydan.net\\@evil.example/",
+        ] {
+            assert!(!allowed_update_url(bad), "{bad:?}");
+        }
+        let problems = check_updates(&serde_json::json!([
+            { "product": "space", "below": "5.3.0", "level": "block", "url": "https://evil.example/space" }
+        ]));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("not an https address of the project or a store"));
+    }
+
+    /// `manifest-sign --released`: a `below` above the last release of its
+    /// product, or of a product not named, is refused.
+    #[test]
+    fn a_below_above_the_last_release_is_refused() {
+        let released = parse_released("space=5.3.0, chat=5.2.5").unwrap();
+        assert_eq!(released.len(), 2);
+        let updates = serde_json::json!([
+            { "product": "space", "below": "5.3.0", "level": "block" },
+            { "product": "space", "platform": "ios", "below": "5.3.1", "level": "block" },
+            { "product": "chat", "below": "5.3.0-rc.1", "level": "warn" },
+            { "product": "notes", "below": "5.0.15", "level": "warn" }
+        ]);
+        let problems = check_released(&updates, &released);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].starts_with("updates[1]: below 5.3.1 is above the released space 5.3.0"));
+        assert!(problems[1].starts_with("updates[2]: below 5.3.0-rc.1 is above the released chat 5.2.5"));
+        assert!(problems[2].starts_with("updates[3]: no released version of notes"));
+        assert!(check_released(&serde_json::json!([]), &BTreeMap::new()).is_empty());
+        assert!(parse_released("drive=1.0.0").is_err());
+        assert!(parse_released("space=5.3").is_err());
+        assert!(parse_released("space=5.3.0,space=5.3.1").is_err());
+        assert!(parse_released("space").is_err());
     }
 
     #[test]

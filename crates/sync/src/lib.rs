@@ -11,6 +11,8 @@
 //! manifest.json                     plaintext: vault_id, KDF params, wrapped master key
 //! devices/<device_id>/log/NNNNNNNN.bin   encrypted chunk of ops, chained by prev_hash
 //! devices/<device_id>/snapshot.bin       encrypted compaction of the owner's log
+//! devices/<device_id>/name.bin           encrypted display name of the device
+//! devices/<device_id>/card.bin           encrypted card of the device (`card`)
 //! blobs/<name>                           encrypted content-addressed payloads
 //! large-files/v2/chunks/<chunk_id>       encrypted chunk of a large file (shared, immutable)
 //! large-files/v2/manifests/<manifest_id> encrypted chunk list of one large file
@@ -20,17 +22,23 @@
 //! never write the same file. Conflict resolution is the caller's job; this
 //! crate delivers ops in HLC order and guarantees integrity of each log.
 
+pub mod card;
 pub mod engine;
 pub mod envelope;
 pub mod hlc;
 pub mod keys;
 pub mod large_files;
+pub mod carry;
 pub mod log;
+pub mod names;
+pub mod origin;
+pub mod rooted;
 pub mod storage;
 pub mod storage_cloud;
 pub mod storage_s3;
 pub mod storage_webdav;
 
+pub use card::{DeviceCard, Forgot};
 pub use engine::{Engine, EveryLog, OwnLogStatus, Probe, PullResult};
 pub use hlc::{Hlc, HlcClock};
 pub use keys::{Manifest, Vmk};
@@ -40,6 +48,9 @@ pub use large_files::{
     PathSink, PathSource, Phase, Progress, LF_REFS_FIELD,
 };
 pub use log::{device_from_key, LocalState, Op, PeerHead};
+pub use names::Names;
+pub use origin::Origin;
+pub use rooted::Rooted;
 pub use storage::{LocalDir, Storage};
 pub use storage_cloud::{CloudStorage, RequestSigner, SignFuture};
 pub use storage_s3::{S3Config, S3Storage};

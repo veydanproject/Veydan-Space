@@ -60,6 +60,7 @@ fn dm(n: u64, at: i64) -> ArchivedEvent {
         reply_to: None,
         rumor_kind: 14,
         srv: None,
+        hybrid: false,
     };
     ArchivedEvent::dm(inbound, Timestamp(at + 1))
 }

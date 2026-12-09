@@ -49,6 +49,16 @@ pub struct KeptAccount {
     pub last_seen_at: Option<u64>,
     /// When this device last heard the account from the server.
     pub refreshed_at: u64,
+    /// Whether trusted people are configured (`recovery.configured`);
+    /// none in a kept account of before, or when the server did not say.
+    #[serde(default)]
+    pub trusted: Option<bool>,
+    /// The deal of the config of the trusted people (`recovery.deal`):
+    /// none when the config was written without one — by an app from
+    /// before it — when there is no config, in a kept account of before,
+    /// and from a server that names none.
+    #[serde(default)]
+    pub deal: Option<String>,
 }
 
 impl KeptAccount {
@@ -65,6 +75,8 @@ impl KeptAccount {
             usage: account.usage.clone(),
             last_seen_at: account.last_seen_at,
             refreshed_at: now,
+            trusted: account.recovery.as_ref().map(|r| r.configured),
+            deal: account.recovery.as_ref().and_then(|r| r.deal.clone()),
         }
     }
 
@@ -384,6 +396,26 @@ mod tests {
         let kept = read(&boxed).await.expect("read").expect("kept");
         assert_eq!((kept.plan.as_str(), kept.npub), ("free", answered.npub));
         assert!(kept.refreshed_at > 0);
+        // Whether trusted people are configured is kept with it (fifteenth
+        // review, L1-1).
+        assert_eq!(kept.trusted, Some(false));
+    }
+
+    /// `recovery.configured` is kept as `trusted`; a kept account of before,
+    /// without it, still reads, and tells nothing of it (fifteenth review,
+    /// L1-1).
+    #[tokio::test]
+    async fn the_kept_account_tells_whether_trusted_people_are_configured() {
+        let mut with = account();
+        with.recovery = serde_json::from_value(serde_json::json!({ "configured": true, "k": 3, "n": 5, "generation": 2 }))
+            .expect("recovery");
+        assert_eq!(KeptAccount::of(&with, 1).trusted, Some(true));
+        assert_eq!(KeptAccount::of(&account(), 1).trusted, None);
+        let boxed = MemoryBox::default();
+        let mut before = serde_json::to_value(KeptAccount::of(&with, 1)).expect("json");
+        before.as_object_mut().expect("object").remove("trusted");
+        boxed.put(KEY, &serde_json::to_vec(&before).expect("bytes")).await.expect("put");
+        assert_eq!(read(&boxed).await.expect("read").expect("kept").trusted, None);
     }
 
     #[tokio::test]

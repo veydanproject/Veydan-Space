@@ -42,6 +42,8 @@ pub struct FakeBridge {
     /// Hosts the streams named, in order.
     pub asked: Arc<std::sync::Mutex<Vec<String>>>,
     pub streams: Arc<AtomicUsize>,
+    /// The key exchange group of every TLS handshake it took.
+    pub groups: Arc<std::sync::Mutex<Vec<Option<rustls::NamedGroup>>>>,
 }
 
 /// The certificates of a chain, in the order the bridge shows them.
@@ -76,14 +78,16 @@ pub async fn bridge_with(behaviour: Behaviour, chain_pem: &str, key_pem: &str) -
     let addr = listener.local_addr().unwrap();
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let streams = Arc::new(AtomicUsize::new(0));
+    let groups = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    let (asked_in, streams_in) = (asked.clone(), streams.clone());
+    let (asked_in, streams_in, groups_in) = (asked.clone(), streams.clone(), groups.clone());
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else { return };
-            let (acceptor, asked, streams) = (acceptor.clone(), asked_in.clone(), streams_in.clone());
+            let (acceptor, asked, streams, groups) = (acceptor.clone(), asked_in.clone(), streams_in.clone(), groups_in.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else { return };
+                groups.lock().unwrap().push(tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()));
                 let Ok(mut connection) = io::server_builder().handshake::<_, Bytes>(tls).await else { return };
                 while let Some(Ok((request, mut respond))) = connection.accept().await {
                     let (asked, streams) = (asked.clone(), streams.clone());
@@ -111,7 +115,7 @@ pub async fn bridge_with(behaviour: Behaviour, chain_pem: &str, key_pem: &str) -
             });
         }
     });
-    FakeBridge { bridge: BridgeRef { addr, id: id_of(chain_pem), sni: None }, asked, streams }
+    FakeBridge { bridge: BridgeRef { addr, id: id_of(chain_pem), sni: None }, asked, streams, groups }
 }
 
 /// A server that sends back what it gets.

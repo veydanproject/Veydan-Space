@@ -20,6 +20,7 @@ messenger-vlink.workspace = true
 messenger-ingress.workspace = true
 messenger-contacts.workspace = true
 messenger-dm.workspace = true
+messenger-giftwrap.workspace = true
 messenger-media.workspace = true
 messenger-groups.workspace = true
 messenger-links.workspace = true
@@ -37,6 +38,9 @@ messenger-evidence.workspace = true
 # The archive of the conversation: the seams the runtime implements over
 # its ingress (`crate::archive`).
 messenger-archive.workspace = true
+# The post-quantum key record of an account (`crate::pqkeys`): its content,
+# the key in it, the key of my own secret.
+veydan-pq.workspace = true
 # The engine of calls on libwebrtc, behind the feature `rtc` (on by default):
 # a build without it (`--no-default-features`) has no engine, and the host
 # gives one (`MessengerRuntime::start_with_engine`), as the tests do with
@@ -74,4 +78,4 @@ tempfile.workspace = true
 messenger-vlink = { workspace = true, features = ["testing"] }
 sqlx.workspace = true
 nostr-sdk = { workspace = true, features = ["local-relay"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "net", "io-util"] }

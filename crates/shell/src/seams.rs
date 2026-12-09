@@ -101,6 +101,10 @@ pub mod code {
     /// The data file or a table of the device refused: the lock's `Db`, an
     /// error of sync-host, a part of the app that is not in place.
     pub const STORAGE: &str = "storage";
+    /// Too many wrong secrets of the lock in a row: the secret given was
+    /// not looked at. `message` is the whole seconds left, in decimal, as
+    /// `AppError::LockWait` carries them.
+    pub const LOCK_WAIT: &str = "lock_wait";
 }
 
 /// A nostr event as it travels (NIP-01): what [`Signer::nip98`] signs.
@@ -130,6 +134,11 @@ pub struct Note {
     pub expires_at: Option<u64>,
     /// Who sealed a note that came (64 hex); `None` on a note that goes.
     pub from: Option<String>,
+    /// A note that came in a hybrid wrap (sealed to the post-quantum key
+    /// held beside the key it came to: the one-time key of a link, or the
+    /// account's); `false` for a NIP-44 wrap and on a note that goes.
+    #[serde(default)]
+    pub hybrid: bool,
 }
 
 impl Note {
@@ -140,6 +149,7 @@ impl Note {
             fields,
             expires_at: None,
             from: None,
+            hybrid: false,
         }
     }
 }
@@ -156,6 +166,7 @@ impl fmt::Debug for Note {
             .field("fields", &field_names(&self.fields))
             .field("expires_at", &self.expires_at)
             .field("from", &self.from)
+            .field("hybrid", &self.hybrid)
             .finish()
     }
 }
@@ -207,8 +218,14 @@ impl fmt::Debug for Card {
 /// The temporary secp256k1 key T of one procedure (cloud-recovery.md §8.3):
 /// it signs the requests of the procedure and receives the notes sent to
 /// it. Wiped when dropped; never cloned, never shown.
+///
+/// The T of a device link carries a second secret beside it (decision D16
+/// of internal/pq-plan.md, cloud-recovery.md §6): the seed of a one-time
+/// ML-KEM-768 key, whose public half the code event shows and to which
+/// the note with the account is sealed. It lives exactly as long as T.
 pub struct TempKey {
     secret: Zeroizing<[u8; 32]>,
+    kem: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl TempKey {
@@ -219,16 +236,41 @@ impl TempKey {
         let mut secret = Zeroizing::new([0u8; 32]);
         getrandom::fill(secret.as_mut_slice())
             .map_err(|e| CloudError::new(code::CRYPTO, format!("no random source: {e}")))?;
-        Ok(Self { secret })
+        Ok(Self { secret, kem: None })
+    }
+
+    /// [`Self::generate`] with the seed of a one-time post-quantum key
+    /// beside it: the T of a device link.
+    pub fn generate_with_kem() -> Result<Self, CloudError> {
+        let mut t = Self::generate()?;
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice())
+            .map_err(|e| CloudError::new(code::CRYPTO, format!("no random source: {e}")))?;
+        t.kem = Some(seed);
+        Ok(t)
     }
 
     /// A key the caller holds already, from wiped memory to wiped memory.
     pub fn new(secret: Zeroizing<[u8; 32]>) -> Self {
-        Self { secret }
+        Self { secret, kem: None }
+    }
+
+    /// A second holder of the same key and of what it carries: the
+    /// listener of a procedure takes one, the procedure keeps the other.
+    pub fn again(&self) -> Self {
+        Self {
+            secret: Zeroizing::new(*self.secret),
+            kem: self.kem.as_ref().map(|k| Zeroizing::new(**k)),
+        }
     }
 
     pub fn secret_bytes(&self) -> &[u8; 32] {
         &self.secret
+    }
+
+    /// The seed of the one-time post-quantum key beside T, when it has one.
+    pub fn kem_seed(&self) -> Option<&[u8; 32]> {
+        self.kem.as_deref()
     }
 }
 
@@ -251,7 +293,7 @@ pub trait Signer: Send + Sync {
     fn pubkey(&self) -> SeamFuture<'_, String>;
     /// An event of kind 27235 with the tags `u` (exactly `url`), `method`
     /// and, when the body is not empty, `payload` (its sha256), signed by
-    /// the identity now.
+    /// the identity now. Only for what [`nip98_signs`] takes.
     fn nip98<'a>(
         &'a self,
         method: &'a str,
@@ -316,6 +358,84 @@ pub const SYNC_VAULT_PASSPHRASE: &str = "sync-vault-passphrase/1";
 /// The only labels [`Signer::derive_secret`] derives.
 pub const DERIVE_LABELS: [&str; 1] = [SYNC_VAULT_PASSPHRASE];
 
+/// What [`Signer::derive_secret`] gives for the 32 bytes of an nsec:
+/// HKDF-SHA256, salt [`DERIVE_SALT`], info `label` of [`DERIVE_LABELS`]
+/// (cloud-recovery.md §3). The one derivation of every signer — the
+/// messenger's and the one in memory of a restore — so they cannot drift.
+pub fn derive_from_nsec(nsec: &[u8], label: &str) -> Result<Zeroizing<[u8; 32]>, CloudError> {
+    if !DERIVE_LABELS.contains(&label) {
+        return Err(CloudError::new(code::BAD_REQUEST, format!("no secret is derived for {label:?}")));
+    }
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(DERIVE_SALT.as_bytes()), nsec);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(label.as_bytes(), out.as_mut_slice())
+        .map_err(|_| CloudError::new(code::CRYPTO, "the derivation failed"))?;
+    Ok(out)
+}
+
+/// The kind of the event [`Signer::nip98`] signs (NIP-98).
+pub const NIP98_KIND: u16 = 27235;
+
+/// The longest address [`Signer::nip98`] signs for.
+pub const NIP98_MAX_URL: usize = 4096;
+
+/// What [`Signer::nip98`] signs for: a method that is a word of letters and
+/// an http(s) address no longer than [`NIP98_MAX_URL`], without a space or
+/// a control character; the rest is `bad_request`. The one rule of every
+/// signer — the messenger's and the fixed one of the tests of the module
+/// `cloud` — so they cannot drift: a signer of a test that signed more
+/// than the app does let a statement of a set of shares pass every test
+/// and fail in the app (row 122 of the plan).
+pub fn nip98_signs(method: &str, url: &str) -> Result<(), CloudError> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(CloudError::new(code::BAD_REQUEST, "the method of a request is a word of letters"));
+    }
+    let scheme = url.starts_with("https://") || url.starts_with("http://");
+    if !scheme || url.len() > NIP98_MAX_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CloudError::new(code::BAD_REQUEST, "the address of a request is an http(s) URL"));
+    }
+    Ok(())
+}
+
+/// The `u` of the event of a statement of a set of shares
+/// (cloud-recovery.md §8.5): what the owner signs it for with
+/// [`Signer::nip98`]. An https address, as [`nip98_signs`] takes no other;
+/// a name that is no server (`.invalid`, RFC 2606).
+pub const RECOVERY_SET_URL: &str = "https://veydan-recovery-set.invalid/1";
+
+/// The `method` of the event of a statement of a set of shares: a word no
+/// request has.
+pub const RECOVERY_SET_METHOD: &str = "SET";
+
+/// Whether `event` is of the form of a statement of a set of shares over
+/// the text whose SHA-256 is `payload` (64 hex): kind [`NIP98_KIND`], no
+/// content, and each of `u` ([`RECOVERY_SET_URL`]), `method`
+/// ([`RECOVERY_SET_METHOD`]) and `payload` there once, a name and a value.
+/// Other tags (the salt of the app's signer) are not read. `Err` says
+/// what is not. The key and the signature are the caller's to check: the
+/// module `cloud` reads a statement through this, and the test of the
+/// signer of the app holds the event it makes to it.
+pub fn recovery_set_form(event: &WireEvent, payload: &str) -> Result<(), &'static str> {
+    fn tag<'a>(event: &'a WireEvent, name: &str) -> Option<&'a str> {
+        let mut found = event.tags.iter().filter(|t| t.first().map(String::as_str) == Some(name));
+        let first = found.next()?;
+        if found.next().is_some() || first.len() != 2 {
+            return None;
+        }
+        first.get(1).map(String::as_str)
+    }
+    if event.kind != NIP98_KIND || !event.content.is_empty() {
+        return Err("the event is not of the form of a statement");
+    }
+    if tag(event, "u") != Some(RECOVERY_SET_URL) || tag(event, "method") != Some(RECOVERY_SET_METHOD) {
+        return Err("the event is not signed as a statement");
+    }
+    if tag(event, "payload") != Some(payload) {
+        return Err("the event is over another text");
+    }
+    Ok(())
+}
+
 fn not_supported<'a, T: Send + 'a>(what: &'static str) -> SeamFuture<'a, T> {
     Box::pin(async move {
         Err(CloudError::new(
@@ -363,8 +483,25 @@ pub trait PeerNotes: Send + Sync {
     fn send_own(&self, note: Note) -> SeamFuture<'_, ()>;
     /// A note to any key, only of [`TO_KEY_TYPES`].
     fn send_to_key<'a>(&'a self, note: Note, pubkey: &'a str) -> SeamFuture<'a, ()>;
+    /// [`Self::send_to_key`] in a hybrid wrap: sealed to `pubkey` and to
+    /// `kem`, the one-time ML-KEM-768 key (base64) the holder of `pubkey`
+    /// showed in the code event of a device link. Never falls back to a
+    /// NIP-44 wrap: a key that does not read is `bad_request` and nothing
+    /// is sent. A messenger that cannot says `not_supported`.
+    fn send_to_key_sealed<'a>(
+        &'a self,
+        note: Note,
+        pubkey: &'a str,
+        kem: &'a str,
+    ) -> SeamFuture<'a, ()> {
+        let _ = (note, pubkey, kem);
+        not_supported("send_to_key_sealed")
+    }
     /// The notes of [`TO_KEY_TYPES`] that come to T, before there is an
-    /// identity. Dropping the receiver ends the listening.
+    /// identity. Dropping the receiver ends the listening. A T with a
+    /// one-time post-quantum key ([`TempKey::kem_seed`]) hears the notes
+    /// sealed to that key as well ([`Note::hybrid`]), and none sealed to
+    /// another.
     fn listen_as(&self, t: TempKey) -> SeamFuture<'_, mpsc::Receiver<Note>>;
     /// The notes that come to the identity and are the module `cloud`'s
     /// (messenger-wire.md §3): those of [`PEER_TYPES`] from an approved
@@ -374,6 +511,70 @@ pub trait PeerNotes: Send + Sync {
     fn incoming(&self) -> SeamFuture<'_, mpsc::Receiver<Note>> {
         not_supported("incoming")
     }
+    /// The wrap a note to the approved contact `peer` would leave in, as
+    /// [`Self::send_sealed`] builds it: `true` hybrid (the messenger holds
+    /// the key of that person), `false` NIP-44 (cloud-recovery.md 8.7).
+    /// With `wait`, after a real answer of the relays about the person's
+    /// key record: a key held is hybrid without a question; relays that
+    /// answered to their end without a record are NIP-44 (decision D5);
+    /// none answering is `transport`, never «NIP-44». Without it, what is
+    /// held, nothing asked and nothing waited for. A messenger that
+    /// cannot tell says `not_supported`.
+    fn seal_form<'a>(&'a self, peer: &'a str, wait: bool) -> SeamFuture<'a, bool> {
+        let _ = (peer, wait);
+        not_supported("seal_form")
+    }
+    /// [`Self::send`] that says which wrap the note left in: `true`
+    /// hybrid. With `hybrid_only` a note that would leave in a NIP-44 wrap
+    /// does not leave at all: an error, nothing queued. A messenger that
+    /// cannot tell sends as [`Self::send`] and answers `false` (counted as
+    /// NIP-44), and refuses `hybrid_only` with `not_supported`.
+    fn send_sealed<'a>(&'a self, note: Note, peer: &'a str, hybrid_only: bool) -> SeamFuture<'a, bool> {
+        if hybrid_only {
+            return not_supported("send_sealed");
+        }
+        Box::pin(async move {
+            self.send(note, peer).await?;
+            Ok(false)
+        })
+    }
+    /// Publishes the key event of an answer (cloud-recovery.md 8.7): kind
+    /// 30078 signed by T, `d` the hex of `T.pub`, made at `created_at` and
+    /// forgotten at `expires_at`, whose content names the one-time
+    /// post-quantum key of `t` ([`TempKey::kem_seed`]) for
+    /// `recovery.answer`; to every relay of the set, again to those that did
+    /// not take it (R3). Published again with a later `created_at` it
+    /// replaces the earlier one. A T without one is `bad_request`; a
+    /// messenger that cannot says `not_supported`.
+    fn offer_answer_key<'a>(&'a self, t: &'a TempKey, created_at: u64, expires_at: u64) -> SeamFuture<'a, ()> {
+        let _ = (t, created_at, expires_at);
+        not_supported("offer_answer_key")
+    }
+    /// What the relays hold of the key event of an answer of the key
+    /// `t_pub`, after a real answer: none answering is `transport`.
+    fn answer_key<'a>(&'a self, t_pub: &'a str) -> SeamFuture<'a, AnswerKey> {
+        let _ = t_pub;
+        not_supported("answer_key")
+    }
+}
+
+/// The key event of an answer of a recovery request on the relays
+/// ([`PeerNotes::answer_key`], cloud-recovery.md 8.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerKey {
+    /// The one-time ML-KEM-768 key (base64) the asking device showed,
+    /// signed by T: the answer is sealed to T and to it.
+    Key(String),
+    /// The relays answered to their end and hold none: an app from before
+    /// the key, which reads a NIP-44 wrap alone.
+    Old,
+    /// The relays hold an event of T, and it expired: a request that is
+    /// over, or whose event was not made anew — nothing is sent, the
+    /// request is to be made again (R3).
+    Expired,
+    /// An event of T this build does not read (a version, an algorithm, a
+    /// damaged key): nothing is sent to it.
+    Unreadable,
 }
 
 /// An approved contact (`full_chat`) as the picker of the trusted people
@@ -513,6 +714,36 @@ pub trait ChatPrefs: Send + Sync {
 /// (cloud-recovery.md §6): ten minutes.
 pub const LINK_TTL_SECS: u64 = 600;
 
+/// What the device that shows a code of a link waits for (decision D16 of
+/// internal/pq-plan.md, cloud-recovery.md §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPurpose {
+    /// A device without an account: the account, with its post-quantum
+    /// secret when the sender holds one.
+    Account,
+    /// A device that has the account: the post-quantum secret alone
+    /// («подтвердить это устройство»).
+    Confirm,
+}
+
+/// What the code event of a link says of the device that waits (its
+/// content, cloud-recovery.md §6, «Событие кода»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOffer {
+    /// An empty content: an app from before the one-time key, which reads
+    /// a blob v1 in a NIP-44 wrap and nothing else.
+    Old,
+    /// The one-time ML-KEM-768 key of the device (base64), what it waits
+    /// for, and the proof the content carries that both are of the device
+    /// that shows the code (`veydan_recovery::devicelink::offer_mac`):
+    /// carried here as it was read, and checked by the sender with the
+    /// code before anything goes to the key.
+    Key { kem: String, purpose: LinkPurpose, mac: [u8; 32] },
+    /// A content this build does not read (a newer app): nothing is sent.
+    Unreadable,
+}
+
 /// A live code of a link found on the relays ([`DeviceLink::find_code`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkCodeFound {
@@ -520,6 +751,239 @@ pub struct LinkCodeFound {
     pub t_pub: String,
     /// Its NIP-40 `expiration`, unix seconds, when it names one.
     pub expires_at: Option<u64>,
+    /// What its content offers. The event is signed by T and the signature
+    /// was checked: the offer is its author's. Whether the author is the
+    /// device that shows the code is told by the proof of the offer.
+    pub offer: LinkOffer,
+}
+
+/// The post-quantum secret of the account as it travels between its
+/// holders: a device link, the escrow of the twelve words, a key backup
+/// (internal/pq-plan.md, task 2д). Wiped when dropped; Debug names the
+/// generation only.
+pub struct PqCarried {
+    /// The generation of the secret, 1 or greater.
+    pub generation: u32,
+    pub secret: Zeroizing<[u8; 32]>,
+}
+
+/// The road a secret came to this device by ([`PqAccount::adopt_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqRoad {
+    /// Another device of the account handed it over (a device link).
+    Link,
+    /// It was read from the escrow of the twelve words.
+    Words,
+}
+
+impl fmt::Debug for PqCarried {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PqCarried(generation {})", self.generation)
+    }
+}
+
+/// What a device may hand on of the post-quantum secret of its account
+/// ([`PqAccount::held`]).
+#[derive(Debug)]
+pub enum PqHeld {
+    /// The account has no secret as far as this device knows.
+    None,
+    /// This device is a rightful holder of it.
+    Secret(PqCarried),
+    /// The account has a secret and this device is to be confirmed (or
+    /// what it stores as the secret does not read): it hands on nothing,
+    /// and a copy of the account made from it (an escrow, a backup, a
+    /// link) lacks the secret. `record_generation`: the generation of the
+    /// record of the account, 0 when none is known.
+    Unconfirmed { record_generation: u32 },
+}
+
+/// [`PqHeld`] without the secret: what [`PqAccount::held_generation`]
+/// tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PqHolds {
+    /// The account has no secret as far as this device knows.
+    None,
+    /// This device holds the secret of this generation.
+    Holds(u32),
+    /// As [`PqHeld::Unconfirmed`].
+    Unconfirmed { record_generation: u32 },
+}
+
+impl From<&PqHeld> for PqHolds {
+    fn from(held: &PqHeld) -> Self {
+        match held {
+            PqHeld::None => Self::None,
+            PqHeld::Secret(carried) => Self::Holds(carried.generation),
+            PqHeld::Unconfirmed { record_generation } => Self::Unconfirmed {
+                record_generation: *record_generation,
+            },
+        }
+    }
+}
+
+/// The half of the passphrase v2 of the sync vault that comes of the
+/// post-quantum secret of one generation: the label `vault/1` of that
+/// secret (internal/cloud-recovery.md 14.2). The secret itself never
+/// leaves the messenger. Wiped when dropped; Debug names the generation.
+pub struct VaultKey {
+    /// The generation of the secret, 1 or greater.
+    pub generation: u32,
+    pub key: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for VaultKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VaultKey(generation {})", self.generation)
+    }
+}
+
+/// The keys this device has for the passphrase v2 of the sync vault
+/// ([`PqAccount::vault_keys`]). All empty on a device whose account has no
+/// secret, and on one that is to be confirmed.
+#[derive(Debug, Default)]
+pub struct VaultKeys {
+    /// Of the secret this device is a rightful holder of.
+    pub current: Option<VaultKey>,
+    /// Of the secrets of earlier generations the device still keeps
+    /// (decision D21 of internal/pq-plan.md), the latest first: a vault
+    /// whose manifest nobody wrapped again since opens with one of them.
+    pub earlier: Vec<VaultKey>,
+    /// The generation a reset of the secret made on this device because
+    /// the secret may be in other hands (internal/cloud-recovery.md 14.2):
+    /// a vault that lived under a generation before it is not closed, and
+    /// says so (`pq_reset`) until it is made anew.
+    pub leak_before: Option<u32>,
+}
+
+/// What the module `cloud` tells the messenger of the sync vault the
+/// archive of the chats goes into ([`PqAccount::vault_noted`]), for the
+/// messenger's status. The marks of a chat and of a group speak of the
+/// messages alone and do not read it (the owner's word, 2026-12-06); the
+/// sync settings warn of a vault that is not closed (`warning` of the
+/// status of the vault).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultNote {
+    /// `none` (no sync vault), `own` (a storage of the user's, under a
+    /// passphrase typed by a person), or of Veydan Cloud: `v1` (opens with
+    /// the passphrase derived from the identity alone), `rewrapped` (no
+    /// longer, but its key once lay under that passphrase), `v2`.
+    pub vault: String,
+    /// The vault is closed against whoever computes the nsec later.
+    pub closed: bool,
+    /// Why it is not, in words (`passphrase_v1`, `rewrapped_only`,
+    /// `escrow_shares`).
+    #[serde(default)]
+    pub exposed: Vec<String>,
+    /// This device is bound to a vault: its archive goes there. False when
+    /// sync is turned off, the account of Veydan Cloud is deleted, or it
+    /// was never bound — the vault is then told `unknown`, and the archive
+    /// of this device goes nowhere (internal/messenger-wire.md §4, «Ключ,
+    /// лежавший в хранилище под одним nsec»). A note without it (of an
+    /// older side) is of a bound device: missing never means «left».
+    #[serde(default = "bound_by_default")]
+    pub bound: bool,
+    /// Of a closed vault made anew from another one (its origin `moved`,
+    /// vouched for by the secret): when, unix seconds; 0 otherwise. What
+    /// lay in the vault before it was carried over: a device that never
+    /// saw that vault open learns from it that the keys of the groups
+    /// before this moment lay there.
+    #[serde(default)]
+    pub moved_at: u64,
+}
+
+/// [`VaultNote::bound`] of a note that does not say it.
+pub fn bound_by_default() -> bool {
+    true
+}
+
+/// What became of a secret brought to this device ([`PqAccount::adopt`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PqAdopted {
+    /// It is the secret of this device now (or was already).
+    Installed,
+    /// Not installed: the word says why (`pq_generation_stale`,
+    /// `pq_generation_conflict`). The account itself is in place, and the
+    /// device is to be confirmed.
+    Refused(String),
+}
+
+/// The words of [`PqAdopted::Refused`] and of the refusals of a link that
+/// concern the post-quantum secret (messenger-wire.md §3).
+pub mod pq_code {
+    /// The secret brought is of a generation below the account's.
+    pub const STALE: &str = "pq_generation_stale";
+    /// The secret brought is another one than the account's under the
+    /// same generation.
+    pub const CONFLICT: &str = "pq_generation_conflict";
+    /// The account has no post-quantum secret: nothing to confirm with.
+    pub const OFF: &str = "pq_off";
+    /// The secret brought is another one than the secret of this device
+    /// under the same generation, and the key of this device is the one
+    /// that stands (of two keys under one generation, the smaller): the
+    /// brought one yields. Nothing was taken, and the copy it came from
+    /// may be written over with the secret of this device.
+    pub const YIELDS: &str = "pq_generation_yields";
+    /// This device is itself to be confirmed: it hands on nothing.
+    pub const NEEDS_CONFIRM: &str = "pq_needs_confirm";
+    /// This device holds a secret the account has not settled on yet: its
+    /// record has not come back from the relays as this key. Nothing that
+    /// outlives the device is written with it — not the escrow of the
+    /// twelve words, not the wrap of the sync vault — until it has: two
+    /// devices may have made a secret each, and one of them yields.
+    pub const UNSETTLED: &str = "pq_unsettled";
+    /// A secret came in a wrap that was not sealed to the one-time key.
+    pub const UNSEALED: &str = "pq_unsealed";
+
+    /// The word of a refusal as a page is told it. [`YIELDS`] is told as
+    /// [`CONFLICT`], the word the pages have a sentence for: to the person
+    /// both are «the secret that came is another one than the account's
+    /// under this generation, nothing was changed»; which of the two keys
+    /// stands matters to the code that writes the copies, not to a screen.
+    pub fn for_page(word: &str) -> &str {
+        match word {
+            YIELDS => CONFLICT,
+            other => other,
+        }
+    }
+
+    /// The reset of the secret of the account (`messenger_pq_reset`) was
+    /// refused by the store of secrets: what this device holds may be
+    /// under a replaced key of the vault that waits for the PIN this
+    /// device had. Nothing was written; that PIN named, the reset is tried
+    /// again (internal/pq-plan.md §11, rows 108, 109).
+    pub const RESET_STORE_PIN: &str = "pq_reset_store_pin";
+
+    /// The word of a reset refused by the store of secrets, from the text
+    /// of the failure of the store (a box of the lock keeps it as it is:
+    /// `veydan_lock::BoxFailure::Store`): [`RESET_STORE_PIN`] when it says
+    /// that a replaced key waits ([`veydan_lock::ERR_REPLACED_WAITS`]),
+    /// none for any other failure — the database, a key that changed while
+    /// the value was read.
+    pub fn reset_store(failure: &str) -> Option<&'static str> {
+        failure
+            .starts_with(veydan_lock::ERR_REPLACED_WAITS)
+            .then_some(RESET_STORE_PIN)
+    }
+}
+
+/// The identity taken over on a new device ([`DeviceLink::take_over`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenOver {
+    /// The key of the identity, 64 hex.
+    pub pubkey: String,
+    /// What became of the post-quantum secret that came with it; `None`
+    /// when none came.
+    pub pq: Option<PqAdopted>,
+    /// The device is left to be confirmed: the account has a secret (the
+    /// record of this generation, asked of the relays when they could be
+    /// reached) and what came did not bring it. A take-over is never told
+    /// as a success of the protection when it is not one.
+    pub unconfirmed: Option<u32>,
+    /// Nothing came and the relays did not answer whether the account has
+    /// a record: neither «to be confirmed» nor «no protection» is known
+    /// (seventh review, S17).
+    pub unconfirmed_unknown: bool,
 }
 
 /// What the messenger does for the linking of a device besides the notes
@@ -529,28 +993,61 @@ pub struct LinkCodeFound {
 pub trait DeviceLink: Send + Sync {
     /// The nsec of the identity for the inner wrap of a link: only after
     /// the lock's secret, counted as an unlock is (`wrong_password`); a
-    /// device without a lock needs none.
+    /// device without a lock needs none. The same gate stands before the
+    /// post-quantum secret of a confirmation.
     fn hand_over<'a>(&'a self, password: Option<&'a str>) -> SeamFuture<'a, Zeroizing<[u8; 32]>>;
     /// The identity of `nsec` imported on this device, the lock opened with
     /// `password` first when it is closed (`locked` without one); its key.
+    /// `pq`: the post-quantum secret that came with it, taken as
+    /// [`PqAccount::adopt`] takes one, after the key is in place and
+    /// before the first session of the device, which would otherwise
+    /// publish what it holds. A secret that is refused leaves the identity
+    /// imported.
     fn take_over<'a>(
         &'a self,
         nsec: Zeroizing<[u8; 32]>,
+        pq: Option<PqCarried>,
         password: Option<&'a str>,
-    ) -> SeamFuture<'a, String>;
-    /// Publishes the kind 30078 of a typed code: signed by T, `d` = hex
-    /// sha256 of the code, forgotten at `expires_at`; the id of the event.
+    ) -> SeamFuture<'a, TakenOver>;
+    /// The public half of the one-time post-quantum key of `t`
+    /// ([`TempKey::kem_seed`]), base64 as the code event shows it: what
+    /// the proof of the event is made over. `None` for a T without one,
+    /// and for a messenger that seals to no such key.
+    fn one_time_key(&self, t: &TempKey) -> Option<String>;
+    /// Publishes the kind 30078 of a code: signed by T, `d` = hex sha256 of
+    /// the code, forgotten at `expires_at`; the id of the event. Its
+    /// content names the one-time post-quantum key of `t`
+    /// ([`Self::one_time_key`]), `purpose` and `mac`, the proof of both
+    /// under the code, which the caller makes (it knows the code; the
+    /// messenger does not); a T without a key publishes the empty content
+    /// of an app from before it. A key is never published without its
+    /// proof: `mac` missing for a T that has one is an error.
     fn publish_code<'a>(
         &'a self,
         t: &'a TempKey,
         d: &'a str,
         expires_at: u64,
+        purpose: LinkPurpose,
+        mac: Option<&'a [u8; 32]>,
     ) -> SeamFuture<'a, String>;
-    /// The key T and the `expiration` of the latest live kind 30078 under
-    /// `d`, if any.
-    fn find_code<'a>(&'a self, d: &'a str) -> SeamFuture<'a, Option<LinkCodeFound>>;
+    /// The key T, the `expiration` and the offer of the latest live kind
+    /// 30078 under `d`, if any; with `t_pub` (the key a QR named), of that
+    /// key alone.
+    fn find_code<'a>(
+        &'a self,
+        d: &'a str,
+        t_pub: Option<&'a str>,
+    ) -> SeamFuture<'a, Option<LinkCodeFound>>;
     /// NIP-09 of an event of T (its code), signed by T.
     fn delete_code<'a>(&'a self, t: &'a TempKey, event_id: &'a str) -> SeamFuture<'a, ()>;
+    /// `device.link.done` with `t_pub` to my own devices. `sealed`: the
+    /// link brought the post-quantum secret and this device installed it,
+    /// so the note goes as every note of my devices does (to the key of
+    /// the account, which the sender holds); otherwise in a NIP-44 wrap
+    /// whatever key of the account is known, because the device that
+    /// waits for it may be an app from before the hybrid wrap or may not
+    /// hold the secret. The note says the public key T and nothing else.
+    fn send_done<'a>(&'a self, t_pub: &'a str, sealed: bool) -> SeamFuture<'a, ()>;
     /// Waits until `until` for `device.link.done` with this `t_pub` from one
     /// of my devices: whether it came.
     fn await_done<'a>(&'a self, t_pub: &'a str, until: u64) -> SeamFuture<'a, bool>;
@@ -560,6 +1057,151 @@ pub trait DeviceLink: Send + Sync {
     /// The picture of `text` as a QR code (SVG), drawn as every code of the
     /// app is.
     fn qr_svg<'a>(&'a self, text: &'a str) -> SeamFuture<'a, String>;
+}
+
+/// The post-quantum secret of the account, as the messenger keeps it
+/// (internal/pq-plan.md, task 2д-2; messenger-wire.md §2a): what the
+/// module `cloud` needs of it to carry it in a device link and in the
+/// escrow of the twelve words. The messenger owns the secret and the
+/// rules; the module only carries.
+pub trait PqAccount: Send + Sync {
+    /// The account of this device, 64 hex: whose secret the seam speaks
+    /// of. `no_identity` without one.
+    fn account(&self) -> SeamFuture<'_, String>;
+    /// What this device may hand on. Asked at the moment of use: the
+    /// answer is never kept.
+    fn held(&self) -> SeamFuture<'_, PqHeld>;
+    /// [`Self::held`] without the secret: the generation alone, for what
+    /// only tells the standing of this device (its card in the sync vault,
+    /// platform-spec 9.8). The secret [`Self::held`] gives is wiped here at
+    /// once; a seam that can tell the generation without reading the secret
+    /// answers here itself. A secret the account has not settled on yet
+    /// ([`Self::settled`]) is not told at all (`pq_unsettled`, as when the
+    /// standing cannot be asked): the card is read by the other devices
+    /// as «a copy of the secret of this generation lives there», and of
+    /// two devices that made a secret each one yields. The device is not
+    /// one to be confirmed either, so no card is written until its record
+    /// came back or another one did.
+    fn held_generation(&self) -> SeamFuture<'_, PqHolds> {
+        Box::pin(async move {
+            match self.held().await.map(|held| PqHolds::from(&held))? {
+                PqHolds::Holds(_) if !self.settled().await? => Err(CloudError::new(
+                    pq_code::UNSETTLED,
+                    "the record of the secret of this device has not come back from the relays yet",
+                )),
+                holds => Ok(holds),
+            }
+        })
+    }
+    /// What names the key of a secret and tells nothing of the secret:
+    /// `hex sha256` of the public key it gives, the key a record of the
+    /// account carries. Two secrets made under one generation are told
+    /// apart by it where no secret may lie: the card of a device, the
+    /// note of what an escrow carries. `None` from a seam that makes no
+    /// keys: there the generation alone tells.
+    fn key_mark<'a>(&'a self, _pq: &'a PqCarried) -> SeamFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// [`Self::key_mark`] of the secret [`Self::held_generation`] tells
+    /// of; `None` when it tells of none.
+    fn held_mark(&self) -> SeamFuture<'_, Option<String>> {
+        Box::pin(async move {
+            if !matches!(self.held_generation().await, Ok(PqHolds::Holds(_))) {
+                return Ok(None);
+            }
+            match self.held().await? {
+                PqHeld::Secret(carried) => self.key_mark(&carried).await,
+                _ => Ok(None),
+            }
+        })
+    }
+    /// [`Self::held`] after the relays were asked for the record of the
+    /// account, when they can be reached: what a restore that brought no
+    /// secret answers with, so that a device left to be confirmed is told
+    /// as one.
+    fn look(&self) -> SeamFuture<'_, PqHeld>;
+    /// Takes a secret another holder brought, after the record of the
+    /// account (asked of the relays when they can be reached): installed,
+    /// or refused by a word of [`pq_code`]. `no_identity` without an
+    /// account on the device.
+    fn adopt(&self, pq: PqCarried) -> SeamFuture<'_, PqAdopted>;
+    /// [`Self::adopt`], naming the road the secret came by: the messenger
+    /// keeps it for the screen that asks the person for a copy of the
+    /// secret (a device that was brought it knows that one exists). The
+    /// rules of taking it are the same.
+    fn adopt_by(&self, pq: PqCarried, road: PqRoad) -> SeamFuture<'_, PqAdopted> {
+        let _ = road;
+        self.adopt(pq)
+    }
+    /// A message each time the secret of this device or its standing
+    /// changed (turned on, taken, made anew, to be confirmed): the copies
+    /// of the account kept elsewhere are to be looked at again. Dropping
+    /// the receiver ends it.
+    fn changes(&self) -> SeamFuture<'_, mpsc::Receiver<()>>;
+    /// The module tells what the escrow of the twelve words it just wrote
+    /// (or restored the account from) carries: the generation of the
+    /// secret, 0 for none, and the word of why the secret of an account
+    /// that has one was left out on purpose. The messenger keeps it for
+    /// the screen that warns before a logout; no secret is in it.
+    fn escrow_noted<'a>(&'a self, generation: u32, withheld: Option<&'a str>) -> SeamFuture<'a, ()>;
+    /// The keys of the passphrase v2 of the sync vault, from what the
+    /// device holds and knows now: no relay is asked. A device whose
+    /// account has no secret answers with none, and its vault goes by the
+    /// passphrase of before (internal/cloud-recovery.md 14.2).
+    fn vault_keys(&self) -> SeamFuture<'_, VaultKeys> {
+        Box::pin(async { Ok(VaultKeys::default()) })
+    }
+    /// [`Self::held`] as of an answer the relays gave now about the record
+    /// of the account; `None` when no relay answered. What is written on
+    /// the strength of «this device is the holder» (the wrap of the vault)
+    /// asks this first: a device that missed a reset believes it holds the
+    /// secret of the account until it hears of the record.
+    fn fresh(&self) -> SeamFuture<'_, Option<PqHeld>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The module tells what it found of the sync vault. The messenger
+    /// keeps it for its status; no secret is in it.
+    fn vault_noted<'a>(&'a self, _note: &'a VaultNote) -> SeamFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Whether the secret [`Self::held`] gives is the one the account
+    /// settled on: its record came back from the relays as this key
+    /// (`ready`), not one still to be written (`unpublished`: two devices
+    /// may have made a secret each at the same moment, and the one whose
+    /// key yields is told so only by the record). What outlives the
+    /// device — the escrow of the twelve words, the wrap of the sync vault
+    /// — is written with a settled secret alone. A seam that knows no
+    /// such difference says «settled».
+    fn settled(&self) -> SeamFuture<'_, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    /// [`Self::settled`] of one secret: whether the secret this device
+    /// holds now is the one whose key is `mark` ([`Self::key_mark`]) and
+    /// the account settled on it, told from one read of what the device
+    /// holds. A caller that read the secret ([`Self::held`]) and then asks
+    /// whether «the secret» is settled may be answered of another one,
+    /// put in its place between the two questions; asked by the mark of
+    /// what it read, it is answered of that secret or told no. A seam
+    /// that gives no marks answers as [`Self::settled`].
+    ///
+    /// Required, with no answer of its own here (round 5 of pq/enable,
+    /// R5-6): a seam that left it out would be answered by
+    /// [`Self::settled`] — of whatever secret it holds at that moment —
+    /// and what the mark is asked for would be lost without a word.
+    fn settled_as<'a>(&'a self, mark: &'a str) -> SeamFuture<'a, bool>;
+    /// The generation of the secret the last key backup issued on this
+    /// device carried; `None`: none was issued here (or none with a
+    /// secret). A copy of the secret outside this device.
+    fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// While the answer lives the messenger does not turn the protection
+    /// on by itself: the module is bringing the account (a restore by the
+    /// twelve words), and the secret the account has comes right after
+    /// its key. Dropped, the messenger goes on.
+    fn hold_enabling(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
 }
 
 /// The cards of the vcloud bot (cloud-api.md §12, messenger-wire.md §3).
@@ -629,6 +1271,18 @@ pub trait Http: Send + Sync {
     fn send(&self, request: HttpRequest) -> SeamFuture<'_, HttpResponse>;
 }
 
+/// The way to the signed manifest of the project through a bridge of the
+/// messenger, for the shell alone (`required`): under the screen of a block
+/// of an update, when the project's places and GitHub are out of reach
+/// (internal/platform-spec.md 14.8). Nothing else goes through it, and the
+/// runtime of the messenger does not start for it.
+pub trait ManifestBridge: Send + Sync {
+    /// What each of `urls` answers, in their order, through a bridge written
+    /// down on this device, opened for this ask and closed after it;
+    /// `no_host` when none is written down.
+    fn fetch<'a>(&'a self, urls: &'a [String]) -> SeamFuture<'a, Vec<Result<String, String>>>;
+}
+
 /// A box of the lock (veydan-lock's `SecretBox`) for a module that does not
 /// depend on the lock: values kept under the vault key, on this device only.
 pub trait LockBox: Send + Sync {
@@ -646,13 +1300,16 @@ struct AppLockBox<R: Runtime> {
     name: &'static str,
 }
 
-/// The error of the lock in the words of the seams.
-fn lock_error(e: veydan_lock::Error) -> CloudError {
+/// A failure of the box in the words of the seams: only a value no key of
+/// this device opens is `crypto`; a store that failed, or a value that may
+/// be under a replaced key still closed, is `storage` (`SecretBox::read`).
+fn box_error(e: veydan_lock::BoxFailure) -> CloudError {
     match e {
-        veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => {
-            CloudError::new(code::LOCKED, "the lock is closed")
+        veydan_lock::BoxFailure::Locked => CloudError::new(code::LOCKED, "the lock is closed"),
+        veydan_lock::BoxFailure::Undecryptable => {
+            CloudError::new(code::CRYPTO, "no key of this device opens the value")
         }
-        other => CloudError::new(code::CRYPTO, other.to_string()),
+        veydan_lock::BoxFailure::Store(m) => CloudError::new(code::STORAGE, m),
     }
 }
 
@@ -667,8 +1324,8 @@ impl<R: Runtime> LockBox for AppLockBox<R> {
                 .app
                 .try_state::<veydan_lock::Lock>()
                 .ok_or_else(no_lock)?;
-            let value = lock.secret_box(self.name).get(key).await;
-            value.map_err(lock_error)
+            let value = lock.secret_box(self.name).read(key).await;
+            value.map_err(box_error)
         })
     }
     fn put<'a>(&'a self, key: &'a str, value: &'a [u8]) -> SeamFuture<'a, ()> {
@@ -678,7 +1335,7 @@ impl<R: Runtime> LockBox for AppLockBox<R> {
                 .try_state::<veydan_lock::Lock>()
                 .ok_or_else(no_lock)?;
             let done = lock.secret_box(self.name).put(key, value).await;
-            done.map_err(lock_error)
+            done.map_err(|e| box_error(veydan_lock::BoxFailure::of(e)))
         })
     }
     fn delete<'a>(&'a self, key: &'a str) -> SeamFuture<'a, ()> {
@@ -688,7 +1345,7 @@ impl<R: Runtime> LockBox for AppLockBox<R> {
                 .try_state::<veydan_lock::Lock>()
                 .ok_or_else(no_lock)?;
             let done = lock.secret_box(self.name).delete(key).await;
-            done.map_err(lock_error)
+            done.map_err(|e| box_error(veydan_lock::BoxFailure::of(e)))
         })
     }
 }
@@ -716,6 +1373,10 @@ pub enum LockConfirm {
 /// Checks `secret` against the lock of the app without changing anything
 /// (veydan-lock's `Lock::verify`): the confirmation of a dangerous action,
 /// such as deleting the account of Veydan Cloud (vcloud-plan.md 4.6).
+///
+/// While the wait after wrong secrets runs the secret is not looked at:
+/// the answer is the error [`code::LOCK_WAIT`] with the seconds left, not
+/// [`LockConfirm::Wrong`] — the secret may well be the right one.
 pub async fn lock_confirm<R: Runtime>(
     app: &tauri::AppHandle<R>,
     secret: Option<&str>,
@@ -729,9 +1390,24 @@ pub async fn lock_confirm<R: Runtime>(
     };
     match lock.verify(secret).await {
         Ok(()) => Ok(LockConfirm::Confirmed),
-        Err(veydan_lock::Error::VaultLocked) => Ok(LockConfirm::NoLock),
-        Err(veydan_lock::Error::Db(m)) => Err(CloudError::new(code::CRYPTO, m)),
-        Err(_) => Ok(LockConfirm::Wrong),
+        Err(e) => verify_refused(e),
+    }
+}
+
+/// What a refusal of `Lock::verify` is to [`lock_confirm`]: a database
+/// that failed is `storage` (a failure of the device, not of the secret
+/// given, and never `crypto`: row 151 of internal/pq-plan.md); a closed
+/// lock is no lock to confirm; the wait after wrong secrets is the error
+/// [`code::LOCK_WAIT`] with the seconds left (the secret was not looked
+/// at); the rest is a wrong secret.
+fn verify_refused(e: veydan_lock::Error) -> Result<LockConfirm, CloudError> {
+    match e {
+        veydan_lock::Error::VaultLocked => Ok(LockConfirm::NoLock),
+        veydan_lock::Error::Db(m) => Err(CloudError::new(code::STORAGE, m)),
+        veydan_lock::Error::Wait(seconds) => {
+            Err(CloudError::new(code::LOCK_WAIT, seconds.to_string()))
+        }
+        _ => Ok(LockConfirm::Wrong),
     }
 }
 
@@ -762,6 +1438,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vault_note_that_does_not_say_bound_is_of_a_bound_device() {
+        let note: VaultNote = serde_json::from_str(r#"{"vault":"v1","closed":false,"exposed":["passphrase_v1"]}"#).unwrap();
+        assert!(note.bound);
+        assert_eq!(note.moved_at, 0);
+        let left: VaultNote = serde_json::from_str(r#"{"vault":"unknown","closed":false,"bound":false}"#).unwrap();
+        assert!(!left.bound);
+    }
 
     struct Fixed;
 
@@ -830,6 +1515,72 @@ mod tests {
         }))
         .expect("host");
         assert_eq!(host.priority, 0);
+    }
+
+    /// What every signer signs for, and that a statement of a set of
+    /// shares is of it and is no request of ours: a name that is no
+    /// server, a method no request has.
+    #[test]
+    fn a_signer_signs_a_word_of_letters_for_an_http_address_and_a_statement_is_such() {
+        let long = format!("https://a.example.com/{}", "a".repeat(NIP98_MAX_URL));
+        for (method, url) in [
+            ("", "https://a.example.com/"),
+            ("GE T", "https://a.example.com/"),
+            ("GET1", "https://a.example.com/"),
+            ("GET", "ftp://a.example.com/"),
+            ("GET", "veydan-recovery-set:1"),
+            ("GET", "https://a.example.com/ b"),
+            ("GET", "https://a.example.com/\u{7}"),
+            ("GET", long.as_str()),
+        ] {
+            let refused = nip98_signs(method, url).err().map(|e| e.code);
+            assert_eq!(refused.as_deref(), Some(code::BAD_REQUEST), "{method} {url}");
+        }
+        for (method, url) in [("GET", "https://a.example.com/x?y=1"), ("put", "http://127.0.0.1:8080/")] {
+            assert!(nip98_signs(method, url).is_ok(), "{method} {url}");
+        }
+        assert!(nip98_signs(RECOVERY_SET_METHOD, RECOVERY_SET_URL).is_ok());
+        let host = RECOVERY_SET_URL.strip_prefix("https://").and_then(|rest| rest.split('/').next());
+        assert!(host.is_some_and(|host| host.ends_with(".invalid")));
+        assert!(!["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS"].contains(&RECOVERY_SET_METHOD));
+    }
+
+    /// The form of the event of a statement: each of its three tags once,
+    /// other tags not read.
+    #[test]
+    fn the_form_of_a_statement_is_its_kind_and_its_three_tags_once() {
+        let payload = "ab".repeat(32);
+        let tags = |list: &[[&str; 2]]| list.iter().map(|t| t.iter().map(|v| v.to_string()).collect()).collect();
+        let event = |kind: u16, content: &str, tags: Vec<Vec<String>>| WireEvent {
+            id: String::new(),
+            pubkey: String::new(),
+            created_at: 1,
+            kind,
+            tags,
+            content: content.into(),
+            sig: String::new(),
+        };
+        let good = [["u", RECOVERY_SET_URL], ["method", RECOVERY_SET_METHOD], ["salt", "5a17"], ["payload", payload.as_str()]];
+        assert_eq!(recovery_set_form(&event(NIP98_KIND, "", tags(&good)), &payload), Ok(()));
+        assert!(recovery_set_form(&event(1, "", tags(&good)), &payload).is_err());
+        assert!(recovery_set_form(&event(NIP98_KIND, "x", tags(&good)), &payload).is_err());
+        assert_eq!(
+            recovery_set_form(&event(NIP98_KIND, "", tags(&good)), &"cd".repeat(32)),
+            Err("the event is over another text")
+        );
+        for bad in [
+            vec![["u", "https://cloud.example.com/cloud/v1/recovery/config"], good[1], good[3]],
+            vec![good[0], ["method", "PUT"], good[3]],
+            vec![good[0], good[1]],
+            vec![good[0], good[0], good[1], good[3]],
+            vec![good[0], good[1], good[1], good[3]],
+            vec![good[0], good[1], good[3], good[3]],
+        ] {
+            assert!(recovery_set_form(&event(NIP98_KIND, "", tags(&bad)), &payload).is_err(), "{bad:?}");
+        }
+        let mut long = tags(&good);
+        long[0].push("more".into());
+        assert!(recovery_set_form(&event(NIP98_KIND, "", long), &payload).is_err());
     }
 
     #[test]
@@ -915,6 +1666,106 @@ mod tests {
         assert_eq!(own, serde_json::json!({ "servers": "own" }));
     }
 
+    /// Review round 11, 4.3: the box of the lock through the seam says
+    /// `crypto` only of a value no key of this device opens, and `storage`
+    /// of one that may be under a replaced key still waiting for its PIN.
+    #[tokio::test]
+    async fn a_box_of_the_lock_tells_an_unreadable_value_from_one_under_a_waiting_key() {
+        let open = |dir: &tempfile::TempDir| {
+            let path = dir.path().join(veydan_core::db::DB_FILE);
+            async move {
+                veydan_core::db::open(&path, &[veydan_core::SCHEMA, crate::lock::SCHEMA])
+                    .await
+                    .expect("db")
+            }
+        };
+
+        // No key waits: a value nothing opens is crypto.
+        let dir = tempfile::tempdir().expect("dir");
+        let db = open(&dir).await;
+        let lock = veydan_lock::Lock::with_key_users(db.clone(), Vec::new());
+        lock.open_default().await.expect("open");
+        lock.ensure_key().await.expect("key");
+        sqlx::query("INSERT INTO lock_secrets (box, key, value) VALUES ('cloud', 'bad', 'not a ciphertext')")
+            .execute(&db)
+            .await
+            .expect("insert");
+        let app = tauri::test::mock_app();
+        app.manage(lock);
+        assert_eq!(
+            lock_box(app.handle(), "cloud").get("bad").await.map_err(|e| e.code),
+            Err(code::CRYPTO.to_string())
+        );
+
+        // A key behind a PIN gave way to a synced row; the app starts again
+        // and the key waits: what may be under it is storage.
+        let dir = tempfile::tempdir().expect("dir");
+        let db = open(&dir).await;
+        let theirs_dir = tempfile::tempdir().expect("dir");
+        let theirs = veydan_lock::Lock::new(open(&theirs_dir).await);
+        theirs.open_default().await.expect("open");
+        let (_, theirs_id) = theirs.ensure_key().await.expect("key");
+        let before = veydan_lock::Lock::with_key_users(db.clone(), Vec::new());
+        before.open_default().await.expect("open");
+        before.ensure_key().await.expect("key");
+        before
+            .set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .expect("set");
+        before.secret_box("cloud").put("kept", b"x").await.expect("put");
+        before.keep_replaced_key(Some(&theirs_id)).await.expect("keep");
+        let mut conn = db.acquire().await.expect("conn");
+        sqlx::query("ATTACH DATABASE ? AS b")
+            .bind(theirs_dir.path().join(veydan_core::db::DB_FILE).display().to_string())
+            .execute(&mut *conn)
+            .await
+            .expect("attach");
+        for step in [
+            "DELETE FROM main.password_vault",
+            "INSERT INTO main.password_vault SELECT * FROM b.password_vault",
+            "DETACH DATABASE b",
+        ] {
+            sqlx::query(step).execute(&mut *conn).await.expect(step);
+        }
+        drop(conn);
+        let restarted = veydan_lock::Lock::with_key_users(db.clone(), Vec::new());
+        restarted.open_default().await.expect("open");
+        assert_eq!(restarted.closed_keys().await.expect("closed"), 1);
+        let app = tauri::test::mock_app();
+        app.manage(restarted);
+        assert_eq!(
+            lock_box(app.handle(), "cloud").get("kept").await.map_err(|e| e.code),
+            Err(code::STORAGE.to_string())
+        );
+    }
+
+    /// A page is told «conflict» for a brought secret that yields: it has
+    /// no other sentence, and every other word goes as it is.
+    #[test]
+    fn a_brought_secret_that_yields_is_a_conflict_to_a_page() {
+        assert_eq!(pq_code::for_page(pq_code::YIELDS), pq_code::CONFLICT);
+        for word in [pq_code::STALE, pq_code::CONFLICT, pq_code::UNSEALED, "storage"] {
+            assert_eq!(pq_code::for_page(word), word);
+        }
+    }
+
+    /// The database of the lock that fails a confirmation is `storage`,
+    /// never `crypto` (row 151 of internal/pq-plan.md).
+    #[test]
+    fn a_database_that_fails_a_confirmation_is_storage_not_crypto() {
+        let e =
+            verify_refused(veydan_lock::Error::Db("database is locked".into())).map_err(|e| e.code);
+        assert_eq!(e, Err(code::STORAGE.to_string()));
+        assert!(matches!(
+            verify_refused(veydan_lock::Error::VaultLocked),
+            Ok(LockConfirm::NoLock)
+        ));
+        assert!(matches!(
+            verify_refused(veydan_lock::Error::other(veydan_lock::ERR_WRONG)),
+            Ok(LockConfirm::Wrong)
+        ));
+    }
+
     /// A box of the lock through the seam: closed before the lock is in
     /// place, a round trip once it is, and the secret of a dangerous action
     /// checked against the lock without opening or closing anything.
@@ -940,7 +1791,9 @@ mod tests {
             Err(code::LOCKED.to_string())
         );
 
-        let lock = veydan_lock::Lock::with_key_users(db.clone(), Vec::new());
+        // The clock of the limit of wrong secrets stands still: nothing waits.
+        let lock = veydan_lock::Lock::with_key_users(db.clone(), Vec::new())
+            .with_clock(std::sync::Arc::new(|| 1_000));
         lock.open_default().await.expect("open");
         app.manage(lock);
         boxed
@@ -976,6 +1829,22 @@ mod tests {
         );
         // Nothing was closed by the checks.
         assert!(!lock.is_locked().await);
+
+        // After the third wrong secret in a row the next one is not looked
+        // at, and that is not called a wrong secret (the right one is given).
+        for _ in 0..2 {
+            assert_eq!(
+                lock_confirm(app.handle(), Some("0000")).await.ok(),
+                Some(LockConfirm::Wrong)
+            );
+        }
+        let wait = lock_confirm(app.handle(), Some("4821"))
+            .await
+            .expect_err("the wait");
+        assert_eq!(
+            (wait.code.as_str(), wait.message.as_str()),
+            (code::LOCK_WAIT, "1")
+        );
         boxed.delete("account").await.expect("delete");
         assert_eq!(boxed.get("account").await.ok(), Some(None));
         db.close().await;

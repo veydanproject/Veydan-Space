@@ -131,6 +131,10 @@ pub struct RecoveryInfo {
     pub k: Option<u8>,
     pub n: Option<u8>,
     pub generation: Option<u32>,
+    /// The deal recorded with the config (0.4.2, 5.1): by it a device knows
+    /// its own write whose answer was lost. None from an older vcloud.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deal: Option<String>,
 }
 
 /// The plan that starts when the current one ends (4.3 `next`).
@@ -199,6 +203,25 @@ pub struct RecoveryConfig {
     pub n: u8,
     pub generation: u32,
     pub updated_at: u64,
+    /// Hex SHA-256 of the commit of the set in force (5.1, vcloud 0.4.2);
+    /// `None` from an older vcloud or when none was written.
+    #[serde(default)]
+    pub set_hash: Option<String>,
+    /// The statement of the set vcloud keeps with the config (5.1,
+    /// [`crate::statement`]); `None` from a vcloud that keeps none, when
+    /// none was written, or when what it answers is of no form this build
+    /// reads.
+    #[serde(default, deserialize_with = "statement_or_none")]
+    pub statement: Option<crate::statement::SetStatement>,
+}
+
+/// The statement in an answer of vcloud, or none when the field is of
+/// another form than a text and an event: what vcloud serves there is not
+/// trusted, and a field this build does not read never keeps the answer —
+/// the config written, the request made — from being read.
+fn statement_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::statement::SetStatement>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// A request of recovery: the answer of `POST …/recovery/request` (5.2,
@@ -217,6 +240,18 @@ pub struct RecoveryRequest {
     /// When the request stopped being `open` (5.3); the trusted person
     /// sees it for 24 hours after.
     pub closed_at: Option<u64>,
+    /// The hash of the set in force the owner wrote (5.2, vcloud 0.4.2):
+    /// the asker keeps only the answers of that set. `None` from an older
+    /// vcloud or an owner who has not written it yet.
+    #[serde(default)]
+    pub set_hash: Option<String>,
+    /// The statement of the set the owner signed (5.2,
+    /// [`crate::statement`]), as vcloud keeps it: not believed until its
+    /// signature is checked against the account asked for. `None` from a
+    /// vcloud that keeps none, an owner who wrote none, an answer read
+    /// by `GET` (5.3), or a field of no form this build reads.
+    #[serde(default, deserialize_with = "statement_or_none")]
+    pub statement: Option<crate::statement::SetStatement>,
 }
 
 /// `POST /cloud/v1/recovery/cancel` (5.4): `cancelled`, or `expired` when
@@ -256,6 +291,11 @@ pub struct Usage {
     /// and media together (§6, §9); an older host does not send it.
     #[serde(default)]
     pub total: Option<UsageTotal>,
+    /// 2: the host counts a vault in a catalogue by the segment after it
+    /// (§4, §9, decision 20), so a re-creation of the vault may start; an
+    /// older host does not send it (0).
+    #[serde(default)]
+    pub layout: u32,
 }
 
 /// `media` of `GET /vault/v1/usage`: the bytes of the key's media of chats.
@@ -379,10 +419,29 @@ pub trait CloudApi: Send + Sync {
     /// `GET /cloud/v1/plans`, not signed (4.5): an identity without an
     /// account reads the catalog too.
     fn plans(&self) -> SeamFuture<'_, Plans>;
-    /// `PUT /cloud/v1/recovery/config` (5.1).
-    fn recovery_config_put(&self, k: u8, n: u8, generation: u32) -> SeamFuture<'_, RecoveryConfig>;
-    /// `DELETE /cloud/v1/recovery/config` (5.1).
-    fn recovery_config_delete(&self) -> SeamFuture<'_, ()>;
+    /// `PUT /cloud/v1/recovery/config` (5.1), with the hash of the set in
+    /// force when it is known, and `expect`: the generation of vcloud's
+    /// record read as the floor of this deal (0: none) — written only over
+    /// that record, `generation_stale` otherwise (vcloud 0.4.2, round 9 of
+    /// the review, 3). `deal`: the hash of the deal written, so that the
+    /// same write sent again to the next host after a lost answer is
+    /// answered as written (round 10, 1). `set`: the text of the statement
+    /// of the set ([`crate::statement::Stated::text`]), which the client
+    /// signs with the identity and sends beside the numbers.
+    #[allow(clippy::too_many_arguments)]
+    fn recovery_config_put(
+        &self,
+        k: u8,
+        n: u8,
+        generation: u32,
+        set_hash: Option<String>,
+        expect: Option<u32>,
+        deal: Option<String>,
+        set: Option<String>,
+    ) -> SeamFuture<'_, RecoveryConfig>;
+    /// `DELETE /cloud/v1/recovery/config` (5.1); with `expect`, only the
+    /// record of that generation (`generation_stale` otherwise, 0.4.2).
+    fn recovery_config_delete(&self, expect: Option<u32>) -> SeamFuture<'_, ()>;
     /// `POST /cloud/v1/recovery/request`, signed by T (5.2); on
     /// `pow_insufficient` it takes a new challenge, works to `error.d` and
     /// tries once more (3.4).
@@ -399,6 +458,9 @@ pub trait CloudApi: Send + Sync {
     fn recovery_cancel<'a>(&'a self, request_id: &'a str) -> SeamFuture<'a, Cancelled>;
     /// `POST /cloud/v1/recovery/close`, signed by T (5.5).
     fn recovery_close<'a>(&'a self, request_id: &'a str, t: &'a TempKey) -> SeamFuture<'a, Closed>;
+    /// `POST /cloud/v1/recovery/abandon`, signed by T (5.5a, vcloud 0.4.2):
+    /// a request that cannot go on expires at once, with no card.
+    fn recovery_abandon<'a>(&'a self, request_id: &'a str, t: &'a TempKey) -> SeamFuture<'a, Closed>;
     /// `GET /cloud/v1/challenge` (3.1); a new one for every `pow_insufficient`.
     fn challenge(&self, purpose: Purpose) -> SeamFuture<'_, Challenge>;
     /// The backend `CloudStorage` (spec/vstore.md §14) under `prefix`, on the
@@ -466,10 +528,14 @@ impl CloudApi for Unconfigured {
         _k: u8,
         _n: u8,
         _generation: u32,
+        _set_hash: Option<String>,
+        _expect: Option<u32>,
+        _deal: Option<String>,
+        _set: Option<String>,
     ) -> SeamFuture<'_, RecoveryConfig> {
         no_host()
     }
-    fn recovery_config_delete(&self) -> SeamFuture<'_, ()> {
+    fn recovery_config_delete(&self, _expect: Option<u32>) -> SeamFuture<'_, ()> {
         no_host()
     }
     fn recovery_request<'a>(
@@ -490,6 +556,13 @@ impl CloudApi for Unconfigured {
         no_host()
     }
     fn recovery_close<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _t: &'a TempKey,
+    ) -> SeamFuture<'a, Closed> {
+        no_host()
+    }
+    fn recovery_abandon<'a>(
         &'a self,
         _request_id: &'a str,
         _t: &'a TempKey,
@@ -936,6 +1009,69 @@ impl HttpCloud {
         )
         .await
     }
+
+    /// [`Self::request_once`], and on `pow_insufficient` a new challenge
+    /// worked to the difficulty asked, once (3.4).
+    async fn request_worked(&self, npub: &str, t: &TempKey, pow: &Pow) -> Result<RecoveryRequest, Refusal> {
+        match self.request_once(npub, t, pow).await {
+            Err(Refusal {
+                error, d: Some(d), ..
+            }) if error.is("pow_insufficient") => {
+                let challenge = self.challenge(Purpose::RecoveryRequest).await?;
+                let pow = crate::activate::solve(&challenge, d, |_| {}, None).await?;
+                self.request_once(npub, t, &pow).await
+            }
+            other => other,
+        }
+    }
+
+    /// `pow_replayed` on a request that was sent once: the send reached a
+    /// host, the server burnt the proof (and may have opened the request)
+    /// and the answer was lost; the next host then got the same proof. T
+    /// is still in hand here, and nowhere else: the request it opened —
+    /// the one `GET …/recovery/request` shows under this very T, still
+    /// `open` — is given up under T (5.5a), a new proof is worked and the
+    /// request made again, once. Without this the caller dropped T, the
+    /// request nobody could abandon stood for its thirty minutes and every
+    /// new try met `request_open`. A vcloud that knows no `abandon` leaves
+    /// the request open: it is taken as it stands (its `k`, `n` and the
+    /// hash of the set were in the answer that was lost). An `abandon`
+    /// that failed says nothing of the request — its answer may be the
+    /// one lost this time — so the request is read again: still open
+    /// under this T, it is taken; given up after all, a new proof and the
+    /// request again, as after an `abandon` that answered. No request of
+    /// this T there (the proof was burnt and nothing opened): a new proof
+    /// and the request again. What cannot be read or made: the refusal
+    /// that came.
+    async fn request_after_replay(
+        &self,
+        npub: &str,
+        t: &TempKey,
+        replayed: CloudError,
+    ) -> Result<RecoveryRequest, CloudError> {
+        let t_pub = nip98::temp_pub(t)?;
+        let of_t = |r: &RecoveryRequest| {
+            r.temp_pub.as_deref() == Some(t_pub.as_str()) && r.state.as_deref().unwrap_or("open") == "open"
+        };
+        let standing = match self.recovery_request_get(npub).await {
+            Ok(found) => found.filter(of_t),
+            Err(_) => return Err(replayed),
+        };
+        if let Some(open) = standing {
+            if self.recovery_abandon(&open.request_id, t).await.is_err() {
+                match self.recovery_request_get(npub).await {
+                    Ok(Some(still)) if still.request_id == open.request_id && of_t(&still) => return Ok(still),
+                    Ok(_) => {}
+                    Err(_) => return Err(replayed),
+                }
+            }
+        }
+        let Ok(challenge) = self.challenge(Purpose::RecoveryRequest).await else {
+            return Err(replayed);
+        };
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await?;
+        plain(self.request_worked(npub, t, &pow).await)
+    }
 }
 
 fn plain<T>(result: Result<T, Refusal>) -> Result<T, CloudError> {
@@ -998,12 +1134,49 @@ impl CloudApi for HttpCloud {
         })
     }
 
-    fn recovery_config_put(&self, k: u8, n: u8, generation: u32) -> SeamFuture<'_, RecoveryConfig> {
+    fn recovery_config_put(
+        &self,
+        k: u8,
+        n: u8,
+        generation: u32,
+        set_hash: Option<String>,
+        expect: Option<u32>,
+        deal: Option<String>,
+        set: Option<String>,
+    ) -> SeamFuture<'_, RecoveryConfig> {
         Box::pin(async move {
             if !(2 <= k && k <= n && n <= 7) {
                 return Err(CloudError::new(code::BAD_REQUEST, "2 ≤ k ≤ n ≤ 7"));
             }
-            let body = serde_json::json!({ "k": k, "n": n, "generation": generation });
+            let mut body = serde_json::json!({ "k": k, "n": n, "generation": generation });
+            if let Some(hash) = set_hash {
+                if not_hex64(&hash) {
+                    return Err(CloudError::new(code::BAD_REQUEST, "set_hash is 64 hex in lower case"));
+                }
+                body["set_hash"] = serde_json::Value::String(hash);
+            }
+            if let Some(expect) = expect {
+                body["expect_generation"] = serde_json::Value::from(expect);
+            }
+            if let Some(deal) = deal {
+                if not_hex64(&deal) {
+                    return Err(CloudError::new(code::BAD_REQUEST, "deal is 64 hex in lower case"));
+                }
+                body["deal"] = serde_json::Value::String(deal);
+            }
+            if let Some(text) = set {
+                // Signed by the identity that signs the request, for
+                // nothing but a statement (`statement::SET_URL`). A
+                // statement that could not be signed never keeps the set
+                // from being written: the config goes without it, and the
+                // answer without one tells the caller so.
+                match crate::statement::sign(self.signer.as_ref(), text).await.and_then(|statement| {
+                    serde_json::to_value(statement).map_err(|e| CloudError::new(code::CRYPTO, e.to_string()))
+                }) {
+                    Ok(statement) => body["statement"] = statement,
+                    Err(e) => eprintln!("cloud: the statement of the set was not signed, the config is written without it: {e}"),
+                }
+            }
             plain(
                 self.ask(
                     "PUT",
@@ -1016,11 +1189,13 @@ impl CloudApi for HttpCloud {
         })
     }
 
-    fn recovery_config_delete(&self) -> SeamFuture<'_, ()> {
+    fn recovery_config_delete(&self, expect: Option<u32>) -> SeamFuture<'_, ()> {
         Box::pin(async move {
-            let done = self
-                .request("DELETE", "/cloud/v1/recovery/config", None, Auth::Identity)
-                .await;
+            let path = match expect {
+                Some(g) => format!("/cloud/v1/recovery/config?expect_generation={g}"),
+                None => "/cloud/v1/recovery/config".to_string(),
+            };
+            let done = self.request("DELETE", &path, None, Auth::Identity).await;
             plain(done).map(|_| ())
         })
     }
@@ -1038,15 +1213,10 @@ impl CloudApi for HttpCloud {
                     "npub is 64 hex in lower case",
                 ));
             }
-            match self.request_once(npub, t, &pow).await {
-                Err(Refusal {
-                    error, d: Some(d), ..
-                }) if error.is("pow_insufficient") => {
-                    // A new challenge, worked to the difficulty asked, once (3.4).
-                    let challenge = self.challenge(Purpose::RecoveryRequest).await?;
-                    let pow = crate::activate::solve(&challenge, d, |_| {}, None).await?;
-                    plain(self.request_once(npub, t, &pow).await)
-                }
+            match self.request_worked(npub, t, &pow).await {
+                // The proof was spent by an earlier send of this very
+                // request (row 153 of the plan).
+                Err(r) if r.error.is("pow_replayed") => self.request_after_replay(npub, t, r.error).await,
                 other => plain(other),
             }
         })
@@ -1094,6 +1264,21 @@ impl CloudApi for HttpCloud {
                 self.ask(
                     "POST",
                     "/cloud/v1/recovery/close",
+                    Some(body),
+                    Auth::Temp(t),
+                )
+                .await,
+            )
+        })
+    }
+
+    fn recovery_abandon<'a>(&'a self, request_id: &'a str, t: &'a TempKey) -> SeamFuture<'a, Closed> {
+        Box::pin(async move {
+            let body = serde_json::json!({ "request_id": request_id });
+            plain(
+                self.ask(
+                    "POST",
+                    "/cloud/v1/recovery/abandon",
                     Some(body),
                     Auth::Temp(t),
                 )
@@ -1276,8 +1461,8 @@ mod tests {
             api.redeem("7K2M-ABCD-EFGH-JKMN-PQRS").await.err(),
             api.delete().await.err(),
             api.plans().await.err(),
-            api.recovery_config_put(3, 5, 1).await.err(),
-            api.recovery_config_delete().await.err(),
+            api.recovery_config_put(3, 5, 1, None, None, None, None).await.err(),
+            api.recovery_config_delete(None).await.err(),
             api.delegate_revoke(&"ab".repeat(32)).await.err(),
             api.retention_set(7).await.err(),
             api.retention_reset().await.err(),
@@ -1287,6 +1472,7 @@ mod tests {
             api.recovery_request_get(&"ab".repeat(32)).await.err(),
             api.recovery_cancel("9c").await.err(),
             api.recovery_close("9c", &t).await.err(),
+            api.recovery_abandon("9c", &t).await.err(),
             api.challenge(Purpose::Activate).await.err(),
             api.storage("notes/").await.err(),
             api.usage().await.err(),
@@ -1534,13 +1720,13 @@ mod tests {
         // The account says the limits the catalog says for its plan.
         let account = api.account().await.expect("account");
         assert_eq!(account.limits, catalog.plans[0].limits);
-        let config = api.recovery_config_put(3, 5, 2).await.expect("config");
+        let config = api.recovery_config_put(3, 5, 2, None, Some(0), Some("d0".repeat(32)), None).await.expect("config");
         assert_eq!((config.k, config.n, config.generation), (3, 5, 2));
         assert_eq!(
-            api.recovery_config_put(1, 5, 2).await.map_err(|e| e.code),
+            api.recovery_config_put(1, 5, 2, None, None, None, None).await.map_err(|e| e.code),
             Err(code::BAD_REQUEST.to_string())
         );
-        api.recovery_config_delete().await.expect("deleted");
+        api.recovery_config_delete(Some(2)).await.expect("deleted");
 
         let npub = fake.npub();
         assert_eq!(api.recovery_request_get(&npub).await, Ok(None));
@@ -1598,6 +1784,114 @@ mod tests {
         );
     }
 
+    /// vcloud 0.4.2 (5.1, 5.2, 5.5a): the hash of the set goes with the
+    /// config and comes back with the request; `abandon` expires it under T.
+    /// An older vcloud answers neither: `None`, and `abandon` is refused.
+    #[tokio::test]
+    async fn the_hash_of_the_set_and_abandon_speak_the_contract() {
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let api = fake.client();
+        let hash = "5f".repeat(32);
+        let config = api.recovery_config_put(2, 3, 1, Some(hash.clone()), None, None, None).await.expect("config");
+        assert_eq!(config.set_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(
+            api.recovery_config_put(2, 3, 1, Some("5F".repeat(32)), None, None, None).await.map_err(|e| e.code),
+            Err(code::BAD_REQUEST.to_string())
+        );
+        let t = TempKey::generate().expect("key");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        let made = api.recovery_request(&fake.npub(), &t, pow).await.expect("request");
+        assert_eq!(made.set_hash.as_deref(), Some(hash.as_str()));
+        let gone = api.recovery_abandon(&made.request_id, &t).await.expect("abandon");
+        assert_eq!(gone.state, "expired");
+        assert_eq!(fake.request_state().as_deref(), Some("expired"));
+
+        fake.older_server();
+        let t = TempKey::generate().expect("key");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        let made = api.recovery_request(&fake.npub(), &t, pow).await.expect("request");
+        assert_eq!(made.set_hash, None);
+        assert!(api.recovery_abandon(&made.request_id, &t).await.is_err());
+        assert_eq!(fake.request_state().as_deref(), Some("open"));
+    }
+
+    /// Row 153 of the plan: the answer to `POST …/recovery/request` is lost
+    /// after the server opened the request (a gateway that failed), the
+    /// next host gets the same proof and says `pow_replayed`. T is still in
+    /// hand: the request it opened is given up under it, a new proof is
+    /// worked and the request made again — nothing stands open for thirty
+    /// minutes under a key nobody holds. On a vcloud without `abandon` the
+    /// request that stands is taken as it is.
+    #[tokio::test]
+    async fn a_request_whose_answer_was_lost_is_given_up_and_made_again() {
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let api = fake.client();
+        let npub = fake.npub();
+        let t = TempKey::generate().expect("key");
+        let t_pub = crate::nip98::temp_pub(&t).expect("pub");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        fake.lose_request_answers(1);
+        let made = api.recovery_request(&npub, &t, pow).await.expect("made again");
+        let lost = fake.log().iter().filter(|l| l.starts_with("POST /cloud/v1/recovery/request")).count();
+        assert_eq!(lost, 3, "the send whose answer was lost, the replay, the request made again");
+        assert!(fake.log().iter().any(|l| l.starts_with("POST /cloud/v1/recovery/abandon")), "the first one was given up");
+        assert_eq!((made.k, made.n), (Some(3), Some(5)), "the answer of the server, whole");
+        assert_ne!(made.request_id, "9c".repeat(16), "not the request whose answer was lost");
+        let open = api.recovery_request_get(&npub).await.expect("get").expect("open");
+        assert_eq!((open.request_id.as_str(), open.state.as_deref()), (made.request_id.as_str(), Some("open")));
+        assert_eq!(open.temp_pub.as_deref(), Some(t_pub.as_str()));
+        assert_eq!(api.recovery_close(&made.request_id, &t).await.expect("close").state, "closed");
+
+        // Another T's request stands open: nothing of it is given up, and
+        // the refusal that came is the answer.
+        let other = TempKey::generate().expect("key");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        let theirs = api.recovery_request(&npub, &other, pow.clone()).await.expect("request");
+        let again = api.recovery_request(&npub, &t, pow).await.map_err(|e| e.code);
+        assert_eq!(again, Err("request_open".to_string()), "a new proof, and the server says whose turn it is");
+        assert_eq!(fake.request_id().as_deref(), Some(theirs.request_id.as_str()));
+        assert_eq!(fake.request_state().as_deref(), Some("open"));
+        api.recovery_abandon(&theirs.request_id, &other).await.expect("abandon");
+
+        // A vcloud before 0.4.2 knows no `abandon`: the request that stands
+        // under this T is the one taken.
+        fake.older_server();
+        let t = TempKey::generate().expect("key");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        fake.lose_request_answers(1);
+        let taken = api.recovery_request(&npub, &t, pow).await.expect("taken as it stands");
+        assert_eq!(fake.request_id().as_deref(), Some(taken.request_id.as_str()));
+        assert_eq!(fake.request_state().as_deref(), Some("open"));
+        assert_eq!(taken.temp_pub.as_deref(), Some(crate::nip98::temp_pub(&t).expect("pub").as_str()));
+    }
+
+    /// Row 153, the `abandon` of a replayed request served with its answer
+    /// lost on every host: the request is read again, found given up, and
+    /// made anew — not taken "as it stands" when it no longer stands.
+    #[tokio::test]
+    async fn a_request_given_up_with_the_answer_lost_is_not_taken_as_standing() {
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let api = fake.client();
+        let npub = fake.npub();
+        let t = TempKey::generate().expect("key");
+        let challenge = api.challenge(Purpose::RecoveryRequest).await.expect("challenge");
+        let pow = crate::activate::solve(&challenge, challenge.d, |_| {}, None).await.expect("pow");
+        fake.lose_request_answers(1);
+        fake.lose_abandon_answers(2);
+        let made = api.recovery_request(&npub, &t, pow).await.expect("made again");
+        assert_eq!(fake.request_id().as_deref(), Some(made.request_id.as_str()), "the request the server holds");
+        assert_eq!(fake.request_state().as_deref(), Some("open"), "and it is open");
+        assert_eq!((made.k, made.n), (Some(3), Some(5)), "the answer of the server, whole");
+    }
+
     /// A device whose clock is an hour off: the first signed request is
     /// refused with `auth_expired` and the server's clock, the client signs
     /// again at that clock and gets in once; the requests after go at
@@ -1638,6 +1932,77 @@ mod tests {
         let anonymous = api.recovery_request_get(&"ab".repeat(32)).await;
         assert_eq!(anonymous, Ok(None));
         assert_eq!(fake.requests(), 7);
+    }
+
+    /// Row 122 of the plan: the client signs the statement of a set with
+    /// the signer that signs its requests and sends it with the config; a
+    /// signer that will not sign it (the first statement was signed for a
+    /// word that is no address, which the signer of the app refuses) never
+    /// keeps the set from being written — the config goes without it.
+    #[tokio::test]
+    async fn the_statement_goes_with_the_config_and_one_not_signed_never_keeps_it_back() {
+        /// The fixed identity, which signs requests and no statement.
+        struct NoStatements;
+        impl Signer for NoStatements {
+            fn pubkey(&self) -> SeamFuture<'_, String> {
+                Box::pin(async { crate::fake::FixedSigner.pubkey().await })
+            }
+            fn nip98<'a>(
+                &'a self,
+                method: &'a str,
+                url: &'a str,
+                payload: Option<[u8; 32]>,
+            ) -> SeamFuture<'a, WireEvent> {
+                Box::pin(async move {
+                    if url == crate::statement::SET_URL {
+                        return Err(CloudError::new(code::BAD_REQUEST, "no statement is signed here"));
+                    }
+                    crate::fake::FixedSigner.nip98(method, url, payload).await
+                })
+            }
+            fn nip44_encrypt<'a>(&'a self, _: &'a str, _: &'a [u8]) -> SeamFuture<'a, Vec<u8>> {
+                Box::pin(async { Err(CloudError::new(code::NOT_SUPPORTED, "fixed")) })
+            }
+            fn nip44_decrypt<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [u8],
+            ) -> SeamFuture<'a, zeroize::Zeroizing<Vec<u8>>> {
+                Box::pin(async { Err(CloudError::new(code::NOT_SUPPORTED, "fixed")) })
+            }
+        }
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let owner = crate::social::unhex32(&fake.npub()).expect("npub");
+        let rk = veydan_recovery::RecoveryKey::generate().expect("rk");
+        let shares = veydan_recovery::shamir::split(&rk, &owner, 1, 2, 3).expect("split");
+        let stated = crate::statement::Stated::of(&shares).expect("one deal");
+        let (hash, text) = (stated.set_hash.clone(), stated.text().expect("text"));
+
+        // The signer of the tests signs what the signer of the app signs,
+        // and nothing else: the statement reaches the server and is kept.
+        let config = fake
+            .client()
+            .recovery_config_put(2, 3, 1, Some(hash.clone()), Some(0), Some("d0".repeat(32)), Some(text.clone()))
+            .await
+            .expect("config");
+        let kept = config.statement.expect("the statement is answered");
+        assert_eq!(kept.set, text);
+        let verified = crate::statement::verify(&kept, &fake.npub()).expect("the account's");
+        assert!(shares.iter().all(|s| verified.lists(s)));
+        assert!(fake.statement().is_some());
+
+        // A signer that signs no statement: the next deal is written all
+        // the same, without one, and the statement of the deal before goes.
+        let api = HttpCloud::new(fake.http(), Arc::new(NoStatements));
+        let shares = veydan_recovery::shamir::split(&rk, &owner, 2, 2, 3).expect("split");
+        let text = crate::statement::Stated::of(&shares).expect("one deal").text().expect("text");
+        let config = api
+            .recovery_config_put(2, 3, 2, Some(hash.clone()), Some(1), Some("d1".repeat(32)), Some(text))
+            .await
+            .expect("the config is written without the statement");
+        assert_eq!((config.generation, config.set_hash.as_deref(), config.statement), (2, Some(hash.as_str()), None));
+        assert!(fake.statement().is_none());
     }
 
     /// The fake checks the Schnorr signature of the identity as the server

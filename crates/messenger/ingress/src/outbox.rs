@@ -118,6 +118,19 @@ impl Outbox {
         self.put(out, Some(ttl_secs)).await
     }
 
+    /// Several at once, tried until they leave, in the order given: all
+    /// of them are stored or none is. For what is one thing in several
+    /// events (the pages of key envelopes of a group operation, then the
+    /// operation): a crash never leaves a part of it queued, and after a
+    /// restart the rest goes out as the very events that were stored.
+    pub async fn enqueue_all(&self, outs: Vec<Outbound>) -> Result<Vec<String>> {
+        let now = self.clock.now().secs();
+        let ids: Vec<String> = outs.iter().map(|_| new_local_id()).collect();
+        let rows: Vec<(String, &Outbound)> = ids.iter().cloned().zip(outs.iter()).collect();
+        repo::enqueue_all(&self.store, &rows, now, None).await?;
+        Ok(ids)
+    }
+
     async fn put(&self, out: Outbound, ttl: Option<i64>) -> Result<String> {
         let local_id = new_local_id();
         let now = self.clock.now().secs();
@@ -524,6 +537,68 @@ mod tests {
         }
         let r = row(&store, &id).await;
         assert_eq!((r.state.as_str(), r.rejections), ("failed", 0));
+    }
+
+    /// Remembers what it was given; accepts the events it is told to.
+    struct Picky {
+        accepts: Mutex<Option<Vec<String>>>,
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Transport for Picky {
+        async fn send(&self, out: Outbound) -> Result<Ack> {
+            let Outbound::PublishOwn { event } = out else { panic!("a publish") };
+            let id = event.id.as_hex().to_string();
+            self.sent.lock().unwrap().push(id.clone());
+            match &*self.accepts.lock().unwrap() {
+                Some(only) if !only.contains(&id) => offline(),
+                _ => accepted(),
+            }
+        }
+        fn events(&self) -> mpsc::Receiver<RawEvent> {
+            mpsc::channel(1).1
+        }
+        async fn status(&self) -> RelayStatusSnapshot {
+            RelayStatusSnapshot::default()
+        }
+    }
+
+    /// The pages of key envelopes of a group operation and the operation
+    /// are queued as one, in their order. A process that dies when one of
+    /// them has left finds the rest in the queue when it starts again:
+    /// the same events, by their ids, nothing made anew.
+    #[tokio::test]
+    async fn what_is_queued_together_is_all_there_after_a_restart_and_leaves_as_the_same_events() {
+        let (clock, made) = setup();
+        let (store, outbox) = made.await;
+        let ids: Vec<String> = ["1", "2", "3", "4"].iter().map(|c| c.repeat(64)).collect();
+        let batch: Vec<Outbound> =
+            ids.iter().map(|id| Outbound::PublishOwn { event: WireEvent { id: EventId::parse(id).unwrap(), json: serde_json::json!({ "id": id }) } }).collect();
+        let local = outbox.enqueue_all(batch).await.unwrap();
+        assert_eq!(local.len(), 4);
+        // Tried in the order queued, though all of one second.
+        let due: Vec<String> = repo::due(&store, 1_000, STALE_PUBLISHING_SECS).await.unwrap().into_iter().map(|r| r.local_id).collect();
+        assert_eq!(due, local);
+        // The first page leaves; then the process is gone.
+        let t = Picky { accepts: Mutex::new(Some(vec![ids[0].clone()])), sent: Mutex::new(vec![]) };
+        let report = outbox.pump(&t).await.unwrap();
+        assert_eq!((report.published, report.failed), (1, 3));
+        drop(outbox);
+        // Started again over the same store: the three that did not leave
+        // are there, and leave as the events they were.
+        *clock.0.lock().unwrap() += 600;
+        let outbox = Outbox::new(store.clone(), clock.clone());
+        assert_eq!(outbox.pending().await.unwrap(), 3);
+        let t = Picky { accepts: Mutex::new(None), sent: Mutex::new(vec![]) };
+        let report = outbox.pump(&t).await.unwrap();
+        assert_eq!((report.published, report.failed), (3, 0));
+        let mut sent = t.sent.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, ids[1..].to_vec());
+        assert_eq!(outbox.pending().await.unwrap(), 0);
+        // Nothing queued twice, nothing left behind.
+        assert_eq!(outbox.pump(&t).await.unwrap(), PumpReport::default());
     }
 
     #[tokio::test]

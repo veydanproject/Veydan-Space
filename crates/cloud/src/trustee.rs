@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use tauri::{AppHandle, Manager, Runtime};
 use veydan_recovery::{pow, Share};
 use veydan_shell::seams::{
-    code, CloudError, Contacts, LockBox, Note, PeerNotes, Signer,
+    code, AnswerKey, CloudError, Contacts, LockBox, Note, PeerNotes, Signer,
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +60,15 @@ pub mod words {
     pub const REQUEST_CLOSED: &str = "request_closed";
     /// No request was looked up on this device.
     pub const NOT_LOOKED_UP: &str = "not_looked_up";
+    /// The asking device showed a key for the answer this build does not
+    /// read (a newer form): nothing is sent, the app is to be updated
+    /// (cloud-recovery.md 8.7).
+    pub const UPDATE_NEEDED: &str = "recovery_update_needed";
+    /// The share here is of a set all hybrid of a protected account and the
+    /// asking device showed no live key for the answer (the relays hold
+    /// none: update the app there; or it expired): nothing is sent, the
+    /// request is to be made again (R2, R3).
+    pub const ANSWER_KEY_MISSING: &str = "recovery_answer_key_missing";
 }
 
 fn crypto(e: impl std::fmt::Display) -> CloudError {
@@ -73,6 +82,101 @@ fn hex(bytes: &[u8]) -> String {
 /// The key of a share in the box.
 fn share_key(owner: &str, generation: u32) -> String {
     format!("{owner}:{generation}")
+}
+
+/// The key, beside a share, of the wrap it came in (R2).
+fn wrap_key(owner: &str, generation: u32) -> String {
+    format!("{owner}:{generation}:wrap")
+}
+
+/// The wrap a share came in and the word of its owner, bound to that very
+/// share by its sha256: a later share of the same owner and generation
+/// (another set) writes its own, and none inherits either
+/// (cloud-recovery.md 8.7, R2).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CameIn {
+    sha256: String,
+    hybrid: bool,
+    /// The owner said `set: "hybrid"`: every share of the set went hybrid
+    /// and the account has the protection — no classical answer of it.
+    #[serde(default)]
+    set_hybrid: bool,
+}
+
+/// The value of `set` in a `recovery.share` of a set all hybrid of an
+/// account with the protection.
+pub const SET_HYBRID: &str = "hybrid";
+
+/// Whether the share of `owner` kept here came in a hybrid wrap: `None`
+/// when nothing was written down of it (a share kept by a build from before
+/// the count, or another share than the one written down).
+pub async fn came_hybrid(boxed: &dyn LockBox, owner: &str, generation: u32, share: &Share) -> Result<Option<bool>, CloudError> {
+    Ok(match came_in(boxed, owner, generation, share).await? {
+        Came::Of(came) => came.map(|c| c.hybrid),
+        Came::Unreadable => None,
+    })
+}
+
+/// Whether the owner said of the share of `owner` kept here that its set
+/// is all hybrid on an account with the protection (`set: "hybrid"`): then
+/// no classical answer of it leaves (R2). `false` when nothing was written
+/// down of this very share; `true` when what is written down beside it
+/// does not read (N10 of the second re-review: closed, not open).
+pub async fn set_hybrid(boxed: &dyn LockBox, owner: &str, generation: u32, share: &Share) -> Result<bool, CloudError> {
+    if told_of(boxed, owner, generation).await?.is_none_or(|told| told.contains(&commit_hex(share))) {
+        return Ok(true);
+    }
+    Ok(match came_in(boxed, owner, generation, share).await? {
+        Came::Of(came) => came.is_some_and(|c| c.set_hybrid),
+        Came::Unreadable => true,
+    })
+}
+
+/// The commits of `owner`'s keys of `generation` once told `set:
+/// "hybrid"` here (third review of task 5б): what is said of a key stays
+/// with every share of it, whichever came last. `None`: the record is
+/// there and does not read.
+async fn told_of(boxed: &dyn LockBox, owner: &str, generation: u32) -> Result<Option<Vec<String>>, CloudError> {
+    let Some(bytes) = boxed.get(&told_key(owner, generation)).await? else {
+        return Ok(Some(Vec::new()));
+    };
+    Ok(serde_json::from_slice::<Vec<String>>(&bytes).ok())
+}
+
+fn told_key(owner: &str, generation: u32) -> String {
+    format!("{owner}:{generation}:told")
+}
+
+fn commit_hex(share: &Share) -> String {
+    hex(share.commit())
+}
+
+/// What is written down of one share: its record, none, or a record of
+/// the owner and generation that does not read.
+enum Came {
+    Of(Option<CameIn>),
+    Unreadable,
+}
+
+async fn came_in(boxed: &dyn LockBox, owner: &str, generation: u32, share: &Share) -> Result<Came, CloudError> {
+    let sha256 = crate::escrow::sha256_hex(share.to_bytes().as_slice());
+    Ok(match load_came(boxed, owner, generation).await? {
+        Some(came) => Came::Of(came.into_iter().find(|c| c.sha256 == sha256)),
+        None => Came::Unreadable,
+    })
+}
+
+/// What is written down beside the shares of `owner` of `generation`, two
+/// at most: the share being kept now first, then the one in the box it
+/// replaces (so that a write that fails half-way leaves each share with
+/// its word, finding 8). `None`: a record is there and does not read.
+async fn load_came(boxed: &dyn LockBox, owner: &str, generation: u32) -> Result<Option<Vec<CameIn>>, CloudError> {
+    let Some(bytes) = boxed.get(&wrap_key(owner, generation)).await? else {
+        return Ok(Some(Vec::new()));
+    };
+    Ok(serde_json::from_slice::<Vec<CameIn>>(&bytes)
+        .or_else(|_| serde_json::from_slice::<CameIn>(&bytes).map(|c| vec![c]))
+        .ok())
 }
 
 /// The index of the box: the generation kept for each owner.
@@ -112,22 +216,116 @@ pub async fn share_of(boxed: &dyn LockBox, owner: &str) -> Result<Option<(u32, S
     Ok(Some((generation, share)))
 }
 
-/// Keeps `share` of `owner`: the index and the bytes; older generations of
-/// the owner go.
-async fn keep(boxed: &dyn LockBox, owner: &str, share: &Share) -> Result<(), CloudError> {
+/// Keeps `share` of `owner`: the index, the bytes, the wrap it came in
+/// (`hybrid`) and the owner's word on its set (`set_hybrid`); older
+/// generations of the owner go.
+async fn keep(boxed: &dyn LockBox, owner: &str, share: &Share, hybrid: bool, set_hybrid: bool) -> Result<(), CloudError> {
     let mut index = load_index(boxed).await?;
     if let Some(old) = index.get(owner).and_then(Value::as_u64) {
         if old != u64::from(share.generation) {
+            let old = u32::try_from(old).unwrap_or(u32::MAX);
+            boxed.delete(&share_key(owner, old)).await?;
+            boxed.delete(&wrap_key(owner, old)).await?;
+            boxed.delete(&told_key(owner, old)).await?;
+        }
+    }
+    // The word on the key first, before anything of the share (finding 8).
+    if set_hybrid {
+        let mut told = told_of(boxed, owner, share.generation).await?.unwrap_or_default();
+        let commit = commit_hex(share);
+        if !told.contains(&commit) {
+            told.push(commit);
             boxed
-                .delete(&share_key(owner, u32::try_from(old).unwrap_or(u32::MAX)))
+                .put(&told_key(owner, share.generation), &serde_json::to_vec(&told).map_err(crypto)?)
                 .await?;
         }
     }
+    let bytes = share.to_bytes();
+    let sha256 = crate::escrow::sha256_hex(bytes.as_slice());
+    // The same share again without a word of a hybrid wrap (read again
+    // from the archive, synced, sent once more) keeps what was known of it.
+    // A record that does not read is written anew; what it said of the
+    // share in the box is lost, and that share is taken as one of a set
+    // all hybrid until then (`set_hybrid`).
+    let mut came = load_came(boxed, owner, share.generation).await?.unwrap_or_default();
+    let before = came.iter().position(|c| c.sha256 == sha256).map(|i| came.remove(i));
+    let hybrid = hybrid || before.as_ref().is_some_and(|c| c.hybrid);
+    let set_hybrid = set_hybrid || before.as_ref().is_some_and(|c| c.set_hybrid);
+    // The word first, bound by the sha256, beside the one of the share kept
+    // now; then the share (finding 8).
+    let kept = boxed
+        .get(&share_key(owner, share.generation))
+        .await?
+        .map(|kept| crate::escrow::sha256_hex(&kept));
+    came.retain(|c| Some(&c.sha256) == kept.as_ref());
+    came.insert(0, CameIn { sha256, hybrid, set_hybrid });
     boxed
-        .put(&share_key(owner, share.generation), share.to_bytes().as_slice())
+        .put(&wrap_key(owner, share.generation), &serde_json::to_vec(&came).map_err(crypto)?)
         .await?;
+    boxed.put(&share_key(owner, share.generation), bytes.as_slice()).await?;
     index.insert(owner.to_string(), Value::from(share.generation));
     save_index(boxed, &index).await
+}
+
+/// hex SHA-256 of the 88 bytes of `share`: what an ack, a pong and a
+/// revoke name it by (round 8 of the review, 7).
+pub fn digest_of(share: &Share) -> String {
+    crate::escrow::sha256_hex(share.to_bytes().as_slice())
+}
+
+/// The most revokes of one owner remembered here.
+const REVOKED_KEPT: usize = 8;
+
+/// One revoke of an owner remembered: its generation and the digest of the
+/// share it named. Only a revoke with a digest is remembered (round 9 of
+/// the review, 1): a released owner build uses a generation again after
+/// «Выключить» and a setup under the same words, and a revoke by the
+/// generation alone would drop its new share. A record of a build of round
+/// 8 without a digest matches nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Revoked {
+    generation: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+}
+
+impl Revoked {
+    /// Whether this revoke is of `share`: its generation and its digest.
+    fn of(&self, share: &Share, digest: &str) -> bool {
+        self.generation == share.generation && self.digest.as_deref() == Some(digest)
+    }
+}
+
+/// Whether `digest` is one a revoke may name: 64 hex in lower case (round
+/// 9 of the review, 6).
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn revoked_key(owner: &str) -> String {
+    format!("{owner}:revoked")
+}
+
+/// The revokes of `owner` remembered here, the highest generations last.
+async fn revoked_of(boxed: &dyn LockBox, owner: &str) -> Result<Vec<Revoked>, CloudError> {
+    Ok(match boxed.get(&revoked_key(owner)).await? {
+        Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        None => Vec::new(),
+    })
+}
+
+/// A revoke remembered, so that its share read after it is dropped (round
+/// 8 of the review, 13): the notes of an away device come in any order.
+async fn remember_revoke(boxed: &dyn LockBox, owner: &str, revoke: Revoked) -> Result<(), CloudError> {
+    let mut revoked = revoked_of(boxed, owner).await?;
+    if revoked.contains(&revoke) {
+        return Ok(());
+    }
+    revoked.push(revoke);
+    revoked.sort_by_key(|r| r.generation);
+    let drop = revoked.len().saturating_sub(REVOKED_KEPT);
+    revoked.drain(..drop);
+    boxed.put(&revoked_key(owner), &serde_json::to_vec(&revoked).map_err(crypto)?).await
 }
 
 /// Forgets the share of `owner` of `generation`, when that is the one kept.
@@ -137,6 +335,8 @@ async fn forget(boxed: &dyn LockBox, owner: &str, generation: u32) -> Result<boo
         return Ok(false);
     }
     boxed.delete(&share_key(owner, generation)).await?;
+    boxed.delete(&wrap_key(owner, generation)).await?;
+    boxed.delete(&told_key(owner, generation)).await?;
     index.remove(owner);
     save_index(boxed, &index).await?;
     Ok(true)
@@ -175,7 +375,7 @@ impl TrusteeSide {
             return Ok(false);
         }
         match note.t.as_str() {
-            T_SHARE => self.on_share(from, &note.fields).await,
+            T_SHARE => self.on_share(from, &note.fields, note.hybrid).await,
             T_PING => self.on_ping(from, &note.fields).await,
             T_REVOKE => self.on_revoke(from, &note.fields).await,
             _ => Ok(false),
@@ -183,8 +383,9 @@ impl TrusteeSide {
     }
 
     /// `recovery.share`: kept when well-formed, from its owner and not older
-    /// than the one here; then the ack.
-    pub async fn on_share(&self, from: &str, fields: &Map<String, Value>) -> Result<bool, CloudError> {
+    /// than the one here, with the wrap it came in (`hybrid`, R2); then the
+    /// ack.
+    pub async fn on_share(&self, from: &str, fields: &Map<String, Value>, hybrid: bool) -> Result<bool, CloudError> {
         let Some(bytes) = fields
             .get("share")
             .and_then(Value::as_str)
@@ -199,16 +400,24 @@ impl TrusteeSide {
         if hex(&share.npub) != from {
             return Ok(false);
         }
-        if let Some(kept) = generation_of(self.boxed.as_ref(), from).await? {
-            if share.generation < kept {
-                return Ok(false);
-            }
+        // The owner never uses a generation twice (cloud-recovery.md §1): the
+        // share of the highest is the one in force, whatever order the notes
+        // are read in.
+        if generation_of(self.boxed.as_ref(), from).await?.is_some_and(|kept| share.generation < kept) {
+            return Ok(false);
         }
-        keep(self.boxed.as_ref(), from, &share).await?;
+        // Its revoke came first (round 8 of the review, 13).
+        let digest = digest_of(&share);
+        if revoked_of(self.boxed.as_ref(), from).await?.iter().any(|r| r.of(&share, &digest)) {
+            return Ok(false);
+        }
+        let set_hybrid = fields.get("set").and_then(Value::as_str) == Some(SET_HYBRID);
+        keep(self.boxed.as_ref(), from, &share, hybrid, set_hybrid).await?;
         let mut ack = Map::new();
         ack.insert("npub".into(), Value::String(from.to_string()));
         ack.insert("generation".into(), Value::from(share.generation));
         ack.insert("index".into(), Value::from(share.index));
+        ack.insert("digest".into(), Value::String(digest));
         let mut note = Note::new(T_ACK, ack);
         note.expires_at = Some((self.clock)() + WEEK_SECS);
         self.notes.send(note, from).await?;
@@ -221,14 +430,17 @@ impl TrusteeSide {
         let Some(generation) = fields.get("generation").and_then(Value::as_u64) else {
             return Ok(false);
         };
-        let have = generation_of(self.boxed.as_ref(), from).await? == u32::try_from(generation).ok();
-        if !have {
+        let Some((kept, share)) = share_of(self.boxed.as_ref(), from).await? else {
+            return Ok(false);
+        };
+        if u64::from(kept) != generation {
             return Ok(false);
         }
         let mut pong = Map::new();
         pong.insert("npub".into(), Value::String(from.to_string()));
         pong.insert("generation".into(), Value::from(generation));
         pong.insert("have".into(), Value::Bool(true));
+        pong.insert("digest".into(), Value::String(digest_of(&share)));
         let mut note = Note::new(T_PONG, pong);
         note.expires_at = Some((self.clock)() + WEEK_SECS);
         self.notes.send(note, from).await?;
@@ -236,7 +448,11 @@ impl TrusteeSide {
     }
 
     /// `recovery.share.revoke` from the owner (`npub` must be the sealer):
-    /// the share of that generation goes, silently.
+    /// the share of that generation goes, silently — only the share it
+    /// names when it carries a digest (round 8 of the review, 7) — and a
+    /// revoke with a digest is remembered against its share coming after it
+    /// (13). A digest that is not 64 lowercase hex: the revoke is dropped;
+    /// one without a digest is not remembered (round 9, 1 and 6).
     pub async fn on_revoke(&self, from: &str, fields: &Map<String, Value>) -> Result<bool, CloudError> {
         if fields.get("npub").and_then(Value::as_str) != Some(from) {
             return Ok(false);
@@ -248,6 +464,18 @@ impl TrusteeSide {
         else {
             return Ok(false);
         };
+        let digest = match fields.get("digest") {
+            None => None,
+            Some(Value::String(digest)) if is_digest(digest) => Some(digest.clone()),
+            Some(_) => return Ok(false),
+        };
+        if let Some(digest) = digest {
+            remember_revoke(self.boxed.as_ref(), from, Revoked { generation, digest: Some(digest.clone()) }).await?;
+            match share_of(self.boxed.as_ref(), from).await? {
+                Some((kept, share)) if kept == generation && digest_of(&share) == digest => {}
+                _ => return Ok(false),
+            }
+        }
         forget(self.boxed.as_ref(), from, generation).await
     }
 }
@@ -277,6 +505,12 @@ pub struct HelpView {
     /// The request is open and the code is not contradicted: the checkbox
     /// and the button are shown.
     pub can_confirm: bool,
+    /// How the share would leave, as the relays told at the look-up: `true`
+    /// with the post-quantum seal (the asking app showed its key), `false`
+    /// without (an older app: the screen may say so); `None` not known yet
+    /// — «Подтвердить» asks again and sends nothing without an answer
+    /// (cloud-recovery.md 8.7).
+    pub sealed: Option<bool>,
 }
 
 /// The share went to T.
@@ -284,6 +518,8 @@ pub struct HelpView {
 pub struct HelpSent {
     pub request_id: String,
     pub expires_at: u64,
+    /// It left in a hybrid wrap.
+    pub hybrid: bool,
 }
 
 /// The owner's key and, from a link, the code to compare.
@@ -373,6 +609,9 @@ struct HelpSession {
     view: HelpView,
     temp_pub: String,
     share: Zeroizing<Vec<u8>>,
+    /// The owner said its set is all hybrid on an account with the
+    /// protection: it never leaves in a NIP-44 answer (R2).
+    set_hybrid: bool,
 }
 
 fn guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -389,8 +628,9 @@ pub struct Helper {
 }
 
 /// What the help under way keeps between the commands: the view shown,
-/// the id of the request and the share, sealed.
-type HelpKept = (HelpView, String, Zeroizing<Vec<u8>>);
+/// the id of the request and the share, sealed, and whether it came
+/// hybrid.
+type HelpKept = (HelpView, String, Zeroizing<Vec<u8>>, bool);
 
 /// The state of the help under way, kept by the app between the commands.
 #[derive(Default)]
@@ -447,8 +687,20 @@ impl Helper {
                 .map(|c| c.name),
             None => None,
         };
+        let set_hybrid = set_hybrid(self.boxed.as_ref(), &target.npub, generation, &share).await?;
+        // As far as the relays say now; «Подтвердить» asks again. A share
+        // of a set all hybrid of a protected account has no classical
+        // answer (R2): not known.
+        let sealed = match self.notes.answer_key(&temp_pub).await {
+            Ok(AnswerKey::Key(_)) => Some(true),
+            Ok(AnswerKey::Old) if !set_hybrid => Some(false),
+            Ok(AnswerKey::Expired) => None,
+            Err(e) if e.is(code::NOT_SUPPORTED) && !set_hybrid => Some(false),
+            Ok(_) | Err(_) => None,
+        };
         let view = HelpView {
             npub: target.npub.clone(),
+            sealed,
             name,
             request_id: request.request_id.clone(),
             code,
@@ -464,6 +716,7 @@ impl Helper {
             view: view.clone(),
             temp_pub,
             share: Zeroizing::new(share.to_bytes().to_vec()),
+            set_hybrid,
         });
         Ok(view)
     }
@@ -471,12 +724,12 @@ impl Helper {
     /// Step 7: «Подтвердить» with the checkbox ticked (`spoke`): the share
     /// to T, bound to the request and T, expiring with the request.
     pub async fn confirm(&self, spoke: bool) -> Result<HelpSent, CloudError> {
-        let (view, temp_pub, share) = {
+        let (view, temp_pub, share, set_hybrid) = {
             let session = guard(&self.session);
             let s = session
                 .as_ref()
                 .ok_or_else(|| CloudError::new(words::NOT_LOOKED_UP, "look the request up first"))?;
-            (s.view.clone(), s.temp_pub.clone(), Zeroizing::new(s.share.to_vec()))
+            (s.view.clone(), s.temp_pub.clone(), Zeroizing::new(s.share.to_vec()), s.set_hybrid)
         };
         if !spoke {
             return Err(CloudError::new(
@@ -517,11 +770,45 @@ impl Helper {
         fields.insert("share".into(), Value::String(B64.encode(share.as_slice())));
         let mut note = Note::new(T_ANSWER, fields);
         note.expires_at = Some(view.expires_at);
-        self.notes.send_to_key(note, &temp_pub).await?;
+        // The wrap of the answer (decision D16, cloud-recovery.md 8.7): to
+        // the one-time post-quantum key T showed under its signature, after
+        // a real answer of the relays; NIP-44 only when they answered to
+        // their end without one (the asking app is older) or this
+        // messenger cannot seal hybrid — and never for a share whose owner
+        // said its set is all hybrid on a protected account (R2): a relay
+        // that hides the key of the answer would get it classically. None answering, or a key this build
+        // does not read: nothing is sent.
+        let hybrid = match self.notes.answer_key(&temp_pub).await {
+            Ok(AnswerKey::Key(kem)) => {
+                self.notes.send_to_key_sealed(note, &temp_pub, &kem).await?;
+                true
+            }
+            Ok(AnswerKey::Old) if set_hybrid => return Err(missing()),
+            // An event of T that expired: the asking app is not an old one
+            // (R3), whatever its set.
+            Ok(AnswerKey::Expired) => return Err(missing()),
+            Err(e) if e.is(code::NOT_SUPPORTED) && set_hybrid => return Err(missing()),
+            Ok(AnswerKey::Old) => {
+                self.notes.send_to_key(note, &temp_pub).await?;
+                false
+            }
+            Err(e) if e.is(code::NOT_SUPPORTED) => {
+                self.notes.send_to_key(note, &temp_pub).await?;
+                false
+            }
+            Ok(AnswerKey::Unreadable) => {
+                return Err(CloudError::new(
+                    words::UPDATE_NEEDED,
+                    "the asking app showed a key of the answer this app does not read: nothing was sent",
+                ))
+            }
+            Err(e) => return Err(e),
+        };
         *guard(&self.session) = None;
         Ok(HelpSent {
             request_id: view.request_id,
             expires_at: view.expires_at,
+            hybrid,
         })
     }
 
@@ -529,6 +816,14 @@ impl Helper {
     pub fn close(&self) {
         *guard(&self.session) = None;
     }
+}
+
+/// [`words::ANSWER_KEY_MISSING`]: nothing was sent.
+fn missing() -> CloudError {
+    CloudError::new(
+        words::ANSWER_KEY_MISSING,
+        "the share here is of a set all hybrid and the asking device shows no live key for the answer: nothing was sent, update the app on the asking device and ask for the request again",
+    )
 }
 
 // ── The app ──────────────────────────────────────────────────────────────
@@ -558,11 +853,12 @@ fn helper_of<R: Runtime>(app: &AppHandle<R>) -> Result<Helper, CloudError> {
     let contacts = veydan_shell::seam::<dyn Contacts, _, _>(app);
     let helper = Helper::new(crate::client(app), notes, contacts, shares_box(app));
     if let Some(state) = app.try_state::<HelpState>() {
-        if let Some((view, temp_pub, share)) = guard(&state.0).as_ref() {
+        if let Some((view, temp_pub, share, set_hybrid)) = guard(&state.0).as_ref() {
             *guard(&helper.session) = Some(HelpSession {
                 view: view.clone(),
                 temp_pub: temp_pub.clone(),
                 share: Zeroizing::new(share.to_vec()),
+                set_hybrid: *set_hybrid,
             });
         }
     }
@@ -574,7 +870,7 @@ fn keep_session<R: Runtime>(app: &AppHandle<R>, helper: &Helper) {
     if let Some(state) = app.try_state::<HelpState>() {
         *guard(&state.0) = guard(&helper.session)
             .as_ref()
-            .map(|s| (s.view.clone(), s.temp_pub.clone(), Zeroizing::new(s.share.to_vec())));
+            .map(|s| (s.view.clone(), s.temp_pub.clone(), Zeroizing::new(s.share.to_vec()), s.set_hybrid));
     }
 }
 

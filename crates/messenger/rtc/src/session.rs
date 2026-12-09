@@ -371,6 +371,53 @@ impl Path {
     }
 }
 
+/// The hybrid post-quantum key-exchange group of (D)TLS 1.3, X25519 with
+/// ML-KEM-768 (IANA 0x11ec).
+pub const X25519_MLKEM768: u16 = 0x11ec;
+/// The classical group a peer without the hybrid agrees on (IANA 0x001d).
+pub const X25519: u16 = 0x001d;
+/// DTLS 1.3 and 1.2 as the handshake numbers them.
+pub const DTLS_13: u16 = 0xfefc;
+pub const DTLS_12: u16 = 0xfefd;
+
+/// What the DTLS handshake of the session's transport agreed on
+/// (vendor/webrtc-sys/PATCH.md, section 5). Every factory of this crate
+/// offers [`X25519_MLKEM768`] first unless `VEYDAN_WEBRTC_DTLS_PQC=0` was
+/// in the environment when its [`crate::Engine`] was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dtls {
+    /// [`DTLS_13`] or [`DTLS_12`].
+    pub version: u16,
+    /// The IANA number of the cipher suite (0x1301 TLS_AES_128_GCM_SHA256).
+    pub cipher_suite: u16,
+    /// The IANA number of the key-exchange group; 0 when the handshake did
+    /// not say.
+    pub group: u16,
+    /// This side was the DTLS client.
+    pub client: bool,
+}
+
+impl Dtls {
+    /// The key exchange of the call is the post-quantum hybrid: a record of
+    /// it taken today cannot be opened later by a quantum computer that
+    /// breaks X25519 alone.
+    pub fn is_post_quantum(&self) -> bool {
+        self.group == X25519_MLKEM768
+    }
+
+    /// The name of the group, for a log line; `None` for one this crate
+    /// does not name.
+    pub fn group_name(&self) -> Option<&'static str> {
+        match self.group {
+            X25519_MLKEM768 => Some("X25519MLKEM768"),
+            X25519 => Some("X25519"),
+            0x0017 => Some("P-256"),
+            0x0018 => Some("P-384"),
+            _ => None,
+        }
+    }
+}
+
 /// One RTP stream of the statistics: an m-line of a room (and, for this
 /// side's simulcast video, one of its layers by `rid`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1407,6 +1454,37 @@ impl Session {
     pub async fn stats(&self) -> Result<Stats> {
         let all = self.pc.get_stats().await?;
         Ok(stats_of(&all))
+    }
+
+    /// What the DTLS handshake of the transport agreed on: version,
+    /// cipher suite and key-exchange group. `None` before the handshake,
+    /// and for the moment of an ICE restart between this side's new
+    /// description and the end of the renegotiation. RTCTransportStats of
+    /// this libwebrtc has no group and the crate `libwebrtc` reaches no
+    /// transport, so the vendored bridge records what each handshake
+    /// agreed on by the local ICE ufrag of its transport, which the stats
+    /// do give (PATCH.md, section 5).
+    pub async fn dtls(&self) -> Result<Option<Dtls>> {
+        let all = self.pc.get_stats().await?;
+        let Some(ufrag) = all.iter().find_map(|s| match s {
+            RtcStats::Transport(t) if !t.transport.tls_version.is_empty() => Some(&t.transport.ice_local_username_fragment),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let info = webrtc_sys::peer_connection::ffi::dtls_info_by_ice_ufrag(ufrag);
+        Ok(info.found.then_some(Dtls {
+            version: info.tls_version,
+            cipher_suite: info.cipher_suite,
+            group: info.group,
+            client: info.client,
+        }))
+    }
+
+    /// Whether the key exchange of this call is post-quantum
+    /// ([`Dtls::is_post_quantum`]); `None` until the handshake is done.
+    pub async fn is_post_quantum(&self) -> Result<Option<bool>> {
+        Ok(self.dtls().await?.map(|d| d.is_post_quantum()))
     }
 
     /// The pair of candidates in use, once ICE chose one.

@@ -7,6 +7,7 @@
   import { onMount } from 'svelte';
   import { t } from '$lib/core/i18n';
   import { api } from '$lib/core/api';
+  import { formatError } from '$lib/core/utils';
   import { deleteReady, emptyDeleteForm, errorKeyOf, SHARES_REVOCABLE, type DeleteForm } from '$lib/cloud/account';
   import { cloudPage } from '$lib/cloud/status.svelte';
   import { isMobile } from '$lib/core/platform';
@@ -53,7 +54,8 @@
       const e = cloudPage.error;
       if (e) {
         const key = errorKeyOf(e.code);
-        error = key ? $t(key) : e.message || e.code;
+        // The wait of the lock after wrong secrets: its message is the seconds its words are filled with.
+        error = e.code === 'lock_wait' ? formatError(e) : key ? $t(key) : e.message || e.code;
         // Said here, by the form: the page does not repeat it under itself.
         cloudPage.error = null;
       }

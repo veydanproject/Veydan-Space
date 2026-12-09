@@ -31,6 +31,10 @@ pub const KIND_GROUP_EVENT: u16 = 9;
 /// deletes kind 9 by its term, and a newcomer of an old group found no
 /// `create`). The same seal, the same tags; messages stay kind 9.
 pub use messenger_core::envelope::KIND_GROUP_JOURNAL;
+/// A page of the key envelopes of an operation too large for one event
+/// (`crate::pages`): sealed as a group event, never subscribed to, asked
+/// for by its id.
+pub use messenger_core::envelope::KIND_GROUP_KEY_PAGE;
 /// The transition: with `true`, every operation and chain is published
 /// twice, as `KIND_GROUP_JOURNAL` and as the kind 9 the apps installed
 /// before the journal had its own kind listen to. Reading takes both,
@@ -57,11 +61,90 @@ fn invalid(what: &str) -> MessengerError {
 }
 
 /// A secret for one member, readable by them only.
+///
+/// The envelope is opaque bytes whose first byte says what it is
+/// (`ENVELOPE_NIP44`, `ENVELOPE_HYBRID`); `ct` is their base64. Beside an
+/// operation in its own event it travels as this text; in a page
+/// (`crate::pages`) as the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretEnvelope {
     pub to: PubKey,
-    /// NIP-44 from the author of the operation to `to`.
+    /// Base64 of the envelope. Of the classical kind: NIP-44 from the
+    /// author of the operation to `to`, which is this very text.
     pub ct: String,
+}
+
+/// The first byte of a classical envelope: the version byte of a NIP-44
+/// v2 payload, from the author of the operation to the recipient.
+pub const ENVELOPE_NIP44: u8 = 0x02;
+/// The first byte of a hybrid envelope (`veydan_pq::envelope`, wire §2a),
+/// sealed under [`EnvelopeContext::bytes`] to the npub of the recipient
+/// and their post-quantum key ([`hybrid_envelope_for`]): it opens with the
+/// nsec and the secret of the account together, with neither alone.
+pub const ENVELOPE_HYBRID: u8 = 0x51;
+/// The refusal of [`open_envelope_of`] for an envelope of a kind this
+/// build does not open.
+pub const ENVELOPE_UNREADABLE: &str = "group_envelope_unreadable";
+/// The refusal of [`open_envelope_of`] for a hybrid envelope on a device
+/// that does not hold the secret of the account: nothing is wrong with
+/// the envelope, it waits for the secret ([`is_envelope_waiting`]).
+pub const ENVELOPE_NO_SECRET: &str = "group_envelope_no_secret";
+/// The refusal of [`open_envelope_of`] for a hybrid envelope the secret
+/// of this device does not open. One answer for every cause, as the seal
+/// gives one (`veydan_pq::OpenError`): the envelope was sealed to the key
+/// of another generation of the account (a newer one this device is to be
+/// confirmed for, or an older one it has replaced), or under another
+/// context, or it is not an envelope at all. It is tried again when the
+/// secret of the device changes ([`is_envelope_waiting`]).
+pub const ENVELOPE_OTHER_SECRET: &str = "group_envelope_other_secret";
+
+impl SecretEnvelope {
+    pub fn from_bytes(to: PubKey, bytes: &[u8]) -> Self {
+        Self { to, ct: B64.encode(bytes) }
+    }
+
+    /// The envelope itself. `None` for a text that is not base64.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        B64.decode(&self.ct).ok()
+    }
+}
+
+/// What the hybrid envelope of an operation is bound to: the group, the
+/// key the operation announces, and its author. The recipient is part of
+/// the sealing key already (wire §2a). The id of the operation cannot be
+/// here: it is a hash over the ids of the pages, which are hashes over
+/// the envelopes. The key stands for the operation: it is random, and an
+/// honest author announces it once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvelopeContext {
+    pub group_id: String,
+    pub key: KeyId,
+    pub author: PubKey,
+}
+
+impl EnvelopeContext {
+    pub const LABEL: &'static [u8] = b"veydan-group-env/1";
+
+    /// `LABEL ‖ group id (32) ‖ key id (16) ‖ author (32)`.
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        let part = |hex_text: &str, len: usize, what: &str| match hex::decode(hex_text) {
+            Ok(b) if b.len() == len => Ok(b),
+            _ => Err(invalid(what)),
+        };
+        let mut out = Self::LABEL.to_vec();
+        out.extend(part(&self.group_id, 32, "envelope context: group id")?);
+        out.extend(part(&self.key.0, 16, "envelope context: key id")?);
+        out.extend(part(self.author.as_hex(), 32, "envelope context: author")?);
+        Ok(out)
+    }
+}
+
+impl EnvelopeContext {
+    /// The context of the envelopes of `op`: its group, the key it
+    /// announces, its author. `None` for an operation without a key.
+    pub fn of(op: &Op) -> Option<Self> {
+        Some(Self { group_id: op.group_id.clone(), key: op.key.clone()?, author: op.author.clone() })
+    }
 }
 
 /// The sealed content of a group event.
@@ -224,6 +307,17 @@ pub fn verify_op(signed: &serde_json::Value, group_id: &str) -> Result<Op> {
     if op.canonical() != event.content {
         return Err(invalid("operation is not in canonical form"));
     }
+    // Pages under a version from before them: a build of that version
+    // does not know the field and refuses the operation just above (what
+    // it writes back has no pages). Refused here too, so that the journal
+    // is the same on both.
+    if !op.pages.is_empty() && op.v < crate::op::PAGES_VERSION {
+        return Err(invalid("pages in an operation of a version without them"));
+    }
+    // The same for the word about hybrid envelopes (`Op::hybrid`).
+    if op.hybrid && op.v < crate::op::HYBRID_VERSION {
+        return Err(invalid("the word about hybrid envelopes in an operation of a version without it"));
+    }
     Ok(op)
 }
 
@@ -282,7 +376,30 @@ fn seal_kind(
     author: &Keys,
     quiet: bool,
 ) -> Result<WireEvent> {
-    let sealed = key.seal(serde_json::to_string(payload)?.as_bytes())?;
+    seal_bytes(kind, group_id, key, grace, serde_json::to_string(payload)?.as_bytes(), created_at, author, quiet)
+}
+
+/// A page of key envelopes (`crate::pages::encode`) as an event for the
+/// relay: the seal and the tags of a word of the journal, the bytes of
+/// the page inside instead of a payload. Sealed with the key the
+/// operation itself is sealed with, the one current before it. Its id is
+/// what the operation names.
+pub fn seal_page(group_id: &str, key: &GroupKey, page: &[u8], created_at: i64, author: &Keys) -> Result<WireEvent> {
+    seal_bytes(KIND_GROUP_KEY_PAGE, group_id, key, None, page, created_at, author, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_bytes(
+    kind: u16,
+    group_id: &str,
+    key: &GroupKey,
+    grace: Option<&GroupKey>,
+    plain: &[u8],
+    created_at: i64,
+    author: &Keys,
+    quiet: bool,
+) -> Result<WireEvent> {
+    let sealed = key.seal(plain)?;
     let once = Keys::generate();
     let mut builder = EventBuilder::new(Kind::from(kind), sealed)
         .tag(Tag::parse(["h", group_id]).map_err(crypto)?)
@@ -404,6 +521,12 @@ pub fn seal_op_all(
     seal_journal(group_id, key, &op_payload(signed, envelopes)?, signed.created_at.as_secs() as i64, author)
 }
 
+/// How long the sealed content of an operation would be before the seal:
+/// what the choice between one event and pages goes by (`crate::pages`).
+pub fn op_payload_len(signed: &Event, envelopes: &[SecretEnvelope]) -> Result<usize> {
+    Ok(serde_json::to_string(&op_payload(signed, envelopes.to_vec())?)?.len())
+}
+
 fn op_payload(signed: &Event, envelopes: Vec<SecretEnvelope>) -> Result<Payload> {
     Ok(Payload { v: PAYLOAD_VERSION, t: "op".into(), event: serde_json::to_value(signed)?, envelopes, keys: vec![] })
 }
@@ -438,19 +561,86 @@ pub fn open(group_id: &str, key: &GroupKey, ciphertext: &str) -> Result<Opened> 
 
 // ─── Secrets for single members ─────────────────────────────────────────────
 
+/// The classical envelope: NIP-44 from the author of the operation to
+/// `to`. For a recipient with no post-quantum key on record.
 pub fn envelope_for(keys: &Keys, to: &PubKey, secret: &[u8]) -> Result<SecretEnvelope> {
     let peer = PublicKey::from_hex(to.as_hex()).map_err(crypto)?;
     let ct = nip44::encrypt(keys.secret_key(), &peer, B64.encode(secret), nip44::Version::V2).map_err(crypto)?;
     Ok(SecretEnvelope { to: to.clone(), ct })
 }
 
-/// The envelope addressed to me, opened. `from` is the author of the operation.
-pub fn open_envelope(keys: &Keys, from: &PubKey, envelopes: &[SecretEnvelope]) -> Result<Option<Vec<u8>>> {
-    let me = keys.public_key().to_hex();
-    let Some(mine) = envelopes.iter().find(|e| e.to.as_hex() == me) else { return Ok(None) };
-    let peer = PublicKey::from_hex(from.as_hex()).map_err(crypto)?;
-    let b64 = nip44::decrypt(keys.secret_key(), &peer, &mine.ct).map_err(crypto)?;
-    Ok(Some(B64.decode(b64).map_err(|_| invalid("envelope"))?))
+/// The hybrid envelope (`veydan_pq::envelope::seal`, 1220 bytes, first
+/// byte [`ENVELOPE_HYBRID`]): the 32 bytes of `secret` sealed to the npub
+/// `to` and the post-quantum key `kem` of the same account, under
+/// `context`. It names no author and none is needed to open it: that the
+/// secret is the one meant is told by the signed operation the envelope
+/// came with ([`check_key`]), never by the envelope.
+pub fn hybrid_envelope_for(to: &PubKey, kem: &veydan_pq::KemPublicKey, context: &EnvelopeContext, secret: &[u8]) -> Result<SecretEnvelope> {
+    let secret: &[u8; veydan_pq::envelope::SECRET_LEN] = secret.try_into().map_err(|_| invalid("a hybrid envelope holds 32 bytes"))?;
+    let npub: [u8; 32] = hex::decode(to.as_hex()).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| invalid("envelope: recipient"))?;
+    let receiver = veydan_pq::secp256k1::XOnlyPublicKey::from_byte_array(&npub).map_err(crypto)?;
+    let sealed = veydan_pq::envelope::seal(&receiver, kem, &context.bytes()?, secret).map_err(crypto)?;
+    Ok(SecretEnvelope::from_bytes(to.clone(), &sealed))
+}
+
+/// Whether an envelope is a hybrid one, by its first byte alone.
+pub fn is_hybrid_envelope(envelope: &SecretEnvelope) -> bool {
+    envelope.bytes().as_deref().and_then(|b| b.first()) == Some(&ENVELOPE_HYBRID)
+}
+
+/// The envelope addressed to me among those beside an operation.
+pub fn envelope_of<'a>(me: &PubKey, envelopes: &'a [SecretEnvelope]) -> Option<&'a SecretEnvelope> {
+    envelopes.iter().find(|e| &e.to == me)
+}
+
+/// One envelope, opened by what its first byte says it is, under the
+/// context of the operation it came with (its group, the key it
+/// announces, its author).
+///
+/// - The classical one is NIP-44 from the author of the operation, so
+///   nobody else could have sealed it.
+/// - The hybrid one opens with my nsec and `kem`, the post-quantum key of
+///   my account, together, and only under `context`: one lifted into
+///   another group, another key or another author's operation does not
+///   open. Without `kem` it is `ENVELOPE_NO_SECRET`; with a `kem` that
+///   does not open it, `ENVELOPE_OTHER_SECRET`. Neither is a verdict on
+///   the envelope: it is kept and tried again when the secret of the
+///   device changes ([`is_envelope_waiting`]).
+/// - A kind this build does not know is `ENVELOPE_UNREADABLE`.
+///
+/// The hybrid envelope says nothing of who made it, and the seal of a
+/// page is signed by a throw-away key: what comes out of here is a
+/// secret somebody sealed to me, nothing more. Every caller compares it
+/// with what the signed operation announces before keeping it
+/// (`GroupService::take_secret`: [`check_key`], or for a new link the
+/// key derived from the secret).
+pub fn open_envelope_of(keys: &Keys, kem: Option<&veydan_pq::KemSecret>, context: &EnvelopeContext, envelope: &SecretEnvelope) -> Result<Vec<u8>> {
+    let bytes = envelope.bytes();
+    match bytes.as_deref().and_then(|b| b.first()) {
+        Some(&ENVELOPE_NIP44) => {
+            let peer = PublicKey::from_hex(context.author.as_hex()).map_err(crypto)?;
+            let b64 = nip44::decrypt(keys.secret_key(), &peer, &envelope.ct).map_err(crypto)?;
+            B64.decode(b64).map_err(|_| invalid("envelope"))
+        }
+        Some(&ENVELOPE_HYBRID) => {
+            let Some(kem) = kem else { return Err(MessengerError::Invalid(ENVELOPE_NO_SECRET.into())) };
+            let nsec = veydan_pq::secp256k1::SecretKey::from_byte_array(&keys.secret_key().to_secret_bytes()).map_err(crypto)?;
+            let opened = veydan_pq::envelope::open(&nsec, kem, &context.bytes()?, bytes.as_deref().unwrap_or_default());
+            opened.map(|secret| secret.to_vec()).map_err(|_| MessengerError::Invalid(ENVELOPE_OTHER_SECRET.into()))
+        }
+        _ => Err(MessengerError::Invalid(ENVELOPE_UNREADABLE.into())),
+    }
+}
+
+pub fn is_envelope_unreadable(e: &MessengerError) -> bool {
+    matches!(e, MessengerError::Invalid(code) if code == ENVELOPE_UNREADABLE)
+}
+
+/// A hybrid envelope this device cannot open now and may open later:
+/// it has no secret of the account, or another one than the envelope was
+/// sealed to.
+pub fn is_envelope_waiting(e: &MessengerError) -> bool {
+    matches!(e, MessengerError::Invalid(code) if code == ENVELOPE_NO_SECRET || code == ENVELOPE_OTHER_SECRET)
 }
 
 /// The key an operation announced must be the key the envelope held.
@@ -470,6 +660,18 @@ pub const T_JOIN_REQUEST: &str = "group.join_request";
 pub const T_REJECTED: &str = "group.rejected";
 pub const T_WELCOME: &str = "group.welcome";
 pub const T_KEYS: &str = "group.keys";
+/// A member asks for keys of the group this device has not got.
+pub const T_KEY_REQUEST: &str = "group.key.request";
+/// The keys asked for, from a member who holds them.
+pub const T_KEY_ANSWER: &str = "group.key.answer";
+/// How many keys one request names, and one answer brings.
+pub const MAX_REQUESTED_KEYS: usize = 8;
+/// A member tells the managers that their copy of the current key sat in
+/// a sync vault the nsec alone opened (internal/messenger-wire.md §4,
+/// «Ключ, лежавший в хранилище под одним nsec»): a new key is asked for.
+/// An app of before this note passes it by (an unknown `t` of the group
+/// protocol).
+pub const T_KEY_EXPOSED: &str = "group.key.exposed";
 
 /// What a manager sends to someone they want in the group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,6 +816,35 @@ pub struct KeyDelivery {
     pub keys: Vec<String>,
 }
 
+/// A member's device asks for keys of the group it is to hold and has
+/// not got (`GroupService::request_keys`): the journal names them, their
+/// envelopes never came or do not open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRequest {
+    pub group_id: String,
+    /// The ids of the keys asked for (32 hex each), at most
+    /// [`MAX_REQUESTED_KEYS`]; none: the current key of the group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+}
+
+/// [`T_KEY_EXPOSED`]: the group and the id of the key, nothing more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyExposed {
+    pub group_id: String,
+    /// The id of the key (32 hex).
+    pub key: String,
+}
+
+/// The answer to a [`KeyRequest`]: the keys themselves (base64, as in
+/// `group.keys`). The receiver takes only those it asked for and the
+/// journal names, each told by its id.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeyAnswer {
+    pub group_id: String,
+    pub keys: Vec<String>,
+}
+
 pub fn encode_keys(keys: &[GroupKey]) -> Vec<String> {
     keys.iter().map(|k| B64.encode(k.as_bytes())).collect()
 }
@@ -721,12 +952,164 @@ mod tests {
         }
     }
 
+    /// The context of an envelope of `author` in the group of the tests.
+    fn from(author: &Keys) -> EnvelopeContext {
+        EnvelopeContext { group_id: GID.into(), key: KeyId("11".repeat(16)), author: me(author) }
+    }
+
+    fn pqs(n: u8) -> veydan_pq::KemSecret {
+        veydan_pq::AccountSecret::from_bytes([n; 32]).kem()
+    }
+
+    /// An envelope is told by its first byte: the classical one opens as
+    /// NIP-44 from the author of the operation, the hybrid one with the
+    /// secret of the account, anything else is not readable.
+    #[test]
+    fn an_envelope_is_opened_by_what_its_first_byte_says() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let mallory = Keys::generate();
+        let key = GroupKey::generate().unwrap();
+        let classical = envelope_for(&alice, &me(&bob), key.as_bytes()).unwrap();
+        let bytes = classical.bytes().unwrap();
+        assert_eq!((bytes.len(), bytes[0], classical.ct.len()), (131, ENVELOPE_NIP44, 176));
+        assert!(!is_hybrid_envelope(&classical));
+        assert_eq!(SecretEnvelope::from_bytes(me(&bob), &bytes), classical, "the text beside an operation and the bytes in a page are one envelope");
+        assert_eq!(open_envelope_of(&bob, None, &from(&alice), &classical).unwrap(), key.as_bytes());
+        // The secret of the account has no part in it.
+        assert_eq!(open_envelope_of(&bob, Some(&pqs(1)), &from(&alice), &classical).unwrap(), key.as_bytes());
+        assert_eq!(envelope_of(&me(&bob), std::slice::from_ref(&classical)), Some(&classical));
+        // Sealed by alice: it does not open as from anybody else, nor for anybody else.
+        assert!(open_envelope_of(&bob, None, &from(&mallory), &classical).is_err());
+        assert!(open_envelope_of(&mallory, None, &from(&alice), &classical).is_err());
+        assert_eq!(envelope_of(&me(&mallory), std::slice::from_ref(&classical)), None, "none is addressed to her");
+        // Something that begins as a hybrid one waits for a secret that
+        // opens it: nothing tells garbage from an envelope to another key.
+        let mut hybrid = vec![ENVELOPE_HYBRID];
+        hybrid.extend([7u8; 1219]);
+        let hybrid = SecretEnvelope::from_bytes(me(&bob), &hybrid);
+        assert!(is_hybrid_envelope(&hybrid));
+        let err = open_envelope_of(&bob, None, &from(&alice), &hybrid).unwrap_err();
+        assert!(matches!(&err, MessengerError::Invalid(code) if code == ENVELOPE_NO_SECRET) && is_envelope_waiting(&err), "{err}");
+        let err = open_envelope_of(&bob, Some(&pqs(1)), &from(&alice), &hybrid).unwrap_err();
+        assert!(matches!(&err, MessengerError::Invalid(code) if code == ENVELOPE_OTHER_SECRET) && is_envelope_waiting(&err), "{err}");
+        // Anything unknown: not readable here, and said so.
+        for other in [vec![0x7f, 1, 2], vec![]] {
+            let err = open_envelope_of(&bob, Some(&pqs(1)), &from(&alice), &SecretEnvelope::from_bytes(me(&bob), &other)).unwrap_err();
+            assert!(is_envelope_unreadable(&err) && !is_envelope_waiting(&err), "{err}");
+        }
+        let err = open_envelope_of(&bob, None, &from(&alice), &SecretEnvelope { to: me(&bob), ct: "not base64!".into() }).unwrap_err();
+        assert!(is_envelope_unreadable(&err), "{err}");
+    }
+
+    /// The test of task 3б at the wire: what a relay holds of a hybrid
+    /// envelope does not open with the nsec of its recipient alone.
+    #[test]
+    fn a_hybrid_envelope_opens_with_the_nsec_and_the_secret_together_and_only_under_its_context() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let mallory = Keys::generate();
+        let key = GroupKey::generate().unwrap();
+        let (bobs, others) = (pqs(1), pqs(2));
+        let context = from(&alice);
+        let sealed = hybrid_envelope_for(&me(&bob), bobs.public_key(), &context, key.as_bytes()).unwrap();
+        let bytes = sealed.bytes().unwrap();
+        assert_eq!((bytes.len(), bytes[0]), (veydan_pq::envelope::LEN, ENVELOPE_HYBRID));
+        assert_eq!(bytes.len(), 1220);
+        assert!(is_hybrid_envelope(&sealed));
+        assert_eq!(SecretEnvelope::from_bytes(me(&bob), &bytes), sealed);
+        // Both secrets: the key.
+        assert_eq!(check_key(&key.id(), &open_envelope_of(&bob, Some(&bobs), &context, &sealed).unwrap()).unwrap(), key);
+        // The nsec alone — what a quantum computer finds from the npub: nothing.
+        let err = open_envelope_of(&bob, None, &context, &sealed).unwrap_err();
+        assert!(matches!(&err, MessengerError::Invalid(code) if code == ENVELOPE_NO_SECRET), "{err}");
+        // The nsec with the secret of another account, or of another
+        // generation of this one: nothing.
+        let err = open_envelope_of(&bob, Some(&others), &context, &sealed).unwrap_err();
+        assert!(matches!(&err, MessengerError::Invalid(code) if code == ENVELOPE_OTHER_SECRET), "{err}");
+        // The secret of the account with another nsec: nothing.
+        assert!(open_envelope_of(&mallory, Some(&bobs), &context, &sealed).is_err());
+        // Lifted into another group, under another key, into another
+        // author's operation: nothing.
+        let elsewhere = [
+            EnvelopeContext { group_id: "bb".repeat(32), ..context.clone() },
+            EnvelopeContext { key: KeyId("22".repeat(16)), ..context.clone() },
+            EnvelopeContext { author: me(&mallory), ..context.clone() },
+        ];
+        for other in elsewhere {
+            let err = open_envelope_of(&bob, Some(&bobs), &other, &sealed).unwrap_err();
+            assert!(is_envelope_waiting(&err), "{err}");
+        }
+        // Two seals of one secret are not alike, and a changed byte opens nothing.
+        let again = hybrid_envelope_for(&me(&bob), bobs.public_key(), &context, key.as_bytes()).unwrap();
+        assert_ne!(again, sealed);
+        let mut bent = bytes.clone();
+        bent[700] ^= 1;
+        assert!(open_envelope_of(&bob, Some(&bobs), &context, &SecretEnvelope::from_bytes(me(&bob), &bent)).is_err());
+        // It holds a key of 32 bytes and nothing else.
+        assert!(hybrid_envelope_for(&me(&bob), bobs.public_key(), &context, &[1u8; 31]).is_err());
+    }
+
+    #[test]
+    fn the_context_of_a_hybrid_envelope_golden_bytes() {
+        let context = EnvelopeContext { group_id: GID.into(), key: KeyId("11".repeat(16)), author: PubKey::parse(&"ab".repeat(32)).unwrap() };
+        let bytes = context.bytes().unwrap();
+        assert_eq!(bytes.len(), 98);
+        assert_eq!(hex::encode(&bytes), [hex::encode("veydan-group-env/1"), GID.to_string(), "11".repeat(16), "ab".repeat(32)].concat());
+        // Another group, key or author is another context.
+        let other = |f: &dyn Fn(&mut EnvelopeContext)| {
+            let mut c = context.clone();
+            f(&mut c);
+            c.bytes().unwrap()
+        };
+        assert_ne!(other(&|c| c.group_id = "ff".repeat(32)), bytes);
+        assert_ne!(other(&|c| c.key = KeyId("22".repeat(16))), bytes);
+        assert_ne!(other(&|c| c.author = PubKey::parse(&"cd".repeat(32)).unwrap()), bytes);
+        // What is not a group id or a key id has no context.
+        assert!(EnvelopeContext { group_id: "g1".into(), ..context.clone() }.bytes().is_err());
+        assert!(EnvelopeContext { key: KeyId("k".into()), ..context.clone() }.bytes().is_err());
+    }
+
+    /// Pages under a version that has none: refused where a build of that
+    /// version refuses it, so that the journal is one on both.
+    #[test]
+    fn pages_under_a_version_without_them_are_no_operation() {
+        let alice = Keys::generate();
+        let key = GroupKey::generate().unwrap();
+        let pages = vec![crate::op::PageRef { id: "1".repeat(64), from: me(&alice) }];
+        let good = Op::new(GID, &me(&alice), vec![crate::op::OpId("p".into())], 5, OpBody::RotateKey).with_key(key.id()).with_pages(pages);
+        assert_eq!(good.v, 3);
+        assert_eq!(verify_op(&serde_json::to_value(sign_op(&alice, &good).unwrap()).unwrap(), GID).unwrap(), good);
+        for v in [1, 2] {
+            let mut low = good.clone();
+            low.v = v;
+            let signed = serde_json::to_value(sign_op(&alice, &low).unwrap()).unwrap();
+            let err = verify_op(&signed, GID).unwrap_err();
+            assert!(!is_op_too_new(&err), "v{v}: {err}");
+            // A build of before the pages: the field is not its own, so
+            // what it writes back is not what was signed.
+            let content = low.canonical();
+            let without: String = {
+                let mut head: serde_json::Value = serde_json::from_str(&content).unwrap();
+                head.as_object_mut().unwrap().remove("pages");
+                serde_json::from_value::<Op>(head).unwrap().canonical()
+            };
+            assert_ne!(without, content);
+        }
+        // Read by a build of version 2, the operation as it is written
+        // (version 3) is the future: kept for the update.
+        READS_UP_TO.with(|c| c.set(Some(2)));
+        let err = verify_op(&serde_json::to_value(sign_op(&alice, &good).unwrap()).unwrap(), GID).unwrap_err();
+        READS_UP_TO.with(|c| c.set(None));
+        assert!(is_op_too_new(&err), "{err}");
+    }
+
     #[test]
     fn an_operation_of_a_newer_version_is_too_new_not_bad() {
         let alice = Keys::generate();
         let key = GroupKey::generate().unwrap();
         let mut op = Op::new(GID, &me(&alice), vec![crate::op::OpId("p".into())], 5, OpBody::RotateKey).with_key(key.id());
-        op.v = 3;
+        op.v = crate::op::OP_VERSION + 1;
         let signed = serde_json::to_value(sign_op(&alice, &op).unwrap()).unwrap();
         let err = verify_op(&signed, GID).unwrap_err();
         assert!(is_op_too_new(&err), "{err}");
@@ -763,18 +1146,18 @@ mod tests {
             op
         };
         // In alice's name, signed by mallory: a forgery, not the future.
-        let content = ahead(&alice, GID, 3).canonical();
+        let content = ahead(&alice, GID, crate::op::OP_VERSION + 1).canonical();
         let forged = serde_json::to_value(EventBuilder::new(Kind::from(KIND_INNER_OP), content).finalize(&mallory).unwrap()).unwrap();
         let err = verify_op(&forged, GID).unwrap_err();
         assert!(!is_op_too_new(&err), "{err}");
         // Of another group: the same.
         let other = "ff".repeat(32);
-        let elsewhere = serde_json::to_value(sign_op(&alice, &ahead(&alice, &other, 3)).unwrap()).unwrap();
+        let elsewhere = serde_json::to_value(sign_op(&alice, &ahead(&alice, &other, crate::op::OP_VERSION + 1)).unwrap()).unwrap();
         let err = verify_op(&elsewhere, GID).unwrap_err();
         assert!(!is_op_too_new(&err), "{err}");
         assert!(is_op_too_new(&verify_op(&elsewhere, &other).unwrap_err()), "for its own group it is the future");
         // Sealed, the same: nothing of it is parked.
-        let sealed = seal_op(GID, &key, &sign_op(&alice, &ahead(&alice, &other, 3)).unwrap(), vec![], &alice).unwrap();
+        let sealed = seal_op(GID, &key, &sign_op(&alice, &ahead(&alice, &other, crate::op::OP_VERSION + 1)).unwrap(), vec![], &alice).unwrap();
         assert!(!is_op_too_new(&open(GID, &key, sealed.json["content"].as_str().unwrap()).unwrap_err()));
         // Within the window: the future. Past it: junk, whoever signed it.
         let reads = crate::op::OP_VERSION;
@@ -873,10 +1256,10 @@ mod tests {
         let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
         let key = GroupKey::generate().unwrap();
         let list = vec![envelope_for(&alice, &me(&bob), key.as_bytes()).unwrap()];
-        let got = open_envelope(&bob, &me(&alice), &list).unwrap().unwrap();
+        let got = open_envelope_of(&bob, None, &from(&alice), envelope_of(&me(&bob), &list).unwrap()).unwrap();
         assert_eq!(check_key(&key.id(), &got).unwrap(), key);
-        assert!(open_envelope(&carol, &me(&alice), &list).unwrap().is_none(), "nothing addressed to carol");
-        assert!(open_envelope(&bob, &me(&carol), &list).is_err(), "not from the claimed author");
+        assert!(envelope_of(&me(&carol), &list).is_none(), "nothing addressed to carol");
+        assert!(open_envelope_of(&bob, None, &from(&carol), envelope_of(&me(&bob), &list).unwrap()).is_err(), "not from the claimed author");
         assert!(check_key(&GroupKey::generate().unwrap().id(), &got).is_err(), "not the announced key");
     }
 

@@ -41,6 +41,7 @@ pub fn live(notice: &messenger_core::Notice, face: Face, settings: &Settings, lo
             chat: notice.chat_id.clone(),
             title: (kind == ChatKind::Group).then(|| notice.title.clone()),
             count: 1,
+            waits: false,
         });
     }
 

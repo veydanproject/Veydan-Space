@@ -543,6 +543,12 @@ impl CoreSession for RtcSession {
         self.data_label.as_ref()?;
         Some(self.inner.remote_video_frames_of(mid))
     }
+
+    /// The group the DTLS handshake agreed on, from the vendored bridge
+    /// (`Session::dtls`); a failed read of the stats is "not known".
+    async fn post_quantum(&self) -> Option<bool> {
+        self.inner.is_post_quantum().await.ok().flatten()
+    }
 }
 
 impl Drop for RtcSession {

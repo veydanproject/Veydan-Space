@@ -23,6 +23,9 @@ fn r3<A, B, C, R>(_: fn(A, B, C) -> R) -> usize {
 fn r4<A, B, C, D, R>(_: fn(A, B, C, D) -> R) -> usize {
     std::mem::size_of::<R>()
 }
+fn r5<A, B, C, D, E, R>(_: fn(A, B, C, D, E) -> R) -> usize {
+    std::mem::size_of::<R>()
+}
 fn r6<A, B, C, D, E, G, R>(_: fn(A, B, C, D, E, G) -> R) -> usize {
     std::mem::size_of::<R>()
 }
@@ -38,21 +41,35 @@ const MAX_FUTURE_BYTES: usize = 4096;
 #[allow(clippy::vec_init_then_push)]
 fn every_command_leaves_a_small_future_on_the_calling_thread() {
     let mut v: Vec<(&str, usize)> = Vec::new();
-    v.push(("cloud_recovery_key_show_once", r3(crate::recovery::cloud_recovery_key_show_once::<tauri::Wry>)));
-    v.push(("cloud_recovery_key_reissue", r3(crate::recovery::cloud_recovery_key_reissue::<tauri::Wry>)));
+    v.push(("cloud_recovery_key_show_once", r5(crate::recovery::cloud_recovery_key_show_once::<tauri::Wry>)));
+    v.push(("cloud_recovery_key_reissue", r5(crate::recovery::cloud_recovery_key_reissue::<tauri::Wry>)));
+    v.push(("cloud_recovery_key_confirm", r3(crate::recovery::cloud_recovery_key_confirm::<tauri::Wry>)));
+    v.push(("cloud_recovery_key_cancel", r2(crate::recovery::cloud_recovery_key_cancel::<tauri::Wry>)));
     v.push(("cloud_recovery_status", r1(crate::recovery::cloud_recovery_status::<tauri::Wry>)));
+    v.push(("cloud_vault_status", r1(crate::vault::cloud_vault_status::<tauri::Wry>)));
+    v.push(("cloud_vault_move_start", r1(crate::recreate::cloud_vault_move_start)));
+    v.push(("cloud_vault_move_cancel", r2(crate::recreate::cloud_vault_move_cancel)));
+    v.push(("cloud_vault_old_build_gone", r1(crate::recreate::cloud_vault_old_build_gone)));
+    v.push(("cloud_vault_start_anew", r4(crate::anew::cloud_vault_start_anew::<tauri::Wry>)));
+    v.push(("cloud_vault_start_anew_undo", r2(crate::anew::cloud_vault_start_anew_undo::<tauri::Wry>)));
+    v.push((
+        "cloud_vault_start_anew_delete_old",
+        r3(crate::anew::cloud_vault_start_anew_delete_old::<tauri::Wry>),
+    ));
+    v.push(("cloud_recovery_take_secret", r2(crate::recovery::cloud_recovery_take_secret::<tauri::Wry>)));
     v.push(("cloud_restore_peek", r2(crate::recovery::cloud_restore_peek)));
     v.push(("cloud_restore_with_words", r7(crate::recovery::cloud_restore_with_words)));
     v.push(("cloud_delete_account", r4(crate::delete::cloud_delete_account::<tauri::Wry>)));
     v.push(("cloud_recovery_alerts", r1(crate::cancel::cloud_recovery_alerts::<tauri::Wry>)));
     v.push(("cloud_recovery_cancel", r2(crate::cancel::cloud_recovery_cancel::<tauri::Wry>)));
     v.push(("cloud_recovery_alert_dismiss", r2(crate::cancel::cloud_recovery_alert_dismiss::<tauri::Wry>)));
-    v.push(("cloud_recover_start", r2(crate::request::cloud_recover_start::<tauri::Wry>)));
+    v.push(("cloud_recover_start", r3(crate::request::cloud_recover_start::<tauri::Wry>)));
     v.push(("cloud_recover_poll", r1(crate::request::cloud_recover_poll::<tauri::Wry>)));
     v.push(("cloud_recover_peek", r1(crate::request::cloud_recover_peek)));
     v.push(("cloud_recover_finish", r6(crate::request::cloud_recover_finish)));
+    v.push(("cloud_recover_unlock", r4(crate::request::cloud_recover_unlock::<tauri::Wry>)));
     v.push(("cloud_recover_cancel", r1(crate::request::cloud_recover_cancel::<tauri::Wry>)));
-    v.push(("cloud_link_start", r1(crate::link::cloud_link_start::<tauri::Wry>)));
+    v.push(("cloud_link_start", r2(crate::link::cloud_link_start::<tauri::Wry>)));
     v.push(("cloud_link_poll", r1(crate::link::cloud_link_poll::<tauri::Wry>)));
     v.push(("cloud_link_receive", r3(crate::link::cloud_link_receive::<tauri::Wry>)));
     v.push(("cloud_link_resolve", r2(crate::link::cloud_link_resolve::<tauri::Wry>)));

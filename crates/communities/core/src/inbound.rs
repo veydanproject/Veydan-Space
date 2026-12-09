@@ -910,7 +910,20 @@ impl ChannelService {
         let to = tag(wrap, "p").unwrap_or_default();
         self.mark(Some(format!("a gift wrap to {}: the keepers kept here", to.get(..8).unwrap_or(&to))));
         for cid in self.kept().await? {
-            let Some(k) = self.keeper(&cid).await? else { continue };
+            let k = match self.keeper(&cid).await {
+                Ok(Some(k)) => k,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.keeper_trouble(&cid, &e);
+                    // A wrap to this very keeper waits for it: the error
+                    // goes up, the wrap is read again later and never
+                    // counted foreign. One to anyone else goes past it.
+                    if db::keeper::keeper(&self.env.db, &cid).await?.is_some_and(|r| r.keeper_pubkey == to) {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
             let pk = self.keeper_pks.lock().ok().and_then(|m| m.get(&cid).cloned());
             if pk.as_deref() != Some(to.as_str()) {
                 continue;
@@ -931,8 +944,16 @@ impl ChannelService {
             }
         }
         self.mark(Some(format!("a gift wrap to {}: opened by my key", to.get(..8).unwrap_or(&to))));
-        match notes::open(keys, wrap) {
+        // My key and the post-quantum keys of this device (the messenger's,
+        // internal/pq-plan.md task 6): a note sealed in the hybrid form
+        // opens with both.
+        let held = self.env.held();
+        match notes::open_held(keys, held.as_deref(), wrap) {
             Ok(opened) => {
+                // A hybrid note that waited (`db::sealed`) waits no more.
+                if wrap["content"].as_str().is_some_and(messenger_giftwrap::is_hybrid) {
+                    db::sealed::forget(&self.env.db, &wrap_id).await?;
+                }
                 // Not a note of the channels: never opened again here.
                 if channel_of_note(&opened.content).is_none() {
                     if let Ok(mut f) = self.foreign_wraps.lock() {
@@ -941,9 +962,24 @@ impl ChannelService {
                 }
                 self.on_note_heard(keys, &opened, None, live).await.map(Some)
             }
+            // A note of the channels sealed to the post-quantum key of my
+            // account, which this device cannot open now: kept for the
+            // secret, not dropped (`retry_sealed`). A hybrid wrap without
+            // the mark is the messenger's, which keeps its own.
+            Err(notes::Unopened::Sealed) if notes::is_marked(wrap) => {
+                let tried = held.as_ref().map(|h| h.tag.clone()).unwrap_or_default();
+                db::sealed::keep(&self.env.db, &wrap_id, &wrap.to_string(), &tried, self.now()).await?;
+                let id = wrap["id"].as_str().unwrap_or_default();
+                self.say(&format!("a note {} to {} waits for the post-quantum secret of the account", id.get(..8).unwrap_or(id), to.get(..8).unwrap_or(&to)));
+                Ok(None)
+            }
             Err(e) => {
                 if let Ok(mut f) = self.foreign_wraps.lock() {
                     f.insert(&wrap_id);
+                }
+                // A note that waited and now opens with nothing: it never will.
+                if e != notes::Unopened::Sealed {
+                    db::sealed::forget(&self.env.db, &wrap_id).await?;
                 }
                 // Asked for by `#p` of my key or of a keeper's: one that none
                 // of them opens is said, never dropped unseen (живой запуск
@@ -954,6 +990,18 @@ impl ChannelService {
                 Ok(None)
             }
         }
+    }
+
+    /// The notes that wait for the post-quantum secret of the account
+    /// (`db::sealed`) and were not tried with the keys this device holds
+    /// now, oldest first: for the loop of the host to take again as wraps
+    /// of a catch-up (`on_event`). Nothing while the device holds no keys.
+    /// A wrap that opens leaves the table there; one that still does not
+    /// is kept with the mark of these keys and is not handed again until
+    /// they change.
+    pub async fn sealed_due(&self) -> Result<Vec<serde_json::Value>> {
+        let Some(held) = self.env.held() else { return Ok(Vec::new()) };
+        db::sealed::due(&self.env.db, &held.tag).await
     }
 
     /// A note opened (here, or by the messenger's door of direct
@@ -1442,6 +1490,11 @@ impl ChannelService {
         let was = db::channels::get(&self.env.db, &body.community_id).await?.map(|r| r.membership);
         self.mark(Some(format!("{T_OWN_KEYS} for {}: the keys of my other device", short(&body.community_id))));
         let m = self.member(keys).on_own_keys(log.state(), &me, body).await?;
+        // A root of the channel came: a keeper that lost it here is looked
+        // at again at once, not after the wait of a loss found.
+        if body.root.is_some() {
+            self.forget_lost(&body.community_id);
+        }
         self.refresh_row(log.state(), &me, Some(MEMBERSHIP_JOINED)).await?;
         // Heard again (no key new here, joined already): nothing changed.
         let fresh = was.as_deref() != Some(MEMBERSHIP_JOINED) || !m.keys.is_empty();

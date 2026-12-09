@@ -73,7 +73,7 @@ async fn deliver(from: &MessengerRuntime, to: &MessengerRuntime) {
             json: event.json.clone(),
             source: EventSource::Relay { url: RelayUrl::parse("wss://relay.example").unwrap() },
         };
-        to.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys)), &ctx, &sink).await;
+        to.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys), None), &ctx, &sink).await;
     }
 }
 
@@ -267,6 +267,49 @@ async fn messages_go_in_their_order_and_files_name_the_same_blobs() {
     let line = bob.chats(false).await.unwrap().into_iter().find(|c| c.id == bobs.id).unwrap().last_body;
     assert!(matches!(line, Some(messenger_core::Body::Forwarded { .. })), "the list says it is forwarded: {line:?}");
 
+    alice.shutdown().await;
+    bob.shutdown().await;
+}
+
+/// Row 188 of §11 of internal/pq-plan.md: the forward to Bob on two
+/// devices of the app ([`crate::testing::log_in_protected`]) over a local
+/// relay: he gets the comment and the seven messages through the relay,
+/// in the order of the chat and «forwarded from Анна», and every wrap to
+/// him is a hybrid one.
+#[tokio::test]
+async fn a_forward_between_two_devices_of_the_app_goes_in_hybrid_wraps() {
+    use crate::pqkeys::tests::{families::protected_on, friends, until, wraps_on};
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let backend = MemoryBackend::new(SERVER);
+    let (_a, mut alice, alice_pk) = protected_on(&[&url]).await;
+    alice.media = alice.media.clone().with_backend(Arc::new(backend.clone()), Arc::new(MemFetch(backend.clone())));
+    let (_b, bob, bob_pk) = protected_on(&[&url]).await;
+    friends(&alice, &bob_pk).await;
+    friends(&bob, &alice_pk).await;
+    let anna = Keys::generate();
+    // The signal of the book carries no words and takes the key held
+    // (internal/messenger-wire.md §0, «Что не под правилом»).
+    assert!(alice.pq_seal_key(&bob_pk, true).await.unwrap().is_some(), "bob's key is held");
+    alice.contact_add(bob_pk.as_hex(), None).await.unwrap();
+    alice.contact_add(&hex(&anna), Some("Аня")).await.unwrap();
+    profile_of(&alice, &anna, r#"{"name":"anna","display_name":"Анна"}"#).await;
+    let (chat, ids) = annas_chat(&alice, &hex(&anna)).await;
+
+    let to_bob = format!("dm:{}", bob_pk.as_hex());
+    let results = alice.forward(&chat, &ids, std::slice::from_ref(&to_bob), false, Some("смотри")).await.unwrap();
+    assert_eq!((results[0].error.as_deref(), results[0].sent.len()), (None, 8), "{results:?}");
+    assert!(results[0].sent.iter().all(|m| m.seal.as_deref() == Some("hybrid")), "{:?}", results[0].sent);
+
+    let bobs = bob.dm().open_chat(&alice_pk).await.unwrap();
+    until("bob has them all", || async { bob.dm().messages(&bobs.id, None, 50).await.unwrap().len() == 8 }).await;
+    let got = bob.dm().messages(&bobs.id, None, 50).await.unwrap();
+    assert_eq!((got[0].text.as_deref(), got[0].fwd.as_ref()), (Some("смотри"), None));
+    assert!(got[1..].iter().all(|m| m.fwd == Some(Forwarded::named(Some("Анна")))));
+    let names: Vec<&str> = got[2..].iter().map(|m| m.media.as_ref().unwrap()["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["cat.jpg", "p0.jpg", "p1.jpg", "p2.jpg", "voice.weba", "plan.pdf"]);
+    let wraps = wraps_on(&url, &bob_pk).await;
+    assert!(wraps.len() >= 8 && wraps.iter().all(|e| messenger_giftwrap::is_hybrid(&e.content)), "nothing to bob under NIP-44");
     alice.shutdown().await;
     bob.shutdown().await;
 }

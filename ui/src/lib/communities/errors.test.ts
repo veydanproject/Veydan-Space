@@ -36,6 +36,15 @@ describe('a refusal of the module of channels', () => {
   });
 });
 
+describe('the refusals of the post-quantum protection on the page of a channel', () => {
+  it('are worded where the page showed the raw text: a post, a reaction, a request to join, a command', () => {
+    expect(channelError({ code: 'other', message: 'pq_peer_key_unknown: pq_peer_key_unknown' }, tr)).toBe('chan_err_pq_peer_key_unknown');
+    expect(channelError({ code: 'other', message: 'pq_own_key_unknown: pq_own_key_unknown' }, tr)).toBe('chan_err_pq_own_key_unknown');
+    expect(channelRefusal('pq_needs_confirm', tr)).toBe('chan_err_pq_needs_confirm');
+    expect(channelError({ code: 'pq_relays_unreachable', message: 'no relay answered' }, tr)).toBe('chan_err_pq_relays_unreachable');
+  });
+});
+
 describe('the refusals of a cover and of a file are said in words', () => {
   const said = (key: string, params?: Record<string, string>) => `${key}|${params?.answer ?? ''}`;
 

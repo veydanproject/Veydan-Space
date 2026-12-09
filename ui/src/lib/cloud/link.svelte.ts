@@ -73,8 +73,14 @@ export type LinkErrorKey =
   | 'cloud_link_err_identity_exists'
   | 'cloud_link_err_own_servers'
   | 'cloud_link_err_stopped'
+  | 'cloud_link_err_update_needed'
+  | 'cloud_link_err_kind'
+  | 'cloud_link_err_other_account'
+  | 'cloud_link_err_forged'
+  | 'cloud_link_err_unsealed'
   | 'cloud_vault_unreachable'
-  | 'cloud_restore_not_clean';
+  | 'cloud_restore_not_clean'
+  | 'cloud_err_storage';
 
 const ERROR_KEYS: Record<string, LinkErrorKey> = {
   no_relay: 'cloud_link_err_no_relay',
@@ -86,8 +92,15 @@ const ERROR_KEYS: Record<string, LinkErrorKey> = {
   identity_exists: 'cloud_link_err_identity_exists',
   no_host: 'cloud_link_err_own_servers',
   messenger_stopped: 'cloud_link_err_stopped',
+  // What the device link answers when what came is not what this device waits for (crates/cloud/src/link.rs `link_code`).
+  link_update_needed: 'cloud_link_err_update_needed',
+  link_kind: 'cloud_link_err_kind',
+  link_other_account: 'cloud_link_err_other_account',
+  link_code_forged: 'cloud_link_err_forged',
+  pq_unsealed: 'cloud_link_err_unsealed',
   [VAULT_UNREACHABLE]: 'cloud_vault_unreachable',
   not_clean: 'cloud_restore_not_clean',
+  storage: 'cloud_err_storage',
 };
 
 /** The refusals of the vault a link brings: the account can still come without it. */

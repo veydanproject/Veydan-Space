@@ -2,16 +2,24 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
-<!-- Hides the whole UI behind the PIN/password while the lock is engaged. -->
+<!--
+  Hides the whole UI behind the PIN/password while the lock is engaged. A
+  request of another module's way of «Забыл пароль» (the trusted people)
+  that runs on this device opens again whenever the locked screen shows:
+  the lock engaging, the app coming back from the background, «Забыл
+  пароль» pressed after the person left the request by the arrow.
+-->
 <script lang="ts">
-  import { onMount, type Snippet } from 'svelte';
+  import { onMount, untrack, type Snippet } from 'svelte';
   import { appLock } from '$lib/core/lock/store.svelte';
   import Icon from '$lib/core/Icon.svelte';
   import { t } from '$lib/core/i18n';
   import { lockInputAttrs } from '$lib/core/lock/secret';
+  import { unlockErrorText } from '$lib/core/utils';
   import LockRecoverFlow from '$lib/core/lock/LockRecoverFlow.svelte';
-  import { gateScreen } from '$lib/core/lock/gate';
+  import { gateScreen, offersOtherWay, reopensOtherWay } from '$lib/core/lock/gate';
   import { confirmState } from '$lib/core/ui/confirm.svelte';
+  import { registry } from '$lib/core/registry';
 
   interface Props {
     children: Snippet;
@@ -21,6 +29,8 @@
 
   let password = $state('');
   let error = $state(false);
+  /** What the lock answered the last secret with: wrong, or the wait after wrong ones (`lock_wait`), which is not «wrong». */
+  let errorText = $state('');
   let busy = $state(false);
   let input = $state<HTMLInputElement | null>(null);
 
@@ -38,20 +48,60 @@
     }),
   );
 
+  /** Another module's way of «Забыл пароль», where one is on and the lock's second wrap is the 12 words. */
+  const way = $derived(registry.lockRecover());
+  const offered = $derived(
+    offersOtherWay({ hasWay: !!way, hasRecovery: appLock.status.has_recovery, version: appLock.status.recovery_version }),
+  );
+
+  /** A request of that way runs on this device: the locked screen shows it again. */
+  async function resume() {
+    const w = way;
+    if (!w || !offered) return;
+    const running = await w.running().catch(() => false);
+    if (reopensOtherWay({ locked: appLock.locked, recovering: appLock.recovering, offered, running })) {
+      appLock.recoverOther = true;
+      appLock.recovering = true;
+    }
+  }
+
+  /**
+   * «Забыл пароль»: a request of the other way that runs opens straight
+   * away (the person left it by the arrow), else the 12 words.
+   */
+  async function forgot() {
+    await resume();
+    appLock.recovering = true;
+  }
+
   onMount(() => {
     void appLock.refresh();
     void appLock.listen();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void resume();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
   });
 
-  // A lock closes the flow; a key it issued stays in the store and step 3
-  // comes back after the unlock.
+  // The lock engaging closes the flow (a key it issued stays in the store and
+  // step 3 comes back after the unlock) and opens again a request of another
+  // way that runs: the request itself lives on in the backend. A read of the
+  // status that finds the lock closed again is not the lock engaging.
+  let wasLocked = false;
   $effect(() => {
-    if (appLock.locked) {
-      password = '';
-      error = false;
+    const locked = appLock.locked;
+    if (locked === wasLocked) return;
+    wasLocked = locked;
+    if (!locked) return;
+    password = '';
+    error = false;
+    untrack(() => {
       appLock.recovering = false;
-      queueMicrotask(() => input?.focus());
-    }
+      appLock.recoverOther = false;
+      void resume();
+    });
+    queueMicrotask(() => input?.focus());
   });
 
   // A question asked before the lock engaged is answered "no" and its dialog
@@ -66,8 +116,11 @@
     try {
       await appLock.unlock(password);
       error = false;
-    } catch {
+      // The secret came back to mind: a request of another way has nothing left to open.
+      void way?.forget().catch(() => {});
+    } catch (e) {
       error = true;
+      errorText = unlockErrorText(e);
       password = '';
       input?.focus();
     } finally {
@@ -89,7 +142,13 @@
 {:else if screen === 'recover'}
   <div class="lock-screen">
     <div class="lock-card wide">
-      <LockRecoverFlow onback={() => (appLock.recovering = false)} ondone={() => appLock.finishRecovery()} />
+      <LockRecoverFlow
+        onback={() => {
+          appLock.recovering = false;
+          appLock.recoverOther = false;
+        }}
+        ondone={() => appLock.finishRecovery()}
+      />
     </div>
   </div>
 {:else if screen === 'lock'}
@@ -112,11 +171,11 @@
         spellcheck="false"
       />
       {#if error}
-        <span class="error-msg">{$t('lock_wrong')}</span>
+        <span class="error-msg">{errorText || $t('lock_wrong')}</span>
         {#if hint}<span class="hint">{$t('lock_hint_prefix', { hint })}</span>{/if}
       {/if}
       <button class="btn btn-primary" type="submit" disabled={!password || busy}>{$t('lock_unlock')}</button>
-      <button class="forgot" type="button" onclick={() => (appLock.recovering = true)}>{$t('lock_forgot')}</button>
+      <button class="forgot" type="button" onclick={() => void forgot()}>{$t('lock_forgot')}</button>
     </form>
   </div>
 {:else}

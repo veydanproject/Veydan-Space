@@ -44,7 +44,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("password_reveal", r4(crate::passwords::password_reveal)));
     #[cfg(desktop)]
     v.push(("password_copy", r3(crate::passwords::password_copy)));
-    v.push(("password_vault_reset", r3(crate::passwords::password_vault_reset)));
+    v.push(("password_vault_reset", r4(crate::passwords::password_vault_reset::<tauri::Wry>)));
     v.push(("totp_list", r1(crate::totp::totp_list)));
     v.push(("totp_add", r2(crate::totp::totp_add)));
     v.push(("totp_update", r4(crate::totp::totp_update)));

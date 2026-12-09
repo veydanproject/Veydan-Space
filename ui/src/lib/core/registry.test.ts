@@ -81,6 +81,31 @@ afterEach(() => {
 });
 
 describe('the registry', () => {
+  it('gives the way of «Забыл пароль» of a module that is on, none without it', () => {
+    const way = { title: 'ctx_kind_note' as const, component: card, running: async () => false, forget: async () => {} };
+    const cloud: ModuleDef = { ...backup, id: 'cloud', settings: [], requires: ['messenger'], lockRecover: way };
+    use(notes);
+    expect(registry.lockRecover()).toBeUndefined();
+    use(notes, chat, cloud);
+    expect(registry.lockRecover()).toBe(way);
+    // The cloud follows the messenger: off with it.
+    switches(['notes', 'messenger', 'cloud'], ['messenger']);
+    expect(registry.lockRecover()).toBeUndefined();
+  });
+
+  it('gives the saves of the data of the product’s modules by their order, on or off', () => {
+    const run = async () => '';
+    const notesSave = { title: 'ctx_kind_note' as const, order: 20, run, part: true };
+    const backupSave = { title: 'ctx_kind_note' as const, order: 10, run };
+    use(chat);
+    expect(registry.dataSaves()).toEqual([]);
+    use({ ...notes, dataSave: notesSave }, chat, { ...backup, dataSave: backupSave });
+    expect(registry.dataSaves()).toEqual([backupSave, notesSave]);
+    // What a module switched off keeps stays on the device: its save is offered all the same.
+    switches(['notes', 'messenger'], ['notes']);
+    expect(registry.dataSaves()).toEqual([backupSave, notesSave]);
+  });
+
   it('knows a product of one module, services aside', () => {
     use(notes);
     expect(registry.only?.id).toBe('notes');

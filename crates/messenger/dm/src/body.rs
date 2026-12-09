@@ -256,6 +256,7 @@ mod tests {
             review: "ok".into(),
             fmt: String::new(),
             plain: plain.map(String::from),
+            seal: String::new(),
         }
     }
 

@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { registerBusy, typedRecently } from '$lib/core/ui/busy';
   import { AutoHide } from '$lib/pass/autohide.svelte';
   import { copied as copiedToast } from '$lib/core/ui/toast.svelte';
   import { beforeNavigate, goto } from '$app/navigation';
@@ -413,6 +414,10 @@
       fail(e);
     }
   }
+
+  // The form changed or typed in lately: the update the network asks for does not take the screen
+  // from it (core/ui/busy) — the form does not save on its own.
+  $effect(() => registerBusy('editor', () => editing && (dirty() || typedRecently())));
 </script>
 
 <div class="m-page">

@@ -67,7 +67,7 @@ pub struct PasswordCreate {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct PasswordUpdate {
     pub title: Option<String>,
     pub username: Option<String>,
@@ -144,20 +144,20 @@ fn to_public(row: &PasswordRow) -> PasswordPublic {
     }
 }
 
-async fn load(core: &Core, id: &str) -> Result<PasswordRow, AppError> {
+async fn load(executor: impl sqlx::SqliteExecutor<'_>, id: &str) -> Result<PasswordRow, AppError> {
     sqlx::query_as::<_, PasswordRow>("SELECT * FROM passwords WHERE id = ?")
         .bind(id)
-        .fetch_optional(&core.db)
+        .fetch_optional(executor)
         .await
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("password"))
 }
 
-async fn totp_all_exist(core: &Core, ids: &[String]) -> Result<(), AppError> {
+async fn totp_all_exist(conn: &mut SqliteConnection, ids: &[String]) -> Result<(), AppError> {
     for id in ids {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM totp_entries WHERE id = ?")
             .bind(id)
-            .fetch_one(&core.db)
+            .fetch_one(&mut *conn)
             .await
             .map_err(AppError::db)?;
         if n == 0 {
@@ -180,6 +180,20 @@ fn open_key(lock: &Lock) -> Result<(SecretKey, String), AppError> {
     Ok(lock.require_open()?)
 }
 
+/// A write transaction of an entry encrypted under the vault key
+/// `vault_id`: `None` when the key row is another key's now (a synced row,
+/// a reset by another process) — the entry would land under a key no row
+/// has. The write lock is held from the first statement, so the row stays
+/// the key's until the commit.
+pub(crate) async fn under_key<'a>(core: &'a Core, vault_id: &str) -> Result<Option<Transaction<'a, Sqlite>>, AppError> {
+    let mut tx = core.db.begin_with("BEGIN IMMEDIATE").await.map_err(AppError::db)?;
+    if veydan_lock::key_row_is(&mut *tx, vault_id).await? {
+        Ok(Some(tx))
+    } else {
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 pub async fn password_list(core: tauri::State<'_, Core>) -> CmdResult<Vec<PasswordPublic>> {
     let rows = sqlx::query_as::<_, PasswordRow>("SELECT * FROM passwords ORDER BY updated_at DESC")
@@ -191,7 +205,7 @@ pub async fn password_list(core: tauri::State<'_, Core>) -> CmdResult<Vec<Passwo
 
 #[tauri::command]
 pub async fn password_get(id: String, core: tauri::State<'_, Core>) -> CmdResult<PasswordPublic> {
-    let row = load(&core, &id).await?;
+    let row = load(&core.db, &id).await?;
     Ok(to_public(&row))
 }
 
@@ -211,20 +225,35 @@ pub async fn password_create(
             return Err(AppError::other("Password cannot be empty"));
         }
         let totp_ids = clean_ids(req.totp_ids.unwrap_or_default());
-        totp_all_exist(&core, &totp_ids).await?;
-        let (key, vault_id) = lock.ensure_key().await?;
         let id = Uuid::new_v4().to_string();
-        let password_enc = encrypt_secret(&key, &id, "password", &req.password)?;
-        let note_enc = match blank(req.note) {
-            Some(note) => Some(encrypt_secret(&key, &id, "note", &note)?),
-            None => None,
-        };
+        let note = blank(req.note);
         let tags = serde_json::to_string(&req.tags.unwrap_or_default())?;
         let totp_json = serde_json::to_string(&totp_ids)?;
-        let now = Utc::now().to_rfc3339();
         let username = blank(req.username);
         let url = check_url(req.url)?;
-        let mut tx = core.db.begin().await.map_err(AppError::db)?;
+        // Under the key of the row only; a key in memory behind the row
+        // follows it, and the entry is encrypted again once.
+        let mut followed = false;
+        let (vault_id, password_enc, note_enc, mut tx) = loop {
+            let (key, vault_id) = lock.ensure_key().await?;
+            let password_enc = encrypt_secret(&key, &id, "password", &req.password)?;
+            let note_enc = match &note {
+                Some(note) => Some(encrypt_secret(&key, &id, "note", note)?),
+                None => None,
+            };
+            match under_key(&core, &vault_id).await? {
+                Some(tx) => break (vault_id, password_enc, note_enc, tx),
+                None if !followed => {
+                    followed = true;
+                    lock.refresh_after_sync().await;
+                }
+                None => return Err(AppError::KeyChanged),
+            }
+        };
+        // The codes linked are checked where the entry is written: one
+        // deleted meanwhile is not linked (review round 10, item 2).
+        totp_all_exist(&mut tx, &totp_ids).await?;
+        let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO passwords (
                 id, title, username, url, password_enc, note_enc, totp_ids, tags, vault_id, created_at, updated_at
@@ -269,32 +298,89 @@ pub async fn password_update(
     core: tauri::State<'_, Core>,
     lock: tauri::State<'_, Lock>,
 ) -> CmdResult<PasswordPublic> {
-    let (key, vault_id) = open_key(&lock)?;
-    let mut row = load(&core, &id).await?;
-    if let Some(title) = req.title {
-        let title = title.trim().to_string();
-        if title.is_empty() {
-            return Err(AppError::other("Title is required"));
+    // A change of the secrets is written under the key of the row only; a
+    // key in memory behind the row follows it, and the change is made again once.
+    if let Some(done) = update_once(&id, req.clone(), &core, &lock).await? {
+        return Ok(done);
+    }
+    lock.refresh_after_sync().await;
+    update_once(&id, req, &core, &lock)
+        .await?
+        .ok_or(AppError::KeyChanged)
+}
+
+/// [`password_update`] under the key in memory: `None` when its secrets
+/// changed and the key row is another key's now (nothing written).
+///
+/// The entry is read in the write transaction it is written in: a read
+/// before it would put back the ciphertext and the key of the entry as
+/// they were, over an entry another lock moved to the key of the row
+/// meanwhile and the old key gone with it. A change without a secret
+/// writes the plain fields alone and never the ciphertext or its key
+/// (review round 8, item 1).
+async fn update_once(id: &str, req: PasswordUpdate, core: &Core, lock: &Lock) -> Result<Option<PasswordPublic>, AppError> {
+    let (key, vault_id) = open_key(lock)?;
+    let title = match req.title {
+        Some(title) => {
+            let title = title.trim().to_string();
+            if title.is_empty() {
+                return Err(AppError::other("Title is required"));
+            }
+            Some(title)
         }
+        None => None,
+    };
+    let url = match req.url {
+        Some(url) => Some(check_url(Some(url))?),
+        None => None,
+    };
+    let totp_ids = req.totp_ids.map(clean_ids);
+    let tags = match req.tags {
+        Some(tags) => Some(serde_json::to_string(&tags)?),
+        None => None,
+    };
+    let secrets = req.password.is_some() || req.note.is_some() || req.clear_note;
+
+    #[cfg(test)]
+    testing::pause(id).await;
+    let mut tx = if secrets {
+        match under_key(core, &vault_id).await? {
+            Some(tx) => tx,
+            None => return Ok(None),
+        }
+    } else {
+        core.db.begin_with("BEGIN IMMEDIATE").await.map_err(AppError::db)?
+    };
+    let mut row = load(&mut *tx, id).await?;
+    // The codes linked are checked where they are written: one deleted
+    // meanwhile is not linked (review round 9, F7).
+    let totp_ids = match totp_ids {
+        Some(ids) => {
+            totp_all_exist(&mut tx, &ids).await?;
+            Some(serde_json::to_string(&ids)?)
+        }
+        None => None,
+    };
+    if let Some(title) = title {
         row.title = title;
     }
     if let Some(username) = req.username {
         row.username = blank(Some(username));
     }
-    if let Some(url) = req.url {
-        row.url = check_url(Some(url))?;
+    if let Some(url) = url {
+        row.url = url;
     }
-    if let Some(ids) = req.totp_ids {
-        let ids = clean_ids(ids);
-        totp_all_exist(&core, &ids).await?;
-        row.totp_ids = serde_json::to_string(&ids)?;
+    if let Some(totp_ids) = totp_ids {
+        row.totp_ids = totp_ids;
     }
-    if let Some(tags) = req.tags {
-        row.tags = serde_json::to_string(&tags)?;
+    if let Some(tags) = tags {
+        row.tags = tags;
     }
+    row.updated_at = Utc::now().to_rfc3339();
 
-    let secrets = req.password.is_some() || req.note.is_some() || req.clear_note;
     if secrets {
+        // The key row is the key in memory (under_key): an entry under
+        // another key is one nothing here opens.
         if row.vault_id != vault_id {
             return Err(AppError::DecryptFailed);
         }
@@ -322,34 +408,46 @@ pub async fn password_update(
             Some(note) => Some(encrypt_secret(&key, &row.id, "note", &note)?),
             None => None,
         };
-        row.vault_id = vault_id.clone();
+        sqlx::query(
+            "UPDATE passwords
+             SET title = ?, username = ?, url = ?, password_enc = ?, note_enc = ?,
+                 totp_ids = ?, tags = ?, updated_at = ?
+             WHERE id = ? AND vault_id = ?",
+        )
+        .bind(&row.title)
+        .bind(&row.username)
+        .bind(&row.url)
+        .bind(&row.password_enc)
+        .bind(&row.note_enc)
+        .bind(&row.totp_ids)
+        .bind(&row.tags)
+        .bind(&row.updated_at)
+        .bind(&row.id)
+        .bind(&vault_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::db)?;
+    } else {
+        sqlx::query(
+            "UPDATE passwords
+             SET title = ?, username = ?, url = ?, totp_ids = ?, tags = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&row.title)
+        .bind(&row.username)
+        .bind(&row.url)
+        .bind(&row.totp_ids)
+        .bind(&row.tags)
+        .bind(&row.updated_at)
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::db)?;
     }
-
-    row.updated_at = Utc::now().to_rfc3339();
-    let mut tx = core.db.begin().await.map_err(AppError::db)?;
-    sqlx::query(
-        "UPDATE passwords
-         SET title = ?, username = ?, url = ?, password_enc = ?, note_enc = ?,
-             totp_ids = ?, tags = ?, vault_id = ?, updated_at = ?
-         WHERE id = ?",
-    )
-    .bind(&row.title)
-    .bind(&row.username)
-    .bind(&row.url)
-    .bind(&row.password_enc)
-    .bind(&row.note_enc)
-    .bind(&row.totp_ids)
-    .bind(&row.tags)
-    .bind(&row.vault_id)
-    .bind(&row.updated_at)
-    .bind(&row.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(AppError::db)?;
-    directory::relabel(&core, &mut tx, KIND_PASSWORD, &row.id).await?;
+    directory::relabel(core, &mut tx, KIND_PASSWORD, &row.id).await?;
     tx.commit().await.map_err(AppError::db)?;
 
-    Ok(to_public(&row))
+    Ok(Some(to_public(&row)))
 }
 
 /// Metadata only; no vault key needed.
@@ -401,7 +499,7 @@ pub async fn password_reveal(
     lock: tauri::State<'_, Lock>,
 ) -> CmdResult<RevealedSecret> {
     let (key, vault_id) = open_key(&lock)?;
-    let row = load(&core, &id).await?;
+    let row = load(&core.db, &id).await?;
     if row.vault_id != vault_id {
         return Err(AppError::DecryptFailed);
     }
@@ -466,36 +564,62 @@ pub(crate) async fn copy_secret(secret: Zeroizing<String>) -> CmdResult<()> {
     Ok(())
 }
 
-/// Let the lock put a new key in place of the old one, deleting every entry
-/// and retracting its label in the same transaction. The lock password
-/// stays; the secret boxes empty with the old key.
+/// The way out of a vault the lock does not open (a mismatch): the lock
+/// puts a new key in place of the row's, and in the same transaction the
+/// entries no key at hand reads are deleted and their labels retracted. A
+/// vault the lock opens is never reset: refused with
+/// `veydan_lock::ERR_NOT_MISMATCH`, nothing removed (2026-12-09). The lock
+/// password stays; the values of the secret boxes a key at hand reads move
+/// to the new key, and one nothing reads refuses the reset until the
+/// person gives it up (`Lock::give_up_unread`).
+///
+/// Every entry but those under the key the row has when the lock calls
+/// back: the reset carries there the entries a replaced key at hand reads
+/// (`Lock::reset`), and they are the person's to keep. The entries that go
+/// are deleted on every device: `passwords` syncs its deletes.
+///
+/// `recovery_unused` (`recoveryUnused`, left out: false) is the person's
+/// word that the recovery key of the vault is not to be had: without it a
+/// reset that would delete what is under the key of the row, while the row
+/// has a recovery key, is refused with `recovery_unused`, nothing removed —
+/// the recovery key opens the vault and keeps every entry.
 #[tauri::command]
-pub async fn password_vault_reset(
+pub async fn password_vault_reset<R: tauri::Runtime>(
     password: String,
-    app: tauri::AppHandle,
+    recovery_unused: Option<bool>,
+    app: tauri::AppHandle<R>,
     lock: tauri::State<'_, Lock>,
 ) -> CmdResult<()> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
-        reset_vault(&password, app, &lock).await
+        reset_vault(&password, recovery_unused.unwrap_or(false), app, &lock).await
     })
     .await
 }
 
 async fn reset_vault<R: tauri::Runtime>(
     password: &str,
+    recovery_unused: bool,
     app: tauri::AppHandle<R>,
     lock: &Lock,
 ) -> CmdResult<()> {
     Ok(lock
-        .reset(password, move |conn| {
+        .reset(password, recovery_unused, move |conn| {
             Box::pin(async move {
                 let core = tauri::Manager::state::<Core>(&app);
-                let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM passwords")
-                    .fetch_all(&mut *conn)
-                    .await
-                    .map_err(veydan_lock::Error::db)?;
-                sqlx::query("DELETE FROM passwords")
+                // The key the reset has just put in place: nothing is
+                // under it but what the reset carried there.
+                let kept = veydan_lock::key_id_in(&mut *conn)
+                    .await?
+                    .unwrap_or_default();
+                let ids: Vec<String> =
+                    sqlx::query_scalar("SELECT id FROM passwords WHERE vault_id IS NOT ?")
+                        .bind(&kept)
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(veydan_lock::Error::db)?;
+                sqlx::query("DELETE FROM passwords WHERE vault_id IS NOT ?")
+                    .bind(&kept)
                     .execute(&mut *conn)
                     .await
                     .map_err(veydan_lock::Error::db)?;
@@ -554,6 +678,9 @@ fn rekey<'c>(conn: &'c mut SqliteConnection, rekey: Rekey<'c>) -> KeyFuture<'c, 
                 Ok((password, note))
             });
             let Ok((password, note)) = moved else {
+                // The entry stays under the old key, and the key with it
+                // (review round 9, F2): its id alone, never what it holds.
+                eprintln!("pass: entry {id} does not open under the replaced key {}; it stays under it", rekey.from_id);
                 complete = false;
                 continue;
             };
@@ -600,6 +727,42 @@ pub(crate) fn forget_note<'a>(
         }
         Ok(())
     })
+}
+
+/// A point a test stops an update of one entry at, right before its
+/// write transaction, to change the data file meanwhile.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    pub(crate) struct Pause {
+        pub(crate) reached: Notify,
+        pub(crate) go: Notify,
+    }
+
+    static PAUSES: Mutex<Option<HashMap<String, Arc<Pause>>>> = Mutex::new(None);
+
+    /// The next update of `id` stops before its write until `go`.
+    pub(crate) fn pause_update(id: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), pause.clone());
+        pause
+    }
+
+    pub(crate) async fn pause(id: &str) {
+        let pause = PAUSES.lock().unwrap().as_mut().and_then(|p| p.remove(id));
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -842,6 +1005,179 @@ mod tests {
             password_delete(created.id, app.state()).await,
             Err(AppError::NotFound(_))
         ));
+    }
+
+    /// Review round 7, m3: another lock over the data file (a reset, a
+    /// synced row the app took) put a new key in place of the row while
+    /// this one still holds the old key. An entry written or changed now
+    /// lands under the key of the row, not under one no row has.
+    #[tokio::test]
+    async fn an_entry_is_written_under_the_key_of_the_row() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let db = app.state::<Core>().db.clone();
+        let lock = app.state::<Lock>();
+        let other = Lock::with_key_users(db.clone(), vec![KEY_USER]);
+        let swap = || async {
+            let (_, before) = lock.ensure_key().await.unwrap();
+            other.open_default().await.unwrap();
+            other.wipe().await.unwrap();
+            let (_, now) = other.ensure_key().await.unwrap();
+            assert_ne!(before, now);
+            assert_eq!(lock.require_open().unwrap().1, before, "this lock is behind");
+            now
+        };
+        let under = |id: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT vault_id FROM passwords WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let now = swap().await;
+        let created = password_create(
+            PasswordCreate {
+                title: "GitHub".into(),
+                username: None,
+                url: None,
+                password: "hunter2".into(),
+                note: None,
+                totp_ids: None,
+                tags: None,
+            },
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(under(created.id.clone()).await, now);
+        let reveal = |field: &str| password_reveal(created.id.clone(), field.into(), app.state(), app.state());
+        assert_eq!(reveal("password").await.unwrap().value, "hunter2");
+
+        // A synced row with another key: the other lock keeps this key,
+        // takes the row and moves the entry to the new key.
+        let (theirs, _dir_b) = crate::testing::app().await;
+        let (_, now) = theirs.state::<Lock>().ensure_key().await.unwrap();
+        let theirs_file = theirs.state::<Core>().app_data_dir.join(veydan_core::db::DB_FILE);
+        other.keep_replaced_key(Some(&now)).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        sqlx::query("ATTACH DATABASE ? AS b")
+            .bind(theirs_file.display().to_string())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        for step in [
+            "DELETE FROM main.password_vault",
+            "INSERT INTO main.password_vault SELECT * FROM b.password_vault",
+            "DETACH DATABASE b",
+        ] {
+            sqlx::query(step).execute(&mut *conn).await.unwrap();
+        }
+        drop(conn);
+        other.open_default().await.unwrap();
+        assert_eq!(under(created.id.clone()).await, now, "moved by the other lock");
+        assert_ne!(lock.require_open().unwrap().1, now, "this lock is behind");
+        let update = PasswordUpdate {
+            title: None,
+            username: None,
+            url: None,
+            password: Some("hunter3".into()),
+            note: None,
+            clear_note: false,
+            totp_ids: None,
+            tags: None,
+        };
+        password_update(created.id.clone(), update, app.state(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(under(created.id.clone()).await, now);
+        assert_eq!(reveal("password").await.unwrap().value, "hunter3");
+    }
+
+    /// Review round 8, item 1: a change of the name alone, with the entry
+    /// moved to a new key by another lock between the start of the change
+    /// and its write (a synced key row, the old key dropped), keeps the
+    /// ciphertext of the move: the secret still opens.
+    #[tokio::test]
+    async fn a_change_of_the_name_keeps_an_entry_another_lock_moved() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let db = app.state::<Core>().db.clone();
+        let lock = app.state::<Lock>();
+        lock.ensure_key().await.unwrap();
+        let created = password_create(
+            PasswordCreate {
+                title: "GitHub".into(),
+                username: None,
+                url: None,
+                password: "hunter2".into(),
+                note: Some("recovery codes".into()),
+                totp_ids: None,
+                tags: None,
+            },
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+
+        let (theirs, _dir_b) = crate::testing::app().await;
+        let (_, now) = theirs.state::<Lock>().ensure_key().await.unwrap();
+        let theirs_file = theirs.state::<Core>().app_data_dir.join(veydan_core::db::DB_FILE);
+        let other = Lock::with_key_users(db.clone(), vec![KEY_USER]);
+        other.open_default().await.unwrap();
+        let pause = testing::pause_update(&created.id);
+        let rename = PasswordUpdate {
+            title: Some("GitHub (work)".into()),
+            username: None,
+            url: None,
+            password: None,
+            note: None,
+            clear_note: false,
+            totp_ids: None,
+            tags: None,
+        };
+        let moved = async {
+            pause.reached.notified().await;
+            other.keep_replaced_key(Some(&now)).await.unwrap();
+            let mut conn = db.acquire().await.unwrap();
+            sqlx::query("ATTACH DATABASE ? AS b")
+                .bind(theirs_file.display().to_string())
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            for step in [
+                "DELETE FROM main.password_vault",
+                "INSERT INTO main.password_vault SELECT * FROM b.password_vault",
+                "DETACH DATABASE b",
+            ] {
+                sqlx::query(step).execute(&mut *conn).await.unwrap();
+            }
+            drop(conn);
+            other.open_default().await.unwrap();
+            let under: String = sqlx::query_scalar("SELECT vault_id FROM passwords WHERE id = ?")
+                .bind(&created.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(under, now, "moved by the other lock");
+            pause.go.notify_one();
+        };
+        let (renamed, ()) = tokio::join!(
+            password_update(created.id.clone(), rename, app.state(), app.state()),
+            moved
+        );
+        assert_eq!(renamed.unwrap().title, "GitHub (work)");
+
+        lock.refresh_after_sync().await;
+        assert_eq!(lock.require_open().unwrap().1, now);
+        let reveal = |field: &str| password_reveal(created.id.clone(), field.into(), app.state(), app.state());
+        assert_eq!(reveal("password").await.unwrap().value, "hunter2");
+        assert_eq!(reveal("note").await.unwrap().value, "recovery codes");
     }
 
     /// The deletions the hooks below were told of, as `kind:id`.
@@ -1164,16 +1500,10 @@ mod tests {
         assert!(published(&core).await.is_empty());
     }
 
-    /// A reset of the vault deletes every entry and retracts their labels in
-    /// the same transaction; the TOTP entries stay named.
-    #[tokio::test]
-    async fn a_reset_of_the_vault_retracts_the_labels_of_the_entries() {
+    /// Entries and their labels, as the person makes them: two passwords
+    /// and the label of a TOTP entry.
+    async fn two_entries_and_a_totp_label(app: &tauri::App<tauri::test::MockRuntime>) {
         use tauri::Manager;
-        let (app, _dir) = crate::testing::app().await;
-        let lock = app.state::<Lock>();
-        lock.set(Some("4821".into()), None, Some("pin".into()), None)
-            .await
-            .unwrap();
         let core = app.state::<Core>();
         for title in ["One", "Two"] {
             let create = PasswordCreate {
@@ -1196,7 +1526,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(published(&core).await.len(), 3);
-        reset_vault("4821", app.handle().clone(), &lock)
+    }
+
+    /// Another device changed the PIN while this one was locked: the PIN
+    /// this device has (4821) no longer opens the key the entries are
+    /// under, and nothing at hand does — a true mismatch, the one vault a
+    /// reset is for (2026-12-09). The row keeps its recovery key.
+    async fn a_true_mismatch(core: &Core, lock: &Lock) {
+        lock.lock();
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(&core.db)
+            .await
+            .unwrap();
+        let theirs = Lock::new(core.db.clone());
+        theirs.open_default().await.unwrap();
+        assert!(theirs.unlock("4821").await.unwrap());
+        theirs
+            .set(
+                Some("9999".into()),
+                Some("4821".into()),
+                Some("pin".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE password_vault SET lock_hash = ?")
+            .bind(hash)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        lock.refresh_after_sync().await;
+        assert!(lock.unlock("4821").await.unwrap());
+        let status = lock.status().await;
+        assert_eq!(status.vault, "mismatch");
+        assert!(!status.secrets_unread && !status.reset_carries);
+        assert!(status.has_recovery);
+    }
+
+    /// A reset of the vault deletes the entries no key at hand reads and
+    /// retracts their labels in the same transaction; the TOTP entries stay
+    /// named. The person said the recovery key is not to be had.
+    #[tokio::test]
+    async fn a_reset_of_the_vault_retracts_the_labels_of_the_entries() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let lock = app.state::<Lock>();
+        lock.set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let core = app.state::<Core>();
+        two_entries_and_a_totp_label(&app).await;
+        a_true_mismatch(&core, &lock).await;
+
+        reset_vault("4821", true, app.handle().clone(), &lock)
             .await
             .unwrap();
         let keys: Vec<String> = published(&core)
@@ -1205,5 +1587,272 @@ mod tests {
             .map(|(key, _)| key)
             .collect();
         assert_eq!(keys, ["totp:t-1"]);
+        assert!(password_list(app.state()).await.unwrap().is_empty());
+    }
+
+    /// What a reset of a true mismatch deletes is deleted on every device
+    /// (`passwords` syncs its deletes), and the recovery key of the row
+    /// would read it: through the command, without the person's word that
+    /// the recovery key is not to be had, the reset is refused with
+    /// `recovery_unused` and every entry stays; with it, the reset goes.
+    #[tokio::test]
+    async fn a_reset_of_a_true_mismatch_asks_for_the_recovery_key_first() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let lock = app.state::<Lock>();
+        lock.set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let core = app.state::<Core>();
+        two_entries_and_a_totp_label(&app).await;
+        a_true_mismatch(&core, &lock).await;
+        let stored = || async {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM passwords")
+                .fetch_one(&core.db)
+                .await
+                .unwrap();
+            n
+        };
+
+        for word in [None, Some(false)] {
+            let refused = password_vault_reset("4821".into(), word, app.handle().clone(), app.state())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                serde_json::to_value(&refused).unwrap(),
+                serde_json::json!({ "code": "recovery_unused" }),
+                "{word:?}"
+            );
+            assert_eq!(stored().await, 2, "{word:?}");
+            assert_eq!(published(&core).await.len(), 3, "{word:?}");
+            assert_eq!(lock.status().await.vault, "mismatch", "{word:?}");
+        }
+
+        password_vault_reset("4821".into(), Some(true), app.handle().clone(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(stored().await, 0);
+        assert_eq!(lock.status().await.vault, "ok");
+    }
+
+    /// The guard of 2026-12-09, through the command: the reset of a vault
+    /// the lock opens — open, or behind the closed lock with its own PIN —
+    /// is refused with its own error, and every entry, its label and its
+    /// password stay.
+    #[tokio::test]
+    async fn a_reset_of_a_vault_the_lock_opens_is_refused_and_keeps_every_entry() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let lock = app.state::<Lock>();
+        lock.set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let core = app.state::<Core>();
+        two_entries_and_a_totp_label(&app).await;
+
+        for closed in [false, true] {
+            if closed {
+                lock.lock();
+            }
+            let refused = reset_vault("4821", false, app.handle().clone(), &lock)
+                .await
+                .unwrap_err();
+            // What the screen reads: `other` with the text it maps to
+            // a sentence (`ui/src/lib/core/password-error.ts`).
+            assert_eq!(
+                serde_json::to_value(&refused).unwrap(),
+                serde_json::json!({ "code": "other", "message": veydan_lock::ERR_NOT_MISMATCH }),
+                "closed: {closed}"
+            );
+            assert_eq!(published(&core).await.len(), 3, "closed: {closed}");
+            assert_eq!(lock.status().await.locked, closed);
+        }
+        assert!(lock.unlock("4821").await.unwrap());
+        let listed = password_list(app.state()).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        for entry in listed {
+            let revealed =
+                password_reveal(entry.id, "password".into(), app.state(), app.state())
+                    .await
+                    .unwrap();
+            assert_eq!(revealed.value, "x");
+        }
+    }
+
+    /// Review of pq/lock-rescue, round 4 (m2): sync brought the key row of
+    /// another device — the same lock by its hash, a wrap the PIN does not
+    /// open, so the vault is a mismatch — while this device still holds
+    /// the key its own entries are under (the PIN opens its kept wrap).
+    /// Nothing can move to a key nobody has; the reset is the move: the
+    /// entry its key reads is carried to the new key and opens after it
+    /// with its label, the entry under the key nobody has goes.
+    #[tokio::test]
+    async fn a_reset_in_a_mismatch_keeps_the_entry_a_key_at_hand_reads() {
+        use tauri::Manager;
+        let (app, dir) = crate::testing::app().await;
+        let lock = app.state::<Lock>();
+        lock.set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let core = app.state::<Core>();
+        let create = PasswordCreate {
+            title: "One".into(),
+            username: None,
+            url: None,
+            password: "hunter2".into(),
+            note: Some("the panel".into()),
+            totp_ids: None,
+            tags: None,
+        };
+        let entry = password_create(create, app.state(), app.state())
+            .await
+            .unwrap();
+
+        let other_path = dir.path().join("other.db");
+        let other =
+            veydan_core::db::open(&other_path, &[veydan_core::SCHEMA, crate::testing::LOCK])
+                .await
+                .unwrap();
+        let theirs = Lock::new(other.clone());
+        theirs.open_default().await.unwrap();
+        theirs
+            .set(Some("9999".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let their_id = veydan_lock::key_id(&other).await.unwrap().unwrap();
+        other.close().await;
+        lock.keep_replaced_key(Some(&their_id)).await.unwrap();
+        let mut conn = core.db.acquire().await.unwrap();
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        for (sql, bound) in [
+            (
+                "ATTACH DATABASE ? AS other",
+                Some(other_path.display().to_string()),
+            ),
+            ("DELETE FROM main.password_vault", None),
+            (
+                "INSERT INTO main.password_vault SELECT * FROM other.password_vault",
+                None,
+            ),
+            ("DETACH DATABASE other", None),
+            ("UPDATE password_vault SET lock_hash = ?", hash),
+            (
+                "INSERT INTO passwords (id, title, password_enc, vault_id, created_at, updated_at)
+                 SELECT 'pw-theirs', 'Theirs', 'v1:AAAA', vault_id, 't', 't' FROM password_vault",
+                None,
+            ),
+        ] {
+            let query = sqlx::query(sql);
+            let query = match bound {
+                Some(bound) => query.bind(bound),
+                None => query,
+            };
+            query.execute(&mut *conn).await.unwrap();
+        }
+        drop(conn);
+        lock.refresh_after_sync().await;
+        let status = lock.status().await;
+        assert_eq!(status.vault, "mismatch");
+        assert!(!status.locked);
+
+        // The entry under the key of the row goes: the recovery key of
+        // that row would read it, and the person says it is not to be had.
+        let refused = reset_vault("4821", false, app.handle().clone(), &lock)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            serde_json::json!({ "code": "recovery_unused" })
+        );
+        reset_vault("4821", true, app.handle().clone(), &lock)
+            .await
+            .unwrap();
+        assert_eq!(lock.status().await.vault, "ok");
+        let listed = password_list(app.state()).await.unwrap();
+        assert_eq!(listed.len(), 1, "the entry under the key nobody has went");
+        for (field, value) in [("password", "hunter2"), ("note", "the panel")] {
+            let revealed =
+                password_reveal(entry.id.clone(), field.into(), app.state(), app.state())
+                    .await
+                    .unwrap();
+            assert_eq!(revealed.value, value);
+        }
+    }
+
+    /// Review of pq/lock-rescue, round 5 (1): the same in a data file of
+    /// Pass alone — no secret box holds a value. Sync brought the row of
+    /// the same key under the PIN of another device (the same vault id, a
+    /// wrap this PIN does not open) while the session was open: the key
+    /// it had open is still the key of the entries. Nothing is «unread»
+    /// there, and the reset carried nothing and cleared every entry; now
+    /// the status says the reset carries, and the entry opens after it.
+    #[tokio::test]
+    async fn a_reset_in_a_mismatch_keeps_the_entries_of_a_file_without_secret_boxes() {
+        use tauri::Manager;
+        let (app, _dir) = crate::testing::app().await;
+        let lock = app.state::<Lock>();
+        lock.set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let core = app.state::<Core>();
+        let create = PasswordCreate {
+            title: "One".into(),
+            username: None,
+            url: None,
+            password: "hunter2".into(),
+            note: None,
+            totp_ids: None,
+            tags: None,
+        };
+        let entry = password_create(create, app.state(), app.state())
+            .await
+            .unwrap();
+        let boxes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lock_secrets")
+            .fetch_one(&core.db)
+            .await
+            .unwrap();
+        assert_eq!(boxes, 0);
+
+        // Another device changes the PIN: the same key under a new wrap.
+        // This device keeps its own lock (the hash of its PIN).
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(&core.db)
+            .await
+            .unwrap();
+        let theirs = Lock::new(core.db.clone());
+        theirs.open_default().await.unwrap();
+        assert!(theirs.unlock("4821").await.unwrap());
+        theirs
+            .set(
+                Some("9999".into()),
+                Some("4821".into()),
+                Some("pin".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE password_vault SET lock_hash = ?")
+            .bind(hash)
+            .execute(&core.db)
+            .await
+            .unwrap();
+        lock.refresh_after_sync().await;
+        let status = lock.status().await;
+        assert_eq!(status.vault, "mismatch");
+        assert!(!status.locked && !status.secrets_unread);
+        assert!(status.reset_carries);
+
+        reset_vault("4821", false, app.handle().clone(), &lock)
+            .await
+            .unwrap();
+        assert_eq!(lock.status().await.vault, "ok");
+        assert_eq!(password_list(app.state()).await.unwrap().len(), 1);
+        let revealed = password_reveal(entry.id, "password".into(), app.state(), app.state())
+            .await
+            .unwrap();
+        assert_eq!(revealed.value, "hunter2");
     }
 }

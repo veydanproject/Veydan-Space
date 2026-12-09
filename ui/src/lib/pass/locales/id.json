@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Tidak ada",
     "pw_field_tags": "Tag",
     "pw_btn_generate": "Buat",
-    "pw_btn_reveal": "Tampilkan",
-    "pw_btn_hide": "Sembunyikan",
     "pw_autohide_in": "Disembunyikan dalam {n} dtk",
     "pw_delete_confirm": "Hapus kata sandi \"{name}\"?",
     "pw_discard_confirm": "Buang perubahan?",

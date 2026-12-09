@@ -247,6 +247,9 @@ mod tests {
         ] {
             assert!(text(MessengerError::Invalid(core.into())).contains(code), "{core}");
         }
+        // A note the relays have said nothing for yet: the code of the messenger.
+        assert!(text(MessengerError::Invalid("pq_peer_key_unknown".into())).contains("pq_peer_key_unknown: pq_peer_key_unknown"));
+        assert!(text(MessengerError::Invalid("pq_own_key_unknown".into())).contains("pq_own_key_unknown:"));
         assert!(text(MessengerError::Transport("err.not_delivered".into())).contains("channel_not_delivered:"));
         // A command on its way when the module stopped (ревью модуля п. 16).
         let closed = MessengerError::Storage("attempted to acquire a connection on a closed pool".into());

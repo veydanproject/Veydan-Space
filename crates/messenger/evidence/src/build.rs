@@ -33,6 +33,15 @@ pub fn dm_proof(keys: &Keys, wrap: &Event) -> Result<Proof, Error> {
     let seal_json = nostr_nip44::decrypt(keys.secret_key(), &wrap.pubkey, &wrap.content)
         .map_err(|_| Error::NotMine)?;
     let seal: Event = serde_json::from_str(&seal_json).map_err(|_| Error::Seal("not an event"))?;
+    dm_proof_of_seal(keys, seal)
+}
+
+/// The proof of a DM from the seal its gift wrap held, for a caller that
+/// opened the outer layer of the wrap itself: the hybrid outer layer
+/// (`messenger_giftwrap::open_outer`) is not opened here, and the proof is
+/// made of the seal alone, the same whichever way the wrap was closed.
+/// `keys` as for [`dm_proof`].
+pub fn dm_proof_of_seal(keys: &Keys, seal: Event) -> Result<Proof, Error> {
     if seal.kind != Kind::from(KIND_SEAL) {
         return Err(Error::Seal("not a seal"));
     }

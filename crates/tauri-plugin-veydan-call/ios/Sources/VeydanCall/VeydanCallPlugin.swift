@@ -367,7 +367,12 @@ class VeydanCallPlugin: Plugin {
       return
     }
     onMain(invoke) {
-      CallKitBridge.shared.voipEnd(pushId, overAlready: args.reason == "remoteEnded")
+      let waits = args.reason == "waits"
+      let ended = CallKitBridge.shared.voipEnd(pushId, overAlready: args.reason == "remoteEnded", waits: waits)
+      // What came waits for the secret of the account: a call or a
+      // message, nobody here knows; the person learns that something came,
+      // once per push that had a placeholder (ringing, declined or run out).
+      if waits && ended { GroupCallNotices.somethingCame() }
       return nil
     }
   }

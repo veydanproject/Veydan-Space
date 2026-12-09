@@ -1418,6 +1418,19 @@ impl Handler for Attachments {
             .collect())
     }
 
+    /// The device moved to the successor of its vault: the states stay, the
+    /// names of blobs and manifests in them are put as the successor names
+    /// them, and an attachment newer than the successor holds is pushed
+    /// again (`state::move_attachment_states`). Without it every file would
+    /// be taken again from the successor.
+    async fn successor(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        moved: &veydan_sync_host::Moved<'_>,
+    ) -> CmdResult<()> {
+        super::state::move_attachment_states(tx, moved, [ENTITY, ENTITY_V2], LF_HEAD_PREFIX).await
+    }
+
     /// A file of an attachment pushed after `newest` was lost with its chunk: its state
     /// forgets the push, and the next collect publishes it again, or its
     /// tombstone.

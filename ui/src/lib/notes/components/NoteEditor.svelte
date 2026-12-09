@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import Notice from '$lib/core/ui/Notice.svelte';
+  import { registerBusy, typedRecently } from '$lib/core/ui/busy';
   import { matches } from '$lib/core/keybindings';
   import { notesStore } from '$lib/notes/store/notes.svelte';
   import { directory } from '$lib/core/directory';
@@ -770,6 +771,15 @@
     failed: 'alert-circle',
     external: 'alert-triangle',
   };
+
+  // Unsaved changes, or typed in lately: the update the network asks for does
+  // not take the screen from them (core/ui/busy). A note only open does not hold it.
+  $effect(() =>
+    registerBusy(
+      'editor',
+      () => !!note && (['unsaved', 'saving', 'failed'].includes(saveStatus) || typedRecently()),
+    ),
+  );
 </script>
 
 {#if !note}

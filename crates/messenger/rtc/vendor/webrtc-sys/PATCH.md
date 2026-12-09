@@ -1,4 +1,4 @@
-# webrtc-sys 0.3.48, vendored with four patches
+# webrtc-sys 0.3.48, vendored with five patches
 
 This folder is the crate `webrtc-sys` 0.3.48 as published on crates.io
 (livekit/rust-sdks, Apache-2.0: `LICENSE`, `NOTICE.md`), taken by
@@ -270,3 +270,59 @@ still (checked 2026-10-07); worth sending there.
  
  int32_t AdmProxy::Terminate() {
 ```
+
+## 5. Post-quantum DTLS: the hybrid group and its report
+
+The task 4 of internal/pq-plan.md, after the probe pq/p3 (decision D8): the
+DTLS of a call between two agrees on the hybrid X25519MLKEM768 (ML-KEM-768
+with X25519, IANA 0x11ec), so a recording of a call made today cannot be
+opened later by breaking X25519 alone. No new archive of libwebrtc: M150
+has the group behind a field trial.
+
+`src/peer_connection_factory.cpp`: every factory adds
+`WebRTC-EnableDtlsPqc/Enabled/` to the field trials of its Environment (one
+more view in `CompositeFieldTrials`). libwebrtc then puts X25519MLKEM768
+first among the DTLS key-exchange groups of every PeerConnection of that
+factory, with the share of X25519 beside it. The group needs DTLS 1.3,
+which M150 already offers by default
+(`PeerConnectionFactoryInterface::Options::ssl_max_version = DTLS_13`;
+nothing here calls `SetOptions`). What a peer gets:
+
+- two factories of this bridge: X25519MLKEM768 over DTLS 1.3;
+- a peer without the trial (an app of an older version): X25519 over
+  DTLS 1.3, in the same round trip (the hello carries both shares, no
+  HelloRetryRequest);
+- the SFU of a call node (DTLS 1.2): a classical group, as before.
+
+The cost is the first flight of the handshake: about 2.3 KB and two
+datagrams more (the ML-KEM share of the ClientHello and its ciphertext in
+the ServerHello). The way out, for a network that drops the larger flight,
+without a rebuild: `VEYDAN_WEBRTC_DTLS_PQC=0` in the environment of the
+process when a factory is made leaves the trial off for that factory (a
+warning in the log says so); any other value, or none, leaves it on. The
+variable is read per factory, not per process.
+
+`src/peer_connection.cpp`, `include/livekit/peer_connection.h`,
+`src/peer_connection.rs`: RTCTransportStats of M150 has `tlsVersion` and
+`dtlsCipher` but no group, and the crate `libwebrtc` keeps its handle of a
+connection `pub(crate)`, so nothing of ours can ask a transport directly.
+When a connection becomes `connected`, the bridge reads
+`DtlsTransportInterface::Information()` of each transport (version, cipher
+suite, group, role), logs one line per transport
+(`Veydan DTLS: version=0xfefc cipher=0x1301 group=0x11ec (X25519MLKEM768)
+role=client`) and records it in a table of the process by the local ICE
+ufrag of the transport (from the local description, by the mid of each
+transceiver). Every renegotiation that ends in `stable` while the
+connection is up records it again quietly: an ICE restart changes the
+ufrag, not the DTLS. The destructor of the connection takes its entries out.
+The cxx function `dtls_info_by_ice_ufrag(&str) -> DtlsInfo` (a shared
+struct: `found`, `tls_version`, `cipher_suite`, `group`, `client`) reads the
+table; `messenger-rtc` (`Session::dtls`) passes it the
+`iceLocalUsernameFragment` of the transport its stats give. That is why
+`messenger-rtc` names `webrtc-sys` as a dependency of its own besides
+`libwebrtc`: the same package, one more edge in both lock files.
+
+`tests/pq_dtls.rs` of `messenger-rtc` checks the three cases above through
+`Session::dtls` (with an ICE restart) and the trait of the core
+(`messenger_calls::engine::Session::post_quantum`); `tests/room.rs` checks
+the SFU.

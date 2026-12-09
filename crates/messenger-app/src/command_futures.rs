@@ -131,6 +131,14 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_identity_import", r4(crate::commands::messenger_identity_import)));
     v.push(("messenger_identity_export", r2(crate::commands::messenger_identity_export)));
     v.push(("messenger_identity_delete", r1(crate::commands::messenger_identity_delete)));
+    v.push(("messenger_identity_import_backup", r4(crate::commands::pq::messenger_identity_import_backup)));
+    v.push(("messenger_pq_status", r1(crate::commands::pq::messenger_pq_status)));
+    v.push(("messenger_pq_enable", r2(crate::commands::pq::messenger_pq_enable)));
+    v.push(("messenger_pq_reset", r4(crate::commands::pq::messenger_pq_reset)));
+    v.push(("messenger_pq_take_backup", r4(crate::commands::pq::messenger_pq_take_backup)));
+    v.push(("messenger_pq_chat_mark", r2(crate::commands::pq::messenger_pq_chat_mark)));
+    v.push(("messenger_pq_group_mark", r2(crate::commands::pq::messenger_pq_group_mark)));
+    v.push(("messenger_pq_key_changes", r2(crate::commands::pq::messenger_pq_key_changes)));
     v.push(("messenger_relays_list", r1(crate::commands::messenger_relays_list)));
     v.push(("messenger_relays_add", r3(crate::commands::messenger_relays_add)));
     v.push(("messenger_profile_get", r2(crate::commands::messenger_profile_get)));

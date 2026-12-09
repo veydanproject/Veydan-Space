@@ -20,7 +20,6 @@ use messenger_core::{
 use messenger_dm::{pushtags, DmService, MessageView};
 use messenger_store::{servers, Store};
 use nostr::key::Keys;
-use nostr::nips::nip59::UnwrappedGift;
 use nostr::prelude::Event;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -64,6 +63,13 @@ struct Device {
     /// What the relay holds for this device while it is away.
     missed: Vec<Wire>,
     clock: Arc<TestClock>,
+    /// The post-quantum keys as this device holds them (a world made
+    /// `with_pq`); none: a device with no source of keys, as before.
+    pq: Option<Arc<pq::TestPq>>,
+    /// The hybrid wraps to this device that it could not open (no secret
+    /// of the account here, or another one): kept as the app keeps them
+    /// (`msg_pq_pending`) and tried again when its secret changes.
+    sealed: Mutex<Vec<WireEvent>>,
 }
 
 #[derive(Clone)]
@@ -105,6 +111,27 @@ struct World {
     sent: Vec<(usize, Outbound)>,
     /// The relay everything comes by: `RELAY`, of every device's home set.
     by: String,
+    /// Whether a page of key envelopes is brought to a device that asks
+    /// for it (`Outcome::pages`): off, the relay is silent about pages,
+    /// as when one has not reached it yet.
+    pages_served: bool,
+    /// Pages the relay does not have, whoever asks.
+    pages_lost: std::collections::HashSet<String>,
+    /// Every page brought to a device: which device, which event.
+    pages_fetched: Vec<(usize, String)>,
+    /// The key records the relays hold; `None`: no device of the world
+    /// has a source of post-quantum keys.
+    pq: Option<Arc<pq::PqNet>>,
+    /// Every `group.pq` told to a page: which device, the view.
+    pq_told: Vec<(usize, serde_json::Value)>,
+    /// Every word that a key of a group is missing (`Outcome::keys`).
+    keys_noted: Vec<(usize, String)>,
+}
+
+/// A page of key envelopes: kept by the relay, in no subscription and no
+/// history of a group, brought only to whoever asks for it by its id.
+fn is_page(event: &WireEvent) -> bool {
+    event.json["kind"].as_u64() == Some(u64::from(crate::wire::KIND_GROUP_KEY_PAGE))
 }
 
 const RELAY: &str = "wss://relay.example";
@@ -127,7 +154,20 @@ fn server_row(url: &str, kind: &str) -> servers::ServerRow {
 
 impl World {
     fn new() -> Self {
-        Self { clock: Arc::new(TestClock(AtomicI64::new(2_000))), devices: vec![], relay: vec![], notes: vec![], sent: vec![], by: RELAY.into() }
+        Self {
+            clock: Arc::new(TestClock(AtomicI64::new(2_000))),
+            devices: vec![],
+            relay: vec![],
+            notes: vec![],
+            sent: vec![],
+            by: RELAY.into(),
+            pages_served: true,
+            pages_lost: Default::default(),
+            pages_fetched: vec![],
+            pq: None,
+            pq_told: vec![],
+            keys_noted: vec![],
+        }
     }
 
     async fn device(&mut self, keys: Keys) -> usize {
@@ -141,7 +181,14 @@ impl World {
         // Knows whose it is, so that its own reactions show as mine.
         dm.set_signer(Some(keys.clone()));
         let svc = GroupService::new(store, Arc::new(Secrets::default()), self.clock.clone(), dm.clone());
-        self.devices.push(Device { keys, svc, dm, profiles, online: true, missed: vec![], clock: self.clock.clone() });
+        let pq = self.pq.as_ref().map(|net| pq::TestPq::shared(net.clone(), self.clock.clone()));
+        if let Some(pq) = &pq {
+            svc.set_pq(Some(pq.clone()));
+            // The wraps are sealed by the same knowledge of keys as the
+            // envelopes, as in the app (`pqkeys::Directory`).
+            dm.set_pq(pq.clone());
+        }
+        self.devices.push(Device { keys, svc, dm, profiles, online: true, missed: vec![], clock: self.clock.clone(), pq, sealed: Mutex::default() });
         self.devices.len() - 1
     }
 
@@ -158,13 +205,38 @@ impl World {
     }
 
     /// Carry out everything an action led to, and everything that leads to.
-    async fn run(&mut self, from: usize, outcome: Outcome) {
+    ///
+    /// Boxed here, by the callee, as the handlers are in
+    /// [`Self::deliver`], and the futures of the service the helpers below
+    /// await are boxed where they are awaited: a debug build gives the
+    /// future of every `.await` slots of its own in the frame of the
+    /// function that awaits it, so a helper that held these inline (19 KB
+    /// with this one) cost a long scenario some 40 KB of its own frame at
+    /// every call. The welcome scenario's frame came to 990 KB of the
+    /// 2 MiB of a test thread, and with the larger frames of ML-KEM's AVX2
+    /// code the thread overflowed on x86_64 (2026-12-09).
+    fn run(&mut self, from: usize, outcome: Outcome) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>> {
+        Box::pin(self.run_inline(from, outcome))
+    }
+
+    async fn run_inline(&mut self, from: usize, outcome: Outcome) {
         let mut queue: VecDeque<(usize, Outcome)> = VecDeque::from([(from, outcome)]);
         let mut guard = 0;
         while let Some((origin, mut outcome)) = queue.pop_front() {
             guard += 1;
             assert!(guard < 2_000, "the world does not settle");
             self.notes.append(&mut outcome.notes);
+            for ev in &outcome.events {
+                if ev.name == crate::pq::UI_EVENT_GROUP_PQ {
+                    self.pq_told.push((origin, ev.payload.clone()));
+                }
+            }
+            // A key is missing: the runtime comes back to ask the members
+            // for it in six minutes; a scenario does when it says so
+            // (`World::request_keys`).
+            for g in std::mem::take(&mut outcome.keys) {
+                self.keys_noted.push((origin, g));
+            }
             // Told to listen anew, the runtime asks the relay for the
             // history of a group I am getting into: its journal lives there
             // (a welcome without the journal brings the keys alone).
@@ -180,19 +252,40 @@ impl World {
                     all.reverse();
                     for e in all {
                         let h = e.json["tags"].as_array().and_then(|t| t.iter().find(|t| t[0] == "h")).and_then(|t| t[1].as_str()).unwrap_or("");
-                        if joining.iter().any(|g| g == h) {
+                        if joining.iter().any(|g| g == h) && !is_page(&e) {
                             let o = self.deliver(origin, &Wire::Group(e), true).await;
                             queue.push_back((origin, o));
                         }
                     }
                 }
             }
+            // An acceptance put off out of the gate: the runtime lets the
+            // invited in from a task of its own.
+            for (g, who) in std::mem::take(&mut outcome.admit) {
+                let d = &self.devices[origin];
+                let o = Box::pin(d.svc.admit_accepted(&d.keys, &g, &who)).await.unwrap();
+                d.svc.put_off_done(&g, &who).await.unwrap();
+                queue.push_back((origin, o));
+            }
             for g in std::mem::take(&mut outcome.maintain) {
                 self.tick();
                 let d = &self.devices[origin];
-                let o = d.svc.maintain(&d.keys, &g).await.unwrap();
+                let o = Box::pin(d.svc.maintain(&d.keys, &g)).await.unwrap();
                 queue.push_back((origin, o));
             }
+            // A key the device is to take from a page it has not got: the
+            // runtime asks the relay for the page by its id.
+            for g in std::mem::take(&mut outcome.pages) {
+                if self.pages_served && self.devices[origin].online {
+                    for o in self.fetch_pages(origin, &g).await {
+                        queue.push_back((origin, o));
+                    }
+                }
+            }
+            // The notes of the outcome are queued here and now: the keys
+            // they hand over are owed no more (`GroupsDriver::apply`).
+            let handed = std::mem::take(&mut outcome.handed);
+            self.devices[origin].svc.owed_handed(&handed).await.unwrap();
             for out in outcome.publish {
                 self.sent.push((origin, out.clone()));
                 let (wire, to): (Wire, Vec<usize>) = match out {
@@ -204,6 +297,9 @@ impl World {
                     }
                     Outbound::PublishScoped { event, .. } => {
                         self.relay.push(event.clone());
+                        if is_page(&event) {
+                            continue;
+                        }
                         (Wire::Group(event), (0..self.devices.len()).collect())
                     }
                     Outbound::PublishToInbox { recipient, event, .. } => {
@@ -228,6 +324,11 @@ impl World {
         }
     }
 
+    /// The handlers' futures are boxed: a test's own future, which holds
+    /// every `run` and `deliver` it awaits, is polled on the stack of its
+    /// thread, and a debug build gives each of its calls a slot of its
+    /// own — with the handlers inline, a long scenario outgrew the 2 MiB
+    /// of a test thread (task Пг of internal/pq-plan.md).
     async fn deliver(&self, i: usize, wire: &Wire, via_sync: bool) -> Outcome {
         let d = &self.devices[i];
         let url = RelayUrl::parse(&self.by).unwrap();
@@ -246,11 +347,26 @@ impl World {
                     ciphertext: ev.content.clone(),
                     reply_to: None,
                 };
-                d.svc.on_event(&d.keys, msg, &d.ctx()).await.unwrap()
+                Box::pin(d.svc.on_event(&d.keys, msg, &d.ctx())).await.unwrap()
             }
             Wire::Dm(event) => {
                 let ev: Event = serde_json::from_value(event.json.clone()).unwrap();
-                let Ok(u) = UnwrappedGift::from_gift_wrap(&d.keys, &ev) else { return Outcome::default() };
+                // Opened as the app opens a wrap, in either form: the
+                // hybrid one with the nsec and the secret of the account
+                // this device holds; without that secret it waits (and
+                // so, here, while the secret does not read).
+                let kem = match &d.pq {
+                    Some(pq) => crate::pq::GroupPq::secret(&**pq).await.ok().flatten(),
+                    None => None,
+                };
+                let u = match messenger_giftwrap::open(&d.keys, kem.as_ref(), &ev) {
+                    Ok(u) => u,
+                    Err(messenger_giftwrap::Unopened::Sealed) => {
+                        d.sealed.lock().unwrap().push(event.clone());
+                        return Outcome::default();
+                    }
+                    Err(_) => return Outcome::default(),
+                };
                 let mut rumor = u.rumor.clone();
                 rumor.ensure_id();
                 let tags = |name: &str| -> Vec<String> {
@@ -266,9 +382,34 @@ impl World {
                     reply_to: None,
                     rumor_kind: rumor.kind.as_u16(),
                     srv: tags("srv").into_iter().next(),
+                    hybrid: u.hybrid,
                 };
-                d.svc.on_dm(&d.keys, &msg, &d.ctx()).await.unwrap().expect("a group message")
+                Box::pin(d.svc.on_dm(&d.keys, &msg, &d.ctx())).await.unwrap().expect("a group message")
             }
+        }
+    }
+
+    /// What the relay answers a device that asks for the pages it waits
+    /// for (`GroupService::page_wants`), each by its id.
+    async fn fetch_pages(&mut self, i: usize, group: &str) -> Vec<Outcome> {
+        let wants = self.devices[i].svc.page_wants(group, &self.pk(i)).await.unwrap();
+        let mut out = Vec::new();
+        for want in wants {
+            if self.pages_lost.contains(&want.id) {
+                continue;
+            }
+            let Some(event) = self.relay.iter().find(|e| is_page(e) && e.id.as_hex() == want.id).cloned() else { continue };
+            self.pages_fetched.push((i, want.id.clone()));
+            out.push(self.deliver(i, &Wire::Group(event), true).await);
+        }
+        out
+    }
+
+    /// The device asks for its pages again, as the runtime does a while
+    /// after the first ask and at the start of a session.
+    async fn ask_pages(&mut self, i: usize, group: &str) {
+        for o in self.fetch_pages(i, group).await {
+            self.run(i, o).await;
         }
     }
 
@@ -290,6 +431,7 @@ impl World {
     /// Ask the relay for the whole history of the groups, newest first.
     async fn catch_up(&mut self, i: usize) {
         let mut all = self.relay.clone();
+        all.retain(|e| !is_page(e));
         all.reverse();
         for e in all {
             let o = self.deliver(i, &Wire::Group(e), true).await;
@@ -302,7 +444,7 @@ impl World {
     async fn create(&mut self, who: usize, kind: GroupKind, name: &str, history: bool) -> String {
         self.tick();
         let d = &self.devices[who];
-        let (view, o) = d.svc.create(&d.keys, kind, name, "", history, &RelayUrl::parse(RELAY).unwrap()).await.unwrap();
+        let (view, o) = Box::pin(d.svc.create(&d.keys, kind, name, "", history, &RelayUrl::parse(RELAY).unwrap())).await.unwrap();
         self.run(who, o).await;
         view.id
     }
@@ -314,7 +456,7 @@ impl World {
     async fn try_say(&mut self, who: usize, group: &str, text: &str) -> Result<String> {
         self.tick();
         let d = &self.devices[who];
-        let (m, out) = d.svc.prepare_text(&d.keys, group, text, None).await?;
+        let (m, out) = Box::pin(d.svc.prepare_text(&d.keys, group, text, None)).await?;
         self.run(who, Outcome { publish: vec![out], ..Default::default() }).await;
         Ok(m.id)
     }
@@ -322,7 +464,7 @@ impl World {
     async fn act(&mut self, who: usize, group: &str, body: OpBody) -> Result<()> {
         self.tick();
         let d = &self.devices[who];
-        let o = d.svc.act(&d.keys, group, body).await?;
+        let o = Box::pin(d.svc.act(&d.keys, group, body)).await?;
         self.run(who, o).await;
         Ok(())
     }
@@ -332,26 +474,26 @@ impl World {
         self.tick();
         let who = self.pk(guest);
         let d = &self.devices[manager];
-        let (invite, o) = d.svc.invite(&d.keys, group, &who).await.unwrap();
+        let (invite, o) = Box::pin(d.svc.invite(&d.keys, group, &who)).await.unwrap();
         self.run(manager, o).await;
         self.tick();
         let g = &self.devices[guest];
         assert_eq!(g.svc.invites("in").await.unwrap().len(), 1, "the invitation arrived");
-        let o = g.svc.answer_invite(&g.keys, &invite.invite_id, true).await.unwrap();
+        let o = Box::pin(g.svc.answer_invite(&g.keys, &invite.invite_id, true)).await.unwrap();
         self.run(guest, o).await;
     }
 
     /// The history of a group has arrived: what the runtime does then.
     async fn synced(&mut self, who: usize, group: &str) {
         let d = &self.devices[who];
-        let o = d.svc.maintain(&d.keys, group).await.unwrap();
+        let o = Box::pin(d.svc.maintain(&d.keys, group)).await.unwrap();
         self.run(who, o).await;
     }
 
     async fn open_link(&mut self, who: usize, link: &str) -> GroupView {
         self.tick();
         let d = &self.devices[who];
-        let (view, o) = d.svc.open_link(&d.keys, link, "let me in").await.unwrap();
+        let (view, o) = Box::pin(d.svc.open_link(&d.keys, link, "let me in")).await.unwrap();
         self.run(who, o).await;
         view
     }
@@ -1747,8 +1889,14 @@ async fn an_event_dated_far_from_its_message_is_dropped() {
 }
 
 /// A direct message of the group protocol from `from` to device `to`, as
-/// the DM service hands it over, dated `created_at`.
+/// the DM service hands it over, dated `created_at`: as out of a NIP-44
+/// wrap.
 async fn dm_from<T: serde::Serialize>(w: &World, from: &Keys, to: usize, t: &str, body: &T, created_at: i64) -> Outcome {
+    dm_from_wrap(w, from, to, t, body, created_at, false).await
+}
+
+/// [`dm_from`], out of a wrap of the form `hybrid` says.
+async fn dm_from_wrap<T: serde::Serialize>(w: &World, from: &Keys, to: usize, t: &str, body: &T, created_at: i64, hybrid: bool) -> Outcome {
     let d = &w.devices[to];
     let id = || EventId::parse(&Keys::generate().public_key().to_hex()).unwrap();
     let msg = DmInbound {
@@ -1765,6 +1913,7 @@ async fn dm_from<T: serde::Serialize>(w: &World, from: &Keys, to: usize, t: &str
         reply_to: None,
         rumor_kind: 14,
         srv: None,
+        hybrid,
     };
     d.svc.on_dm(&d.keys, &msg, &d.ctx()).await.unwrap().expect("a group message")
 }
@@ -2983,13 +3132,14 @@ async fn a_flood_of_what_the_build_cannot_read_evicts_its_own_oldest_and_never_t
     crate::inbound::FUTURE_ROWS_CAP.with(|c| c.set(Some(3)));
     w.bring(alice, &g, carol).await;
     assert_eq!(w.devices[carol].group(&g).await.unwrap().membership, "joining", "the welcome waits for an update");
-    // Bob floods the group with operations of a version past every
-    // build here, each dated earlier than the one before: carol keeps the
-    // last three by their receipt, and the welcome beside them.
+    // Bob floods the group with operations of the furthest version
+    // carol's device still waits for, each dated earlier than the one
+    // before: carol keeps the last three by their receipt, and the welcome
+    // beside them.
     let log = w.devices[bob].svc.need_log(&g).await.unwrap();
     for i in 0..5 {
         let mut op = log.next(&w.pk(bob), w.clock.now().secs() - i, OpBody::RotateKey);
-        op.v = crate::op::OP_VERSION + 1;
+        op.v = 1 + crate::wire::AHEAD_WINDOW;
         let out = w.forged_op(bob, &g, &op, None).await;
         w.run(bob, Outcome { publish: vec![out], ..Default::default() }).await;
     }
@@ -3680,11 +3830,11 @@ async fn a_new_device_gets_my_groups_by_the_welcomes_to_myself() {
     assert!(self_welcome(&store, &theirs).await.unwrap().is_none(), "brought in by bob: none of mine yet");
     let d = &w.devices[alice];
     let owed = d.svc.welcomes_owed(&d.keys).await.unwrap();
-    assert_eq!(owed.len(), 1, "one for the group bob brought me into");
-    w.run(alice, Outcome { publish: owed, ..Default::default() }).await;
+    assert_eq!(owed.publish.len(), 1, "one for the group bob brought me into");
+    w.run(alice, owed).await;
     let second = self_welcome(&store, &theirs).await.unwrap().expect("sent");
     let d = &w.devices[alice];
-    assert!(d.svc.welcomes_owed(&d.keys).await.unwrap().is_empty(), "once");
+    assert!(d.svc.welcomes_owed(&d.keys).await.unwrap().publish.is_empty(), "once");
 
     // A new device of alice's: of the past, only the two wraps by their ids.
     let keys = w.devices[alice].keys.clone();
@@ -3715,7 +3865,7 @@ async fn a_new_device_gets_my_groups_by_the_welcomes_to_myself() {
     assert_eq!(self_welcome(&phone_store, &mine).await.unwrap(), Some(first), "its own welcome names it");
     assert_eq!(self_welcome(&phone_store, &theirs).await.unwrap(), Some(second));
     let d = &w.devices[phone];
-    assert!(d.svc.welcomes_owed(&d.keys).await.unwrap().is_empty(), "nothing anew");
+    assert!(d.svc.welcomes_owed(&d.keys).await.unwrap().publish.is_empty(), "nothing anew");
     assert!(w.notes.is_empty(), "{:?}", w.notes);
 }
 
@@ -4015,7 +4165,7 @@ async fn a_welcome_without_the_journal_brings_the_group_by_the_relay() {
         w.tick();
         let out = {
             let d = &w.devices[bob];
-            let body = d.svc.welcome_body(&g, false).await.unwrap();
+            let body = d.svc.welcome_body(&g, false, &d.pk(), &d.pk()).await.unwrap();
             assert!(body.ops.is_empty() && body.journal_on_relay, "{kind:?}");
             assert_eq!(body.link.is_some(), kind == GroupKind::Public);
             d.svc.dm(&d.keys, &g, &d.pk(), crate::wire::dm_envelope(crate::wire::T_WELCOME, &body).unwrap(), false, messenger_dm::wrap::Wake::Peer).await.unwrap()
@@ -4109,3 +4259,10 @@ mod keyboards;
 
 /// The journal against the faults of the backend audit of 2026-12.
 mod journal;
+
+/// Key envelopes in pages (internal/messenger-wire.md §4, «Страницы конвертов»).
+mod pages;
+
+/// Hybrid envelopes, the mark «группа защищена» and the request of a key
+/// (internal/messenger-wire.md §4, «Гибридные конверты ключа группы»).
+mod pq;

@@ -20,6 +20,10 @@ messenger-evidence.workspace = true
 nostr.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+# The keys of an account with the post-quantum protection (key::Form):
+# HKDF over the half of the account secret and the HMAC of the nsec.
+hkdf.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true

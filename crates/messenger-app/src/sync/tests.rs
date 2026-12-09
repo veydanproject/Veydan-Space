@@ -119,15 +119,33 @@ fn event(id: &str, scope: ArchiveScope) -> ArchivedEvent {
 
 impl FakeStore {
     fn hold(&self, seg: &SegmentId, ids: &[&str]) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner();
         inner.local.insert(seg.entity_id(), ids.iter().map(|s| s.to_string()).collect());
         if !inner.due.contains(seg) {
             inner.due.push(seg.clone());
         }
     }
 
+    /// The state of the fake, locked. A test runs on one thread (the
+    /// runtime of `tokio::test`), so a lock held already is held by this
+    /// very thread — two guards in one statement, as in
+    /// `(s.inner().forgot, s.inner().downloads)`, where the first guard
+    /// lives to the end of the statement — and a `lock` would wait for
+    /// ever, the test killed at the timeout without a word: it fails here
+    /// at once instead.
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap()
+        match self.0.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::WouldBlock) => panic!("the fake store is locked by this thread already: one guard of inner() per statement"),
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("the fake store is poisoned: {e}"),
+        }
+    }
+
+    /// How many times the archive forgot what it wrote, and how many files
+    /// came down: both under one guard.
+    fn forgot_and_downloads(&self) -> (u32, u32) {
+        let inner = self.inner();
+        (inner.forgot, inner.downloads)
     }
 
     fn statuses(&self, status: &str) -> Vec<String> {
@@ -1728,6 +1746,306 @@ async fn the_secrets_of_the_identity_before_are_not_published_for_the_new_one() 
     let names: Vec<&str> = ops.iter().filter(|op| op.entity_type == ENTITY_SECRET).map(|op| op.entity_id.as_str()).collect();
     assert_eq!(names, [eid("group.gb.key.k9")], "nothing of the groups of A");
     assert!(ops.iter().all(|op| !op.entity_id.contains("group.ga.")), "{ops:?}");
+}
+
+// ── The move to the successor ────────────────────────────────────────────────
+
+/// The setting that names the vault and the owner the segments were
+/// written to and for.
+const MARK: &str = "messenger_archive_vault";
+
+fn lf_of(op: &Op) -> veydan_sync::LargeFileRef {
+    serde_json::from_value(op.payload["lf"].clone()).unwrap()
+}
+
+fn op_of(ops: &[Op], entity_id: &str) -> Op {
+    ops.iter().find(|op| op.entity_id == entity_id).unwrap_or_else(|| panic!("no op of {entity_id}")).clone()
+}
+
+/// The successor of a vault as the carry leaves it, made by hand: the
+/// table of names and the ops of its logs.
+#[derive(Default)]
+struct Carried {
+    names: BTreeMap<String, String>,
+    ops: Vec<Op>,
+}
+
+impl Carried {
+    /// The file of the segment of `op` goes into `to` under the keys of
+    /// that vault — written there by a device that holds the same events,
+    /// so the same bytes — and the table gets its two names. Returns the
+    /// op as the successor has it: of the same time and author, naming
+    /// the file as the successor does.
+    async fn file(&mut self, carrier: &Device, to: &Engine, op: &Op, ids: &[&str]) -> Op {
+        carrier.store.hold(&SegmentId::parse(&op.entity_id).unwrap(), ids);
+        let (ops, warnings) = carrier.collect(to).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let there = op_of(&ops, &op.entity_id);
+        assert_eq!(there.payload["hash"], op.payload["hash"], "the same file");
+        let (old, new) = (lf_of(op), lf_of(&there));
+        assert!(old.manifest_id != new.manifest_id && old.file_id != new.file_id, "the names are keyed by the vault");
+        self.names.insert(old.manifest_id, new.manifest_id);
+        self.names.insert(old.file_id, new.file_id);
+        Op { hlc: op.hlc.clone(), ..there }
+    }
+
+    /// The file and the op of a segment both.
+    async fn segment(&mut self, carrier: &Device, to: &Engine, op: &Op, ids: &[&str]) {
+        let there = self.file(carrier, to, op, ids).await;
+        self.ops.push(there);
+    }
+
+    /// The device moves from the vault `from` to the vault of `to`: the
+    /// word its handler hears in the transaction of the move.
+    async fn move_from(&self, d: &Device, from: &str, to: &Engine) {
+        let names = veydan_sync::Names { v: 1, names: self.names.clone() };
+        let latest: HashMap<(String, String), veydan_sync::Hlc> =
+            self.ops.iter().map(|op| ((op.entity_type.clone(), op.entity_id.clone()), op.hlc.clone())).collect();
+        let moved = veydan_sync_host::Moved { from, to: to.vault_id(), names: &names, latest: &latest };
+        let mut tx = d.core.db.begin().await.unwrap();
+        MessengerArchive.successor(&mut tx, &moved).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+}
+
+/// Every row of the segments, whole.
+async fn segment_rows(d: &Device) -> Vec<String> {
+    archive::load_all(&d.core.db).await.unwrap().iter().map(|st| format!("{st:?}")).collect()
+}
+
+/// Where the device stands with every segment: the head, the version of
+/// the storage, what it merged and replayed of it.
+async fn positions(d: &Device) -> Vec<String> {
+    let rows = archive::load_all(&d.core.db).await.unwrap();
+    rows.iter().map(|st| format!("{} {:?} {} {} {} {}", st.entity_id, st.head_hlc, st.hash, st.merged_hash, st.replayed_hash, st.deleted)).collect()
+}
+
+async fn row(d: &Device, entity_id: &str) -> archive::SegmentState {
+    archive::load(&d.core.db, entity_id).await.unwrap().unwrap()
+}
+
+async fn mark_of(d: &Device) -> Option<String> {
+    veydan_core::settings::get(&d.core.db, MARK).await
+}
+
+/// A device that moves to the successor of its vault does not start over
+/// (internal/cloud-recovery.md 14.3). The mark names the new vault and the
+/// same owner, nothing is forgotten, no position goes back and no first
+/// restore begins; the rows name their files as the table of names says.
+/// The logs of the successor read again from the start bring nothing down
+/// and replay nothing. What the successor lacks — a segment whose op was
+/// written after the carry read the log, a version whose file was not
+/// carried — is written again from what the device holds, and nothing else.
+#[tokio::test]
+async fn a_move_to_the_successor_is_not_a_fresh_start() {
+    let (o, n) = (vault().await, vault().await);
+    let (a, b, carrier) = (Device::new("dev-a").await, Device::new("dev-b").await, Device::new("dev-carry").await);
+    let (oct, sep, grp, jul) = (seg(ArchiveScope::Dm, 2026, 10), seg(ArchiveScope::Dm, 2026, 9), seg(group("g1"), 2026, 10), seg(ArchiveScope::Dm, 2026, 7));
+    // The vault before: three months of A, the group's written twice, and
+    // a month of B that A restored.
+    a.store.hold(&oct, &[&id(1)]);
+    a.store.hold(&sep, &[&id(2)]);
+    a.store.hold(&grp, &[&id(3)]);
+    let (first, _) = a.collect(&o.engine).await;
+    assert_eq!(first.len(), 3);
+    a.store.hold(&grp, &[&id(3), &id(4)]);
+    let (second, _) = a.collect(&o.engine).await;
+    assert_eq!(second.len(), 1);
+    b.store.hold(&jul, &[&id(5)]);
+    let (theirs, _) = b.collect(&o.engine).await;
+    a.apply(&o.engine, &theirs).await;
+    assert_eq!(a.replayed(), [id(5)]);
+    assert_eq!(a.store.forgot_and_downloads(), (1, 1));
+    assert!(!archive::first_restore(&a.core.db).await);
+    assert_eq!(mark_of(&a).await, Some(format!("{}|{}", o.engine.vault_id(), owner().as_hex())));
+
+    // The successor: October and July whole; of September the file alone
+    // (its op was written after the log was read); of the group the first
+    // version, the second came after the carry.
+    let mut carried = Carried::default();
+    carried.segment(&carrier, &n.engine, &op_of(&first, &oct.entity_id()), &[&id(1)]).await;
+    carried.segment(&carrier, &n.engine, &op_of(&theirs, &jul.entity_id()), &[&id(5)]).await;
+    carried.segment(&carrier, &n.engine, &op_of(&first, &grp.entity_id()), &[&id(3)]).await;
+    let sep_there = carried.file(&carrier, &n.engine, &op_of(&first, &sep.entity_id()), &[&id(2)]).await;
+    let before = positions(&a).await;
+
+    carried.move_from(&a, o.engine.vault_id(), &n.engine).await;
+
+    assert_eq!(mark_of(&a).await, Some(format!("{}|{}", n.engine.vault_id(), owner().as_hex())), "the mark follows the device");
+    assert_eq!(a.store.inner().forgot, 1, "nothing written is forgotten");
+    assert!(!archive::first_restore(&a.core.db).await, "no restore of a new device");
+    assert_eq!(positions(&a).await, before, "no position goes back");
+    // The names are those of the table; a file that was not carried is
+    // named no more.
+    assert_eq!(row(&a, &oct.entity_id()).await.lf, Some(lf_of(&op_of(&carried.ops, &oct.entity_id()))));
+    assert_eq!(row(&a, &jul.entity_id()).await.lf, Some(lf_of(&op_of(&carried.ops, &jul.entity_id()))));
+    assert_eq!(row(&a, &sep.entity_id()).await.lf, Some(lf_of(&sep_there)));
+    assert_eq!(row(&a, &grp.entity_id()).await.lf, None);
+    let again = |rows: Vec<archive::SegmentState>| -> Vec<String> { rows.into_iter().filter(|st| st.republish).map(|st| st.entity_id).collect() };
+    assert_eq!(again(archive::load_all(&a.core.db).await.unwrap()), [sep.entity_id(), grp.entity_id()], "only what the successor lacks");
+
+    // The logs of the successor are read from the start, twice: nothing
+    // changes, nothing comes down, nothing is replayed, and the vault is
+    // not taken for another one.
+    let moved = segment_rows(&a).await;
+    for _ in 0..2 {
+        let (applied, warnings) = a.apply(&n.engine, &carried.ops).await;
+        assert!(warnings.is_empty() && applied.skipped.is_empty() && applied.retry.is_none(), "{warnings:?} {:?}", applied.skipped);
+        assert_eq!(segment_rows(&a).await, moved);
+        assert_eq!(a.store.forgot_and_downloads(), (1, 1));
+        assert_eq!(a.replayed(), [id(5)]);
+        assert!(a.store.statuses("pending").is_empty());
+        assert!(!archive::first_restore(&a.core.db).await);
+    }
+
+    // The collect writes the two again, into the successor, as newer ops.
+    let (ops, warnings) = a.collect(&n.engine).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut written: Vec<&str> = ops.iter().map(|op| op.entity_id.as_str()).collect();
+    written.sort_unstable();
+    assert_eq!(written, [sep.entity_id(), grp.entity_id()]);
+    let lfs = n.engine.large_files(veydan_sync::LargeFileConfig::default()).unwrap();
+    for op in &ops {
+        let was = if op.entity_id == sep.entity_id() { op_of(&first, &op.entity_id) } else { op_of(&second, &op.entity_id) };
+        assert!(op.hlc > was.hlc, "newer than the op the vault before had");
+        assert_eq!(op.payload["hash"], was.payload["hash"], "what the device holds");
+        assert_eq!(lfs.inspect(&lf_of(op)).await.unwrap().size, lf_of(op).size, "the file is in the successor");
+        assert_eq!(row(&a, &op.entity_id).await.lf, Some(lf_of(op)));
+    }
+    assert_eq!(a.store.inner().forgot, 1);
+    assert!(again(archive::load_all(&a.core.db).await.unwrap()).is_empty());
+    let (ops, _) = a.collect(&n.engine).await;
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+/// Versions of another device this one knew of and had not taken when it
+/// moved. One whose file was carried and whose op was not is taken from
+/// the successor under its name there, then written again. One of which
+/// nothing was carried is out of reach: its row forgets it, nothing asks
+/// the successor for the file, and the device, holding nothing of that
+/// month, owes nothing. The restore of a new device that the move found
+/// half way goes on and ends.
+#[tokio::test]
+async fn a_version_not_taken_before_the_move_is_taken_from_the_successor_or_forgotten() {
+    let (o, n) = (vault().await, vault().await);
+    let (a, b, carrier) = (Device::new("dev-a").await, Device::new("dev-b").await, Device::new("dev-carry").await);
+    let (aug, jun) = (seg(ArchiveScope::Dm, 2026, 8), seg(ArchiveScope::Dm, 2026, 6));
+    b.store.hold(&aug, &[&id(1), &id(2)]);
+    b.store.hold(&jun, &[&id(3)]);
+    let (theirs, _) = b.collect(&o.engine).await;
+    assert_eq!(theirs.len(), 2);
+    // The messenger of A does not run: the ops are recorded and queued.
+    a.arch.provide_runtime(None, None);
+    a.apply(&o.engine, &theirs).await;
+    assert_eq!(a.store.statuses("pending").len(), 2);
+    assert!(archive::first_restore(&a.core.db).await);
+
+    let mut carried = Carried::default();
+    let aug_there = carried.file(&carrier, &n.engine, &op_of(&theirs, &aug.entity_id()), &[&id(1), &id(2)]).await;
+    carried.move_from(&a, o.engine.vault_id(), &n.engine).await;
+
+    let st = row(&a, &aug.entity_id()).await;
+    assert_eq!((st.lf, st.republish, st.head_hlc), (Some(lf_of(&aug_there)), true, Some(op_of(&theirs, &aug.entity_id()).hlc)));
+    let st = row(&a, &jun.entity_id()).await;
+    assert_eq!((st.head_hlc, st.hash.as_str(), st.lf, st.republish), (None, "", None, true), "the successor is the truth for it");
+    assert!(st.meta.is_none());
+    assert!(archive::first_restore(&a.core.db).await, "the restore that ran goes on");
+
+    // The messenger runs: August comes down from the successor, the item
+    // of June is settled without a try, and the restore is over.
+    a.arch.provide_runtime(Some(a.runtime.clone()), None);
+    let (_, warnings) = a.apply(&n.engine, &[]).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(a.replayed(), [id(1), id(2)]);
+    assert_eq!(a.store.forgot_and_downloads(), (1, 1));
+    assert!(a.store.statuses("pending").is_empty() && a.store.statuses("failed").is_empty());
+    assert!(a.arch.downloads_given_up().is_empty());
+    assert!(!archive::first_restore(&a.core.db).await);
+
+    // August is written again; of June this device holds nothing.
+    let (ops, warnings) = a.collect(&n.engine).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(ops.iter().map(|op| op.entity_id.as_str()).collect::<Vec<_>>(), [aug.entity_id()]);
+    assert_eq!(ops[0].payload["hash"], op_of(&theirs, &aug.entity_id()).payload["hash"]);
+    assert!(!row(&a, &jun.entity_id()).await.republish, "nothing is owed of it");
+    let (ops, _) = a.collect(&n.engine).await;
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+/// A deletion and a secret the successor does not have go again: the
+/// tombstone of a segment and of a secret written after the carry, a key
+/// whose op was not carried. What the successor has stays as it is, and
+/// the older ops it holds of what was deleted since bring nothing back.
+#[tokio::test]
+async fn a_deletion_and_a_secret_the_successor_lacks_go_again() {
+    let (o, n) = (vault().await, vault().await);
+    let (a, carrier) = (Device::new("dev-a").await, Device::new("dev-carry").await);
+    let (oct, gone) = (seg(ArchiveScope::Dm, 2026, 10), seg(group("g2"), 2026, 10));
+    for g in ["g1", "g2"] {
+        a.store.inner().groups.insert(g.into());
+    }
+    a.secrets().put("group.g1.key.k1", b"key one").await.unwrap();
+    a.secrets().put("group.g1.link.2", b"link two").await.unwrap();
+    a.secrets().put("group.g2.key.k1", b"key of the group left").await.unwrap();
+    a.store.hold(&oct, &[&id(1)]);
+    a.store.hold(&gone, &[&id(2)]);
+    let (first, _) = a.collect(&o.engine).await;
+    assert_eq!(first.len(), 5);
+    a.arch.forget_scope(&a.core.db, &group("g2")).await.unwrap();
+    let (tombs, _) = a.collect(&o.engine).await;
+    assert_eq!(tombs.len(), 2);
+    // What the forgetting left to the next apply is taken before the move.
+    a.apply(&o.engine, &[]).await;
+
+    // The successor: everything of the first push but the key of g1, and
+    // nothing of the deletions.
+    let mut carried = Carried::default();
+    carried.segment(&carrier, &n.engine, &op_of(&first, &oct.entity_id()), &[&id(1)]).await;
+    carried.segment(&carrier, &n.engine, &op_of(&first, &gone.entity_id()), &[&id(2)]).await;
+    carried.ops.push(op_of(&first, &eid("group.g1.link.2")));
+    carried.ops.push(op_of(&first, &eid("group.g2.key.k1")));
+    carried.move_from(&a, o.engine.vault_id(), &n.engine).await;
+
+    let (applied, warnings) = a.apply(&n.engine, &carried.ops).await;
+    assert!(warnings.is_empty() && applied.retry.is_none(), "{warnings:?}");
+    assert!(row(&a, &gone.entity_id()).await.deleted, "the older op brings nothing back");
+    assert!(a.replayed().is_empty());
+    assert_eq!(a.store.forgot_and_downloads(), (1, 0));
+
+    let (ops, warnings) = a.collect(&n.engine).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut sent: Vec<(&str, bool)> = ops.iter().map(|op| (op.entity_id.as_str(), op.deleted)).collect();
+    sent.sort_unstable();
+    let (key, left, segment) = (eid("group.g1.key.k1"), eid("group.g2.key.k1"), gone.entity_id());
+    let mut expected = [(key.as_str(), false), (left.as_str(), true), (segment.as_str(), true)];
+    expected.sort_unstable();
+    assert_eq!(sent, expected);
+    assert_eq!(op_of(&ops, &key).payload, op_of(&first, &key).payload);
+    let (ops, _) = a.collect(&n.engine).await;
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+/// A mark that does not name the vault the device left is not the move's
+/// to touch: the handler had not met that vault, and the next cycle starts
+/// over as it would have. The names of the files follow all the same.
+#[tokio::test]
+async fn a_mark_of_another_vault_is_left_to_the_next_cycle() {
+    let (o, n) = (vault().await, vault().await);
+    let (a, carrier) = (Device::new("dev-a").await, Device::new("dev-carry").await);
+    let oct = seg(ArchiveScope::Dm, 2026, 10);
+    a.store.hold(&oct, &[&id(1)]);
+    let (first, _) = a.collect(&o.engine).await;
+    let mark = mark_of(&a).await;
+    let mut carried = Carried::default();
+    carried.segment(&carrier, &n.engine, &op_of(&first, &oct.entity_id()), &[&id(1)]).await;
+
+    carried.move_from(&a, "a vault the handler never wrote to", &n.engine).await;
+
+    assert_eq!(mark_of(&a).await, mark);
+    assert_eq!(row(&a, &oct.entity_id()).await.lf, Some(lf_of(&carried.ops[0])));
+    a.collect(&n.engine).await;
+    assert_eq!(a.store.inner().forgot, 2, "another vault to the handler: it starts over");
+    assert_eq!(mark_of(&a).await, Some(format!("{}|{}", n.engine.vault_id(), owner().as_hex())));
 }
 
 // ── Status ───────────────────────────────────────────────────────────────────

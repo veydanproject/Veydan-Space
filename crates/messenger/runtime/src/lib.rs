@@ -44,6 +44,9 @@ pub mod net;
 pub mod preview;
 pub mod presence;
 pub mod privacy;
+/// The post-quantum key record of an account: mine published, the others' kept.
+pub mod pqaccount;
+pub mod pqkeys;
 pub mod push;
 pub mod reactions;
 pub mod receipts;
@@ -96,7 +99,7 @@ pub use messenger_media::{MediaKind, MediaServerInput, MediaServerView, Paused, 
 
 pub use messenger_contacts::book::{parse_key, ContactPatch};
 pub use messenger_contacts::{BotCommand, ContactView, ProfileInput, ProfileView};
-pub use messenger_identity::{CreatedIdentity, Identity};
+pub use messenger_identity::{error_code as identity_error_code, CreatedIdentity, Identity};
 pub use messenger_groups::{GroupKind, GroupView, InviteView, JoinRequestView, KeyView as GroupKeyView, MemberView, OpBody as GroupOp, Role as GroupRole};
 pub use links::{LinkView, PrivateServerView, ServerAccess, ServerPreview};
 pub use calls::{CallBackends, RegistrySource};
@@ -109,6 +112,13 @@ pub use calls::{
     UI_EVENT_GROUP_CALL_STARTED, UI_EVENT_GROUP_CALL_STATE,
 };
 pub use privacy::PrivacySettings;
+pub use pqkeys::{PqKeyChange, PqState, UI_EVENT_PQ_KEY_CHANGED, UI_EVENT_PQ_STATE};
+pub use pqaccount::UI_EVENT_PQ_COPIES;
+/// The post-quantum key of an account, as `pq_key_of` gives it.
+pub use veydan_pq::KemPublicKey;
+/// The gift wrap of the messenger, for a host that lends its keys to a
+/// builder of wraps outside it (`pq_keyring`, `messenger_giftwrap::PqKeyring`).
+pub use messenger_giftwrap as giftwrap;
 pub use moderation::{
     BlockedView, DmSettings, GroupModSettings, InvitePreset, InviteStatus, InviteView as DmInviteView, LogEntry, LogPage, ModAction,
     QueueFilter, QueueItem, QueuePage, RequestAction, RequestView, RequestsPage, Schedule, UI_EVENT_DM_INVITE_PAUSED,
@@ -119,6 +129,12 @@ pub use messenger_preview::Preview as LinkPreview;
 pub use relays::{ManifestCheck, ManifestInfo, RelayService, RelayView, ServersMode};
 pub use servers::ManifestRemote;
 pub use messenger_transport::{Manifest, ManifestFetcher};
+/// The manifest built into the app, the key that signs the others and the
+/// places they are published: the host's shell reads the update the
+/// network asks for from the manifest in use (`RelayService::manifest_in_use_signed`).
+pub use messenger_transport::{EMBEDDED_MANIFEST_JSON, MANIFEST_URLS, PROJECT_MANIFEST_PUBKEY};
+/// What `manifest-sign` checks of the update the network asks for.
+pub use messenger_transport::manifest::{check_released, parse_released};
 pub use shared::{SharedCounts, SharedSection};
 pub use dm_history::DmHistoryPage;
 pub use drafts::DraftView;
@@ -162,7 +178,7 @@ pub struct MessengerRuntime {
     config: MessengerConfig,
     store: Store,
     secrets: Arc<dyn SecretStore>,
-    identity: IdentityService,
+    identity: Arc<IdentityService>,
     relays: Arc<RelayService>,
     profiles: ProfileService,
     contacts: ContactService,
@@ -208,6 +224,54 @@ pub struct MessengerRuntime {
     search_backfill: Arc<tokio::sync::Mutex<()>>,
     /// The archive of the conversation (`crate::archive`).
     archive: Arc<archive::ArchiveBridge>,
+    /// The post-quantum key records: mine and the others' (`crate::pqkeys`).
+    pq: Arc<pqkeys::PqKeys>,
+    /// The last bundle of the push handler was made while the secret of
+    /// the account did not read (`notify_bundle`): its fingerprint looks
+    /// whether it reads now (`notify_fingerprint`).
+    notify_waits: std::sync::atomic::AtomicBool,
+}
+
+/// Where the inbox list this device published last is kept, by the
+/// server (`scopes::sub_id`): `<pubkey hex>|<its relays, sorted, joined
+/// with commas>`.
+pub(crate) const KEY_INBOX_PUBLISHED: &str = "dm.relays_published";
+
+/// The inbox list (kind 10050) of the relays of `server` (`None`: the home
+/// set) of this device, to them: published only when the set changed,
+/// unless `force` (`MessengerRuntime::publish_dm_relays`).
+pub(crate) async fn publish_inbox_list(
+    store: &Store,
+    relays: &RelayService,
+    outbox: &Outbox,
+    keys: &Keys,
+    server: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    // The home set's under the key it always had.
+    let key = scopes::sub_id(KEY_INBOX_PUBLISHED, server);
+    let mut urls: Vec<String> = relays.enabled_of(server).await?.into_iter().filter(|r| r.read).map(|r| r.url).collect();
+    urls.sort();
+    let fingerprint = format!("{}|{}", keys.public_key().to_hex(), urls.join(","));
+    if urls.is_empty() || (!force && settings::get(store, &key).await?.as_deref() == Some(fingerprint.as_str())) {
+        return Ok(());
+    }
+    let mut builder = EventBuilder::new(Kind::InboxRelays, "");
+    for u in &urls {
+        builder = builder.tag(Tag::parse(["relay", u.as_str()]).map_err(|e| MessengerError::Invalid(e.to_string()))?);
+    }
+    let event = builder.finalize(keys).map_err(|e| MessengerError::Crypto(e.to_string()))?;
+    let event = WireEvent {
+        id: EventId::parse(&event.id.to_hex()).expect("event id is hex"),
+        json: serde_json::to_value(&event)?,
+    };
+    let out = match server {
+        None => Outbound::PublishOwn { event },
+        Some(_) => Outbound::PublishScoped { scope: scopes::of_server(server), event },
+    };
+    outbox.enqueue(out).await?;
+    settings::set(store, &key, &fingerprint).await?;
+    Ok(())
 }
 
 impl MessengerRuntime {
@@ -233,7 +297,7 @@ impl MessengerRuntime {
     async fn start_inner(config: MessengerConfig, secrets: Arc<dyn SecretStore>, backends: CallBackends) -> Result<Self> {
         messenger_transport::ensure_crypto_provider();
         let store = Store::open(&config).await?;
-        let identity = IdentityService::new(store.clone(), secrets.clone());
+        let identity = Arc::new(IdentityService::new(store.clone(), secrets.clone()));
         // Installs from before the choice existed keep the project's servers.
         if settings::get(&store, relays::KEY_MODE).await?.is_none() && identity.get().await?.is_some() {
             settings::set(&store, relays::KEY_MODE, "veydan").await?;
@@ -308,6 +372,17 @@ impl MessengerRuntime {
         // The chain of the DM handlers: GroupDmHandler → CallDmHandler → DmHandler.
         // My focus keys, put in by the presence driver, opened with by the handler.
         let focus_keys = messenger_presence::FocusSlot::default();
+        let pq = Arc::new(pqkeys::PqKeys::new(store.clone(), identity.clone(), relays.clone(), outbox.clone(), ui.clone()));
+        // The protection turns on by itself where the host said so (the
+        // app; internal/pq-plan.md, decision D27).
+        pq.auto.set(config.pq_auto);
+        // Every wrap the services build from here on is sealed by what this
+        // device knows of the post-quantum keys (`pqkeys::Directory`): the
+        // DM service and all its clones (groups, calls) share the directory.
+        dm.set_pq(Arc::new(pqkeys::Directory(pq.clone())));
+        // The keys of private groups are sealed to the post-quantum keys
+        // of their holders (`messenger_groups::pq`).
+        group_service.set_pq(Some(Arc::new(groups::GroupPqBridge::new(pq.clone(), identity.clone()))));
         let dispatcher = Arc::new(
             Dispatcher::new()
                 .with_dm(Arc::new(messenger_groups::GroupDmHandler::new(
@@ -315,13 +390,17 @@ impl MessengerRuntime {
                     signals.clone(),
                     calls.handler(Arc::new(DmHandler::new(dm.clone()))),
                 )))
-                .with_group(Arc::new(messenger_groups::GroupHandler::new(group_service.clone(), signals)))
+                .with_group(Arc::new(messenger_groups::GroupHandler::new(group_service.clone(), signals.clone())))
                 .with_meta(Arc::new(Fanout::new(vec![
                     Arc::new(MetaHandler::new(profiles.clone(), contacts.clone())),
                     Arc::new(DmRoutesHandler::new(store.clone())),
                     Arc::new(messenger_presence::PresenceHandler::new(store.clone())),
                     Arc::new(messenger_presence::FocusHandler::new(store.clone(), focus_keys.clone())),
                     Arc::new(relations::RelationsHandler::new(dm.clone())),
+                    Arc::new(pqkeys::PqKeysHandler::new(pq.clone())),
+                    // After the one that keeps the record: the groups
+                    // look at the cache.
+                    Arc::new(messenger_groups::GroupPqKeyHandler::new(signals)),
                 ]))),
         );
         let previews = preview::LinkPreviews::new(
@@ -342,12 +421,19 @@ impl MessengerRuntime {
         );
         // The archive of the conversation, installed later by the host
         // (`set_archive`); wired into every session from the first.
-        let archive = Arc::new(archive::ArchiveBridge::new(store.clone()));
+        let archive = Arc::new(archive::ArchiveBridge::new(store.clone(), pq.slot()));
         let group_driver =
             groups::GroupsDriver::new(group_service, store.clone(), relays.clone(), outbox.clone(), ui.clone(), archive.clone());
         let group_signals = tokio::spawn(group_driver.clone().run(signals_rx));
-        let presence = Arc::new(presence::PresenceDriver::new(store.clone(), dm.clone(), contacts.clone(), outbox.clone(), focus_keys));
-        let meta = meta::MetaFollow::new(contacts.clone(), dm.clone(), relays.clone());
+        let presence = Arc::new(presence::PresenceDriver::new(
+            store.clone(),
+            dm.clone(),
+            contacts.clone(),
+            outbox.clone(),
+            focus_keys,
+            pqkeys::ownform::FormSlot::default(),
+        ));
+        let meta = meta::MetaFollow::new(contacts.clone(), dm.clone(), relays.clone(), pq.followed());
         let rt = Self {
             config,
             store,
@@ -384,6 +470,8 @@ impl MessengerRuntime {
             dm_history_state: dm_history::DmHistoryState::default(),
             search_backfill: Arc::default(),
             archive,
+            pq,
+            notify_waits: std::sync::atomic::AtomicBool::new(false),
         };
         // Before any session: what came while the app was off is judged by
         // the bans of the manifest in use, one an update of the app brought
@@ -490,6 +578,15 @@ impl MessengerRuntime {
         // Before the session: the list of my relations may come live from
         // the first moment, and only the keys read it.
         self.dm.set_signer(Some(keys_for_dm.clone()));
+        // What the relays told the session of before is not this one's.
+        self.pq.session_started();
+        // The key hybrid wraps open with is in its slot before the ingress
+        // reads the first event (`PqKeys::mine` sets it); a secret store
+        // that does not answer leaves the slot as it was, and the loop of
+        // the session reads again.
+        if let Err(e) = self.pq.mine().await {
+            eprintln!("messenger pq: the secret was not read at the start of the session: {e}");
+        }
         let session = Session::start(
             self.store.clone(),
             self.relays.clone(),
@@ -500,10 +597,12 @@ impl MessengerRuntime {
             self.dispatcher.clone(),
             self.dm.clone(),
             self.group_driver.groups.clone(),
+            self.group_driver.clone(),
             self.presence.clone(),
             self.avatars.clone(),
             self.meta.clone(),
             self.archive.clone(),
+            self.pq.clone(),
         )
         .await?;
         self.group_driver.groups.set_signer(Some(keys_for_dm.clone()));
@@ -522,6 +621,12 @@ impl MessengerRuntime {
         }
         self.resubscribe_meta().await?;
         self.group_driver.session_started().await;
+        // The inbox list of the home set waits on a device that is about
+        // to turn the protection on by itself: the lists of the account
+        // are read first (`PqKeys::hold_list`), and the loop lets it go.
+        if let Some(me) = self.session_pubkey().await {
+            self.pq.hold_list(&me).await;
+        }
         if let Err(e) = self.publish_dm_relays(false).await {
             eprintln!("messenger: inbox relay list not published: {e}");
         }
@@ -633,7 +738,9 @@ impl MessengerRuntime {
     /// others and they never learn of it.
     pub async fn publish_dm_relays(&self, force: bool) -> Result<()> {
         let keys = self.session_keys().await?;
-        self.publish_dm_relays_of(&keys, None, force).await?;
+        if !self.pq.list_held() {
+            self.publish_dm_relays_of(&keys, None, force).await?;
+        }
         for server in scopes::private_servers(&self.store).await {
             if let Err(e) = self.publish_dm_relays_of(&keys, Some(&server), force).await {
                 eprintln!("messenger: the inbox relay list of a private server not published: {e}");
@@ -643,30 +750,7 @@ impl MessengerRuntime {
     }
 
     async fn publish_dm_relays_of(&self, keys: &Keys, server: Option<&str>, force: bool) -> Result<()> {
-        // The home set's under the key it always had.
-        let key = scopes::sub_id("dm.relays_published", server);
-        let mut urls: Vec<String> = self.relays.enabled_of(server).await?.into_iter().filter(|r| r.read).map(|r| r.url).collect();
-        urls.sort();
-        let fingerprint = format!("{}|{}", keys.public_key().to_hex(), urls.join(","));
-        if urls.is_empty() || (!force && settings::get(&self.store, &key).await?.as_deref() == Some(fingerprint.as_str())) {
-            return Ok(());
-        }
-        let mut builder = EventBuilder::new(Kind::InboxRelays, "");
-        for u in &urls {
-            builder = builder.tag(Tag::parse(["relay", u.as_str()]).map_err(|e| MessengerError::Invalid(e.to_string()))?);
-        }
-        let event = builder.finalize(keys).map_err(|e| MessengerError::Crypto(e.to_string()))?;
-        let event = WireEvent {
-            id: EventId::parse(&event.id.to_hex()).expect("event id is hex"),
-            json: serde_json::to_value(&event)?,
-        };
-        let out = match server {
-            None => Outbound::PublishOwn { event },
-            Some(_) => Outbound::PublishScoped { scope: scopes::of_server(server), event },
-        };
-        self.outbox.enqueue(out).await?;
-        settings::set(&self.store, &key, &fingerprint).await?;
-        Ok(())
+        publish_inbox_list(&self.store, &self.relays, &self.outbox, keys, server, force).await
     }
 
     /// Profiles and inbox relays of whom we care about (`MetaFollow::peers`)
@@ -696,6 +780,14 @@ impl MessengerRuntime {
         let view = self.dm.open_chat(&chat).await?;
         if self.session.lock().await.is_some() {
             let _ = self.request_profile_on(&pk, chat.server()).await;
+            // The post-quantum key of the peer is asked for behind the
+            // opening when none is held, so that the first message of the
+            // chat finds the answer and does not wait for it.
+            if let Some(me) = self.session_pubkey().await {
+                if pk != me && self.pq.key_of(&pk, &me).await.ok().flatten().is_none() {
+                    self.pq.ensure_behind(&pk, chat.server(), &me);
+                }
+            }
             if !existed {
                 let _ = self.resubscribe_meta().await;
             }
@@ -860,7 +952,7 @@ impl MessengerRuntime {
             None => messenger_dm::DmPeer::of_chat(chat).and_then(|c| c.server),
         };
         let sent = async {
-            let event = messenger_dm::wrap::wrap_own_on(&keys, &note.encode(), SystemClock.now().secs(), server.as_deref())?;
+            let event = self.dm.wrap_own_on(&keys, &note.encode(), SystemClock.now().secs(), server.as_deref()).await?;
             self.enqueue_and_pump(messenger_dm::to_my_devices(server.as_deref(), event)).await
         };
         if let Err(e) = sent.await {
@@ -1152,6 +1244,7 @@ impl MessengerRuntime {
         if let Some(s) = &session {
             s.stop();
         }
+        self.presence.session_stopped();
         // A call under way ends as a hang-up while the keys are still here:
         // the peer hears of it now, not after a timeout of its connection.
         // The room of a group call is left the same way.
@@ -1319,9 +1412,127 @@ pub(crate) mod testing {
     /// N = 2^16 that takes seconds in a debug build, and every runtime a
     /// test started paid it; the tests of `create` and of the backup keep
     /// it.
+    ///
+    /// The device is one of an account without the layer in a world
+    /// without it: its home relays said that its account has no key
+    /// record (`PqKeys::mark_told`), and a question that cannot be put to
+    /// any relay is taken as answered «nobody has one» (`PqKeys::tell_offline`),
+    /// so it writes under NIP-44 as a client without the layer does,
+    /// which is what the tests that are not about the protection mean.
+    /// This is not the device of the app: there every account has the
+    /// protection, a device that knows nothing of its account is refused
+    /// its messages (`pq_own_key_unknown`), and one that has no word
+    /// about its peer too (`pq_peer_key_unknown`). The tests of that
+    /// start from [`log_in_protected`] or make their own devices.
     pub(crate) async fn log_in(rt: &crate::MessengerRuntime) -> crate::Identity {
         let nsec = messenger_identity::keys::nsec(&nostr::key::Keys::generate());
-        rt.identity().import_nsec(&nsec).await.unwrap()
+        let identity = rt.identity().import_nsec(&nsec).await.unwrap();
+        rt.pq.tell_offline();
+        rt.pq.mark_told(&identity.pubkey).await;
+        identity
+    }
+
+    /// The device of the app as every account has it from 5.3.0: a fresh
+    /// key taken in as an nsec, the post-quantum secret of the account
+    /// made on this device, the home relays `urls`, the session running,
+    /// and the key record of the account out on them. Nothing stands in
+    /// for the relays: every question about a key record goes to them
+    /// and is judged by what they answer, so a test that starts here
+    /// goes the way of the app — the secret of the identity, the loop of
+    /// the session, `pqkeys::Directory`, the rule of the seal. The
+    /// relays must answer about key records while this runs (the record
+    /// is published after they were asked of it).
+    pub(crate) async fn log_in_protected(rt: &crate::MessengerRuntime, urls: &[&str]) -> crate::Identity {
+        for url in urls {
+            rt.relays().add_user(url, None).await.unwrap();
+        }
+        rt.servers_use_own().await.unwrap();
+        let nsec = messenger_identity::keys::nsec(&nostr::key::Keys::generate());
+        let identity = rt.identity().import_nsec(&nsec).await.unwrap();
+        rt.identity().pq_create().await.unwrap();
+        assert!(rt.refresh_signer().await.unwrap());
+        // A bound on the setup, not an assertion of time.
+        for _ in 0..600 {
+            if rt.pq_state().await.unwrap() == crate::pqkeys::PqState::Ready {
+                return identity;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the key record of the account did not get out to {urls:?}");
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// A way to the relay `target` on an address of its own. Shut, it
+    /// takes a connection and drops it at once (a relay out of reach),
+    /// counting it; with a hold, a new connection waits that long before
+    /// it is carried (a relay slow to reach). What it carries already is
+    /// left alone, until it is cut ([`Door::cut`]).
+    pub(crate) struct Door {
+        pub(crate) url: String,
+        open: Arc<AtomicBool>,
+        hold_ms: Arc<AtomicU64>,
+        refused: Arc<AtomicUsize>,
+        carried: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Door {
+        pub(crate) async fn to(target: &str) -> Door {
+            let to = target.trim_start_matches("ws://").to_string();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (open, hold_ms, refused) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (is_open, hold, count) = (open.clone(), hold_ms.clone(), refused.clone());
+            let carried: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+            let carrying = carried.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = listener.accept().await else { return };
+                    if !is_open.load(SeqCst) {
+                        count.fetch_add(1, SeqCst);
+                        drop(inbound);
+                        continue;
+                    }
+                    let (to, wait) = (to.clone(), std::time::Duration::from_millis(hold.load(SeqCst)));
+                    let one = tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(&to).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                    carrying.lock().unwrap().push(one);
+                }
+            });
+            Door { url, open, hold_ms, refused, carried, task }
+        }
+
+        /// What it carries now is dropped: the device sees its link fall.
+        pub(crate) fn cut(&self) {
+            for one in self.carried.lock().unwrap().drain(..) {
+                one.abort();
+            }
+        }
+
+        pub(crate) fn set_open(&self, on: bool) {
+            self.open.store(on, SeqCst);
+        }
+
+        /// New connections wait `hold` before they are carried.
+        pub(crate) fn set_hold(&self, hold: std::time::Duration) {
+            self.hold_ms.store(hold.as_millis() as u64, SeqCst);
+        }
+
+        pub(crate) fn refused(&self) -> usize {
+            self.refused.load(SeqCst)
+        }
+    }
+
+    impl Drop for Door {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
     }
 }
 
@@ -1653,6 +1864,7 @@ mod tests {
             reply_to: None,
             rumor_kind: 14,
             srv: None,
+            hybrid: false,
         }
     }
 
@@ -1665,8 +1877,11 @@ mod tests {
         PubKey::parse(&k.public_key().to_hex()).unwrap()
     }
 
+    /// Until every relay of `pool` is connected: an upper bound on the
+    /// setup of a test (a loaded host takes long over the first link), not
+    /// an assertion on timing; it returns as soon as they are.
     async fn connected(pool: &RelayPool) {
-        for _ in 0..50 {
+        for _ in 0..300 {
             if pool.status().await.relays.iter().all(|r| r.state == RelayState::Connected) {
                 return;
             }
@@ -2381,7 +2596,7 @@ mod tests {
             json: serde_json::to_value(event).unwrap(),
             source: EventSource::Relay { url: RelayUrl::parse("wss://relay.example").unwrap() },
         };
-        assert!(rt.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys)), &ctx, &sink).await, "applied");
+        assert!(rt.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys), None), &ctx, &sink).await, "applied");
     }
 
     /// The `own.hide` notes `rt` queued for my other devices.
@@ -2430,6 +2645,44 @@ mod tests {
         assert_eq!(rt.take_pushed().await, 0, "taken once");
     }
 
+    /// Row 188 of §11 of internal/pq-plan.md: the same on the device of
+    /// the app ([`crate::testing::log_in_protected`]). The wrap the handler
+    /// of the push left is a message of a peer in the hybrid form, sealed to
+    /// the record of my account: taken in through the ingress, it opens
+    /// with the secret of this device and is in its chat as history, once.
+    #[tokio::test]
+    async fn a_hybrid_message_a_push_showed_is_in_its_chat_on_the_device_of_the_app() {
+        use crate::pqkeys::tests::{families::protected_on, friends};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_d, rt, me) = protected_on(&[&url]).await;
+        let bob = Keys::generate();
+        friends(&rt, &pk_of(&bob)).await;
+        let mine = rt.pq.mine().await.unwrap().expect("the record of my account is held");
+        let seal = messenger_dm::SealTo { peer: Some(mine.key.clone()), me: None };
+        let now = SystemClock.now().secs();
+        let w = messenger_dm::wrap::wrap_as_to(&bob, &me, &messenger_core::Envelope::text("from the push").encode(), now, None, messenger_dm::wrap::Wake::Peer, &seal).unwrap();
+        let wrap: nostr::prelude::Event = serde_json::from_value(w.to_peer.json.clone()).unwrap();
+        assert!(messenger_giftwrap::is_hybrid(&wrap.content));
+        let raw = RawEvent {
+            id: w.to_peer.id.clone(),
+            kind: wrap.kind.as_u16(),
+            pubkey: PubKey::parse(&wrap.pubkey.to_hex()).unwrap(),
+            created_at: Timestamp(wrap.created_at.as_secs() as i64),
+            json: w.to_peer.json.clone(),
+            source: EventSource::Relay { url: RelayUrl::parse("wss://relay.example").unwrap() },
+        };
+        assert!(messenger_ingress::push_inbox::keep(&rt.config().push_inbox_dir(), &raw).unwrap());
+        let mut ui = rt.ui_events();
+        assert_eq!(rt.take_pushed().await, 1);
+        let ev = event_named(&mut ui, messenger_dm::UI_EVENT_DM_MESSAGE, 10).await;
+        assert_eq!(ev.payload["historical"], true);
+        let shown = last_from(&rt, &bob).await;
+        assert_eq!((shown.text.as_deref(), shown.seal.as_deref()), (Some("from the push"), Some("hybrid")));
+        assert_eq!(rt.take_pushed().await, 0, "taken once");
+        rt.shutdown().await;
+    }
+
     #[tokio::test]
     async fn delete_for_me_reaches_my_other_devices_whatever_comes_first() {
         let (_a, laptop, _, me) = device(None).await;
@@ -2463,6 +2716,53 @@ mod tests {
         assert!(tablet.dm().message(&id).await.unwrap().unwrap().deleted, "hidden as it comes");
 
         for rt in [laptop, phone, tablet] {
+            rt.shutdown().await;
+        }
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: `delete_for_me_reaches_my_other_devices_whatever_comes_first`
+    /// on two devices of one account of the app over a local relay: the
+    /// laptop made the secret of the account and its record
+    /// ([`crate::testing::log_in_protected`]), the phone holds the same
+    /// secret, as a linked device does. A message of a peer comes to both
+    /// in a hybrid wrap; deleted for me on the laptop, it is gone on the
+    /// phone too, by one note to my devices in a hybrid wrap.
+    #[tokio::test]
+    async fn delete_for_me_on_the_devices_of_the_app_reaches_the_other_by_a_hybrid_note() {
+        use crate::pqkeys::tests::{device_with_secret, families::protected_on, friends, ids, until, wraps_on, wraps_since};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_l, laptop, me) = protected_on(&[&url]).await;
+        let keys = laptop.session_keys().await.unwrap();
+        let pq = laptop.identity().pq().await.unwrap().unwrap();
+        let (_p, phone) = device_with_secret(&url, &keys.secret_key().to_bech32().unwrap(), *pq.secret.to_bytes(), pq.generation).await;
+        until("the phone is ready", || async { phone.pq_state().await.unwrap() == crate::pqkeys::PqState::Ready }).await;
+        let (_b, bob, bob_pk) = protected_on(&[&url]).await;
+        for rt in [&laptop, &phone] {
+            friends(rt, &bob_pk).await;
+        }
+        friends(&bob, &me).await;
+        let hi = bob.dm_send_text(me.as_hex(), "hi", None).await.unwrap();
+        assert_eq!(hi.seal.as_deref(), Some("hybrid"));
+        for rt in [&laptop, &phone] {
+            until("the message is on each device", || async { rt.dm().message(&hi.id).await.unwrap().is_some() }).await;
+        }
+        let before = ids(&wraps_on(&url, &me).await);
+
+        laptop.dm_delete(&hi.id, false).await.unwrap();
+        assert!(laptop.dm().message(&hi.id).await.unwrap().unwrap().deleted);
+        until("gone on the phone too", || async { phone.dm().message(&hi.id).await.unwrap().is_some_and(|m| m.deleted) }).await;
+        let kem = pq.secret.kem();
+        let mut notes = Vec::new();
+        for e in wraps_since(&url, &me, &before).await {
+            let opened = messenger_giftwrap::open(&keys, Some(&kem), &e).expect("a wrap to me opens with the secret");
+            let note = messenger_core::Envelope::parse(&opened.rumor.content).unwrap();
+            if opened.rumor.kind.as_u16() == KIND_OWN_RUMOR && note.t == T_OWN_HIDE {
+                notes.push(opened.hybrid);
+            }
+        }
+        assert_eq!(notes, vec![true], "one note to my devices, in a hybrid wrap");
+        for rt in [laptop, phone, bob] {
             rt.shutdown().await;
         }
     }

@@ -872,6 +872,9 @@ async fn tickets_stop_at_fifty_and_an_open_channel_has_none() {
     }
     assert_eq!(open_tickets(&o, &cid).await.len(), 50, "fifty open at once");
     assert_eq!(m.svc.tickets_held(&cid).await.map(|t| t.held).unwrap_or(0), 50);
+    // Every note of them is an event the relays take.
+    let largest = o.net.wrap_max.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(largest <= crate::testkit::MAX_EVENT_BYTES, "the largest note {largest} bytes");
     // A moderator no longer: his tickets are put out.
     o.svc.act(&o.keys, &cid, OpBody::SetRole { who: pk(&m), role: Role::Member }).await.unwrap_or_else(|e| panic!("role: {e}"));
     w.pump(&[&o, &m]).await;

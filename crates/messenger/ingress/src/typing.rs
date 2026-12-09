@@ -13,22 +13,13 @@ use nostr::prelude::*;
 
 /// Opens a `KIND_TYPING_WRAP` to me: the sender (the signer of the seal)
 /// and the rumor, with the checks of NIP-59 — the outer signature, the
-/// seal a signed kind 13, the rumor's author the seal's signer.
+/// seal a signed kind 13, the rumor's author the seal's signer
+/// (`messenger_giftwrap::open_kind`, the one way a wrap is opened).
+///
+/// A «typing» is sealed with NIP-44 alone (decision D9 of
+/// internal/pq-plan.md): no post-quantum key is offered here, so a content
+/// framed as hybrid under this kind opens for nobody and is dropped — an
+/// ephemeral event is never kept for later.
 pub fn unwrap_typing(keys: &Keys, event: &Event) -> Result<(PublicKey, UnsignedEvent), String> {
-    if event.kind.as_u16() != KIND_TYPING_WRAP {
-        return Err("not a typing wrap".into());
-    }
-    event.verify().map_err(|e| e.to_string())?;
-    let seal = keys.nip44_decrypt(&event.pubkey, &event.content).map_err(|e| e.to_string())?;
-    let seal = Event::from_json(seal).map_err(|e| e.to_string())?;
-    if seal.kind != Kind::Seal {
-        return Err("not a seal".into());
-    }
-    seal.verify().map_err(|e| e.to_string())?;
-    let rumor = keys.nip44_decrypt(&seal.pubkey, &seal.content).map_err(|e| e.to_string())?;
-    let rumor = UnsignedEvent::from_json(rumor).map_err(|e| e.to_string())?;
-    if rumor.pubkey != seal.pubkey {
-        return Err("rumor author does not match seal signer".into());
-    }
-    Ok((seal.pubkey, rumor))
+    messenger_giftwrap::open_kind(keys, None, event, KIND_TYPING_WRAP).map(|opened| (opened.sender, opened.rumor)).map_err(|e| e.to_string())
 }

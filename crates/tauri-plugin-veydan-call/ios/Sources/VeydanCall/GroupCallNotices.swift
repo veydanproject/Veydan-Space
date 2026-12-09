@@ -42,6 +42,10 @@ enum GroupCallNotices {
   /** How long a call on in a group is remembered: longer than any call goes on. */
   private static let keptMs: Int64 = 24 * 60 * 60 * 1000
   private static let defaultsKey = "veydan_call.group_calls"
+  /** The mute of the push plugin in the same defaults (`PushState.mutedKey`): the app wants no push shown. */
+  private static let pushMutedKey = "veydan_push.muted"
+  /** One notice of what waits for the secret: the next one takes its place. */
+  private static let waitsIdentifier = "veydan-call-waits"
   private static var loadedMemory: GroupCallMemory?
 
   private static var memory: GroupCallMemory {
@@ -117,6 +121,40 @@ enum GroupCallNotices {
           callLog("a call is on in a group (\(notice.callId), video=\(notice.video), hidden=\(notice.hidden)): shown=\(shown)")
           done(shown)
         }
+      }
+    }
+  }
+
+  /**
+   * A VoIP push whose wrap waits for the post-quantum secret of the
+   * account: a call or a message, nobody here knows, so nothing rings.
+   * The person is told that something came, as the push handler of
+   * Android tells it ("New message", a tap opens the list of chats), with
+   * the same path of a local notice as a call on in a group. Not while the
+   * app is in front, nor while it has muted pushes, as Android drops both;
+   * one notice at a time, under one identifier, so repeats replace it.
+   */
+  static func somethingCame() {
+    if appInFront() {
+      callLog("a VoIP push that waits for the secret of the account; the app is in front, not shown")
+      return
+    }
+    if UserDefaults.standard.bool(forKey: pushMutedKey) {
+      callLog("a VoIP push that waits for the secret of the account; pushes are muted by the app, not shown")
+      return
+    }
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      guard allowed else { return }
+      let content = UNMutableNotificationContent()
+      content.title = appName()
+      content.body = Strings.newMessage
+      content.sound = .default
+      content.userInfo = ["veydan_push_type": "dm"]
+      let request = UNNotificationRequest(identifier: GroupCallNotices.waitsIdentifier, content: content, trigger: nil)
+      center.add(request) { error in
+        callLog("a VoIP push that waits for the secret of the account: told as something that came, shown=\(error == nil)")
       }
     }
   }

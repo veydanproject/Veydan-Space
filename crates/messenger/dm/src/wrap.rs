@@ -9,16 +9,65 @@
 //!
 //! A wrap says on its outside whether it is worth a push: see
 //! [`crate::pushtags`]. The copy for ourselves never is.
+//!
+//! **To whom a wrap is sealed** (internal/messenger-wire.md §0, «Внешний
+//! слой обёртки»; internal/pq-plan.md §3, decisions D4, D5, D9). The outer
+//! layer of each copy is the hybrid one (ML-KEM-768 beside the npub) when
+//! the post-quantum key of its receiver is known to this device, and
+//! NIP-44 when it is not: [`SealTo`] carries the two keys, the peer's and
+//! mine, and every wrap is made by the one builder of
+//! `messenger_giftwrap`. Which keys are known is asked of the service
+//! (`DmService::seal_to`, `crate::pq`), and the app builds every wrap
+//! through it (`DmService::wrap_as`, `wrap_note`, `wrap_own`, …): there is
+//! no switch that makes a wrap to a known key a NIP-44 one, and a hybrid
+//! seal that fails is the error of the send.
+//!
+//! The functions that take no [`SealTo`] ([`wrap`], [`wrap_as`],
+//! [`wrap_note`], [`wrap_own`], …) build what a client without the layer
+//! builds, both copies under NIP-44: for the tests, where they stand for
+//! another client or an app from before the layer, and for nothing the
+//! app sends (the test `no_classic_wrap_leaves_the_app` holds the list).
+//! «Typing» ([`wrap_typing`]) is NIP-44 always (D9).
 
 use crate::pushtags;
 use crate::peer::DmPeer;
 use messenger_core::envelope::{KIND_PEER_NOTE_RUMOR, KIND_TYPING_WRAP, TAG_SERVER, TYPING_TTL_SECS};
 use messenger_core::outbound::WireEvent;
 use messenger_core::{Envelope, EventId, MessengerError, Result};
+use messenger_giftwrap::KemPublicKey;
 use nostr::key::Keys;
-use nostr::nips::nip44;
-use nostr::nips::nip59::{GiftWrapBuilder, GiftWrapSealBuilder};
 use nostr::prelude::*;
+
+/// The post-quantum keys the copies of a wrap are sealed to, beside the
+/// npubs: the peer's and mine, each as this device knows it. `None`: no
+/// key of that person is known, and that copy is a NIP-44 wrap (D5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SealTo {
+    /// The key of the peer: the copy the peer opens.
+    pub peer: Option<KemPublicKey>,
+    /// The key of my account: my own copy, and a note to my devices.
+    pub me: Option<KemPublicKey>,
+}
+
+impl SealTo {
+    /// No key of anybody: both copies under NIP-44, what a client without
+    /// the layer builds.
+    pub fn classic() -> Self {
+        Self::default()
+    }
+
+    /// How a message sealed to these keys is kept
+    /// (`messenger_store::messages::SEAL_HYBRID`, `SEAL_CLASSICAL`): hybrid
+    /// only when both of its copies are, the peer's and my own; a copy
+    /// under NIP-44 carried its words that way.
+    pub fn word(&self) -> &'static str {
+        if self.peer.is_some() && self.me.is_some() {
+            messenger_store::messages::SEAL_HYBRID
+        } else {
+            messenger_store::messages::SEAL_CLASSICAL
+        }
+    }
+}
 
 pub struct Wrapped {
     pub rumor_id: EventId,
@@ -69,7 +118,21 @@ fn crypto(e: impl std::fmt::Display) -> MessengerError {
     MessengerError::Crypto(e.to_string())
 }
 
-/// A message to `peer`. The same as [`wrap_as`] with [`Wake::Peer`].
+/// Why a wrap was not sealed, as the caller of a send is told: what does
+/// not fit the event of a wrap, in either form of its outer layer
+/// (`messenger_giftwrap::MAX_EVENT_BYTES`: a rumor over
+/// `MAX_RUMOR_BYTES`), is a message too long (the same words as for a
+/// text over [`crate::service::MAX_TEXT_BYTES`]), anything else a failure
+/// of the cryptography. Neither is ever answered by sealing another way.
+pub(crate) fn sealing(e: messenger_giftwrap::SealError) -> MessengerError {
+    match e {
+        messenger_giftwrap::SealError::TooLong(_) => MessengerError::Invalid("message is too long".into()),
+        other => MessengerError::Crypto(other.to_string()),
+    }
+}
+
+/// A message to `peer`. The same as [`wrap_as`] with [`Wake::Peer`]; both
+/// copies under NIP-44 (see the head of the module).
 ///
 /// `peer` is the chat as well as the person (a `&PubKey` is the home
 /// chat): the rumor of a private chat carries `["srv", <server id>]`
@@ -88,7 +151,20 @@ pub fn wrap_as(
     reply_to: Option<&str>,
     wake: Wake,
 ) -> Result<Wrapped> {
-    wrap_kind(keys, &peer.into(), Kind::PrivateDirectMessage.as_u16(), content, created_at, reply_to, wake, Some(Wake::Nobody), None)
+    wrap_as_to(keys, peer, content, created_at, reply_to, wake, &SealTo::classic())
+}
+
+/// [`wrap_as`], each copy sealed to the key `to` names for its receiver.
+pub fn wrap_as_to(
+    keys: &Keys,
+    peer: impl Into<DmPeer>,
+    content: &str,
+    created_at: i64,
+    reply_to: Option<&str>,
+    wake: Wake,
+    to: &SealTo,
+) -> Result<Wrapped> {
+    wrap_kind(keys, &peer.into(), Kind::PrivateDirectMessage.as_u16(), content, created_at, reply_to, wake, Some(Wake::Nobody), None, to)
 }
 
 /// A message to `peer` that wakes the peer as a call ([`Wake::Call`]) and
@@ -96,7 +172,12 @@ pub fn wrap_as(
 /// both wraps): the invitation to a call, which rings a phone now or not
 /// at all. With a self-copy, so my other devices know I called.
 pub fn wrap_expiring(keys: &Keys, peer: impl Into<DmPeer>, content: &str, created_at: i64, expiration: i64) -> Result<Wrapped> {
-    wrap_kind(keys, &peer.into(), Kind::PrivateDirectMessage.as_u16(), content, created_at, None, Wake::Call, Some(Wake::Nobody), Some(expiration))
+    wrap_expiring_to(keys, peer, content, created_at, expiration, &SealTo::classic())
+}
+
+/// [`wrap_expiring`], each copy sealed to the key `to` names for its receiver.
+pub fn wrap_expiring_to(keys: &Keys, peer: impl Into<DmPeer>, content: &str, created_at: i64, expiration: i64, to: &SealTo) -> Result<Wrapped> {
+    wrap_kind(keys, &peer.into(), Kind::PrivateDirectMessage.as_u16(), content, created_at, None, Wake::Call, Some(Wake::Nobody), Some(expiration), to)
 }
 
 /// A note to `peer` that is not a message (a receipt, a reaction, a key): a
@@ -133,8 +214,23 @@ pub fn wrap_note_as(
     peer_wake: Wake,
     self_copy: Option<Wake>,
 ) -> Result<Wrapped> {
+    wrap_note_as_to(keys, peer, content, created_at, expiration, peer_wake, self_copy, &SealTo::classic())
+}
+
+/// [`wrap_note_as`], each copy sealed to the key `to` names for its receiver.
+#[allow(clippy::too_many_arguments)]
+pub fn wrap_note_as_to(
+    keys: &Keys,
+    peer: impl Into<DmPeer>,
+    content: &str,
+    created_at: i64,
+    expiration: Option<i64>,
+    peer_wake: Wake,
+    self_copy: Option<Wake>,
+    to: &SealTo,
+) -> Result<Wrapped> {
     let as_note = |wake: Wake| if wake == Wake::Peer { Wake::Nobody } else { wake };
-    wrap_kind(keys, &peer.into(), KIND_PEER_NOTE_RUMOR, content, created_at, None, as_note(peer_wake), self_copy.map(as_note), expiration)
+    wrap_kind(keys, &peer.into(), KIND_PEER_NOTE_RUMOR, content, created_at, None, as_note(peer_wake), self_copy.map(as_note), expiration, to)
 }
 
 /// `["srv", <id>]` for a rumor of the private chat on `server`.
@@ -146,6 +242,10 @@ fn server_tag(server: Option<&str>) -> Result<Option<Tag>> {
 /// for the push server on it; the copy of a message or an invitation is
 /// quiet ([`Wake::Nobody`]), the copy of a signal that ends a ringing is
 /// marked ([`Wake::CallEnd`]).
+///
+/// `to`: the post-quantum key each copy is sealed to. A copy whose
+/// receiver has a key there is hybrid, and nothing here makes it anything
+/// else; one whose receiver has none is a NIP-44 wrap.
 #[allow(clippy::too_many_arguments)]
 fn wrap_kind(
     keys: &Keys,
@@ -157,6 +257,7 @@ fn wrap_kind(
     wake: Wake,
     self_copy: Option<Wake>,
     expiration: Option<i64>,
+    to: &SealTo,
 ) -> Result<Wrapped> {
     let receiver = PublicKey::from_hex(peer.key.as_hex()).map_err(crypto)?;
     let me = keys.public_key();
@@ -177,7 +278,7 @@ fn wrap_kind(
         .ok_or_else(|| MessengerError::Crypto("rumor has no id".into()))?;
 
     let expiration = expiration.map(|at| Tag::expiration(nostr::types::Timestamp::from_secs(at.max(0) as u64)));
-    let seal = |to: PublicKey, wake: Wake| -> Result<WireEvent> {
+    let seal = |receiver: PublicKey, kem: Option<&KemPublicKey>, wake: Wake| -> Result<WireEvent> {
         let mut outside = Vec::new();
         match wake {
             Wake::Peer => {}
@@ -186,13 +287,13 @@ fn wrap_kind(
             Wake::CallEnd => outside.push(call_tag(CALL_END)?),
         }
         outside.extend(expiration.clone());
-        let gift = GiftWrapBuilder::new(to, rumor.clone()).extra_tags(outside);
-        wire(gift.finalize(keys).map_err(crypto)?)
+        wire(messenger_giftwrap::gift_wrap(keys, &receiver, kem, rumor.clone(), outside).map_err(sealing)?)
     };
-    // A note to oneself is one's own copy, and nothing else: quiet.
-    let to_peer = seal(receiver, if receiver == me { Wake::Nobody } else { wake })?;
+    // A note to oneself is one's own copy, and nothing else: quiet, and
+    // sealed to the key of my account.
+    let to_peer = if receiver == me { seal(me, to.me.as_ref(), Wake::Nobody)? } else { seal(receiver, to.peer.as_ref(), wake)? };
     let to_self = match self_copy {
-        Some(wake) if receiver != me => Some(seal(me, wake)?),
+        Some(wake) if receiver != me => Some(seal(me, to.me.as_ref(), wake)?),
         _ => None,
     };
     Ok(Wrapped { rumor_id, to_peer, to_self })
@@ -209,6 +310,12 @@ pub fn wrap_own(keys: &Keys, content: &str, created_at: i64) -> Result<WireEvent
 /// server's tag as every rumor of a private chat does, and the caller
 /// sends it to that server alone (`peer::to_my_devices`).
 pub fn wrap_own_on(keys: &Keys, content: &str, created_at: i64, server: Option<&str>) -> Result<WireEvent> {
+    wrap_own_on_to(keys, content, created_at, server, None)
+}
+
+/// [`wrap_own_on`], sealed to `kem`, the post-quantum key of my account as
+/// this device knows it (`None`: none known, a NIP-44 wrap).
+pub fn wrap_own_on_to(keys: &Keys, content: &str, created_at: i64, server: Option<&str>, kem: Option<&KemPublicKey>) -> Result<WireEvent> {
     let me = keys.public_key();
     let mut builder = EventBuilder::new(Kind::from(messenger_core::envelope::KIND_OWN_RUMOR), content)
         .tag(Tag::public_key(me))
@@ -216,8 +323,7 @@ pub fn wrap_own_on(keys: &Keys, content: &str, created_at: i64, server: Option<&
     if let Some(tag) = server_tag(server)? {
         builder = builder.tag(tag);
     }
-    let gift = GiftWrapBuilder::new(me, builder.finalize_unsigned(me)).extra_tags([pushtags::silent_tag()?]);
-    wire(gift.finalize(keys).map_err(crypto)?)
+    wire(messenger_giftwrap::gift_wrap(keys, &me, kem, builder.finalize_unsigned(me), vec![pushtags::silent_tag()?]).map_err(sealing)?)
 }
 
 
@@ -229,6 +335,11 @@ pub fn wrap_own_on(keys: &Keys, content: &str, created_at: i64, server: Option<&
 /// minute away), quiet for the push server, expiring with its ttl. No copy
 /// to my devices: they are not the one written to. nostr's NIP-59 builder
 /// makes kind 1059 alone, hence the outer event by hand (2026-10-24).
+///
+/// NIP-44 always, whatever is known of the peer's post-quantum key
+/// (decision D9 of internal/pq-plan.md): it says only that somebody is
+/// writing, lives five seconds, is kept by no relay, and a hybrid seal
+/// would add 1.4 KB to an event sent every few seconds.
 pub fn wrap_typing(keys: &Keys, peer: &DmPeer, created_at: i64) -> Result<WireEvent> {
     let receiver = PublicKey::from_hex(peer.key.as_hex()).map_err(crypto)?;
     let me = keys.public_key();
@@ -241,17 +352,13 @@ pub fn wrap_typing(keys: &Keys, peer: &DmPeer, created_at: i64) -> Result<WireEv
     }
     let mut rumor = builder.finalize_unsigned(me);
     rumor.ensure_id();
-    let seal = GiftWrapSealBuilder::new(rumor, receiver).finalize(keys).map_err(crypto)?;
-    let once = Keys::generate();
-    let content = nip44::encrypt(once.secret_key(), &receiver, seal.as_json(), nip44::Version::default()).map_err(crypto)?;
-    let outer = EventBuilder::new(Kind::from(KIND_TYPING_WRAP), content)
-        .tag(Tag::public_key(receiver))
-        .tag(pushtags::silent_tag()?)
-        .tag(Tag::expiration(nostr::types::Timestamp::from_secs((created_at + TYPING_TTL_SECS).max(0) as u64)))
-        .custom_created_at(at)
-        .finalize(&once)
-        .map_err(crypto)?;
-    wire(outer)
+    let seal = messenger_giftwrap::seal_of(keys, &receiver, rumor).map_err(sealing)?;
+    let tags = vec![
+        Tag::public_key(receiver),
+        pushtags::silent_tag()?,
+        Tag::expiration(nostr::types::Timestamp::from_secs((created_at + TYPING_TTL_SECS).max(0) as u64)),
+    ];
+    wire(messenger_giftwrap::outer(&Keys::generate(), &receiver, None, &seal, Kind::from(KIND_TYPING_WRAP), tags, at).map_err(sealing)?)
 }
 
 fn wire(event: Event) -> Result<WireEvent> {
@@ -538,5 +645,189 @@ mod tests {
         let env = Envelope::parse(&rumor.content).unwrap();
         assert_eq!((env.t.as_str(), env.typing_ttl()), ("typing", TYPING_TTL_SECS));
         assert!(open(&eve).is_err(), "eve cannot open it");
+    }
+
+    fn kem_of(byte: u8) -> messenger_giftwrap::KemSecret {
+        veydan_pq::AccountSecret::from_bytes([byte; 32]).kem()
+    }
+
+    fn event_of(w: &WireEvent) -> Event {
+        serde_json::from_value(w.json.clone()).unwrap()
+    }
+
+    /// The copy `w` is hybrid and opens with `keys` and `kem` together and
+    /// with neither alone; its rumor is `rumor_id`.
+    fn opens_hybrid(w: &WireEvent, keys: &Keys, kem: &messenger_giftwrap::KemSecret, rumor_id: &EventId) {
+        let event = event_of(w);
+        assert!(messenger_giftwrap::is_hybrid(&event.content));
+        assert!(UnwrappedGift::from_gift_wrap(keys, &event).is_err(), "the nsec alone does not open it");
+        assert_eq!(messenger_giftwrap::open(keys, None, &event).unwrap_err(), messenger_giftwrap::Unopened::Sealed);
+        let opened = messenger_giftwrap::open(keys, Some(kem), &event).expect("the nsec and the secret open it");
+        assert_eq!(opened.rumor.compute_id().to_hex(), rumor_id.as_hex());
+    }
+
+    /// The copy `w` is the NIP-44 wrap a client without the layer opens.
+    fn opens_classic(w: &WireEvent, keys: &Keys, rumor_id: &EventId) {
+        let event = event_of(w);
+        assert!(!messenger_giftwrap::is_hybrid(&event.content));
+        let u = UnwrappedGift::from_gift_wrap(keys, &event).expect("nostr's own unwrap");
+        assert_eq!(u.rumor.compute_id().to_hex(), rumor_id.as_hex());
+    }
+
+    /// Each copy is hybrid exactly when its receiver has a key in
+    /// `SealTo`, on every kind of wrap, and its outside is the same in
+    /// both forms.
+    #[test]
+    fn each_copy_is_hybrid_exactly_when_its_receiver_has_a_key() {
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let (alice_kem, bob_kem) = (kem_of(1), kem_of(2));
+        let outside = |w: &WireEvent| -> Vec<Vec<String>> { event_of(w).tags.iter().map(|t| t.clone().to_vec()).collect() };
+        for (peer_key, my_key) in [(false, false), (true, false), (false, true), (true, true)] {
+            let to = SealTo { peer: peer_key.then(|| bob_kem.public_key().clone()), me: my_key.then(|| alice_kem.public_key().clone()) };
+            let wraps = [
+                wrap_as_to(&alice, pk(&bob), "hi", 1_700_000_000, None, Wake::Peer, &to).unwrap(),
+                wrap_expiring_to(&alice, pk(&bob), "ring", 1_700_000_000, 1_700_000_060, &to).unwrap(),
+                wrap_note_as_to(&alice, pk(&bob), "note", 1_700_000_000, Some(1_700_000_600), Wake::CallEnd, Some(Wake::CallEnd), &to).unwrap(),
+            ];
+            let classic = [
+                wrap_as(&alice, pk(&bob), "hi", 1_700_000_000, None, Wake::Peer).unwrap(),
+                wrap_expiring(&alice, pk(&bob), "ring", 1_700_000_000, 1_700_000_060).unwrap(),
+                wrap_note_as(&alice, pk(&bob), "note", 1_700_000_000, Some(1_700_000_600), Wake::CallEnd, Some(Wake::CallEnd)).unwrap(),
+            ];
+            for (w, plain) in wraps.iter().zip(&classic) {
+                let mine = w.to_self.as_ref().unwrap();
+                match peer_key {
+                    true => opens_hybrid(&w.to_peer, &bob, &bob_kem, &w.rumor_id),
+                    false => opens_classic(&w.to_peer, &bob, &w.rumor_id),
+                }
+                match my_key {
+                    true => opens_hybrid(mine, &alice, &alice_kem, &w.rumor_id),
+                    false => opens_classic(mine, &alice, &w.rumor_id),
+                }
+                // What a relay and a push server read is what they read.
+                assert_eq!(outside(&w.to_peer), outside(&plain.to_peer));
+                assert_eq!(outside(mine), outside(plain.to_self.as_ref().unwrap()));
+                assert_eq!(event_of(&w.to_peer).kind, Kind::GiftWrap);
+            }
+            let own = wrap_own_on_to(&alice, "{}", 1_700_000_000, Some("0123456789abcdef"), to.me.as_ref()).unwrap();
+            let own_id = EventId::parse(&messenger_giftwrap::open(&alice, Some(&alice_kem), &event_of(&own)).unwrap().rumor.compute_id().to_hex()).unwrap();
+            match my_key {
+                true => opens_hybrid(&own, &alice, &alice_kem, &own_id),
+                false => opens_classic(&own, &alice, &own_id),
+            }
+            assert_eq!(outside(&own), outside(&wrap_own_on(&alice, "{}", 1_700_000_000, Some("0123456789abcdef")).unwrap()));
+        }
+    }
+
+    /// A wrap to my own key is my copy and nothing else: sealed to the
+    /// key of my account, whatever `SealTo` says of the peer.
+    #[test]
+    fn a_message_to_myself_is_sealed_to_the_key_of_my_account() {
+        let alice = Keys::generate();
+        let (mine, other) = (kem_of(1), kem_of(2));
+        let to = SealTo { peer: Some(other.public_key().clone()), me: Some(mine.public_key().clone()) };
+        let w = wrap_as_to(&alice, pk(&alice), "a note to myself", 1_700_000_000, None, Wake::Peer, &to).unwrap();
+        assert!(w.to_self.is_none());
+        opens_hybrid(&w.to_peer, &alice, &mine, &w.rumor_id);
+        assert!(messenger_giftwrap::open(&alice, Some(&other), &event_of(&w.to_peer)).is_err());
+        let plain = wrap_as_to(&alice, pk(&alice), "a note to myself", 1_700_000_000, None, Wake::Peer, &SealTo { peer: Some(other.public_key().clone()), me: None }).unwrap();
+        opens_classic(&plain.to_peer, &alice, &plain.rumor_id);
+    }
+
+    /// «Typing» is a NIP-44 wrap whatever is known of the peer (decision
+    /// D9): it takes no key, and what it makes is what it made.
+    #[test]
+    fn a_typing_stays_under_nip44() {
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let event = event_of(&wrap_typing(&alice, &DmPeer::home(pk(&bob)), 1_700_000_000).unwrap());
+        assert!(!messenger_giftwrap::is_hybrid(&event.content));
+        assert!(event.content.len() < messenger_giftwrap::HYBRID_OVERHEAD_CHARS, "lighter than the hybrid layer alone: {}", event.content.len());
+        let opened = messenger_giftwrap::open_kind(&bob, None, &event, KIND_TYPING_WRAP).unwrap();
+        assert!(!opened.hybrid);
+        assert_eq!(opened.sender, alice.public_key());
+    }
+
+    /// The largest text a message may carry (`MAX_TEXT_BYTES`) fits the
+    /// hybrid wrap on both copies, within what a relay takes for one
+    /// event (128 KiB). So does everything else a NIP-44 wrap carries: the
+    /// same text with as many characters JSON escapes as make the largest
+    /// rumor an event holds (`MAX_RUMOR_BYTES`), which the hybrid form
+    /// did not hold before the extended length. One escape more fits no
+    /// event and is refused as too long whatever the keys known — neither
+    /// sent under NIP-44 in place of the hybrid seal, nor built as a
+    /// NIP-44 wrap no relay would take.
+    #[test]
+    fn what_a_nip44_wrap_carries_the_hybrid_wrap_carries_and_what_fits_neither_is_refused() {
+        use crate::service::MAX_TEXT_BYTES;
+        use messenger_giftwrap::{MAX_EVENT_BYTES, MAX_RUMOR_BYTES};
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let (alice_kem, bob_kem) = (kem_of(1), kem_of(2));
+        let to = SealTo { peer: Some(bob_kem.public_key().clone()), me: Some(alice_kem.public_key().clone()) };
+        let text = "a".repeat(MAX_TEXT_BYTES);
+        let content = Envelope::text(&text).encode();
+        let w = wrap_as_to(&alice, pk(&bob), &content, 1_700_000_000, Some(&"ab".repeat(32)), Wake::Peer, &to).unwrap();
+        let mine = w.to_self.as_ref().unwrap();
+        opens_hybrid(&w.to_peer, &bob, &bob_kem, &w.rumor_id);
+        opens_hybrid(mine, &alice, &alice_kem, &w.rumor_id);
+        let opened = messenger_giftwrap::open(&bob, Some(&bob_kem), &event_of(&w.to_peer)).unwrap();
+        assert_eq!(Envelope::parse(&opened.rumor.content).unwrap().str_field("text"), Some(text.as_str()));
+        for copy in [&w.to_peer, mine] {
+            let bytes = copy.json.to_string().len();
+            assert!((70_000..90_000).contains(&bytes), "{bytes}");
+            assert!(bytes < 128 * 1024, "a relay takes it");
+        }
+        // The NIP-44 copy of the same message is 1452 characters less.
+        let plain = wrap_as(&alice, pk(&bob), &content, 1_700_000_000, Some(&"ab".repeat(32)), Wake::Peer).unwrap();
+        assert_eq!(
+            event_of(&w.to_peer).content.len(),
+            event_of(&plain.to_peer).content.len() + messenger_giftwrap::HYBRID_OVERHEAD_CHARS
+        );
+
+        // 32 KiB of which so many are line breaks that the rumor is the
+        // largest there is: a line break is one byte of the text and
+        // three of the JSON of the rumor (the envelope is escaped twice).
+        let rumor_bytes = |text: &str| {
+            let w = wrap_as(&alice, pk(&bob), &Envelope::text(text).encode(), 1_700_000_000, None, Wake::Peer).unwrap();
+            let opened = messenger_giftwrap::open(&bob, None, &event_of(&w.to_peer)).unwrap();
+            opened.rumor.as_json().len()
+        };
+        let with_breaks = |breaks: usize| "\n".repeat(breaks) + &"a".repeat(MAX_TEXT_BYTES - breaks);
+        let room = MAX_RUMOR_BYTES - rumor_bytes(&with_breaks(0));
+        assert_eq!(room % 2, 0, "the test counts on two bytes a line break");
+        let (most, over) = (with_breaks(room / 2), with_breaks(room / 2 + 1));
+        assert!(room / 2 > 12_000, "{room}: thousands of line breaks more than the 65535 bytes of a seal held");
+        assert_eq!(rumor_bytes(&most), MAX_RUMOR_BYTES);
+        let forms = [
+            SealTo::classic(),
+            SealTo { peer: Some(bob_kem.public_key().clone()), me: None },
+            SealTo { peer: None, me: Some(alice_kem.public_key().clone()) },
+            SealTo { peer: Some(bob_kem.public_key().clone()), me: Some(alice_kem.public_key().clone()) },
+        ];
+        for to in &forms {
+            let w = wrap_as_to(&alice, pk(&bob), &Envelope::text(&most).encode(), 1_700_000_000, None, Wake::Peer, to).unwrap();
+            let mine = w.to_self.as_ref().unwrap();
+            match &to.peer {
+                Some(_) => opens_hybrid(&w.to_peer, &bob, &bob_kem, &w.rumor_id),
+                None => opens_classic(&w.to_peer, &bob, &w.rumor_id),
+            }
+            match &to.me {
+                Some(_) => opens_hybrid(mine, &alice, &alice_kem, &w.rumor_id),
+                None => opens_classic(mine, &alice, &w.rumor_id),
+            }
+            let opened = messenger_giftwrap::open(&bob, Some(&bob_kem), &event_of(&w.to_peer)).unwrap();
+            assert_eq!(Envelope::parse(&opened.rumor.content).unwrap().str_field("text"), Some(most.as_str()));
+            for copy in [&w.to_peer, mine] {
+                let bytes = copy.json.to_string().len();
+                assert!((100_000..=MAX_EVENT_BYTES).contains(&bytes), "{bytes}");
+            }
+            // One line break more: too long, in every form alike.
+            match wrap_as_to(&alice, pk(&bob), &Envelope::text(&over).encode(), 1_700_000_000, None, Wake::Peer, to) {
+                Err(MessengerError::Invalid(why)) => assert_eq!(why, "message is too long"),
+                other => panic!("{to:?}: {:?}", other.map(|w| w.rumor_id)),
+            }
+        }
+        // The builders without a key, and a note to my devices, the same.
+        assert!(matches!(wrap_as(&alice, pk(&bob), &Envelope::text(&over).encode(), 1_700_000_000, None, Wake::Peer), Err(MessengerError::Invalid(why)) if why == "message is too long"));
+        assert!(matches!(wrap_own(&alice, &Envelope::text(&over).encode(), 1_700_000_000), Err(MessengerError::Invalid(why)) if why == "message is too long"));
     }
 }

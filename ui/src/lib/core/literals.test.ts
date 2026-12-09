@@ -155,10 +155,11 @@ describe('English literals in markup', () => {
 // closed while it was open (the notes drawer, New note, the media viewer).
 // A backdrop takes the frame's tokens (STYLEGUIDE.md, "Modals & drawers").
 describe('full-window backdrops', () => {
-  /** The frame itself, the start error screen (no frame yet) and the inspector. */
+  /** The frame itself, the start error screen (no frame yet), the screen of a required update
+   *  (inside the frame on a computer: `framed` makes it static there) and the inspector. */
   const FRAME = [
     /^lib\/core\/desktop\/(WindowFrame|ResizeHandles)\.svelte$/,
-    /^lib\/core\/StartErrorScreen\.svelte$/,
+    /^lib\/core\/(StartErrorScreen|UpdateRequiredScreen)\.svelte$/,
     /^lib\/core\/inspector\//,
   ];
   it('stay inside the window frame', () => {

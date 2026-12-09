@@ -28,6 +28,9 @@ enum {
   VEYDAN_SHARE_NO_IDENTITY = 2,
   /* Anything else; `veydan_share_error` says what. */
   VEYDAN_SHARE_ERROR = 3,
+  /* Wrong secrets in a row: the lock tries none for now, the one given
+   * included. `veydan_share_error` is the seconds left, in digits. */
+  VEYDAN_SHARE_WAIT = 4,
 };
 
 /* The stage a send is at, for the progress of the extension. */

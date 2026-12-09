@@ -1,0 +1,70 @@
+{
+  "note": "Golden set of the seal of the origin of a Veydan Cloud sync vault (internal/cloud-recovery.md 14.2, finding C3; generation, lived and revision since the third review, C1 and C2). Fixed inputs: the account and the secret of recovery-v2.json. k_pq is the label vault/1 of the account secret of the generation (HKDF-SHA256 of it, salt veydan-pq); key = HKDF-SHA256(salt veydan-vault-origin/1, ikm k_pq, info 0x01 || npub || generation (u32, big-endian)), 32 bytes; mac = HMAC-SHA256(key, claim); claim = \"veydan-vault-origin/1\" || 0x00 || vault id (16 bytes) || len(kind) (1 byte) || kind || moves (u32, big-endian) || generation (u32, big-endian: the generation the manifest is wrapped under, here the one of the seal) || lived (u32, big-endian: the lowest generation the vault ever lived under) || revision (u32, big-endian: one more at each new seal of the same vault) || number of ancestors (u16, big-endian) || ancestors (16 bytes each, the nearest first) || number of exposed words (u16, big-endian) || for each word in the order of its bytes: len(why) (1 byte) || why || at (u64, big-endian). Changes only with a version of the construction. Recomputed by other code: python3 crates/recovery/golden/check-openssl.py",
+  "version": 1,
+  "inputs": {
+    "pqs_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "npub_hex": "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c"
+  },
+  "k_pq_hex": "03a5e789f9cc91d60bad4bc3aaa7ad9f08074dc2dceb023cd7c3d0342ea71d63",
+  "vectors": [
+    {
+      "generation": 1,
+      "vault_id": "000102030405060708090a0b0c0d0e0f",
+      "kind": "born",
+      "moves": 0,
+      "lived": 1,
+      "revision": 0,
+      "ancestors": [],
+      "exposed": [],
+      "info_hex": "0124653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00000001",
+      "key_hex": "5421db589c5ecce153f243dee990137d19a83d12caf3df87079f95c334f5d319",
+      "claim_hex": "76657964616e2d7661756c742d6f726967696e2f3100000102030405060708090a0b0c0d0e0f04626f726e0000000000000001000000010000000000000000",
+      "mac_hex": "876b36611e42902f875e246de3c88124655be3e3d952170f3ca19973d3954de2"
+    },
+    {
+      "generation": 2,
+      "vault_id": "000102030405060708090a0b0c0d0e0f",
+      "kind": "rewrapped",
+      "moves": 0,
+      "lived": 1,
+      "revision": 3,
+      "ancestors": [],
+      "exposed": [
+        [
+          "pq_reset",
+          1796400100
+        ],
+        [
+          "escrow_shares",
+          1796400000
+        ]
+      ],
+      "info_hex": "0124653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00000002",
+      "key_hex": "802d0ae3904a509f828fa00d03fec00e1c4ef815e488753d4b61f1008f7114e2",
+      "claim_hex": "76657964616e2d7661756c742d6f726967696e2f3100000102030405060708090a0b0c0d0e0f0972657772617070656400000000000000020000000100000003000000020d657363726f775f736861726573000000006b12e3800870715f7265736574000000006b12e3e4",
+      "mac_hex": "c7aa440851185dbcd2e19c5c371616aefd56ee0e3c646ace2a586c132b3905c2"
+    },
+    {
+      "generation": 65536,
+      "vault_id": "000102030405060708090a0b0c0d0e0f",
+      "kind": "moved",
+      "moves": 2,
+      "lived": 2,
+      "revision": 1,
+      "ancestors": [
+        "f0e0d0c0b0a090807060504030201000",
+        "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+      ],
+      "exposed": [
+        [
+          "escrow_shares",
+          5
+        ]
+      ],
+      "info_hex": "0124653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00010000",
+      "key_hex": "ab3a5b1a492790560229b3ff5ac87e2a0fc97f0f111f4b70779a169f8f99e5e3",
+      "claim_hex": "76657964616e2d7661756c742d6f726967696e2f3100000102030405060708090a0b0c0d0e0f056d6f766564000000020001000000000002000000010002f0e0d0c0b0a090807060504030201000a0a1a2a3a4a5a6a7a8a9aaabacadaeaf00010d657363726f775f7368617265730000000000000005",
+      "mac_hex": "e5c591503d3574178f675871df5591c6028ccea75bd5916b8daafe1a08c89b0d"
+    }
+  ]
+}

@@ -179,10 +179,11 @@ async fn holds(state: &TestStates) -> Value {
         }
         let mut rows_of = Map::new();
         for (id, mut payload) in rows::read_rows(db, table).await.unwrap() {
-            // The column 5.x adds to the key row (platform-spec 8.1); 4.0.7 held none.
+            // The columns 5.x adds to the key row (platform-spec 8.1); 4.0.7 held none.
             if table.spec.entity == "password_vault" {
                 if let Some(map) = payload.as_object_mut() {
                     map.remove("recovery_version");
+                    map.remove("recovery_holder");
                 }
             }
             rows_of.insert(id, payload);
@@ -523,11 +524,14 @@ async fn what_space_publishes_carries_every_key_of_4_0_7() {
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| panic!("{entity} {id} is not published"));
-            // Every key of 4.0.7 plus `recovery_version` (platform-spec 8.1): the
-            // rows 4.0.7 wrote are of version 1, the default of the column.
+            // Every key of 4.0.7 plus `recovery_version` and `recovery_holder`
+            // (platform-spec 8.1): the rows 4.0.7 wrote are of version 1 and
+            // held by nobody, the defaults of the columns.
             if entity == "password_vault" {
                 let version = ours.as_object_mut().and_then(|m| m.remove("recovery_version"));
                 assert_eq!(version, Some(Value::from(1)), "{entity} {id}");
+                let holder = ours.as_object_mut().and_then(|m| m.remove("recovery_holder"));
+                assert_eq!(holder, Some(Value::from(0)), "{entity} {id}");
             }
             assert_eq!(ours, op.payload, "{entity} {id}");
         }

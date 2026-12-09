@@ -31,6 +31,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
   private static let ok: Int32 = 0
   private static let locked: Int32 = 1
   private static let noIdentity: Int32 = 2
+  private static let wait: Int32 = 4
   private static let stageUploading: Int32 = 2
   private static let stageSending: Int32 = 3
   private static let stageDone: Int32 = 4
@@ -130,7 +131,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
   }
 
   private func takeItems() {
-    guard let inbox = Self.newInbox() else { return fail("no app group") }
+    guard let inbox = Self.newInbox() else { return fail(ShareErrorWords.sentence(for: nil)) }
     self.inbox = inbox
     let group = DispatchGroup()
     var texts: [String] = []
@@ -211,7 +212,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
   // MARK: - The messenger
 
   private func open(secret: String?) {
-    guard let dataDir = Self.dataDir else { return fail("no app group") }
+    guard let dataDir = Self.dataDir else { return fail(ShareErrorWords.sentence(for: nil)) }
     busy = true
     work.async { [weak self] in
       let code = veydan_share_open(dataDir.path, secret)
@@ -237,10 +238,13 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
           self.table.reloadData()
         case Self.locked:
           self.askSecret(wrong: secret != nil)
+        case Self.wait:
+          // Wrong secrets in a row: the lock tries none for now; `why` is the seconds left.
+          self.askSecret(wrong: false, wait: Int(why ?? "") ?? 1)
         case Self.noIdentity:
           self.fail(NSLocalizedString("share_no_identity", comment: ""))
         default:
-          self.fail(why ?? NSLocalizedString("share_failed", comment: ""))
+          self.fail(ShareErrorWords.sentence(for: why))
         }
       }
     }
@@ -252,8 +256,9 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     return String(cString: raw)
   }
 
-  private func askSecret(wrong: Bool) {
-    let alert = UIAlertController(title: NSLocalizedString("share_locked_title", comment: ""), message: NSLocalizedString("share_locked_text", comment: ""), preferredStyle: .alert)
+  private func askSecret(wrong: Bool, wait: Int? = nil) {
+    let text = wait.map { String(format: NSLocalizedString("share_locked_wait", comment: ""), $0) } ?? NSLocalizedString("share_locked_text", comment: "")
+    let alert = UIAlertController(title: NSLocalizedString("share_locked_title", comment: ""), message: text, preferredStyle: .alert)
     alert.addTextField { field in
       field.placeholder = NSLocalizedString("share_locked_field", comment: "")
       field.isSecureTextEntry = true
@@ -295,7 +300,7 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
           self.progress.isHidden = true
           self.sendButton.isEnabled = true
           self.table.isUserInteractionEnabled = true
-          let alert = UIAlertController(title: NSLocalizedString("share_failed", comment: ""), message: why, preferredStyle: .alert)
+          let alert = UIAlertController(title: NSLocalizedString("share_failed", comment: ""), message: ShareErrorWords.sentence(for: why), preferredStyle: .alert)
           alert.addAction(UIAlertAction(title: "OK", style: .default))
           self.present(alert, animated: true)
         }
@@ -366,3 +371,28 @@ final class ShareViewController: UIViewController, UITableViewDataSource, UITabl
     tableView.reloadData()
   }
 }
+
+// MARK: - The words of a refusal
+
+// BEGIN ShareErrorWords (scripts read this block to test it: Foundation only)
+/// What a refusal of crates/share-ext says, in the person's words (row 199 of internal/pq-plan.md). The Rust error
+/// is English for a developer (`invalid input: pq_peer_key_unknown`, `no data file at …`) and never reaches the
+/// screen: the protection refusals of a send have sentences of their own, which say to try again in a minute (the
+/// key of the person or of this device could not be checked with the network yet), and anything else has one
+/// sentence that only says it failed. Nothing is retried here: the sheet stays, with Send, for the person to try.
+enum ShareErrorWords {
+  /// The key in Localizable.strings for the last error of crates/share-ext.
+  static func key(for why: String?) -> String {
+    guard let why = why, let found = why.range(of: "\\bpq_[a-z_]+", options: .regularExpression) else { return "share_err_other" }
+    switch why[found] {
+    case "pq_peer_key_unknown": return "share_err_pq_peer"
+    case "pq_own_key_unknown": return "share_err_pq_own"
+    default: return "share_err_pq"
+    }
+  }
+
+  static func sentence(for why: String?) -> String {
+    NSLocalizedString(key(for: why), comment: "")
+  }
+}
+// END ShareErrorWords

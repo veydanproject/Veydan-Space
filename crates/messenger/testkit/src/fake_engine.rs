@@ -110,6 +110,10 @@ pub struct FakeEngine {
     /// The frames of every session, by its id: this side's own and the far
     /// end's, for the tests to push into and the core to read.
     frames: Arc<Mutex<HashMap<u32, Frames>>>,
+    /// What a linked session says of its key exchange
+    /// ([`Session::post_quantum`]); `None`, an engine that cannot tell,
+    /// by default.
+    post_quantum: Arc<Mutex<Option<bool>>>,
 }
 
 struct Frames {
@@ -141,7 +145,14 @@ impl FakeEngine {
             camera_fails: Arc::new(AtomicBool::new(false)),
             gathering_ends: Arc::new(AtomicBool::new(true)),
             frames: Arc::default(),
+            post_quantum: Arc::default(),
         }
+    }
+
+    /// What a session linked to its peer says of its key exchange from now
+    /// on (an unlinked one says `None`, as before the handshake).
+    pub fn set_post_quantum(&self, value: Option<bool>) {
+        *self.post_quantum.lock().unwrap() = value;
     }
 
     /// Whether an answer connects the two sessions (it does by default).
@@ -507,6 +518,11 @@ impl Session for FakeSession {
     async fn set_video_bitrate(&self, max_kbps: Option<u32>) -> Result<()> {
         self.with_record(|r| r.video_bitrate.push(max_kbps));
         Ok(())
+    }
+
+    async fn post_quantum(&self) -> Option<bool> {
+        self.engine.fabric.lock().unwrap().sessions.get(&self.id)?.linked?;
+        *self.engine.post_quantum.lock().unwrap()
     }
 
     fn video_frames(&self, track: VideoTrack) -> Option<broadcast::Receiver<Arc<VideoFrame>>> {

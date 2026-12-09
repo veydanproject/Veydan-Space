@@ -1,0 +1,32 @@
+-- SPDX-FileCopyrightText: 2026 Veydan Project
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- Additional terms of the licence (its section 7): NOTICE.md
+--
+-- How the gift wrap of a personal message was sealed, kept with the
+-- message (internal/messenger-wire.md §0, «Вид обёртки у сообщения»;
+-- internal/pq-plan.md §11, row 137): the mark «protected» of a chat is
+-- not claimed over a message that travelled under NIP-44 alone.
+--
+--   seal   ``          not known: a row written before this column, a
+--                      message read again from the archive (the archive
+--                      keeps the rumor, not its wrap), my message made on
+--                      another device whose copy to me was hybrid (its
+--                      copy to the peer is not seen here), a message of a
+--                      group, a line the app wrote itself
+--          `hybrid`    incoming: the wrap that brought it was the hybrid
+--                      one (ML-KEM-768 beside the npub); mine, made here:
+--                      both of its copies, the peer's and my own, were
+--          `classical` incoming: the wrap was a NIP-44 one; mine: a copy
+--                      of it was (made here: the peer's or my own; made on
+--                      another device: the copy to me)
+--
+-- A second copy of a message, or an edit of it, that came under NIP-44
+-- makes the row `classical`; nothing makes a `classical` row anything else
+-- (`messenger_store::messages::note_seal`).
+--
+-- The index is for the one question of the mark of a chat: how the newest
+-- message of a person came (`messages::last_incoming_seal`). Rows whose
+-- seal is not known are not in it.
+
+ALTER TABLE msg_messages ADD COLUMN seal TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS msg_messages_seal_in ON msg_messages(sender_pubkey, created_at) WHERE direction = 'in' AND seal <> '';

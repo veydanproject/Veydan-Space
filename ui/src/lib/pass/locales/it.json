@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Nessuno",
     "pw_field_tags": "Tag",
     "pw_btn_generate": "Genera",
-    "pw_btn_reveal": "Mostra",
-    "pw_btn_hide": "Nascondi",
     "pw_autohide_in": "Si nasconde tra {n} s",
     "pw_delete_confirm": "Eliminare la password “{name}”?",
     "pw_discard_confirm": "Scartare le modifiche?",

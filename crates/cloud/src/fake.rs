@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms of the licence (its section 7): NOTICE.md
 
-//! A fake of `/cloud/v1/` and `GET /vault/v1/usage` on loopback (axum), the
+//! A fake of `/cloud/v1/`, `GET /vault/v1/usage`, the objects of
+//! `/vault/v1/o` and the escrow of `/vault/v1/escrow/` on loopback (axum), the
 //! seams around the client (`Http` over reqwest, a `Signer` of one fixed
 //! identity, a box of the lock in memory, a lock to confirm with) and a
 //! mock app that has them all: what the tests of the module run against.
@@ -15,7 +16,7 @@
 // A refusal of the fake is the answer itself, returned as it is.
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,13 +31,14 @@ use tauri::Manager;
 use veydan_recovery::pow;
 use veydan_shell::seams::{
     code, CloudError, CloudReach, Http, HttpRequest, HttpResponse, LockBox, LockConfirm,
-    SeamFuture, Signer, TempKey, WireEvent,
+    SeamFuture, Signer, StorageHost, TempKey, VaultHosts, WireEvent,
 };
 use zeroize::Zeroizing;
 
 use crate::activate::Activation;
 use crate::api::{CloudApi, HttpCloud};
 use crate::delete::LockGate;
+use crate::escrow::testing::rules;
 use crate::nip98::hex;
 
 /// The key the fake signs its challenges with.
@@ -59,7 +61,8 @@ fn npub() -> String {
 
 #[derive(Default)]
 struct Server {
-    base: String,
+    /// The hosts in front of this one server, as in production: two.
+    bases: Vec<String>,
     d: u8,
     /// What `POST …/recovery/request` requires beyond the challenge's `d`.
     required: u8,
@@ -74,11 +77,43 @@ struct Server {
     requests: u64,
     last_path: Option<String>,
     open: Option<Value>,
-    /// The recovery config of the identity, `{k, n, generation}`.
+    /// The recovery config of the identity, `{k, n, generation, set_hash}`.
     config: Option<Value>,
     /// A request needs a config (`404 not_configured` else), as the server
     /// says; off by default so that the tests of the client need none.
     strict_config: bool,
+    /// A vcloud before 0.4.2: no `set_hash` (5.1, 5.2), no `abandon` (5.5a).
+    older: bool,
+    /// So many `PUT …/recovery/config` find another device's write of the
+    /// same generation made a moment before (two devices that read one
+    /// floor and took one generation).
+    raced: u32,
+    /// So many `PUT …/recovery/config` are written and their answer lost
+    /// (a gateway that failed after the server wrote).
+    lost: u32,
+    /// The `deal` of the config recorded (5.1, 0.4.2).
+    deal: Option<String>,
+    /// So many `PUT …/recovery/config` never reach the server (a gateway
+    /// that timed out before it): nothing is written.
+    dropped: u32,
+    /// What the next `PUT …/recovery/config` meet, one each, before the
+    /// counters above ([`Fake::script_config`]).
+    config_script: VecDeque<ConfigStep>,
+    /// `DELETE …/recovery/config` fails on the server (`500`).
+    refuse_deletes: bool,
+    /// So many answers to `DELETE …/recovery/config` are lost after it.
+    lost_deletes: u32,
+    /// The config is answered under another generation than written (a
+    /// server that went wrong).
+    answer_other_generation: bool,
+    /// How many requests of recovery were made: each has an id of its own,
+    /// as the server's (16 random bytes).
+    requests_made: u8,
+    /// So many `POST …/recovery/request` are made and their answer lost (a
+    /// gateway that failed after the server opened the request).
+    lost_requests: u32,
+    unserved_requests: u32,
+    lost_abandons: u32,
     nonce_r: u8,
     /// The fake's clock minus the real one, in seconds.
     skew: i64,
@@ -92,6 +127,50 @@ struct Server {
     web_sessions: Vec<Value>,
     /// Actions of the cabinet waiting for the app, by id: their state.
     web_actions: HashMap<String, String>,
+    /// The escrows at this host by address, as `PUT /vault/v1/escrow/…`
+    /// left them.
+    escrows: HashMap<String, Vec<u8>>,
+    /// Their addresses as they were first written (the «latest» of a
+    /// write without the words, the order of `GET /vault/v1/usage?escrow=1`).
+    escrow_order: Vec<String>,
+    /// The escrows of the last count of the account, and when it was:
+    /// the line `escrow` of `GET /vault/v1/usage` and its `reconciled_at`
+    /// are of that count, as vstore's (sixth review, 10). None: never
+    /// counted; the first `usage` counts, as vstore's `ensure_counters`.
+    counted_escrow: Option<u64>,
+    reconciled_at: u64,
+    /// A `PUT` of an escrow is refused with this word, as vstore refuses
+    /// one over the quota.
+    escrow_refused: Option<String>,
+    /// How many `PUT`s of an escrow were refused so.
+    escrow_refusals: u64,
+    /// What the host tells of the escrows of the account
+    /// (`GET /vault/v1/usage?escrow=1`).
+    escrow_told: Told,
+    /// The objects of the sync vault of the account (`/vault/v1/o`,
+    /// spec/vstore.md §5): their bytes and when they were written.
+    objects: BTreeMap<String, (Vec<u8>, u64)>,
+    /// The host is one of before 0.4.2: its listing tells no times.
+    objects_undated: bool,
+    /// Every request of an object is answered with this status.
+    objects_fail: Option<u16>,
+    /// `layout` of `GET /vault/v1/usage`; 0: an older host, not sent.
+    layout: u32,
+    /// `state` of `GET /vault/v1/usage`; none: `free`.
+    usage_state: Option<String>,
+}
+
+/// [`Server::escrow_told`].
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// Every record of the account, for every host of the bucket.
+    #[default]
+    Whole,
+    /// Its own rows alone, and it has none of this account
+    /// (`across_hosts: false`): the lists of the bucket are not whole yet.
+    OwnRows,
+    /// Nothing: a vstore before 0.4.2 answers without `escrow`.
+    Nothing,
 }
 
 impl Server {
@@ -99,9 +178,29 @@ impl Server {
     fn clock(&self) -> u64 {
         u64::try_from(now() as i64 + self.skew).unwrap_or(0)
     }
+
+    /// The count of the account, as vstore's reconciliation makes it.
+    fn reconcile(&mut self) {
+        self.counted_escrow = Some(self.escrows.len() as u64);
+        self.reconciled_at = self.clock();
+    }
 }
 
 /// The fake server, with the counters a test reads.
+/// What one `PUT …/recovery/config` meets ([`Fake::script_config`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigStep {
+    /// Written, and the gateway in front of the host times out: the client
+    /// asks the next host.
+    Lost,
+    /// Not written: the server refuses with this status and word.
+    Refused(u16, &'static str),
+    /// Written, and answered `401 auth_replay`: the request was carried
+    /// twice (a route that changed under it), the first copy was served
+    /// and the answer of the second came back.
+    Replayed,
+}
+
 pub struct Fake {
     server: Arc<Mutex<Server>>,
     down: Arc<AtomicBool>,
@@ -160,7 +259,14 @@ fn signer_of(
             .find(|t| t.first().map(String::as_str) == Some(name))
             .and_then(|t| t.get(1).cloned())
     };
-    let url = format!("{}{}", server.base, uri);
+    // Each host checks its own URL: the one the request came to.
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let base = format!("http://{host}");
+    if !server.bases.contains(&base) {
+        // A host this server is not: the URL signed is not its own.
+        return Err(refuse(401, "auth_url_mismatch", json!({})));
+    }
+    let url = format!("{base}{uri}");
     if event.kind != 27235 {
         return Err(refuse(401, "auth_invalid", json!({})));
     }
@@ -272,7 +378,7 @@ fn account_of(plan: &str) -> Value {
         "limits": limits_of(plan),
         "usage": { "as_of": 1791010000u64, "vault": { "files_bytes": 1234567, "text_bytes": 45678 },
                    "media": { "upload_today_bytes": 0, "storage_bytes": 7340032 } },
-        "recovery": { "configured": false, "k": null, "n": null, "generation": null },
+        "recovery": { "configured": false },
         "last_seen_at": now(), "server_time": now(),
         "retention": { "days": 14, "chosen": null, "plan_days": 14, "min": 3, "max": 14,
                        "steps": [3, 7, 14] },
@@ -293,6 +399,11 @@ fn retained(mut account: Value, chosen: Option<u64>) -> Value {
 fn timed(server: &Server, account: &Value) -> Value {
     let mut account = account.clone();
     account["server_time"] = json!(server.clock());
+    // As the server: `recovery` is the config of the trusted people.
+    account["recovery"] = match &server.config {
+        Some(c) => json!({ "configured": true, "k": c["k"], "n": c["n"], "generation": c["generation"] }),
+        None => json!({ "configured": false }),
+    };
     account
 }
 
@@ -359,7 +470,19 @@ async fn answer(
         ("GET", "/cloud/v1/account") => match signed(&s) {
             Err(r) => r,
             Ok(_) => match &s.account {
-                Some(account) => ok(200, timed(&s, account)),
+                Some(account) => {
+                    // 4.3: `recovery` is the config of the identity.
+                    let mut account = timed(&s, account);
+                    if let Some(c) = &s.config {
+                        account["recovery"] =
+                            json!({ "configured": true, "k": c["k"], "n": c["n"], "generation": c["generation"] });
+                        // 0.4.2: the `deal` recorded, absent when none.
+                        if let Some(deal) = s.deal.as_ref().filter(|_| !s.older) {
+                            account["recovery"]["deal"] = json!(deal);
+                        }
+                    }
+                    ok(200, account)
+                }
                 None => refuse(404, "not_activated", json!({})),
             },
         },
@@ -450,31 +573,170 @@ async fn answer(
                     return refuse(400, "bad_request", json!({}));
                 }
                 let generation = json_body["generation"].as_u64().unwrap_or(0);
-                if let Some(known) = s.config.as_ref().and_then(|c| c["generation"].as_u64()) {
-                    if generation < known {
-                        return refuse(409, "generation_stale", json!({ "generation": known }));
-                    }
+                let step = s.config_script.pop_front();
+                if let Some(ConfigStep::Refused(status, word)) = step {
+                    return refuse(status, word, json!({}));
                 }
-                let config =
-                    json!({ "k": k, "n": n, "generation": generation, "updated_at": now() });
+                if step == Some(ConfigStep::Lost) {
+                    s.lost += 1;
+                }
+                if s.dropped > 0 {
+                    s.dropped -= 1;
+                    return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+                }
+                if s.raced > 0 {
+                    s.raced -= 1;
+                    s.config = Some(json!({ "k": k, "n": n, "generation": generation, "updated_at": now(), "set_hash": null }));
+                    s.deal = None;
+                }
+                let known = s.config.as_ref().and_then(|c| c["generation"].as_u64());
+                // 5.1 (0.4.2): the same write again — its generation and
+                // `deal` recorded — is answered with the config as it is.
+                let deal = json_body.get("deal").and_then(Value::as_str).map(str::to_string).filter(|_| !s.older);
+                if deal.as_deref().is_some_and(|d| d.len() != 64 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+                    return refuse(400, "bad_request", json!({}));
+                }
+                // 5.1: a statement of the set is kept only when the account
+                // signed it and it is of the numbers and the hash written.
+                let statement = match json_body.get("statement").filter(|v| !v.is_null() && !s.older) {
+                    None => None,
+                    Some(v) => {
+                        let Ok(statement) = serde_json::from_value::<crate::statement::SetStatement>(v.clone()) else {
+                            return refuse(400, "statement_invalid", json!({}));
+                        };
+                        let of_the_write = crate::statement::verify(&statement, &npub()).is_ok_and(|verified| {
+                            Some(u64::from(verified.k)) == k
+                                && Some(u64::from(verified.n)) == n
+                                && u64::from(verified.generation) == generation
+                                && json_body.get("set_hash").and_then(Value::as_str) == Some(crate::nip98::hex(&verified.set_hash).as_str())
+                        });
+                        if !of_the_write {
+                            return refuse(400, "statement_invalid", json!({}));
+                        }
+                        Some(v.clone())
+                    }
+                };
+                // The same write: its numbers and hash too (round 11, 3).
+                let same = s.config.as_ref().is_some_and(|c| {
+                    c["k"].as_u64() == k && c["n"].as_u64() == n && json_body.get("set_hash").unwrap_or(&Value::Null) == &c["set_hash"]
+                });
+                if deal.is_some() && deal == s.deal && known == Some(generation) && !same {
+                    return refuse(409, "generation_stale", json!({ "generation": generation }));
+                }
+                if deal.is_some() && deal == s.deal && known == Some(generation) {
+                    // The same write with a statement adds or replaces it;
+                    // without one the statement kept stays.
+                    if let (Some(statement), Some(c)) = (statement, s.config.as_mut()) {
+                        c["statement"] = statement;
+                    }
+                    let config = s.config.clone().unwrap_or(Value::Null);
+                    if s.lost > 0 {
+                        s.lost -= 1;
+                        return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+                    }
+                    if step == Some(ConfigStep::Replayed) {
+                        return refuse(401, "auth_replay", json!({}));
+                    }
+                    return ok(200, config);
+                }
+                // 5.1: below the record refused; with `expect_generation`,
+                // any other record than the one read (0: none). A vcloud
+                // before 0.4.2 ignores the field.
+                let expected = json_body.get("expect_generation").and_then(Value::as_u64).filter(|_| !s.older);
+                if known.is_some_and(|known| generation < known) || expected.is_some_and(|e| e != known.unwrap_or(0)) {
+                    return refuse(409, "generation_stale", json!({ "generation": known.unwrap_or(0) }));
+                }
+                if s.older {
+                    let config =
+                        json!({ "k": k, "n": n, "generation": generation, "updated_at": now() });
+                    s.config = Some(config.clone());
+                    s.deal = None;
+                    return ok(200, config);
+                }
+                // 5.1: absent keeps it under the same generation, clears it
+                // under a greater one.
+                let set_hash = match json_body.get("set_hash").filter(|h| !h.is_null()) {
+                    Some(h) => match h.as_str() {
+                        Some(h) if h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => json!(h),
+                        _ => return refuse(400, "bad_request", json!({})),
+                    },
+                    None if known == Some(generation) => {
+                        s.config.as_ref().map_or(Value::Null, |c| c["set_hash"].clone())
+                    }
+                    None => Value::Null,
+                };
+                // The statement goes the way of the hash: the one the write
+                // carries, else the one recorded while the record it is of
+                // stands (the generation, the numbers and the hash, and
+                // the deal when the write names one).
+                let stands = s.config.as_ref().filter(|c| {
+                    known == Some(generation) && c["k"].as_u64() == k && c["n"].as_u64() == n && c["set_hash"] == set_hash
+                        && (deal.is_none() || deal == s.deal)
+                });
+                let statement = statement.or_else(|| stands.and_then(|c| c.get("statement").cloned())).unwrap_or(Value::Null);
+                let config = json!({ "k": k, "n": n, "generation": generation, "updated_at": now(), "set_hash": set_hash,
+                                     "statement": statement });
                 s.config = Some(config.clone());
+                s.deal = deal;
+                if s.lost > 0 {
+                    // Written, and the gateway in front of this host timed
+                    // out: the client asks the next host.
+                    s.lost -= 1;
+                    return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+                }
+                if step == Some(ConfigStep::Replayed) {
+                    return refuse(401, "auth_replay", json!({}));
+                }
+                if s.answer_other_generation {
+                    let mut other = config;
+                    other["generation"] = json!(generation + 1);
+                    return ok(200, other);
+                }
                 ok(200, config)
             }
         },
         ("DELETE", "/cloud/v1/recovery/config") => match signed(&s) {
             Err(r) => r,
             Ok(_) => {
+                if s.refuse_deletes {
+                    return refuse(500, "internal", json!({}));
+                }
+                // 0.4.2: `?expect_generation=N` deletes only that record.
+                let expected = match query.strip_prefix("expect_generation=").filter(|_| !s.older) {
+                    None => None,
+                    Some(g) => match g.parse::<u32>() {
+                        Ok(g) => Some(u64::from(g)),
+                        Err(_) => return refuse(400, "bad_request", json!({})),
+                    },
+                };
+                let known = s.config.as_ref().and_then(|c| c["generation"].as_u64());
+                if let (Some(expected), Some(known)) = (expected, known) {
+                    if expected != known {
+                        return refuse(409, "generation_stale", json!({ "generation": known }));
+                    }
+                }
                 s.config = None;
+                s.deal = None;
                 if let Some(open) = s.open.as_mut() {
                     if open["state"] == "open" {
                         open["state"] = json!("expired");
                         open["closed_at"] = json!(now());
                     }
                 }
+                if s.lost_deletes > 0 {
+                    // Deleted, and the gateway in front of this host timed out.
+                    s.lost_deletes -= 1;
+                    return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+                }
                 ok(200, json!({}))
             }
         },
         ("POST", "/cloud/v1/recovery/request") => {
+            if s.unserved_requests > 0 {
+                // A host whose gateway fails before the server hears of it.
+                s.unserved_requests -= 1;
+                return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+            }
             let event = match signed(&s) {
                 Err(r) => return r,
                 Ok(event) => event,
@@ -502,17 +764,28 @@ async fn answer(
                     json!({ "request_id": open["request_id"], "expires_at": open["expires_at"] }),
                 );
             }
-            let (k, n) = match &s.config {
-                Some(c) => (c["k"].clone(), c["n"].clone()),
-                None => (json!(3), json!(5)),
+            let (k, n, set_hash, statement) = match &s.config {
+                Some(c) => (c["k"].clone(), c["n"].clone(), c["set_hash"].clone(), c.get("statement").cloned().unwrap_or(Value::Null)),
+                None => (json!(3), json!(5), Value::Null, Value::Null),
             };
-            let request = json!({ "request_id": "9c".repeat(16), "npub": json_body["npub"], "temp_pub": event.pubkey, "state": "open",
+            // An id of its own for every request, as the server's.
+            let id = format!("{}{:02x}", "9c".repeat(15), 0x9cu8.wrapping_add(s.requests_made));
+            s.requests_made = s.requests_made.wrapping_add(1);
+            let request = json!({ "request_id": id, "npub": json_body["npub"], "temp_pub": event.pubkey, "state": "open",
                                   "created_at": now(), "expires_at": now() + 1800 });
             s.open = Some(request.clone());
-            ok(
-                201,
-                json!({ "request_id": "9c".repeat(16), "k": k, "n": n, "created_at": now(), "expires_at": now() + 1800 }),
-            )
+            let mut made = json!({ "request_id": id, "k": k, "n": n, "created_at": now(), "expires_at": now() + 1800 });
+            if !s.older {
+                made["set_hash"] = set_hash;
+                made["statement"] = statement;
+            }
+            if s.lost_requests > 0 {
+                // Opened, and the gateway in front of this host timed out:
+                // the client asks the next host with the proof it spent.
+                s.lost_requests -= 1;
+                return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+            }
+            ok(201, made)
         }
         ("GET", "/cloud/v1/recovery/request") => {
             if headers.contains_key("authorization") {
@@ -550,8 +823,10 @@ async fn answer(
                 Err(r) => return r,
                 Ok(event) => event,
             };
-            let mine =
-                s.open.as_ref().and_then(|o| o["temp_pub"].as_str()) == Some(event.pubkey.as_str());
+            // As the server: the request named, and only under its own T.
+            let mine = s.open.as_ref().is_some_and(|o| {
+                o["temp_pub"].as_str() == Some(event.pubkey.as_str()) && o["request_id"] == json_body["request_id"]
+            });
             if !mine {
                 return refuse(404, "not_found", json!({}));
             }
@@ -566,6 +841,35 @@ async fn answer(
                 }
             }
             ok(200, json!({ "state": "closed" }))
+        }
+        ("POST", "/cloud/v1/recovery/abandon") if !s.older => {
+            let event = match signed(&s) {
+                Err(r) => return r,
+                Ok(event) => event,
+            };
+            // As the server: the request named, and only under its own T.
+            let mine = s.open.as_ref().is_some_and(|o| {
+                o["temp_pub"].as_str() == Some(event.pubkey.as_str()) && o["request_id"] == json_body["request_id"]
+            });
+            if !mine {
+                return refuse(404, "not_found", json!({}));
+            }
+            if let Some(open) = s.open.as_mut() {
+                match open["state"].as_str() {
+                    Some("open") => {
+                        open["state"] = json!("expired");
+                        open["closed_at"] = json!(now());
+                    }
+                    Some("expired") => {}
+                    _ => return refuse(409, "request_closed", json!({ "state": open["state"] })),
+                }
+            }
+            if s.lost_abandons > 0 {
+                // Given up, and the gateway in front of this host timed out.
+                s.lost_abandons -= 1;
+                return (StatusCode::GATEWAY_TIMEOUT, "gateway timeout").into_response();
+            }
+            ok(200, json!({ "state": "expired" }))
         }
         // The web cabinet (16.4): what the app does with it.
         ("GET", "/cloud/v1/web/login") => {
@@ -671,43 +975,187 @@ async fn answer(
                 ok(200, json!({ "revoked": before - s.web_sessions.len() }))
             }
         },
+        (method, p) if p.starts_with("/vault/v1/escrow/") => match signed(&s) {
+            Err(r) => r,
+            Ok(_) => {
+                let address = p.trim_start_matches("/vault/v1/escrow/").to_string();
+                match method {
+                    "PUT" if s.escrow_refused.is_some() => {
+                        s.escrow_refusals += 1;
+                        let word = s.escrow_refused.clone().unwrap_or_default();
+                        refuse(403, &word, json!({}))
+                    }
+                    // As vstore 0.4.2 (`spec/vstore.md` §8), by the same
+                    // rules as the fake behind the seam
+                    // (`escrow::testing::rules`): the rule of the version
+                    // and the words of a `PUT`. The fake is the bucket
+                    // every host of it shares, so the rules hold through
+                    // whichever host the request came.
+                    "PUT" => {
+                        let reads = headers.get("x-escrow-reads").and_then(|v| v.to_str().ok());
+                        let s = &mut *s;
+                        match rules::put(&mut s.escrows, &mut s.escrow_order, false, &address, &query, reads, &body) {
+                            (status, "") => ok(status, json!({})),
+                            (status, code) => refuse(status, code, json!({})),
+                        }
+                    }
+                    "DELETE" => {
+                        let reads = headers.get("x-escrow-reads").and_then(|v| v.to_str().ok());
+                        match rules::delete(&mut s.escrows, &address, reads) {
+                            (204, _) => StatusCode::NO_CONTENT.into_response(),
+                            (status, code) => refuse(status, code, json!({})),
+                        }
+                    }
+                    "GET" => match s.escrows.get(&address) {
+                        Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+                        None => refuse(404, "not_found", json!({})),
+                    },
+                    "HEAD" => match s.escrows.get(&address) {
+                        Some(bytes) => {
+                            let etag = format!("\"{}\"", hex(&Sha256::digest(bytes)));
+                            (StatusCode::OK, [("etag", etag)]).into_response()
+                        }
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    },
+                    _ => refuse(405, "method_not_allowed", json!({})),
+                }
+            }
+        },
         ("GET", "/vault/v1/usage") => match signed(&s) {
             Err(r) => r,
-            Ok(_) => ok(
-                200,
-                json!({
-                    "as_of": now(), "host": "eu-1", "plan": "free", "state": "free", "until": null,
-                    "table_serial": 1842, "max_object_bytes": 67108864,
-                    "pools": { "text": { "used": 1843200, "limit": 536870912, "objects": 412 },
-                               "files": { "used": 1932735283u64, "limit": 2147483648u64, "objects": 1803 } },
-                    "breakdown": [{ "prefix": "blobs/", "pool": "files", "bytes": 1500000000u64, "objects": 1700 }],
-                    "reconciled_at": null,
-                }),
-            ),
+            Ok(_) => {
+                if s.counted_escrow.is_none() {
+                    s.reconcile();
+                }
+                let mut breakdown = vec![json!({ "prefix": "blobs/", "pool": "files", "bytes": 1500000000u64, "objects": 1700 })];
+                // No line of zero, as the server.
+                if let Some(objects) = s.counted_escrow.filter(|n| *n > 0) {
+                    breakdown.push(json!({ "prefix": "escrow", "pool": "text", "bytes": 2588 * objects, "objects": objects }));
+                }
+                let mut usage = json!({
+                        "as_of": s.clock(), "host": "eu-1", "plan": "free", "state": "free", "until": null,
+                        "table_serial": 1842, "max_object_bytes": 67108864,
+                        "pools": { "text": { "used": 1843200, "limit": 536870912, "objects": 412 },
+                                   "files": { "used": 1932735283u64, "limit": 2147483648u64, "objects": 1803 } },
+                        "breakdown": breakdown,
+                        "reconciled_at": s.reconciled_at,
+                    });
+                if s.layout > 0 {
+                    usage["layout"] = json!(s.layout);
+                }
+                if let Some(state) = s.usage_state.as_ref() {
+                    usage["state"] = json!(state);
+                }
+                // What the account holds now, when asked (§6).
+                if query == "escrow=1" {
+                    let s = &mut *s;
+                    match s.escrow_told {
+                        Told::Whole => usage["escrow"] = rules::held(&s.escrows, &mut s.escrow_order),
+                        Told::OwnRows => usage["escrow"] = json!({ "records": 0, "ids": [], "across_hosts": false }),
+                        Told::Nothing => {}
+                    }
+                }
+                ok(200, usage)
+            }
+        },
+        (method, p) if p == "/vault/v1/o" || p.starts_with("/vault/v1/o/") => match signed(&s) {
+            Err(r) => r,
+            Ok(_) if s.objects_fail.is_some() => refuse(s.objects_fail.unwrap_or(500), "internal", json!({})),
+            Ok(_) if p == "/vault/v1/o" => {
+                let asked = |name: &str| {
+                    query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('=')).map(unescape)
+                };
+                let prefix = asked("prefix").unwrap_or_default();
+                let after = asked("after");
+                let found: Vec<(&String, u64)> = s
+                    .objects
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix) && after.as_ref().is_none_or(|a| *key > a))
+                    .map(|(key, (_, at))| (key, *at))
+                    .collect();
+                let mut page = json!({ "keys": found.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "next": null });
+                if asked("modified").as_deref() == Some("1") && !s.objects_undated {
+                    page["modified"] = json!(found.iter().map(|(_, at)| *at).collect::<Vec<_>>());
+                }
+                ok(200, page)
+            }
+            Ok(_) => {
+                let key = unescape(p.trim_start_matches("/vault/v1/o/"));
+                let etag = |bytes: &[u8]| format!("\"{}\"", hex(&Sha256::digest(bytes)));
+                match method {
+                    "GET" => match s.objects.get(&key) {
+                        Some((bytes, _)) => (StatusCode::OK, [("etag", etag(bytes))], bytes.clone()).into_response(),
+                        None => refuse(404, "not_found", json!({})),
+                    },
+                    "HEAD" => match s.objects.get(&key) {
+                        Some((bytes, _)) => (StatusCode::OK, [("etag", etag(bytes))]).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    },
+                    "PUT" if headers.get("if-none-match").is_some() && s.objects.contains_key(&key) => {
+                        refuse(412, "precondition_failed", json!({}))
+                    }
+                    "PUT" => {
+                        let at = s.clock();
+                        s.objects.insert(key, (body.to_vec(), at));
+                        ok(200, json!({ "etag": etag(&body), "bytes": body.len() }))
+                    }
+                    "DELETE" => {
+                        s.objects.remove(&key);
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => refuse(405, "method_not_allowed", json!({})),
+                }
+            }
         },
         _ => refuse(404, "not_found", json!({})),
     }
 }
 
+/// A key or a value of a query as it was before `%XX`.
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(bytes.len()), 0);
+    while i < bytes.len() {
+        let byte = match (bytes[i], text.get(i + 1..i + 3).and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
+            (b'%', Some(byte)) => {
+                i += 2;
+                byte
+            }
+            (byte, _) => byte,
+        };
+        out.push(byte);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 impl Fake {
     /// A fake whose challenges ask for `d` leading zero bits.
     pub async fn start(d: u8) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        // Two hosts in front of one server, as in production: the client
+        // moves to the next after a failure of the network or of a gateway.
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        }
+        let bases = listeners
+            .iter()
+            .map(|l| format!("http://{}", l.local_addr().expect("addr")))
+            .collect();
         let server = Arc::new(Mutex::new(Server {
-            base,
+            bases,
             d,
             required: d,
             ..Server::default()
         }));
-        let app = axum::Router::new()
-            .fallback(answer)
-            .with_state(server.clone());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        for listener in listeners {
+            let app = axum::Router::new()
+                .fallback(answer)
+                .with_state(server.clone());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+        }
         Self {
             server,
             down: Arc::new(AtomicBool::new(false)),
@@ -753,6 +1201,133 @@ impl Fake {
         self.with(|s| s.account = Some(account_of("free")));
     }
 
+    /// The escrows of other devices at this host: `objects` of them
+    /// (none: none), and the account counted since, so that `GET
+    /// /vault/v1/usage` lists them.
+    pub fn usage_escrow(&self, objects: Option<u64>) {
+        self.with(|s| {
+            s.escrows.retain(|address, _| !address.starts_with("elsewhere-"));
+            for n in 0..objects.unwrap_or(0) {
+                // The first byte is the version of the format: 1.
+                s.escrows.insert(format!("elsewhere-{n}"), b"\x01sealed elsewhere".to_vec());
+            }
+            s.reconcile();
+        });
+    }
+
+    /// The hourly count of the account, as vstore's reconciliation: the
+    /// escrows put or deleted since are in `GET /vault/v1/usage` from now.
+    pub fn reconcile(&self) {
+        self.with(Server::reconcile);
+    }
+
+    /// What the host tells of the escrows of the account from now on.
+    pub fn escrow_told(&self, told: Told) {
+        self.with(|s| s.escrow_told = told);
+    }
+
+    /// Every `PUT` of an escrow is refused with `word` (none: taken).
+    pub fn refuse_escrow(&self, word: Option<&str>) {
+        self.with(|s| s.escrow_refused = word.map(str::to_string));
+    }
+
+    /// How many `PUT`s of an escrow [`Self::refuse_escrow`] refused.
+    pub fn escrow_refusals(&self) -> u64 {
+        self.with(|s| s.escrow_refusals)
+    }
+
+    /// An escrow goes from the host, as a deletion by another device.
+    pub fn drop_escrows(&self) {
+        self.with(|s| s.escrows.clear());
+    }
+
+    /// The addresses of the escrows at this host.
+    pub fn escrows(&self) -> Vec<String> {
+        self.with(|s| s.escrows.keys().cloned().collect())
+    }
+
+    /// The host counts a vault in a catalogue (`layout` of the usage).
+    pub fn set_layout(&self, layout: u32) {
+        self.with(|s| s.layout = layout);
+    }
+
+    /// The state of the account in the usage of the host (none: `free`).
+    pub fn set_usage_state(&self, state: Option<&str>) {
+        self.with(|s| s.usage_state = state.map(str::to_string));
+    }
+
+    /// The base of the storage of the vault at the first host:
+    /// `sync_cloud_hosts` of a device.
+    pub fn vault_base(&self) -> String {
+        format!("{}/vault", self.with(|s| s.bases.first().cloned().unwrap_or_default()))
+    }
+
+    /// The objects of the sync vault of the account with their bytes.
+    pub fn objects(&self) -> BTreeMap<String, Vec<u8>> {
+        self.with(|s| s.objects.iter().map(|(key, (bytes, _))| (key.clone(), bytes.clone())).collect())
+    }
+
+    /// An object written now, as another device writes it.
+    pub fn put_object(&self, key: &str, bytes: &[u8]) {
+        self.with(|s| {
+            let at = s.clock();
+            s.objects.insert(key.to_string(), (bytes.to_vec(), at));
+        });
+    }
+
+    /// An object goes, as another device removes it.
+    pub fn remove_object(&self, key: &str) {
+        self.with(|s| s.objects.remove(key));
+    }
+
+    /// Time passes: every object was written `secs` earlier than it says.
+    pub fn age_objects(&self, secs: u64) {
+        self.with(|s| s.objects.values_mut().for_each(|(_, at)| *at = at.saturating_sub(secs)));
+    }
+
+    /// The host is one of before 0.4.2: its listing tells no times.
+    pub fn undated_objects(&self, undated: bool) {
+        self.with(|s| s.objects_undated = undated);
+    }
+
+    /// Every request of an object is answered with `status` (none: served).
+    pub fn fail_objects(&self, status: Option<u16>) {
+        self.with(|s| s.objects_fail = status);
+    }
+
+    /// `storage[]` with the fake as its one host, and the messenger's way
+    /// to it: what an `HttpEscrowStore` sends its escrows by.
+    pub fn vault_hosts(&self) -> Arc<dyn VaultHosts> {
+        Arc::new(FakeHosts { base: self.with(|s| s.bases.first().cloned().unwrap_or_default()), http: self.http() })
+    }
+
+    /// No recovery config, as `DELETE /cloud/v1/recovery/config` leaves it.
+    pub fn clear_config(&self) {
+        self.with(|s| s.config = None);
+    }
+
+    /// The recovery config of the trusted people, as `PUT
+    /// /cloud/v1/recovery/config` leaves it.
+    pub fn set_config(&self, k: u8, n: u8, generation: u32) {
+        self.with(|s| s.config = Some(json!({ "k": k, "n": n, "generation": generation })));
+    }
+
+    /// The deal recorded with the config (5.1), or none: a config written
+    /// by an app from before the deal was sent.
+    pub fn set_deal(&self, deal: Option<&str>) {
+        self.with(|s| s.deal = deal.map(str::to_string));
+    }
+
+    /// The account answers under `npub`: for a test whose device signs as
+    /// another identity than the fake's.
+    pub fn name_account(&self, npub: &str) {
+        self.with(|s| {
+            if let Some(account) = s.account.as_mut() {
+                account["npub"] = json!(npub);
+            }
+        });
+    }
+
     /// The next `times` activations with a good solution are refused with `word`.
     pub fn refuse_next_activations(&self, word: &str, times: u32) {
         self.with(|s| s.refuse = Some((word.to_string(), times)));
@@ -768,9 +1343,133 @@ impl Fake {
         self.with(|s| s.strict_config = true);
     }
 
-    /// The recovery config the identity wrote, `{k, n, generation}`.
+    /// The fake is a vcloud before 0.4.2: it neither keeps nor answers
+    /// `set_hash`, and knows no `abandon` (`404`).
+    pub fn older_server(&self) {
+        self.with(|s| {
+            s.older = true;
+            if let Some(c) = s.config.as_mut().and_then(Value::as_object_mut) {
+                c.remove("set_hash");
+                c.remove("statement");
+            }
+        });
+    }
+
+    /// The fake is a vcloud of 0.4.2 again, the config as it was kept.
+    pub fn upgrade(&self) {
+        self.with(|s| s.older = false);
+    }
+
+    /// The recovery config the identity wrote, `{k, n, generation, set_hash}`.
     pub fn config(&self) -> Option<Value> {
         self.with(|s| s.config.clone())
+    }
+
+    /// The config as a build before 0.4.2 wrote it: no `deal` recorded.
+    pub fn forget_deal(&self) {
+        self.with(|s| s.deal = None);
+    }
+
+    /// The next `times` writes of the config each find another device's
+    /// write of the same generation, made a moment before.
+    pub fn race_config(&self, times: u32) {
+        self.with(|s| s.raced = times);
+    }
+
+    /// The next `times` answers to writes of the config are lost after the
+    /// write (a gateway timeout): the first write of a client, and its
+    /// repeat on the next host.
+    pub fn lose_config_answers(&self, times: u32) {
+        self.with(|s| s.lost = times);
+    }
+
+    /// The next writes of the config meet `steps`, one each in order,
+    /// before the counters of the fake.
+    pub fn script_config(&self, steps: impl IntoIterator<Item = ConfigStep>) {
+        self.with(|s| s.config_script = steps.into_iter().collect());
+    }
+
+    /// The next `times` writes of the config never reach the server (a
+    /// gateway timeout before it): the first try of a client, and its
+    /// repeat on the next host.
+    pub fn drop_config_writes(&self, times: u32) {
+        self.with(|s| s.dropped = times);
+    }
+
+    /// The next `times` answers to `DELETE …/recovery/config` are lost
+    /// after it (a gateway timeout).
+    pub fn lose_delete_answers(&self, times: u32) {
+        self.with(|s| s.lost_deletes = times);
+    }
+
+    /// The config is answered under another generation than written, from
+    /// now on.
+    pub fn answer_another_generation(&self) {
+        self.with(|s| s.answer_other_generation = true);
+    }
+
+    /// `DELETE …/recovery/config` fails on the server from now on, or not.
+    pub fn refuse_config_deletes(&self, refuse: bool) {
+        self.with(|s| s.refuse_deletes = refuse);
+    }
+
+    /// The threshold the server answers for the config, whatever the shares
+    /// say (a config written by another device, a stale one).
+    pub fn set_config_k(&self, k: u8) {
+        self.with(|s| {
+            if let Some(c) = s.config.as_mut() {
+                c["k"] = json!(k);
+            }
+        });
+    }
+
+    /// The hash of the set the server answers, whatever the owner wrote (a
+    /// reissue under way, a write that failed, a build before 0.4.2).
+    pub fn set_config_hash(&self, hash: Option<&str>) {
+        self.with(|s| {
+            if let Some(c) = s.config.as_mut() {
+                c["set_hash"] = hash.map_or(Value::Null, |h| json!(h));
+            }
+        });
+    }
+
+    /// The statement of the set the server keeps with the config (5.1).
+    pub fn statement(&self) -> Option<Value> {
+        self.with(|s| s.config.as_ref().and_then(|c| c.get("statement").filter(|v| !v.is_null()).cloned()))
+    }
+
+    /// The statement the server answers, whatever the owner wrote: a server
+    /// that withholds it (`None`), serves an older one or one it changed.
+    pub fn set_statement(&self, statement: Option<Value>) {
+        self.with(|s| {
+            if let Some(c) = s.config.as_mut() {
+                c["statement"] = statement.unwrap_or(Value::Null);
+            }
+        });
+    }
+
+    /// So many `POST …/recovery/request` open the request and lose their
+    /// answer.
+    pub fn lose_request_answers(&self, times: u32) {
+        self.with(|s| s.lost_requests = times);
+    }
+
+    /// So many `POST …/recovery/request` meet a gateway that fails before
+    /// the server hears of them: with [`Self::lose_request_answers`] after
+    /// it, the answer is lost on the last host the client has.
+    pub fn leave_requests_unserved(&self, times: u32) {
+        self.with(|s| s.unserved_requests = times);
+    }
+
+    /// So many `POST …/recovery/abandon` give the request up and lose
+    /// their answer.
+    pub fn lose_abandon_answers(&self, times: u32) {
+        self.with(|s| s.lost_abandons = times);
+    }
+
+    /// The id of the request the fake holds, in any state.
+    pub fn request_id(&self) -> Option<String> {
+        self.with(|s| s.open.as_ref().and_then(|o| o["request_id"].as_str().map(str::to_string)))
     }
 
     /// The state of the one request the fake knows: `open`, `cancelled`,
@@ -841,10 +1540,15 @@ impl Fake {
         self.down.store(true, Ordering::SeqCst);
     }
 
-    /// The reach of the project's servers with the fake as its one host.
+    /// The fake answers again after [`Self::go_down`].
+    pub fn come_back(&self) {
+        self.down.store(false, Ordering::SeqCst);
+    }
+
+    /// The reach of the project's servers: the two hosts of the fake.
     pub fn reach(&self) -> CloudReach {
         CloudReach::Veydan {
-            hosts: vec![self.with(|s| s.base.clone())],
+            hosts: self.with(|s| s.bases.clone()),
         }
     }
 
@@ -860,6 +1564,14 @@ impl Fake {
     /// The client over the fake.
     pub fn client(&self) -> HttpCloud {
         HttpCloud::new(self.http(), Arc::new(FixedSigner))
+    }
+
+    /// The client of a process that dies at a request: every `method` to a
+    /// path with `path` in it reaches the fake and is served, and its
+    /// answer is never read — the call does not return. The test drops it,
+    /// as the death of the process drops everything after the request.
+    pub fn client_dying_at(&self, method: &'static str, path: &'static str) -> HttpCloud {
+        HttpCloud::new(Arc::new(DyingHttp { inner: self.http(), method, path }), Arc::new(FixedSigner))
     }
 
     /// A mock app with the seams of the messenger, the client, a box in
@@ -899,6 +1611,47 @@ impl LockGate for FakeLock {
 }
 
 /// `Http` over reqwest to loopback.
+/// The hosts of the vault over the fake ([`Fake::vault_hosts`]).
+struct FakeHosts {
+    base: String,
+    http: Arc<dyn Http>,
+}
+
+impl VaultHosts for FakeHosts {
+    fn storage_hosts(&self) -> SeamFuture<'_, Vec<StorageHost>> {
+        let host = StorageHost { url: format!("{}/vault", self.base), regions: vec!["*".into()], priority: 0 };
+        Box::pin(async move { Ok(vec![host]) })
+    }
+
+    fn send(&self, request: HttpRequest) -> SeamFuture<'_, HttpResponse> {
+        self.http.send(request)
+    }
+}
+
+/// [`Fake::client_dying_at`].
+struct DyingHttp {
+    inner: Arc<dyn Http>,
+    method: &'static str,
+    path: &'static str,
+}
+
+impl Http for DyingHttp {
+    fn reach(&self) -> SeamFuture<'_, CloudReach> {
+        self.inner.reach()
+    }
+
+    fn send(&self, request: HttpRequest) -> SeamFuture<'_, HttpResponse> {
+        Box::pin(async move {
+            let dies = request.method == self.method && request.url.contains(self.path);
+            let answer = self.inner.send(request).await;
+            if dies {
+                std::future::pending::<()>().await;
+            }
+            answer
+        })
+    }
+}
+
 struct LoopHttp {
     reach: CloudReach,
     down: Arc<AtomicBool>,
@@ -917,7 +1670,13 @@ impl Http for LoopHttp {
                 return Err(CloudError::new(code::TRANSPORT, "the network is down"));
             }
             self.sent.fetch_add(1, Ordering::SeqCst);
-            let client = reqwest::Client::new();
+            // No proxy and a deadline: the system proxy, which the features
+            // of the workspace turn on, could hold a loopback request forever.
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|e| CloudError::new(code::TRANSPORT, e.to_string()))?;
             let method = reqwest::Method::from_bytes(request.method.as_bytes())
                 .map_err(|e| CloudError::new(code::BAD_REQUEST, e.to_string()))?;
             let mut builder = client.request(method, &request.url).body(request.body);
@@ -952,6 +1711,18 @@ impl Http for LoopHttp {
 /// (Schnorr, as the messenger's signer signs), now or at a given time.
 pub struct FixedSigner;
 
+/// What the signer of the app signs (`nip98_event` of
+/// `crates/messenger-app/src/cloud_seams.rs`): the one rule of the shell,
+/// which that function asks too (`nip98_signs`). The fixed signer refuses
+/// the rest as the app does, so that no test passes on an event the app
+/// would not sign — the statement of a set of shares among them (row 122
+/// of the plan: a statement signed for a word that is no address passed
+/// every test here and would have failed every write of a config in the
+/// app).
+fn signs(method: &str, url: &str) -> Result<(), CloudError> {
+    veydan_shell::seams::nip98_signs(method, url)
+}
+
 impl Signer for FixedSigner {
     fn pubkey(&self) -> SeamFuture<'_, String> {
         Box::pin(async { Ok(npub()) })
@@ -962,9 +1733,10 @@ impl Signer for FixedSigner {
         url: &'a str,
         payload: Option<[u8; 32]>,
     ) -> SeamFuture<'a, WireEvent> {
-        Box::pin(
-            async move { crate::nip98::event_by(&identity_key(), method, url, payload, now()) },
-        )
+        Box::pin(async move {
+            signs(method, url)?;
+            crate::nip98::event_by(&identity_key(), method, url, payload, now())
+        })
     }
     fn nip98_at<'a>(
         &'a self,
@@ -974,6 +1746,7 @@ impl Signer for FixedSigner {
         created_at: u64,
     ) -> SeamFuture<'a, WireEvent> {
         Box::pin(async move {
+            signs(method, url)?;
             crate::nip98::event_by(&identity_key(), method, url, payload, created_at)
         })
     }
@@ -996,6 +1769,12 @@ impl MemoryBox {
     /// The lock closes: reads and writes say `locked`.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// A copy of what is kept now, as another box.
+    pub fn snapshot(&self) -> Self {
+        let values = self.values.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        Self { values: Mutex::new(values), closed: AtomicBool::new(false) }
     }
 
     /// Everything kept goes, as a device that lost its data.

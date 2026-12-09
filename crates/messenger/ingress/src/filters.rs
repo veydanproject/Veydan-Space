@@ -6,6 +6,7 @@
 //! so handlers and tests can inspect them without a protocol crate.
 
 use messenger_core::outbound::Filter;
+use messenger_core::pqkey::KIND_PQ_KEY;
 use messenger_core::presence::{FOCUS_D, KIND_PRESENCE, PRESENCE_D};
 use messenger_core::relations::{relations_d, KIND_RELATIONS, RELATIONS_MAX_PAGES};
 use messenger_core::{PubKey, Timestamp};
@@ -72,6 +73,44 @@ pub fn dm_relays(authors: &[PubKey]) -> Filter {
         "kinds": [10050],
         "authors": authors.iter().map(|p| p.as_hex()).collect::<Vec<_>>(),
     }))
+}
+
+/// The relay lists of `author` itself: its inbox list (kind 10050) and
+/// its NIP-65 list (kind 10002). Where the account lives, for a device
+/// that was given other relays.
+pub fn relay_lists_of(author: &PubKey) -> Filter {
+    Filter(serde_json::json!({ "kinds": [10050, 10002], "authors": [author.as_hex()] }))
+}
+
+pub const SUB_PQ_KEYS: &str = "pq-keys";
+/// The most authors one filter of key records names: a relay answers one
+/// filter with 500 events at most (`max_filter_limit` of vrelay), and an
+/// older relay refuses a filter whose lists multiply past 10000. The
+/// records of more authors are asked by several filters, each its own
+/// subscription ([`pq_keys_sub`]).
+pub const PQ_KEYS_AUTHORS_MAX: usize = 500;
+
+/// The id of the subscription of the `n`-th filter of key records: the
+/// first is [`SUB_PQ_KEYS`], the next `pq-keys.1`, `pq-keys.2`…
+pub fn pq_keys_sub(n: usize) -> String {
+    match n {
+        0 => SUB_PQ_KEYS.to_string(),
+        n => format!("{SUB_PQ_KEYS}.{n}"),
+    }
+}
+
+/// The key records (kind 10390, `messenger_core::pqkey`) of these people;
+/// replaceable, so the relays answer with the newest of each.
+pub fn pq_keys(authors: &[PubKey]) -> Filter {
+    Filter(serde_json::json!({
+        "kinds": [KIND_PQ_KEY],
+        "authors": authors.iter().map(|p| p.as_hex()).collect::<Vec<_>>(),
+    }))
+}
+
+/// One author's key record, for a lookup on demand.
+pub fn pq_key_of(author: &PubKey) -> Filter {
+    Filter(serde_json::json!({ "kinds": [KIND_PQ_KEY], "authors": [author.as_hex()], "limit": 1 }))
 }
 
 /// History catch-up: gift wraps for me since `since` (wire time), newest
@@ -165,6 +204,15 @@ pub fn focus_of(author: &PubKey) -> Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_record_filters_ask_for_kind_10390_of_these_authors() {
+        let a = PubKey::parse(&"ab".repeat(32)).unwrap();
+        let b = PubKey::parse(&"cd".repeat(32)).unwrap();
+        assert_eq!(pq_keys(&[a.clone(), b.clone()]).0, serde_json::json!({ "kinds": [10390], "authors": [a.as_hex(), b.as_hex()] }));
+        assert_eq!(pq_key_of(&a).0, serde_json::json!({ "kinds": [10390], "authors": [a.as_hex()], "limit": 1 }));
+        assert_eq!((pq_keys_sub(0).as_str(), pq_keys_sub(2).as_str()), ("pq-keys", "pq-keys.2"));
+    }
 
     #[test]
     fn focus_filter_asks_for_the_focus_events_of_my_focus_key() {

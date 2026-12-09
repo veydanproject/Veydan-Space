@@ -25,6 +25,10 @@ pub async fn profile_launch(
 ) -> CmdResult<u32> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
+        // No browser starts under the update the network asks for.
+        if tauri::Manager::state::<veydan_shell::Shell>(&app_handle).stands_still() {
+            return Err(AppError::other("update_required"));
+        }
         launch_once(&browser.running, &id, || async {
             browser.launches.set(&app_handle, &id, Some(false));
             let result = launch_reserved(&id, force, &core, &browser, &app_handle).await;

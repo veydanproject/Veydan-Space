@@ -22,7 +22,9 @@ use crate::net;
 use messenger_core::presence::KEY_FOCUS_SENT;
 use messenger_core::RelayUrl;
 use messenger_presence::elsewhere::{live, FOCUS_AHEAD_SECS};
+use crate::bundle::{KeyBundle, PQ_STATE_WAIT};
 use messenger_presence::focus::{self, FocusKeys, KIND_FOCUS};
+use messenger_presence::key::{Form, PqHalf};
 use messenger_presence::{FOCUS_D, FOCUS_EPOCH, FOCUS_TTL_SECS};
 use messenger_store::{relays, settings, Store};
 use messenger_transport::RelayConfig;
@@ -49,16 +51,34 @@ async fn home(store: &Store) -> messenger_core::Result<Vec<RelayConfig>> {
         .collect())
 }
 
+/// The form of my focus keys a key bundle gives (internal/messenger-wire.md
+/// §8, «Ключи при защите», M5): hybrid of the secret it carries, classical
+/// without one (an account without the protection, as before); `None`
+/// when the device is to be confirmed (`pq_state` «wait»: the devices
+/// that hold the secret say no classical focus) or its secret does not
+/// read — then the focus is not asked and the message rings.
+pub fn form_of_bundle(bundle: &KeyBundle) -> Option<Form> {
+    if bundle.pq_state.as_deref() == Some(PQ_STATE_WAIT) {
+        return None;
+    }
+    match bundle.pq() {
+        Ok(Some(pq)) => Some(Form::Hybrid(PqHalf::new(pq.secret.derive(veydan_pq::Label::Presence), pq.generation))),
+        Ok(None) => Some(Form::Classical),
+        Err(_) => None,
+    }
+}
+
 /// Whether another device of mine is reading `chat` at `now` (unix
-/// seconds), by what my home relays hold of my focus. `keys` are mine.
-/// False in silent mode, when no relay answers in time and on any trouble.
-pub async fn read_elsewhere(store: &Store, keys: &Keys, chat: &str, now: i64) -> bool {
+/// seconds), by what my home relays hold of my focus. `keys` are mine,
+/// `form` the form of my focus keys ([`form_of_bundle`]). False in silent
+/// mode, when no relay answers in time and on any trouble.
+pub async fn read_elsewhere(store: &Store, keys: &Keys, form: &Form, chat: &str, now: i64) -> bool {
     // In silent mode the phone reaches no relay for this either, and an
     // unreadable switch counts as on: the message shows as before.
     if !matches!(settings::get_bool(store, relays::KEY_SILENT, false).await, Ok(false)) {
         return false;
     }
-    let focus = FocusKeys::derive(keys, FOCUS_EPOCH);
+    let focus = FocusKeys::derive_in(keys, form, FOCUS_EPOCH);
     let events = match tokio::time::timeout(BUDGET, ask(store, &focus)).await {
         Ok(Ok(events)) => events,
         Ok(Err(e)) => {
@@ -130,6 +150,23 @@ mod tests {
         focus::build(keys, chat, at).unwrap().json
     }
 
+    /// internal/messenger-wire.md §8, «Ключи при защите», M5.
+    #[test]
+    fn the_bundle_says_the_form_of_my_focus_keys() {
+        let me = Keys::generate();
+        let bundle = KeyBundle::new(&me, vec![]);
+        assert!(matches!(form_of_bundle(&bundle), Some(Form::Classical)), "no secret: as before");
+        let secret = veydan_pq::AccountSecret::from_bytes([5u8; 32]);
+        let pq = veydan_pq::PqIdentity { secret, generation: 2 };
+        let holder = bundle.clone().with_pq(Some(&pq));
+        let Some(Form::Hybrid(half)) = form_of_bundle(&holder) else { panic!("a holder's keys are hybrid") };
+        assert_eq!(half.generation(), 2);
+        let made = FocusKeys::derive_in(&me, &Form::Hybrid(half), FOCUS_EPOCH);
+        let expected = Form::Hybrid(PqHalf::new(pq.secret.derive(veydan_pq::Label::Presence), 2));
+        assert_eq!(made.public_key(), FocusKeys::derive_in(&me, &expected, FOCUS_EPOCH).public_key());
+        assert!(form_of_bundle(&holder.with_pq_state(Some(PQ_STATE_WAIT))).is_none(), "to be confirmed: not asked");
+    }
+
     #[test]
     fn a_live_event_of_the_chat_says_it_is_read_elsewhere() {
         let me = Keys::generate();
@@ -186,7 +223,7 @@ mod tests {
         let store = Store::open(&config).await.unwrap();
         let me = Keys::generate();
         let now = SystemClock.now().secs();
-        assert!(!read_elsewhere(&store, &me, "dm:x", now).await, "no relays");
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:x", now).await, "no relays");
 
         let relay = messenger_testkit::local_relay().await;
         let url = relay.url().await.as_str_without_trailing_slash().to_string();
@@ -205,7 +242,7 @@ mod tests {
             };
             relays::upsert(&store, &row, true).await.unwrap();
         }
-        assert!(!read_elsewhere(&store, &me, "dm:x", now).await, "nothing said yet");
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:x", now).await, "nothing said yet");
 
         // The computer says it reads dm:x.
         let keys = FocusKeys::derive(&me, FOCUS_EPOCH);
@@ -219,14 +256,24 @@ mod tests {
         // by its own timer at `BUDGET`, and an ended one answers false. So
         // the relay out of reach held nothing up, and no stopwatch of the
         // test is needed to say so.
-        assert!(read_elsewhere(&store, &me, "dm:x", now).await, "read on the computer, within the budget");
-        assert!(!read_elsewhere(&store, &me, "dm:y", now).await, "another chat");
-        assert!(!read_elsewhere(&store, &Keys::generate(), "dm:x", now).await, "another user");
+        assert!(read_elsewhere(&store, &me, &Form::Classical, "dm:x", now).await, "read on the computer, within the budget");
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:y", now).await, "another chat");
+        assert!(!read_elsewhere(&store, &Keys::generate(), &Form::Classical, "dm:x", now).await, "another user");
+
+        // An account with the protection: the focus keys stand on its
+        // secret too (internal/messenger-wire.md §8, «Ключи при защите»).
+        let hybrid = Form::Hybrid(PqHalf::new(zeroize::Zeroizing::new([9u8; 32]), 1));
+        assert!(!read_elsewhere(&store, &me, &hybrid, "dm:x", now).await, "the classical word is not a holder's");
+        let theirs = FocusKeys::derive_in(&me, &hybrid, FOCUS_EPOCH);
+        let said: Event = serde_json::from_value(event(&theirs, Some("dm:z"), now - 1)).unwrap();
+        computer.send_event(&said).await.unwrap();
+        assert!(read_elsewhere(&store, &me, &hybrid, "dm:z", now).await, "read on the computer that holds the secret");
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:z", now).await, "the nsec alone does not hear it");
 
         // Left for the list: the relay keeps the newest.
         let left: Event = serde_json::from_value(event(&keys, None, now)).unwrap();
         computer.send_event(&left).await.unwrap();
-        assert!(!read_elsewhere(&store, &me, "dm:x", now).await, "left the chat");
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:x", now).await, "left the chat");
         computer.disconnect().await;
         store.close().await;
     }
@@ -258,7 +305,7 @@ mod tests {
         relays::upsert(&store, &row, true).await.unwrap();
 
         settings::set_bool(&store, relays::KEY_SILENT, true).await.unwrap();
-        assert!(!read_elsewhere(&store, &me, "dm:x", 1_000_000).await);
+        assert!(!read_elsewhere(&store, &me, &Form::Classical, "dm:x", 1_000_000).await);
         // The call is over and leaves nothing running, so a connection it
         // made is in the backlog of the listener by now: an accept that
         // does not block finds it at once, or there is none. No while of
@@ -270,7 +317,7 @@ mod tests {
 
         // The same relay is reached once silent mode is off.
         settings::set_bool(&store, relays::KEY_SILENT, false).await.unwrap();
-        let (asked, came) = tokio::join!(read_elsewhere(&store, &me, "dm:x", 1_000_000), async {
+        let (asked, came) = tokio::join!(read_elsewhere(&store, &me, &Form::Classical, "dm:x", 1_000_000), async {
             tokio::time::timeout(BUDGET, relay.accept()).await.is_ok()
         });
         assert!(!asked);

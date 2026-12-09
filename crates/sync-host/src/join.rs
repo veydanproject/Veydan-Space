@@ -5,7 +5,7 @@
 //! Binding this device to a vault, and the key row of the lock a joining
 //! device takes from it.
 
-use crate::config::{self, build_storage, load_config, SyncConfig, VaultBinding};
+use crate::config::{self, build_storage, load_config, Ask, SyncConfig, VaultBinding, VaultOpener};
 use crate::rows::{delete_row, payload_hash, put_row, read_row, read_rows, Put};
 use crate::state::{self, load_row_state, save_row_state, RowSyncState};
 use crate::system::VAULT_KEY_ENTITY;
@@ -16,7 +16,10 @@ use sqlx::{Pool, Sqlite, SqliteConnection};
 use std::collections::HashMap;
 use std::time::Duration;
 use veydan_core::{settings, AppError, CmdResult, Core};
-use veydan_sync::{Engine, Hlc, Op, Probe, Vmk};
+use veydan_sync::keys::MANIFEST_KEY;
+use veydan_sync::rooted::catalogue_of;
+use veydan_sync::{Engine, Hlc, Manifest, Names, Op, OwnLogStatus, Probe, Storage, SyncError, Vmk};
+use zeroize::Zeroizing;
 
 /// The refusal of a join while the vault is not all there to read: a chunk
 /// a cloud client is still delivering, a storage that stopped answering.
@@ -42,6 +45,23 @@ pub const FRESH_BINDING: &str = "sync_fresh_binding";
 const FRESH_CYCLES: u32 = 5;
 /// The same after this long since the join, from the second such cycle.
 const FRESH_WAIT_MS: i64 = 10 * 60 * 1000;
+
+/// A successor that did not read whole ([`Unread`]).
+pub const SUCCESSOR_UNREAD: &str = "sync_successor_unread";
+/// How often a successor that stays unread is read again.
+const UNREAD_RETRY_MS: i64 = 24 * 3600 * 1000;
+
+/// The successor `vault_id` stopped at a log that does not read: since
+/// when, how many cycles, the last read, and whether the wait is over
+/// (`vault_successor_broken`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub vault_id: String,
+    pub since_ms: i64,
+    pub cycles: u32,
+    pub last_ms: i64,
+    pub broken: bool,
+}
 
 /// What [`FRESH_BINDING`] holds.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -167,11 +187,23 @@ pub async fn join_held(
     passphrase: &str,
     wait: Duration,
 ) -> CmdResult<bool> {
+    let opener = VaultOpener::Typed(Zeroizing::new(passphrase.to_owned()));
+    join_held_with(host, core, sync, &opener, wait).await
+}
+
+/// [`join_held`] with what opens the vault ([`config::vault_opener`]).
+pub async fn join_held_with(
+    host: &Host<'_>,
+    core: &Core,
+    sync: &SyncManager,
+    opener: &VaultOpener,
+    wait: Duration,
+) -> CmdResult<bool> {
     let _slot = sync
         .pause(wait)
         .await
         .ok_or_else(|| AppError::other(ERR_SYNC_RUNNING))?;
-    join(host, core, sync.registry(), passphrase).await
+    join_with(host, core, sync.registry(), opener).await
 }
 
 /// Open the vault in the configured storage and bind this device to it. The
@@ -188,17 +220,315 @@ pub async fn join(
     registry: &Registry,
     passphrase: &str,
 ) -> CmdResult<bool> {
+    let opener = VaultOpener::Typed(Zeroizing::new(passphrase.to_owned()));
+    join_with(host, core, registry, &opener).await
+}
+
+/// [`join`] with what opens the vault. On the backend `cloud` the module
+/// is asked for the key of the manifest found ([`CloudCredentials::unlock`]:
+/// one read of the manifest, as `Engine::open` makes), and its refusal is
+/// the answer of the join.
+///
+/// [`CloudCredentials::unlock`]: config::CloudCredentials::unlock
+pub async fn join_with(
+    host: &Host<'_>,
+    core: &Core,
+    registry: &Registry,
+    opener: &VaultOpener,
+) -> CmdResult<bool> {
     let db = &core.db;
     let cfg = load_config(db).await;
     let device = config::device_id(db).await?;
     let storage = build_storage(&cfg)?;
-    let (engine, vmk) = Engine::open(storage, passphrase, &device)
-        .await
-        .map_err(AppError::other)?;
+    let mut root = String::new();
+    let (engine, vmk) = match opener {
+        VaultOpener::Typed(passphrase) => Engine::open(storage, passphrase, &device)
+            .await
+            .map_err(AppError::other)?,
+        VaultOpener::Cloud(module, ask) => {
+            let manifest = match Engine::probe(storage.as_ref()).await.map_err(AppError::other)? {
+                Probe::Vault(manifest) => manifest,
+                Probe::Empty => return Err(AppError::other(SyncError::NoVault)),
+                Probe::Foreign => return Err(AppError::other(SyncError::ForeignStorage)),
+            };
+            // The manifest of the root first, as before: a vault that lives
+            // there opens with no other request. A manifest that opens with
+            // nothing may be a pointer (internal/cloud-recovery.md 14.3):
+            // the vault then lives in the catalogue it names, and the answer
+            // of the module for that one is the answer of the join.
+            match module.unlock(storage.as_ref(), &manifest, Ask { catalogue: false, ..*ask }).await {
+                Ok(vmk) => (Engine::with_key(storage, &vmk, &manifest.vault_id, &device), vmk),
+                Err(refused) => {
+                    let Some(there) = pointed(storage.as_ref(), &manifest.vault_id).await? else {
+                        return Err(refused);
+                    };
+                    root = manifest.vault_id.clone();
+                    let storage = config::rooted(storage, &root)?;
+                    let vmk = module.unlock(storage.as_ref(), &there, Ask { catalogue: true, ..*ask }).await?;
+                    (Engine::with_key(storage, &vmk, &there.vault_id, &device), vmk)
+                }
+            }
+        }
+    };
+    // Only forward, whatever opened it (`config::VaultPast`): asked before
+    // the old binding is taken apart.
+    config::load_past(db).await.refuse_superseded(engine.vault_id())?;
     let read = read_vault(&engine).await?;
     let key_row = adopt_vault_key(host, &read.latest, core, registry, true).await?;
     bind_joined(db, registry, engine.vault_id(), &vmk, &read, &key_row).await?;
+    config::save_root(db, &root).await?;
     Ok(matches!(key_row, JoinKey::Vaults(_)))
+}
+
+/// Is `id` the id of a catalogue: 32 lowercase hex?
+fn is_catalogue_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The manifest in the catalogue the manifest of the root names, when the
+/// root's is a pointer to one: `v2-<id>/manifest.json`.
+async fn pointed(storage: &dyn Storage, id: &str) -> CmdResult<Option<Manifest>> {
+    if !is_catalogue_id(id) {
+        return Ok(None);
+    }
+    let key = format!("{}/{MANIFEST_KEY}", catalogue_of(id));
+    match storage.get(&key).await.map_err(AppError::other)? {
+        Some(bytes) => Ok(Some(Manifest::from_json(&bytes).map_err(AppError::other)?)),
+        None => Ok(None),
+    }
+}
+
+/// Where the vault of the binding is, as the root of the storage says now.
+pub enum Place {
+    /// At the root.
+    Root,
+    /// In this catalogue.
+    Catalogue(String),
+    /// The root points to a catalogue that holds another vault: the vault
+    /// of the binding may have moved there.
+    Moved { catalogue: String, manifest: Manifest },
+}
+
+/// Reads the manifest of the root and says where the vault `vault_id` is
+/// (internal/cloud-recovery.md 14.3). `root` is the catalogue the device
+/// remembers: a root that still names it is taken at its word, the engine
+/// over the catalogue checks the manifest there. A root that names
+/// neither the vault nor a catalogue that holds a vault is `vault id
+/// mismatch`, as before there were catalogues.
+pub async fn locate(storage: &dyn Storage, vault_id: &str, root: &str) -> CmdResult<Place> {
+    let manifest = match Engine::probe(storage).await.map_err(AppError::other)? {
+        Probe::Vault(manifest) => manifest,
+        Probe::Empty => return Err(AppError::other(SyncError::NoVault)),
+        Probe::Foreign => return Err(AppError::other(SyncError::ForeignStorage)),
+    };
+    if manifest.vault_id == vault_id {
+        return Ok(Place::Root);
+    }
+    if !root.is_empty() && manifest.vault_id == root {
+        return Ok(Place::Catalogue(root.to_string()));
+    }
+    match pointed(storage, &manifest.vault_id).await? {
+        None => Err(AppError::other(SyncError::VaultMismatch)),
+        Some(there) if there.vault_id == vault_id => Ok(Place::Catalogue(manifest.vault_id)),
+        Some(there) => Ok(Place::Moved { catalogue: manifest.vault_id, manifest: there }),
+    }
+}
+
+/// The root points to a catalogue with another vault: the device follows
+/// when that vault is the successor of its own and lies ahead of it
+/// (internal/cloud-recovery.md 14.3). The module `cloud` of the product
+/// opens it and vouches for its origin (a vault it cannot open with a
+/// passphrase of the second kind is none it vouches for, so a storage of
+/// the person's own never has a successor); the device checks that it
+/// only moves forward. A refusal writes nothing and leaves the binding:
+/// the cycle ends with the word.
+pub async fn follow(
+    core: &Core,
+    registry: &Registry,
+    storage: Box<dyn Storage>,
+    catalogue: &str,
+    manifest: &Manifest,
+) -> CmdResult<()> {
+    let db = &core.db;
+    let binding = config::load_binding(db).await.ok_or_else(|| AppError::other("no vault joined"))?;
+    let Some(module) = config::sync_cloud_credentials() else {
+        return Err(AppError::other(SyncError::VaultMismatch));
+    };
+    let past = config::load_past(db).await;
+    // Before anything is derived: a vault behind the device is no successor.
+    if past.bound.iter().chain(&past.superseded).any(|v| *v == manifest.vault_id) {
+        return Err(AppError::other(config::WORD_ROLLED_BACK));
+    }
+    // A successor that did not read whole for long is read once a day.
+    let mut unread = settings::get_json::<Unread>(db, SUCCESSOR_UNREAD)
+        .await
+        .filter(|u| u.vault_id == manifest.vault_id)
+        .unwrap_or_else(|| Unread { vault_id: manifest.vault_id.clone(), ..Unread::default() });
+    let now = chrono::Utc::now().timestamp_millis();
+    if unread.broken && now - unread.last_ms < UNREAD_RETRY_MS {
+        return Err(AppError::other(format!(
+            "{}: the vault made anew has a log that does not read; it is read again once a day",
+            config::WORD_SUCCESSOR_BROKEN
+        )));
+    }
+    let storage = config::rooted(storage, catalogue)?;
+    let found = module.successor(storage.as_ref(), manifest, &binding.vault_id).await?;
+    past.refuse_backward(&binding.vault_id, &manifest.vault_id, &found.ancestors, found.moves)?;
+    let device = config::device_id(db).await?;
+    let engine = Engine::with_key(storage, &found.vmk, &manifest.vault_id, &device);
+    // The table of names is written before the root is switched: a
+    // successor without it is not all there yet.
+    let names = engine
+        .read_names()
+        .await
+        .map_err(AppError::other)?
+        .ok_or_else(|| AppError::other(format!("{ERR_VAULT_UNREAD}: the table of names is not there")))?;
+    if names.is_newer() {
+        return Err(AppError::other(format!("{ERR_VAULT_UNREAD}: the table of names is of a later build")));
+    }
+    let read = read_vault(&engine).await?;
+    if let Some(why) = read.broken.first() {
+        // The wait is bounded as the first read after a join is; after it
+        // the device does not move with a loss either: it stays, with what
+        // it changed, under a word of its own (fourth review, finding 7).
+        if unread.since_ms == 0 {
+            unread.since_ms = now;
+        }
+        unread.cycles += 1;
+        unread.last_ms = now;
+        unread.broken |= unread.cycles >= FRESH_CYCLES || (unread.cycles >= 2 && now - unread.since_ms >= FRESH_WAIT_MS);
+        settings::set_json(db, SUCCESSOR_UNREAD, &unread).await?;
+        let word = match unread.broken {
+            true => config::WORD_SUCCESSOR_BROKEN,
+            false => config::WORD_SUCCESSOR_UNREAD,
+        };
+        return Err(AppError::other(format!("{word}: a log of the vault made anew does not read: {why}")));
+    }
+    if settings::get(db, SUCCESSOR_UNREAD).await.is_some() {
+        settings::delete(db, SUCCESSOR_UNREAD).await?;
+    }
+    let own = engine.own_log_status(0, "").await.map_err(AppError::other)?;
+    let next = Next {
+        vault_id: &manifest.vault_id,
+        vmk: &found.vmk,
+        catalogue,
+        ancestors: &found.ancestors,
+        moves: found.moves,
+        names: &names,
+        read: &read,
+        own: &own,
+    };
+    move_to_successor(db, registry, &next).await
+}
+
+/// The successor a device moves to ([`move_to_successor`]).
+pub struct Next<'a> {
+    pub vault_id: &'a str,
+    pub vmk: &'a Vmk,
+    /// The catalogue it lives in.
+    pub catalogue: &'a str,
+    pub ancestors: &'a [String],
+    pub moves: u32,
+    pub names: &'a Names,
+    /// The successor read from scratch.
+    pub read: &'a VaultRead,
+    /// Where this device's own log ends there.
+    pub own: &'a OwnLogStatus,
+}
+
+/// Moves the device to the successor of its vault: the same device of the
+/// same vault under another key and in another place, not a join
+/// (internal/cloud-recovery.md 14.3). In one transaction:
+/// - the states of the rows stay; a row whose head is newer than the
+///   newest op the successor has of it (a file written to the old vault
+///   after the carry read its log) is published again, an edit and a
+///   deletion alike;
+/// - the handlers hear of the move with the table of names
+///   ([`crate::Handler::successor`]);
+/// - the device keeps its id and goes on with its log where the successor
+///   has it; the push that was on its way is forgotten (its rows are still
+///   changed here); the heads of the other logs go, their files have other
+///   hashes there, and are read anew from the start, the ops no newer than
+///   the heads of the rows passing by;
+/// - the binding, the catalogue and the past of the device.
+///
+/// The collects wait for one full read of the successor ([`FRESH_BINDING`]):
+/// a handler that did not understand the move has no states.
+pub async fn move_to_successor(db: &Pool<Sqlite>, registry: &Registry, next: &Next<'_>) -> CmdResult<()> {
+    let binding = config::load_binding(db).await.ok_or_else(|| AppError::other("no vault joined"))?;
+    let mut past = config::load_past(db).await;
+    past.refuse_backward(&binding.vault_id, next.vault_id, next.ancestors, next.moves)?;
+    past.moved(&binding.vault_id, next.vault_id, next.ancestors, next.moves);
+    let latest: HashMap<(String, String), Hlc> = next
+        .read
+        .latest
+        .iter()
+        .map(|op| ((op.entity_type.clone(), op.entity_id.clone()), op.hlc.clone()))
+        .collect();
+    let moved = crate::Moved { from: &binding.vault_id, to: next.vault_id, names: next.names, latest: &latest };
+    let fresh = Fresh { broken: next.read.broken.clone(), since: chrono::Utc::now().timestamp_millis(), cycles: 0 };
+    // The forgets of devices go along, told there by the seq and the card
+    // alone (`devices::rebased_forgot`).
+    let forgot = crate::devices::rebased_forgot(crate::devices::load_forgot(db).await);
+
+    let mut tx = db.begin().await.map_err(AppError::db)?;
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT entity_type, entity_id, head_hlc FROM sync_row_state WHERE head_hlc != ''")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::db)?;
+    for (entity, id, head) in rows {
+        let Some(head) = Hlc::decode(&head) else {
+            continue;
+        };
+        if moved.behind(&entity, &id, &head) {
+            // Not synced and not deleted: the collect publishes the row
+            // if it is here, its tombstone if it is gone.
+            sqlx::query("UPDATE sync_row_state SET synced_hash = '', deleted = 0 WHERE entity_type = ? AND entity_id = ?")
+                .bind(&entity)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::db)?;
+        }
+    }
+    for table in ["sync_peers", "sync_gc_candidates"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::db)?;
+    }
+    registry.successor(&mut tx, &moved).await?;
+    settings::set(&mut *tx, "sync_own_seq", &next.own.seq.to_string()).await?;
+    settings::set(&mut *tx, "sync_own_head", &next.own.head_hash).await?;
+    for key in [
+        state::OWN_PENDING_KEY,
+        crate::gc::MISSING_KEY,
+        state::REREAD_KEY,
+        state::REREAD_PEERS_KEY,
+        state::REREAD_STUCK_KEY,
+        state::QUIET_REREAD_KEY,
+        state::QUIET_WAIT_KEY,
+        "sync_last_error",
+        // The mark of the vault left behind (sixth review, 1).
+        config::PQ_UNVERIFIED_KEY,
+    ] {
+        settings::delete(&mut *tx, key).await?;
+    }
+    let value = serde_json::to_string(&fresh).map_err(AppError::other)?;
+    settings::set(&mut *tx, FRESH_BINDING, &value).await?;
+    if let Some(warning) = &next.read.warning {
+        settings::set(&mut *tx, "sync_last_warning", warning).await?;
+    }
+    settings::set(&mut *tx, "sync_vault_id", next.vault_id).await?;
+    settings::set(&mut *tx, "sync_vault_key", &next.vmk.to_base64()).await?;
+    settings::set(&mut *tx, config::VAULT_ROOT_KEY, next.catalogue).await?;
+    let json = serde_json::to_string(&past).map_err(AppError::other)?;
+    settings::set(&mut *tx, config::VAULT_PAST_KEY, &json).await?;
+    settings::set_json(&mut *tx, crate::devices::FORGOT_KEY, &forgot).await?;
+    tx.commit().await.map_err(AppError::db)?;
+    config::binding_changed();
+    Ok(())
 }
 
 /// What this device last synced of each row with the vault `vault_id`, by
@@ -412,6 +742,7 @@ pub async fn leave(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<()> {
     }
     state::clear_all_states(db, registry).await?;
     config::clear_binding(db, registry).await?;
+    settings::delete(db, config::PQ_UNVERIFIED_KEY).await?;
     settings::set(db, "sync_enabled", "0").await
 }
 

@@ -23,4 +23,9 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   requires: ['messenger'],
   start: startChannels,
   stop: stopChannels,
+  // The keys of the channels live in the box `communities` of the lock: giving up what is closed and the demo
+  // data take them (platform-spec 8; the reset of the vault carries them to its new key). Said while the box
+  // would lose values, the module on or off.
+  vaultBoxes: ['communities'],
+  vaultResetNote: 'chan_vault_gone',
 };

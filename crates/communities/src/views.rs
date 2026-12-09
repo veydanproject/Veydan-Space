@@ -1345,6 +1345,13 @@ pub struct KeeperStatus {
     /// recovered here if the device that keeps it is lost.
     #[serde(default)]
     pub has_root: bool,
+    /// The keeper kept here lost its secrets (its key, or the root its
+    /// rows need, gone from the secret store of this device: a reset of
+    /// the vault, the lock's give-up): it lets nobody in and changes no key
+    /// any more, and `kept_here` is false. The owner recovers it on this
+    /// device (`channel_keeper_take` with `emergency`, wire §15).
+    #[serde(default)]
+    pub secrets_lost: bool,
     /// What a blob host said when it last refused a blob of the keeper kept
     /// here, until every host takes them again: «Хранилище отказало: …».
     #[ts(optional)]
@@ -1363,7 +1370,7 @@ mod tests {
         let old = serde_json::json!({ "kept_here": true, "online": true, "readers": 3, "generations": 1, "garbage": 0, "rotate_asked": false,
             "background": false, "keep_on": false, "background_running": false });
         let s: KeeperStatus = serde_json::from_value(old).unwrap();
-        assert!(!s.owner && !s.handing && !s.has_root && s.taking.is_none());
+        assert!(!s.owner && !s.handing && !s.has_root && !s.secrets_lost && s.taking.is_none());
         let json = serde_json::to_value(KeeperStatus { taking: Some("handover".into()), taking_since: Some(5), ..s }).unwrap();
         assert_eq!((json["taking"].as_str(), json["taking_since"].as_i64()), (Some("handover"), Some(5)));
         let t = serde_json::to_value(TicketsView { held: 12, max: 50 }).unwrap();

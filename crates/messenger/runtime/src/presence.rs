@@ -40,12 +40,13 @@ use crate::MessengerRuntime;
 use messenger_contacts::ContactService;
 use messenger_core::traits::SystemClock;
 use messenger_core::{Clock, Envelope, Outbound, PubKey, Result, Scope, SubId, Transport};
-use messenger_dm::wrap::{wrap_note, wrap_own};
 use messenger_dm::{presence_proof, DmService};
 use messenger_ingress::{filters, Outbox};
 use messenger_presence::{
     elsewhere, focus, heartbeat, key, sight, view, FocusKeys, FocusSlot, PresenceView, BEAT_JITTER_SECS, BEAT_SECS,
 };
+use crate::pqkeys::ownform::{FormSlot, OwnForm};
+use messenger_presence::key::Form;
 use messenger_store::{presence, settings, Store};
 use messenger_transport::RelayPool;
 use nostr::key::Keys;
@@ -148,10 +149,25 @@ pub struct PresenceDriver {
     focus_turn: Mutex<()>,
     /// The focus key the pool watches now.
     focus_watched: Mutex<Option<String>>,
+    /// The form of my own keys on this device, read by the session
+    /// (`crate::pqkeys::ownform`).
+    own_form: FormSlot,
+    /// The form the focus keys in [`Self::focus_keys`] were made in.
+    focus_form: std::sync::Mutex<Option<String>>,
+    /// For the tests that look around by hand: the loop of the session
+    /// does not, so no look of its own falls between their steps.
+    #[cfg(test)]
+    by_hand: std::sync::atomic::AtomicBool,
+}
+
+/// The tag of a form of the keys, for the caches: the generation and the
+/// tag of the half (two secrets under one generation are two forms).
+fn form_tag(form: &Form) -> String {
+    form.tag()
 }
 
 impl PresenceDriver {
-    pub fn new(store: Store, dm: DmService, contacts: ContactService, outbox: Outbox, focus_keys: FocusSlot) -> Self {
+    pub fn new(store: Store, dm: DmService, contacts: ContactService, outbox: Outbox, focus_keys: FocusSlot, own_form: FormSlot) -> Self {
         Self {
             store,
             dm,
@@ -170,7 +186,44 @@ impl PresenceDriver {
             focus_at: AtomicI64::new(0),
             focus_turn: Mutex::new(()),
             focus_watched: Mutex::new(None),
+            own_form,
+            focus_form: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            by_hand: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// For the tests: the loop of the session leaves the looks to the test.
+    #[cfg(test)]
+    pub(crate) fn by_hand(&self) {
+        self.by_hand.store(true, Ordering::SeqCst);
+    }
+
+    /// The form of my own keys on this device, as the session read it.
+    pub fn own_form_slot(&self) -> FormSlot {
+        self.own_form.clone()
+    }
+
+    /// What this device does in my presence now (internal/messenger-wire.md
+    /// §8, «Ключи при защите»): tells and beats a key of this form, or,
+    /// `None`, keeps quiet: it is to be confirmed (M2), or holds an older
+    /// generation of the secret than the key of the epoch stands on (M3).
+    pub async fn presence_form(&self) -> Result<Option<Form>> {
+        match self.own_form.get() {
+            Some(OwnForm::Classical) => Ok(Some(Form::Classical)),
+            // Not read yet by a session: it asks (F11).
+            None | Some(OwnForm::Asks | OwnForm::Waits) => Ok(None),
+            Some(OwnForm::Hybrid { presence, .. }) => {
+                let behind = self.dm.presence_gen().await?.is_some_and(|g| g > presence.generation());
+                Ok((!behind).then_some(Form::Hybrid(presence)))
+            }
+        }
+    }
+
+    /// The form of my focus keys on this device; `None`: it is to be
+    /// confirmed and makes none (M2).
+    fn focus_form_now(&self) -> Option<Form> {
+        self.own_form.get().and_then(|f| f.keys())
     }
 
     pub async fn enabled(&self) -> Result<bool> {
@@ -183,15 +236,23 @@ impl PresenceDriver {
     /// last `own.presence`, or one that missed it, would beat from a key
     /// no contact watches; the one behind takes it, the one ahead answers.
     pub(crate) async fn session_started(&self) {
+        self.own_form.clear();
         self.subscribed.lock().await.clear();
         *self.epoch_key.lock().unwrap() = None;
         self.last_beat.store(0, Ordering::SeqCst);
         *self.focus_watched.lock().await = None;
         *self.focus_keys.write().unwrap() = None;
+        *self.focus_form.lock().unwrap() = None;
         *self.focus_said.lock().unwrap() = (None, 0);
         if let Err(e) = self.dm.presence_devices_unsure().await {
             eprintln!("messenger presence: my devices not told: {e}");
         }
+    }
+
+    /// The session stopped: no form of this device is known until the
+    /// next one reads its own.
+    pub(crate) fn session_stopped(&self) {
+        self.own_form.clear();
     }
 
     /// The device woke from a sleep: beat at the next chance.
@@ -221,31 +282,51 @@ impl PresenceDriver {
         true
     }
 
-    /// My focus keys of this session: made from `me` at the first need.
-    pub fn focus_keys(&self, me: &Keys) -> Arc<FocusKeys> {
-        if let Some(keys) = self.focus_keys.read().unwrap().clone() {
-            return keys;
+    /// My focus keys of this session: made from `me` in the form of this
+    /// device at the first need, and again when the form changes. `None`
+    /// while the device is to be confirmed: then none are in the slot, and
+    /// the handler opens nothing.
+    pub fn focus_keys(&self, me: &Keys) -> Option<Arc<FocusKeys>> {
+        let mut made_in = self.focus_form.lock().unwrap();
+        let Some(form) = self.focus_form_now() else {
+            *self.focus_keys.write().unwrap() = None;
+            *made_in = None;
+            return None;
+        };
+        let tag = form_tag(&form);
+        if made_in.as_deref() == Some(tag.as_str()) {
+            if let Some(keys) = self.focus_keys.read().unwrap().clone() {
+                return Some(keys);
+            }
         }
-        let keys = Arc::new(FocusKeys::derive(me, FOCUS_EPOCH));
+        let keys = Arc::new(FocusKeys::derive_in(me, &form, FOCUS_EPOCH));
         *self.focus_keys.write().unwrap() = Some(keys.clone());
-        keys
+        *made_in = Some(tag);
+        Some(keys)
     }
 
     pub(crate) async fn turn(&self) -> MutexGuard<'_, ()> {
         self.turn.lock().await
     }
 
-    /// My presence key now: of the current epoch, made from `me`.
+    /// My presence key now: of the current epoch, made from `me` in the
+    /// form of this device (classical while it keeps quiet: nothing is told
+    /// or beaten then).
     pub async fn presence_keys(&self, me: &Keys) -> Result<(u32, Keys)> {
+        let form = self.presence_form().await?.unwrap_or(Form::Classical);
+        self.presence_keys_in(me, &form).await
+    }
+
+    async fn presence_keys_in(&self, me: &Keys, form: &Form) -> Result<(u32, Keys)> {
         let epoch = self.dm.presence_epoch().await?;
-        let whose = me.public_key().to_hex();
+        let whose = format!("{} {}", me.public_key().to_hex(), form_tag(form));
         let mut cached = self.epoch_key.lock().unwrap();
         if let Some((w, e, k)) = cached.as_ref() {
             if *w == whose && *e == epoch {
                 return Ok((epoch, k.clone()));
             }
         }
-        let k = key::derive(me, epoch);
+        let k = key::derive_in(me, form, epoch);
         *cached = Some((whose, epoch, k.clone()));
         Ok((epoch, k))
     }
@@ -279,8 +360,17 @@ impl PresenceDriver {
     /// Watch my focus key, whatever the presence switch: what my other
     /// device reads. A pool that refuses is asked again at the next tick.
     async fn watch_focus(&self, pool: &RelayPool, keys: &Keys) {
-        let mine = self.focus_keys(keys).public_key().to_hex();
         let mut watched = self.focus_watched.lock().await;
+        let Some(mine) = self.focus_keys(keys).map(|k| k.public_key().to_hex()) else {
+            // To be confirmed: my focus is neither watched nor said (M2).
+            if watched.is_some() {
+                match pool.send(Outbound::Unsubscribe { id: SubId(filters::SUB_FOCUS.into()) }).await {
+                    Ok(_) => *watched = None,
+                    Err(e) => eprintln!("messenger focus: still watched: {e}"),
+                }
+            }
+            return;
+        };
         if watched.as_deref() == Some(mine.as_str()) {
             return;
         }
@@ -317,7 +407,7 @@ impl PresenceDriver {
         if at > now + FOCUS_LEAD_SECS {
             return false;
         }
-        let keys = self.focus_keys(keys);
+        let Some(keys) = self.focus_keys(keys) else { return false };
         // A chat id too long for the seal is said as no chat.
         let event = match focus::build(&keys, wanted.as_deref(), at).or_else(|_| focus::build(&keys, None, at)) {
             Ok(event) => event,
@@ -354,21 +444,33 @@ impl PresenceDriver {
         }
         let me = keys.public_key().to_hex();
         let approved = self.approved(&me).await?;
-        if self.told_someone_gone(&approved).await? {
+        let form = self.presence_form().await?;
+        // A holder whose epoch's key is classical or of an older
+        // generation moves it to its own (internal/messenger-wire.md §8,
+        // «Ключи при защите», M1 and M3): once, for nobody else answers.
+        let outdated = match &form {
+            Some(Form::Hybrid(half)) => self.dm.presence_gen().await? != Some(half.generation()),
+            _ => false,
+        };
+        if outdated || self.told_someone_gone(&approved).await? {
             self.rotate(Some(keys), now, true).await?;
         }
         let allowed: HashSet<&str> = approved.iter().map(|p| p.as_hex()).collect();
         let mut watched: Vec<String> =
             presence::keys(&self.store).await?.into_iter().filter(|(peer, _)| allowed.contains(peer.as_str())).map(|(_, k)| k).collect();
-        // My own key in the same subscription: the beat of my other device
-        // is written down (`messenger_presence::sight`). Known as mine
-        // before the relays bring it.
-        let mine = self.presence_keys(keys).await?.1.public_key().to_hex();
-        sight::watching_mine(&self.store, &mine).await?;
-        watched.push(mine);
+        // Keeping quiet (M2, M3): no key of mine is watched or told; the
+        // contacts are watched as always.
+        if let Some(form) = form {
+            // My own key in the same subscription: the beat of my other
+            // device is written down (`messenger_presence::sight`). Known as
+            // mine before the relays bring it.
+            let mine = self.presence_keys_in(keys, &form).await?.1.public_key().to_hex();
+            sight::watching_mine(&self.store, &mine).await?;
+            watched.push(mine);
+            self.announce_if_due(keys, &form, &approved, now).await?;
+        }
         watched.sort();
         watched.dedup();
-        self.announce_if_due(keys, &approved, now).await?;
         Ok(watched)
     }
 
@@ -404,8 +506,8 @@ impl PresenceDriver {
 
     /// Tell every approved contact that was not told the current key. A
     /// note that cannot be queued is tried at the next tick.
-    async fn announce_if_due(&self, keys: &Keys, approved: &[PubKey], now: i64) -> Result<()> {
-        let (epoch, mine) = self.presence_keys(keys).await?;
+    async fn announce_if_due(&self, keys: &Keys, form: &Form, approved: &[PubKey], now: i64) -> Result<()> {
+        let (epoch, mine) = self.presence_keys_in(keys, form).await?;
         let since = self.dm.presence_since().await?;
         if !may_tell(now, since) {
             return Ok(());
@@ -434,7 +536,7 @@ impl PresenceDriver {
 
     /// A note to `peer`, tried until it leaves: a key told late still holds.
     async fn note_to(&self, keys: &Keys, peer: &PubKey, note: &Envelope, now: i64) -> Result<()> {
-        let w = wrap_note(keys, peer, &note.encode(), now, false, None)?;
+        let w = self.dm.wrap_note(keys, peer, &note.encode(), now, false, None).await?;
         let hint_relays = self.dm.hints(peer).await?;
         self.outbox.enqueue(Outbound::PublishToInbox { recipient: peer.clone(), event: w.to_peer, hint_relays }).await?;
         Ok(())
@@ -457,7 +559,20 @@ impl PresenceDriver {
         let undo = || {
             let _ = self.last_beat.compare_exchange(now, last, Ordering::SeqCst, Ordering::SeqCst);
         };
-        let event = match self.presence_keys(keys).await.and_then(|(_, k)| heartbeat::build(&k, now)) {
+        // Keeping quiet (M2, M3): no beat.
+        let form = match self.presence_form().await {
+            Ok(Some(form)) => form,
+            Ok(None) => {
+                undo();
+                return false;
+            }
+            Err(e) => {
+                eprintln!("messenger presence: no beat: {e}");
+                undo();
+                return false;
+            }
+        };
+        let event = match self.presence_keys_in(keys, &form).await.and_then(|(_, k)| heartbeat::build(&k, now)) {
             Ok(event) => event,
             Err(e) => {
                 eprintln!("messenger presence: no beat: {e}");
@@ -519,7 +634,8 @@ impl PresenceDriver {
     /// told at the first look around of the next one.
     async fn tell_devices_if_owed(&self, keys: &Keys, now: i64) -> Result<()> {
         let Some(state) = self.dm.presence_devices_owed().await? else { return Ok(()) };
-        let event = wrap_own(keys, &state.note().encode(), now)?;
+        let note = self.dm.presence_note(&state).await?;
+        let event = self.dm.wrap_own(keys, &note.encode(), now).await?;
         self.outbox.enqueue(Outbound::PublishOwn { event }).await?;
         self.dm.presence_devices_told(state.epoch).await?;
         self.outbox.kick();
@@ -530,8 +646,14 @@ impl PresenceDriver {
     /// is told the new key yet; not sharing, whoever was told the old one
     /// is left for `withdraw_told`. My other devices are told now, or at
     /// the next session. The caller holds the turn.
+    ///
+    /// The new epoch's key stands on the generation of this device's
+    /// secret (none: classical, or a device to be confirmed, which tells no
+    /// key: a holder that hears the epoch moves it once more and tells
+    /// its own).
     async fn rotate(&self, keys: Option<&Keys>, now: i64, sharing: bool) -> Result<u32> {
-        let state = self.dm.rotate_presence(sharing).await?;
+        let generation = self.own_form.get().and_then(|f| f.generation());
+        let state = self.dm.rotate_presence_in(sharing, generation).await?;
         if sharing {
             presence::forget_told(&self.store).await?;
         }
@@ -545,10 +667,20 @@ impl PresenceDriver {
 /// Runs for the life of a session.
 pub(crate) async fn presence_loop(driver: Arc<PresenceDriver>, pool: Arc<RelayPool>, keys: Keys) {
     loop {
-        if let Err(e) = driver.tick(&pool, &keys, SystemClock.now().secs()).await {
+        #[cfg(test)]
+        let by_hand = driver.by_hand.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let by_hand = false;
+        let looked = if by_hand { Ok(()) } else { driver.tick(&pool, &keys, SystemClock.now().secs()).await };
+        if let Err(e) = looked {
             eprintln!("messenger presence: {e}");
         }
-        tokio::time::sleep(PRESENCE_TICK).await;
+        // The form of this device moved: looked at at once, not at the
+        // next tick (the review of the branch: no polls in series).
+        tokio::select! {
+            _ = tokio::time::sleep(PRESENCE_TICK) => {}
+            _ = driver.own_form.changed() => {}
+        }
     }
 }
 
@@ -675,6 +807,14 @@ mod tests {
     use nostr::nips::nip59::UnwrappedGift;
     use nostr::prelude::Event;
 
+    /// F6 of the review of task 5б: the caches of the keys tell two
+    /// secrets of one generation apart.
+    #[test]
+    fn the_caches_tell_two_secrets_of_one_generation_apart() {
+        let form = |seed: u8| Form::Hybrid(messenger_presence::key::PqHalf::new(veydan_pq::AccountSecret::from_bytes([seed; 32]).derive(veydan_pq::Label::Presence), 3));
+        assert_ne!(form_tag(&form(1)), form_tag(&form(2)));
+    }
+
     #[test]
     fn a_beat_is_due_only_in_sight_online_and_in_time() {
         let now = 10_000;
@@ -738,13 +878,12 @@ mod tests {
     /// A runtime with a session, offline, and the relationship gate off: a
     /// contact in the book is an approved one. What the session told my
     /// devices at its first look around (`session_tells_my_devices_where_it_stands`)
-    /// has left the outbox.
+    /// has left the outbox: taken out of it, as a row marked sent could be
+    /// marked failed again by the pump of the session that was trying it.
     async fn started() -> (tempfile::TempDir, MessengerRuntime, Keys) {
         let (dir, rt, keys) = started_fresh().await;
         rt.presence_tick().await.unwrap();
-        for row in messenger_store::outbox::due(rt.store(), i64::MAX / 4, 0).await.unwrap() {
-            messenger_store::outbox::mark_published(rt.store(), &row.local_id).await.unwrap();
-        }
+        sqlx::query("DELETE FROM msg_outbox").execute(rt.store().pool()).await.unwrap();
         (dir, rt, keys)
     }
 
@@ -753,12 +892,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = MessengerConfig::new(dir.path().join("messenger"));
         let rt = MessengerRuntime::start(cfg, Arc::new(MemorySecretStore::unlocked())).await.unwrap();
+        // These tests look around by hand, at the times they name.
+        rt.presence().by_hand();
         rt.relays().set_silent(true).await.unwrap();
         crate::servers::use_veydan_offline(&rt).await;
         crate::testing::log_in(&rt).await;
         assert!(rt.refresh_signer().await.unwrap());
         rt.dm().set_gate(false);
         let keys = rt.session_keys().await.unwrap();
+        // A relay answered that the account has no record (M14).
+        rt.pq.mark_told(&PubKey::parse(&keys.public_key().to_hex()).unwrap()).await;
+        // The loop of the form puts it in the slot itself: one put by hand
+        // before it did would be written over by it later.
+        let slot = rt.presence().own_form_slot();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while slot.get().map(|f| f.word()) != Some("classical") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the loop of the form heard the answer");
         (dir, rt, keys)
     }
 
@@ -1338,5 +1491,176 @@ mod tests {
         assert!(rt.read_elsewhere("dm:x").await.unwrap());
         assert!(!rt.read_elsewhere("dm:y").await.unwrap());
         rt.shutdown().await;
+    }
+
+    // The keys under the post-quantum protection (internal/messenger-wire.md
+    // §8, «Ключи при защите»).
+
+    /// The form of this device read now, as the loop of the session reads
+    /// it at its next tick.
+    async fn form_now(rt: &MessengerRuntime, me: &Keys) -> OwnForm {
+        let me = PubKey::parse(&me.public_key().to_hex()).unwrap();
+        let form = rt.pq.own_form_after(&me, None).await.unwrap().form;
+        rt.presence().own_form_slot().set(form.clone());
+        form
+    }
+
+    fn all_notes_to_me(of: &[Envelope]) -> Vec<&Envelope> {
+        of.iter().filter(|e| e.t == messenger_core::envelope::T_OWN_PRESENCE).collect()
+    }
+
+    #[tokio::test]
+    async fn an_account_without_the_protection_beats_and_tells_as_before() {
+        let (_dir, rt, me) = started_fresh().await;
+        assert_eq!(form_now(&rt, &me).await.word(), "classical");
+        let bob = Keys::generate();
+        add_contact(&rt, &bob).await;
+        rt.presence_tick().await.unwrap();
+        rt.presence_tick().await.unwrap();
+        let (to_peers, to_me) = queued(&rt, &me, &[&bob]).await;
+        assert_eq!(key_notes(&to_peers), vec![(bob.public_key().to_hex(), Some(key::derive(&me, 0).public_key().to_hex()))]);
+        let notes = all_notes_to_me(&to_me);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(*notes[0], rt.dm().presence_state().await.unwrap().note(), "the note of before, byte for byte");
+        assert_eq!(rt.presence().presence_keys(&me).await.unwrap().1.public_key(), key::derive(&me, 0).public_key());
+        let focus = rt.presence().focus_keys(&me).unwrap();
+        assert_eq!(focus.public_key(), FocusKeys::derive(&me, FOCUS_EPOCH).public_key());
+        assert_eq!(settings::get(rt.store(), messenger_dm::own::KEY_PRESENCE_GEN).await.unwrap(), None, "never written");
+        assert_eq!(rt.presence().own_form_slot().get().unwrap().word(), "classical");
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_holder_moves_the_key_to_its_secret_once_and_tells_it() {
+        let (_dir, rt, me) = started().await;
+        let bob = Keys::generate();
+        add_contact(&rt, &bob).await;
+        rt.presence_tick().await.unwrap();
+        assert_eq!(rt.dm().presence_epoch().await.unwrap(), 0);
+
+        let pq = rt.identity().pq_create().await.unwrap();
+        let form = form_now(&rt, &me).await;
+        assert_eq!(form.word(), "hybrid");
+        let hybrid = form.keys().unwrap();
+        let state = {
+            rt.presence_tick().await.unwrap();
+            rt.dm().presence_state().await.unwrap()
+        };
+        assert_eq!(state.epoch, 1, "the classical key of the epoch moved once");
+        assert_eq!(rt.dm().presence_gen().await.unwrap(), Some(pq.generation));
+        tick_at(&rt, &me, state.since).await;
+        tick_at(&rt, &me, state.since + 1).await;
+        assert_eq!(rt.dm().presence_epoch().await.unwrap(), 1, "and only once");
+
+        let expected = key::derive_in(&me, &Form::Hybrid(PqHalf::new(pq.secret.derive(veydan_pq::Label::Presence), pq.generation)), 1);
+        assert_eq!(rt.presence().presence_keys(&me).await.unwrap().1.public_key(), expected.public_key());
+        assert_ne!(expected.public_key(), key::derive(&me, 1).public_key());
+        let (to_peers, _) = queued(&rt, &me, &[&bob]).await;
+        let told: Vec<_> = key_notes(&to_peers).into_iter().filter(|(_, k)| k.as_deref() == Some(expected.public_key().to_hex().as_str())).collect();
+        assert_eq!(told.len(), 1, "bob is told the key that stands on the secret");
+        // The note to my devices (sealed to the secret now, so not opened
+        // here) names the form.
+        let note = rt.dm().presence_note(&rt.dm().presence_state().await.unwrap()).await.unwrap();
+        assert_eq!(note.fields.get("g").and_then(|v| v.as_u64()), Some(u64::from(pq.generation)), "my devices learn its form");
+        // Focus too, in the same form.
+        let focus = rt.presence().focus_keys(&me).unwrap();
+        assert_eq!(focus.public_key(), FocusKeys::derive_in(&me, &hybrid, FOCUS_EPOCH).public_key());
+        assert_ne!(focus.public_key(), FocusKeys::derive(&me, FOCUS_EPOCH).public_key());
+        rt.shutdown().await;
+    }
+
+    use messenger_presence::key::PqHalf;
+
+    #[tokio::test]
+    async fn a_device_to_be_confirmed_keeps_its_own_presence_and_focus_quiet() {
+        let (_dir, rt, me) = started().await;
+        let (bob, carol) = (Keys::generate(), Keys::generate());
+        rt.presence().own_form_slot().set(OwnForm::Waits);
+        add_contact(&rt, &bob).await;
+        add_contact(&rt, &carol).await;
+        rt.presence_tick().await.unwrap();
+        let (to_peers, _) = queued(&rt, &me, &[&bob, &carol]).await;
+        assert!(key_notes(&to_peers).is_empty(), "no key is told");
+        assert!(rt.presence().focus_keys(&me).is_none(), "no focus keys");
+        assert!(rt.presence().presence_form().await.unwrap().is_none());
+        let pool = rt.relays().pool().await;
+        let now = SystemClock.now().secs();
+        rt.presence().set_foreground(true, now);
+        assert!(!rt.presence().beat_if_due(&pool, &me, now).await, "no beat");
+        rt.presence().set_focus(Some("dm:x".into()), now, 1);
+        assert!(!rt.presence().focus_if_due(&pool, &me, now).await, "no focus");
+        // A move made here tells no key and names no form: a holder that
+        // hears it moves the key once more and tells its own.
+        presence::mark_told(rt.store(), &carol.public_key().to_hex(), 0).await.unwrap();
+        rt.contacts().remove(&PubKey::parse(&carol.public_key().to_hex()).unwrap()).await.unwrap();
+        rt.presence_tick().await.unwrap();
+        assert_eq!(rt.dm().presence_epoch().await.unwrap(), 1);
+        let (to_peers, to_me) = queued(&rt, &me, &[&bob, &carol]).await;
+        assert!(key_notes(&to_peers).is_empty());
+        assert!(all_notes_to_me(&to_me).iter().all(|e| !e.fields.contains_key("g")));
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_holder_behind_a_newer_generation_keeps_quiet_and_does_not_move_back() {
+        let (_dir, rt, me) = started().await;
+        let bob = Keys::generate();
+        add_contact(&rt, &bob).await;
+        rt.identity().pq_create().await.unwrap();
+        form_now(&rt, &me).await;
+        // Another device made the secret anew (generation 2) and moved the
+        // key; this one holds generation 1 and has not heard of it yet.
+        let theirs = rt.dm().rotate_presence_in(true, Some(2)).await.unwrap();
+        tick_at(&rt, &me, theirs.since).await;
+        tick_at(&rt, &me, theirs.since + 1).await;
+        assert_eq!(rt.dm().presence_state().await.unwrap(), theirs, "no move back to the older generation");
+        assert!(rt.presence().presence_form().await.unwrap().is_none());
+        let (to_peers, _) = queued(&rt, &me, &[&bob]).await;
+        assert!(key_notes(&to_peers).is_empty(), "no key told");
+        rt.shutdown().await;
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: `approved_contacts_are_told_my_key_once`
+    /// on two devices of the app ([`crate::testing::log_in_protected`]),
+    /// approved contacts of each other, over a local relay. The key of
+    /// each stands on the secret of its account (the hybrid form), each
+    /// is told the other's key once, in a hybrid wrap that opens with the
+    /// secret of the receiver, its proof good, and keeps it.
+    #[tokio::test]
+    async fn approved_contacts_on_the_devices_of_the_app_are_told_the_hybrid_key_in_a_hybrid_wrap() {
+        use crate::pqkeys::tests::{families::protected_on, friends, until, wraps_on};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_a, rt, me) = protected_on(&[&url]).await;
+        let (_b, bob, bob_pk) = protected_on(&[&url]).await;
+        for (one, other) in [(&rt, &bob_pk), (&bob, &me)] {
+            friends(one, other).await;
+            one.contacts().add(&one.session_pubkey().await.unwrap(), other.as_hex(), None).await.unwrap();
+            assert!(one.pq_seal_key(other, true).await.unwrap().is_some(), "the key of the other is held");
+            until("the form of my keys is the hybrid one", || async { one.presence().own_form_slot().get().is_some_and(|f| f.word() == "hybrid") }).await;
+        }
+        let my_keys = rt.session_keys().await.unwrap();
+        let (epoch, mine) = rt.presence().presence_keys(&my_keys).await.unwrap();
+        assert!(matches!(rt.presence().presence_form().await.unwrap(), Some(Form::Hybrid(_))), "the key stands on the secret");
+        assert_ne!(mine.public_key(), key::derive(&my_keys, epoch).public_key());
+
+        rt.presence_tick().await.unwrap();
+        rt.presence_tick().await.unwrap();
+        until("bob keeps my key", || async { presence::key_of(bob.store(), me.as_hex()).await.unwrap().is_some_and(|(k, _)| k == mine.public_key().to_hex()) }).await;
+        assert_eq!(presence::told(rt.store(), bob_pk.as_hex()).await.unwrap(), Some(epoch));
+        let (keys, kem) = (bob.session_keys().await.unwrap(), bob.identity().pq().await.unwrap().unwrap().secret.kem());
+        let mut told = Vec::new();
+        for wrap in wraps_on(&url, &bob_pk).await {
+            assert!(messenger_giftwrap::is_hybrid(&wrap.content), "nothing to bob under NIP-44");
+            let opened = messenger_giftwrap::open(&keys, Some(&kem), &wrap).expect("opens with the secret of bob");
+            let note = Envelope::parse(&opened.rumor.content).unwrap();
+            if opened.sender == my_keys.public_key() && note.t == messenger_core::envelope::T_PRESENCE_KEY {
+                told.push(note);
+            }
+        }
+        assert_eq!(told.iter().map(|n| n.str_field("pubkey")).collect::<Vec<_>>(), vec![Some(mine.public_key().to_hex().as_str())], "told once");
+        assert!(messenger_dm::presence_proof_ok(&mine.public_key().to_hex(), &me, told[0].fields["since"].as_i64().unwrap(), told[0].str_field("proof").unwrap()), "the key proves it is mine");
+        rt.shutdown().await;
+        bob.shutdown().await;
     }
 }

@@ -190,6 +190,17 @@ export function channelErrorCode(e: unknown): string | null {
   return m ? m[1] : null;
 }
 
+/** The words of the post-quantum protection a command of a channel refuses with (`pq_peer_key_unknown: pq_peer_key_unknown`). */
+export const PQ_WORDS = ['pq_peer_key_unknown', 'pq_own_key_unknown', 'pq_needs_confirm', 'pq_relays_unreachable', 'pq_unreadable', 'pq_off'] as const;
+export type PqWord = (typeof PQ_WORDS)[number];
+
+/** The word of the protection an error starts with, in its text or as its code; `null` when it is none. */
+export function pqErrorCode(e: unknown): PqWord | null {
+  const own = errorCode(e);
+  const hit = PQ_WORDS.find((w) => w === own) ?? PQ_WORDS.find((w) => new RegExp(`\\b${w}\\b`).test(errorText(e)));
+  return hit ?? null;
+}
+
 // ── The commands ────────────────────────────────────────────────────────
 
 export const channelsApi = {
@@ -529,7 +540,7 @@ interface DemoChannel {
   my_levels?: number[];
   level_requests?: LevelRequestView[];
   /** The keeper on its way between the owner's devices (wire §15). */
-  keeper_move?: { taking?: 'handover' | 'emergency'; since?: number; handing?: boolean };
+  keeper_move?: { taking?: 'handover' | 'emergency'; since?: number; handing?: boolean; lost?: boolean };
   /** A handover of the channel to a new owner (wire §16). */
   transfer?: TransferView;
   /** Tickets I hold as a moderator (wire §17). */
@@ -1133,8 +1144,8 @@ if (!isTauri) {
       const c = ch(a);
       const owner = c.view.my_role === 'owner';
       const m = c.keeper_move ?? {};
-      const move = { owner, handing: !!m.handing, has_root: owner, taking: m.taking, taking_since: m.since };
-      return c.view.kept_here && !m.handing
+      const move = { owner, handing: !!m.handing, has_root: owner, secrets_lost: !!m.lost, taking: m.taking, taking_since: m.since };
+      return c.view.kept_here && !m.handing && !m.lost
         ? { kept_here: true, online: true, keeper: c.view.owner, epoch: 14, last_epoch_at: now() - 5 * H, next_wake: now() + 40 * 60, readers: c.view.members, generations: 1, garbage: 3, rotate_asked: false, background: false, keep_on: false, background_running: false, ...move }
         : { kept_here: false, online: false, keeper: c.view.owner, readers: 0, generations: 0, garbage: 0, rotate_asked: false, background: false, keep_on: false, background_running: false, ...move };
     },
@@ -1170,7 +1181,7 @@ if (!isTauri) {
     },
     channel_rotate_now: (a): KeeperStatus => {
       const c = ch(a);
-      return { kept_here: true, online: true, keeper: c.view.owner, epoch: 15, pending_epoch: 15, last_epoch_at: now(), next_wake: now() + 60, readers: c.view.members, generations: 1, garbage: 3, rotate_asked: true, background: false, keep_on: false, background_running: false, owner: c.view.my_role === 'owner', handing: false, has_root: c.view.my_role === 'owner' };
+      return { kept_here: true, online: true, keeper: c.view.owner, epoch: 15, pending_epoch: 15, last_epoch_at: now(), next_wake: now() + 60, readers: c.view.members, generations: 1, garbage: 3, rotate_asked: true, background: false, keep_on: false, background_running: false, owner: c.view.my_role === 'owner', handing: false, has_root: c.view.my_role === 'owner', secrets_lost: false };
     },
     channel_keeper_keep_on: (a): KeeperStatus => ({ ...(mocks.channel_keeper_status(a) as KeeperStatus), keep_on: !!a?.on }),
 
@@ -1313,7 +1324,8 @@ if (!isTauri) {
  * Stage 3 in the demo (communities-wire §15–§17), by a knob of the browser
  * (`communities.demo.stage3`, JSON) so that a page can be shown in each of
  * its states: the keeper of «Veydan: новости» on my other device (`keeper`:
- * `elsewhere` | `taking` | `stalled` | `handing`), the channel offered to me
+ * `elsewhere` | `taking` | `stalled` | `handing`) or here with its keys lost
+ * (`lost`), or a recovery here stopped half-way (`stopped`), the channel offered to me
  * (`transfer_in`) or by me (`transfer_out`: `offered` | `declined`), and
  * tickets of a moderator in the photo club (`tickets`: how many).
  */
@@ -1325,8 +1337,10 @@ function demoStage3() {
   const all = data();
   const news = all[hex('c1')];
   if (knob.keeper) {
-    news.view.kept_here = knob.keeper === 'handing';
+    news.view.kept_here = knob.keeper === 'handing' || knob.keeper === 'lost';
     news.keeper_move = knob.keeper === 'handing' ? { handing: true }
+      : knob.keeper === 'lost' ? { lost: true }
+      : knob.keeper === 'stopped' ? { taking: 'emergency', since: T0 - 60 }
       : knob.keeper === 'taking' ? { taking: 'handover', since: T0 - 60 }
       : knob.keeper === 'stalled' ? { taking: 'handover', since: T0 - 20 * 60 } : {};
   }

@@ -19,6 +19,9 @@ async-trait.workspace = true
 # The engine. Its C++ bridge, webrtc-sys, is the vendored copy in
 # vendor/webrtc-sys ([patch.crates-io] of the workspace; PATCH.md there).
 libwebrtc.workspace = true
+# The bridge itself, for what libwebrtc keeps to itself: the group the DTLS
+# handshake agreed on (`dtls_info_by_ice_ufrag`, PATCH.md section 5).
+webrtc-sys.workspace = true
 # `macros` for the `select!` of the pump (adapter.rs) and of an audio
 # output's end (audio.rs).
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }

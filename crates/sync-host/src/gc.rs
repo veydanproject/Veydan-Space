@@ -906,6 +906,33 @@ mod tests {
         assert!(vault.candidates().await.is_empty());
     }
 
+    /// The cards of the devices (`card.bin`, platform-spec 9.8) are no
+    /// part of the collection: a device whose only object is a card does
+    /// not stop it, and a pass deletes no card and nothing a live op names.
+    #[tokio::test]
+    async fn the_cards_of_the_devices_change_nothing_of_the_collection() {
+        let mut vault = Vault::new().await;
+        let kept = vault.engine.put_blob(b"kept").await.unwrap();
+        let deleted = vault.engine.put_blob(b"deleted").await.unwrap();
+        vault.publish("file", "a", Some(json!({ "blob": kept }))).await;
+        vault.publish("file", "b", Some(json!({ "blob": deleted }))).await;
+        vault.publish("file", "b", None).await;
+        let card = veydan_sync::DeviceCard::new(Some(1), 1, 1, "", Vec::new());
+        vault.engine.write_device_card(&card).await.unwrap();
+        let storage = vault.dir.path().join("vault");
+        let other = Engine::with_key(Box::new(LocalDir::new(&storage)), &Vmk([7; 32]), "vault-gc", "only-a-card");
+        other.write_device_card(&card).await.unwrap();
+
+        vault.run().await;
+        vault.a_day_later().await;
+        let after = vault.run().await;
+        assert_eq!(after.removed, 1);
+        assert_eq!(vault.engine.list_blobs().await.unwrap(), BTreeSet::from([kept]));
+        for device in ["phone", "only-a-card"] {
+            assert_eq!(vault.engine.read_device_card(device).await.unwrap(), Some(card.clone()), "{device}");
+        }
+    }
+
     /// Spec 9.2, rule 2, on every platform: a phone does not register what
     /// only a desktop syncs. While an op of a type this build neither
     /// registers nor finds in `NO_V1_BLOBS` is in the vault, no blob of

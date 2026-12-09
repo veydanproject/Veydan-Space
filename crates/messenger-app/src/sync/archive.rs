@@ -42,8 +42,8 @@
 
 use super::{idle, now, secrets, ArchiveStore, ArchiveSync, Built, Enqueued, SEGMENT_STATE};
 use messenger_archive::{
-    is_format_error, is_parked_reason, is_too_large, too_large, ArchivePhase, ArchiveProgress, ArchiveScope, PauseReason, QueueItem,
-    SegmentId, SegmentMeta, CHUNK_SIZE, ENTITY_SECRET, ENTITY_SEGMENT, FORMAT_VERSION, MAX_SEGMENT_BYTES,
+    is_format_error, is_parked_reason, is_too_large, secret_entity_id, too_large, ArchivePhase, ArchiveProgress, ArchiveScope, PauseReason,
+    QueueItem, SegmentId, SegmentMeta, CHUNK_SIZE, ENTITY_SECRET, ENTITY_SEGMENT, FORMAT_VERSION, MAX_SEGMENT_BYTES,
 };
 use messenger_core::{MessengerError, PubKey, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -57,13 +57,15 @@ use veydan_sync::{
     sha256_hex, Engine, Hlc, LargeFileConfig, LargeFileRef, LargeFileSource, LargeFileStore, Op, PathSink,
     Progress, SyncError,
 };
-use veydan_sync_host::{emit_progress, Applied, Collected, Cycle, Handler, SyncConfig, SyncManager};
+use veydan_sync_host::{emit_progress, Applied, Collected, Cycle, Handler, Moved, SyncConfig, SyncManager};
 
 /// Chunks of a segment in flight at once.
 const PARALLELISM: usize = 3;
 /// The app setting holding the vault and the owner the segments of this
 /// device were written to and for (`<vault id>|<hex key>`): another one of
 /// either gets them all again, and nothing of the one before is reused.
+/// The successor of the vault is no other vault: the mark follows the
+/// device there (`move_mark`).
 const WRITTEN_TO_KEY: &str = "messenger_archive_vault";
 /// The folder of the messenger's data where a download is staged; a
 /// download stopped half way goes on from there (large files v2 resume).
@@ -286,6 +288,17 @@ async fn mark_refused(db: &Pool<Sqlite>, entity_id: &str, hash: &str, build: &st
         .bind(refused_mark(hash, build))
         .bind(entity_id)
         .bind(hash)
+        .execute(db)
+        .await
+        .map_err(AppError::db)?;
+    Ok(())
+}
+
+/// The segment was to be written again and this device holds nothing of
+/// it: the mark goes.
+async fn nothing_owed(db: &Pool<Sqlite>, entity_id: &str) -> CmdResult<()> {
+    sqlx::query("UPDATE messenger_archive_segments SET republish = 0 WHERE entity_id = ?")
+        .bind(entity_id)
         .execute(db)
         .await
         .map_err(AppError::db)?;
@@ -908,8 +921,17 @@ pub(crate) async fn collect_segments(cx: &mut Cycle<'_>, arch: &ArchiveSync, sav
                 out.ops.push(tombstone(ENTITY_SEGMENT, &id, hlc.clone()));
                 let saved = SegmentState { head_hlc: Some(hlc), deleted: true, tomb: false, republish: false, ..st.clone() };
                 saves.segments.push((saved, Some((seg.clone(), built.meta))));
-            } else if let Err(e) = store.written(seg, &built.meta).await {
-                warn(out, format!("{id}: {}", messenger(e)));
+            } else {
+                if let Err(e) = store.written(seg, &built.meta).await {
+                    warn(out, format!("{id}: {}", messenger(e)));
+                }
+                if st.republish {
+                    // Asked for again (a version the successor of the vault
+                    // does not hold, `move_segments`) with nothing held of
+                    // it here: nothing is owed, and it is not asked for by
+                    // every cycle.
+                    nothing_owed(db, &id).await?;
+                }
             }
             continue;
         }
@@ -1274,6 +1296,145 @@ async fn replay_item(
     }
 }
 
+// ── The move to the successor ────────────────────────────────────────────────
+//
+// The vault was made anew under another master key and the device moved to
+// it (`veydan_sync_host::join::move_to_successor`, internal/cloud-recovery.md
+// 14.3). For the archive that is the same storage: what this device wrote,
+// merged and replayed stays so, and only what the successor does not hold
+// is written again. Nothing of the archive but the file of a segment is
+// named under the keys of a vault: the queue, the staging files and the
+// secrets go by the id of the segment, the hash of its plaintext and the
+// name of the secret. The logs of the successor are read from the start
+// after the move; `apply_segments` and `secrets::apply` pass every op no
+// newer than the head of its row, so nothing a row here knows comes down
+// or is replayed a second time.
+
+/// The mark of the vault the segments were written to follows the device
+/// to the successor, the owner as it was, so that `check_vault` finds
+/// nothing to start over. A mark that does not name the vault left is not
+/// this move's: the next `check_vault` judges it as before. Returns the
+/// owner of a mark that moved.
+async fn move_mark(tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>) -> CmdResult<Option<PubKey>> {
+    let Some(mark) = settings::try_get(&mut *tx, WRITTEN_TO_KEY).await? else { return Ok(None) };
+    let Some((vault, owner)) = mark.rsplit_once('|') else { return Ok(None) };
+    if vault != moved.from {
+        return Ok(None);
+    }
+    settings::set(&mut *tx, WRITTEN_TO_KEY, &format!("{}|{owner}", moved.to)).await?;
+    Ok(PubKey::parse(owner))
+}
+
+/// The file of a segment under the names the successor has for it; `None`
+/// when its manifest or its file was not carried: nothing there answers.
+fn carried(lf: &LargeFileRef, moved: &Moved<'_>) -> Option<LargeFileRef> {
+    Some(LargeFileRef {
+        manifest_id: moved.name(&lf.manifest_id)?.to_string(),
+        file_id: moved.name(&lf.file_id)?.to_string(),
+        ..lf.clone()
+    })
+}
+
+/// What the move reads of a row of `messenger_archive_segments`.
+type Moving = (String, String, String, String, String, String, i64, i64);
+
+/// Every row names its file as the successor does, and what the successor
+/// lacks is written again by the means the collect has:
+/// - a segment whose op the successor does not have, or has an older one
+///   of (written to the vault before after the carry read it), is marked
+///   `republish`; a deletion in that state is a tombstone owed again;
+/// - a file that was not carried is named no more, so nothing asks the
+///   successor for it. When this device holds that version (it wrote,
+///   merged or replayed it) the segment is marked `republish` and goes up
+///   from what is held. When it does not, the version is out of reach:
+///   the row forgets it and its head, so that the successor is the truth
+///   for that one segment (an older version it holds is taken with the
+///   read that follows the move), and what this device holds of the month
+///   is written.
+///
+/// The rows of another owner's archive are renamed and marked alike; the
+/// collect writes only the owner's.
+async fn move_segments(tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>) -> CmdResult<()> {
+    let rows: Vec<Moving> = sqlx::query_as(
+        "SELECT entity_id, head_hlc, hash, lf, merged_hash, replayed_hash, deleted, tomb FROM messenger_archive_segments",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(AppError::db)?;
+    for (id, head, hash, lf, merged, replayed, deleted, tomb) in rows {
+        let (deleted, tomb) = (deleted != 0, tomb != 0);
+        let behind = Hlc::decode(&head).is_some_and(|head| moved.behind(ENTITY_SEGMENT, &id, &head));
+        let before: Option<LargeFileRef> = serde_json::from_str(&lf).ok();
+        let there = before.as_ref().and_then(|lf| carried(lf, moved));
+        let lost = before.is_some() && there.is_none();
+        let named = match (&before, &there) {
+            (Some(_), Some(there)) => serde_json::to_string(there).map_err(AppError::other)?,
+            (Some(_), None) => String::new(),
+            (None, _) => lf.clone(),
+        };
+        // A segment that is gone, or going, has no file to write: its
+        // tombstone alone may be owed.
+        let live = !deleted && !tomb;
+        let held = !hash.is_empty() && (hash == merged || hash == replayed);
+        if live && lost && !held {
+            sqlx::query(
+                "UPDATE messenger_archive_segments
+                    SET head_hlc = '', hash = '', lf = '', meta = '', refused = '', republish = 1
+                  WHERE entity_id = ?",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::db)?;
+            continue;
+        }
+        let republish = live && (behind || lost);
+        let tomb_again = deleted && behind;
+        if named == lf && !republish && !tomb_again {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE messenger_archive_segments
+                SET lf = ?, republish = MAX(republish, ?), tomb = MAX(tomb, ?)
+              WHERE entity_id = ?",
+        )
+        .bind(&named)
+        .bind(republish as i64)
+        .bind(tomb_again as i64)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::db)?;
+    }
+    Ok(())
+}
+
+/// The secrets of `owner`'s groups name nothing of a vault. One whose op
+/// the successor does not have is published again: a deletion as a
+/// tombstone owed, a secret by losing its row — the collect publishes
+/// what the box holds and no row names. One whose tombstone waits to go
+/// is left to it.
+async fn move_secrets(tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>, owner: &PubKey) -> CmdResult<()> {
+    let rows: Vec<(String, String, i64, i64)> =
+        sqlx::query_as("SELECT name, head_hlc, deleted, tomb FROM messenger_archive_secrets")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(AppError::db)?;
+    for (name, head, deleted, tomb) in rows {
+        let Some(head) = Hlc::decode(&head) else { continue };
+        if !moved.behind(ENTITY_SECRET, &secret_entity_id(owner, &name), &head) {
+            continue;
+        }
+        let again = match (deleted != 0, tomb != 0) {
+            (true, _) => "UPDATE messenger_archive_secrets SET tomb = 1 WHERE name = ?",
+            (false, false) => "DELETE FROM messenger_archive_secrets WHERE name = ?",
+            (false, true) => continue,
+        };
+        sqlx::query(again).bind(&name).execute(&mut *tx).await.map_err(AppError::db)?;
+    }
+    Ok(())
+}
+
 // ── The handler ──────────────────────────────────────────────────────────────
 
 /// Both entities of the archive, with a handler of their own.
@@ -1378,6 +1539,22 @@ impl Handler for MessengerArchive {
         .execute(&mut *tx)
         .await
         .map_err(AppError::db)?;
+        Ok(())
+    }
+
+    /// The device moved to the successor of its vault: not a fresh start.
+    /// The mark of the vault follows, the rows name their files as the
+    /// successor does, and only what the successor lacks is written again
+    /// (`move_segments`, `move_secrets`). The states stay: the default,
+    /// which forgets them, is not called. The secrets are looked at only
+    /// under a mark that moved: under another one `check_vault` starts
+    /// them over anyway.
+    async fn successor(&self, tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>) -> CmdResult<()> {
+        let owner = move_mark(tx, moved).await?;
+        move_segments(tx, moved).await?;
+        if let Some(owner) = owner {
+            move_secrets(tx, moved, &owner).await?;
+        }
         Ok(())
     }
 

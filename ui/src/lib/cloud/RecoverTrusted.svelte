@@ -6,27 +6,26 @@
   «Восстановить аккаунт» → «Через доверенных людей» (cloud-recovery.md
   §8.5, §11): the key of the account, «готовим запрос…», then «Запрос
   отправлен» with the code to say by voice, the timer of 30 minutes,
-  «Подтвердили: 1 из 3 — npub1…abc», «Поделиться ссылкой», «Отменить»;
+  «Подтвердили: 1 из 3 — npub1…abc», «Поделиться ссылкой», «Отменить»
+  (`RequestWaiting`, shared with the way of the locked screen);
   at k confirmations the copy is read (nothing written) and, for an account
   with a lock, its PIN or password is asked — remembered or new — then the
   restore of §7; then the 12 words once more.
 -->
 <script lang="ts">
-  import { copied as copiedToast } from '$lib/core/ui/toast.svelte';
   import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { t } from '$lib/core/i18n';
-  import Icon from '$lib/core/Icon.svelte';
   import { appLock } from '$lib/core/lock/store.svelte';
   import RecoveryKeyCard from '$lib/core/lock/RecoveryKeyCard.svelte';
-  import { NO_SECRET, VAULT_UNREACHABLE } from '$lib/cloud/api';
+  import { IDLE_REQUEST, NO_SECRET, VAULT_UNREACHABLE } from '$lib/cloud/api';
   import RestoreSecret from '$lib/cloud/RestoreSecret.svelte';
   import { emptySecretState, restoreSecretOf } from '$lib/cloud/restoreSecret';
   import Actions from '$lib/cloud/Actions.svelte';
-  import Countdown from '$lib/cloud/Countdown.svelte';
+  import RequestWaiting from '$lib/cloud/RequestWaiting.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
-  import { RecoverStore, shortKey, socialErrorKey } from '$lib/cloud/social.svelte';
+  import { RecoverStore, socialErrorKey } from '$lib/cloud/social.svelte';
 
   const store = new RecoverStore();
   let npub = $state('');
@@ -53,17 +52,32 @@
   let needsSecret = $state<boolean | null>(null);
   const ready = $derived(needsSecret === false || (needsSecret === true && typed !== null));
   let peeking = false;
+  /** `view.tried` when the copy was read last: another key is read again. */
+  let peekedFor = -1;
   $effect(() => {
-    if (view.phase !== 'collected' || needsSecret !== null || peeking) return;
+    if (view.phase !== 'collected') {
+      // Back to waiting: the next key together is read anew.
+      needsSecret = null;
+      return;
+    }
+    if (peeking || (needsSecret !== null && peekedFor === view.tried)) return;
     peeking = true;
-    void store.peek().then((lock) => {
+    needsSecret = null;
+    void store.look().then(({ lock, tried }) => {
       peeking = false;
+      // The key the answer is of: another one dropped later is read anew.
+      peekedFor = tried;
       // A copy that could not be read: the secret is asked, as the safe way.
       needsSecret = lock ?? true;
     });
   });
 
   onMount(() => {
+    // A request already under way on this device: the screen opens on it;
+    // one for the lock belongs to the locked screen.
+    void store.load(false).then(() => {
+      if (store.view.for_lock) store.view = IDLE_REQUEST;
+    });
     let ticks = 0;
     timer = setInterval(() => {
       now = Math.floor(Date.now() / 1000);
@@ -74,16 +88,6 @@
   onDestroy(() => {
     if (timer) clearInterval(timer);
   });
-
-  async function share() {
-    if (!view.link) return;
-    try {
-      await navigator.clipboard.writeText(view.link);
-      copiedToast();
-    } catch {
-      // No clipboard here: the link is on the screen.
-    }
-  }
 
   async function finish(withoutVault = false) {
     const given = needsSecret ? typed : NO_SECRET;
@@ -132,37 +136,7 @@
     {/snippet}
   </StateView>
 {:else if view.phase === 'waiting'}
-  <div class="block">
-    <h2>{$t('cloud_recover_sent_title')}</h2>
-    <p class="text">{$t('cloud_recover_say_code')}</p>
-  </div>
-  <p class="code mono">{view.code}</p>
-  {#if view.expires_at !== null}
-    <Countdown expiresAt={view.expires_at} total={view.created_at !== null ? view.expires_at - view.created_at : 1800} {now} label={(time) => $t('cloud_recover_time_left', { time })} />
-  {/if}
-  <div class="confirmed">
-    <div class="pips" aria-hidden="true">
-      {#each Array(view.k) as _, i (i)}<span class="pip" class:on={i < view.confirmed.length}></span>{/each}
-    </div>
-    <div class="who">
-      <span class="count">{$t('cloud_recover_confirmed', { n: String(view.confirmed.length), k: String(view.k) })}</span>
-      {#each view.confirmed as c (c.npub)}
-        <code class="mono-chip" class:forged={c.forged}>{shortKey(c.npub)}</code>
-      {/each}
-    </div>
-  </div>
-  {#each view.confirmed.filter((c) => c.forged) as c (c.npub)}
-    <Notice tone="danger">{$t('cloud_recover_forged', { who: shortKey(c.npub) })}</Notice>
-  {/each}
-  {#if errorText}<Notice tone="danger">{errorText}</Notice>{/if}
-  <Actions>
-    <button class="btn btn-ghost" type="button" onclick={() => store.cancel()}>{$t('cloud_recover_cancel')}</button>
-    {#if view.link}
-      <button class="btn btn-primary" type="button" onclick={share}>
-        <Icon name="copy" size={14} />{$t('cloud_recover_share_link')}
-      </button>
-    {/if}
-  </Actions>
+  <RequestWaiting {view} {now} error={errorText} oncancel={() => store.cancel()} />
 {:else}
   <p class="text">{$t('cloud_recover_intro')}</p>
   <form class="form" onsubmit={(e) => { e.preventDefault(); void store.start(npub); }}>
@@ -182,26 +156,9 @@
 {/if}
 
 <style>
-  .block { display: flex; flex-direction: column; gap: var(--sp-1); }
-  h2 { margin: 0; font-size: var(--fs-md); font-weight: var(--fw-bold); color: var(--text); }
   .text { margin: 0; color: var(--text-2); font-size: var(--fs-base); line-height: var(--lh-base); }
   .form { display: flex; flex-direction: column; gap: var(--sp-3); }
   input::placeholder { font-family: var(--font-ui); }
-  /* The code is said by voice: large, apart, never broken inside a group. */
-  .code {
-    margin: 0; padding: var(--sp-4); text-align: center; border-radius: var(--radius-md);
-    background: var(--accent-tint); border: 1px solid var(--accent-tint-border); color: var(--text);
-    font-size: var(--fs-xl); font-weight: var(--fw-bold); white-space: nowrap;
-    user-select: text; -webkit-user-select: text;
-  }
-  .confirmed { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3) var(--sp-4); border-radius: var(--radius-md); background: var(--surface-2); border: 1px solid var(--border); }
-  /* One dot for each person needed: unlike the line of the time above, these fill one by one. */
-  .pips { display: flex; gap: var(--sp-2); }
-  .pip { width: 14px; height: 14px; border-radius: 50%; background: var(--surface-3); border: 1px solid var(--border-2); }
-  .pip.on { background: var(--success); border-color: var(--success); }
-  .who { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-base); color: var(--text-body); }
-  .count { font-weight: var(--fw-semibold); }
-  .forged { color: var(--danger-text); }
   .wait { margin: 0; display: flex; align-items: center; gap: var(--sp-2); color: var(--text-2); font-size: var(--fs-base); }
   .spinner { width: 14px; height: 14px; flex-shrink: 0; }
 </style>

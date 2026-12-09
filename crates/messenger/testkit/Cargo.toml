@@ -22,6 +22,8 @@ messenger-store.workspace = true
 messenger-runtime = { path = "../runtime", default-features = false }
 messenger-notify.workspace = true
 messenger-dm.workspace = true
+# The opener of gift wraps ingress uses (`open_dm`).
+messenger-giftwrap.workspace = true
 messenger-groups.workspace = true
 messenger-calls.workspace = true
 # The signed list of call nodes a fake registry makes (`FakeRegistry`).

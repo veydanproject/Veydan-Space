@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Veydan Project
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
+
+[package]
+name = "messenger-giftwrap"
+description = "The gift wrap of the messenger (NIP-59, kind 1059): the one place that seals its outer layer, NIP-44 or hybrid with ML-KEM-768, and the one place that opens both"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+# No crate of the messenger: whoever builds a wrap (dm) and whoever opens
+# one (ingress, notify, dm, the runtime) take the same code from here
+# (internal/messenger-wire.md §0 «Внешний слой обёртки», internal/pq-plan.md
+# §3, task 2г).
+[dependencies]
+nostr.workspace = true
+veydan-pq.workspace = true
+# The date of a wrap is moved back by a random time, as NIP-59 says.
+getrandom.workspace = true
+# The tag of the key a device opens with (`PqSlot`): a hash of the public key.
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -240,6 +240,7 @@ mod tests {
             reply_to: None,
             rumor_kind: 14,
             srv: None,
+            hybrid: false,
         };
         ArchivedEvent::dm(inbound, Timestamp(1_793_793_602))
     }

@@ -127,6 +127,24 @@ pub mod ffi {
         type MediaType = crate::webrtc::ffi::MediaType;
     }
 
+    /// Veydan (PATCH.md, section 5): what the DTLS handshake of one
+    /// transport agreed on, from `DtlsTransportInterface::Information()`.
+    /// `found` is false when no live connection of the process reported
+    /// the ufrag asked for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DtlsInfo {
+        pub found: bool,
+        /// 0xfefc DTLS 1.3, 0xfefd DTLS 1.2.
+        pub tls_version: u16,
+        /// The IANA number of the cipher suite.
+        pub cipher_suite: u16,
+        /// The IANA number of the key-exchange group: 0x11ec
+        /// X25519MLKEM768, 0x001d X25519, 0x0017 P-256; 0 when unknown.
+        pub group: u16,
+        /// This side was the DTLS client.
+        pub client: bool,
+    }
+
     unsafe extern "C++" {
         include!("livekit/peer_connection.h");
 
@@ -205,6 +223,11 @@ pub mod ffi {
         fn close(self: &PeerConnection);
 
         fn _shared_peer_connection() -> SharedPtr<PeerConnection>; // Ignore
+
+        /// Veydan (PATCH.md, section 5): the DTLS of the transport whose
+        /// local ICE ufrag is `ice_ufrag` (`iceLocalUsernameFragment` of
+        /// its RTCTransportStats), as recorded when its connection came up.
+        fn dtls_info_by_ice_ufrag(ice_ufrag: &str) -> DtlsInfo;
     }
 
     extern "Rust" {

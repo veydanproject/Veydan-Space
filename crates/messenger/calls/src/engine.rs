@@ -407,6 +407,16 @@ pub trait Session: Send + Sync {
         Err(MessengerError::Transport("this engine takes no pushed video".into()))
     }
 
+    /// Whether the key exchange of the session's encryption (the DTLS of
+    /// the media) is post-quantum: `Some(true)` for the hybrid
+    /// X25519MLKEM768 two apps of today agree on, `Some(false)` for a
+    /// classical one (a peer of an older version, the SFU of a call
+    /// node). `None` while it is not known: before the session is
+    /// connected, or an engine that cannot tell.
+    async fn post_quantum(&self) -> Option<bool> {
+        None
+    }
+
     // ─── Rooms: only a session made with `create_room_session` has these ──
 
     /// Send on a data channel of the session (`ctl` of a room): text for

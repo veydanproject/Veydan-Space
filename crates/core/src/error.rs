@@ -30,6 +30,47 @@ pub enum AppError {
     DecryptFailed,
     #[error("Recovery key does not match")]
     RecoveryInvalid,
+    /// A value encrypted under the vault key in memory was not written: the
+    /// key row is another key's now, and the second try under it failed as
+    /// well (`veydan_lock::ERR_KEY_CHANGED`). Saving again goes through.
+    #[error("{}", veydan_lock::ERR_KEY_CHANGED)]
+    KeyChanged,
+    /// Secrets kept on this device cannot be read now and may be read
+    /// later: what was asked would have deleted them unread, and nothing
+    /// was deleted (a reset of the vault: `veydan_lock::Error::SecretsUnread`;
+    /// the removal of the messenger's identity). The way on is to make
+    /// them readable: the recovery key of the lock, or the PIN this device
+    /// had before (`vault_replaced_keys_open`).
+    #[error("Secrets kept on this device cannot be read now and would be lost")]
+    SecretsUnread,
+    /// Too many wrong secrets of the lock in a row: `message` is the whole
+    /// seconds, in decimal, before the next one is looked at
+    /// (`veydan_lock::Error::Wait`). The secret given was not checked.
+    #[error("Too many wrong attempts; try again in {0} s")]
+    LockWait(String),
+    /// The key row of the vault was written by a newer app than this one
+    /// (`veydan_lock::Error::RowUnsupported`): nothing was judged and
+    /// nothing touched. The way on is to update the app.
+    #[error("The vault was written by a newer version of the app; update the app")]
+    VaultUnsupported,
+    /// What was asked would remove what the recovery key of the vault
+    /// still reads (`veydan_lock::Error::RecoveryUnused`): nothing was
+    /// removed. The recovery key is offered first; the call is made again
+    /// with the word that it is not to be had.
+    #[error("The recovery key of the vault reads what would be removed; try it first")]
+    RecoveryUnused,
+    /// A reset was asked of a vault the lock did not open, and the secret
+    /// given opened it (`veydan_lock::Error::VaultOpened`): the vault is
+    /// open now and nothing was removed. The screen reads the status
+    /// again; a reset asked once more is an ordinary one.
+    #[error("The vault opened with this secret; nothing was removed")]
+    VaultOpened,
+    /// Words of the lock's own were asked while its recovery is held by
+    /// the Recovery Key of the account (`veydan_lock::Error::RecoveryHeld`):
+    /// the account has one set of words, the Cloud's, and they are issued
+    /// anew only there. Nothing was written.
+    #[error("The recovery of this lock is the Recovery Key of the account; the lock issues no words of its own")]
+    RecoveryHeld,
     #[error("{0}")]
     Other(String),
 }
@@ -67,6 +108,13 @@ impl From<veydan_lock::Error> for AppError {
             Lock::VaultMismatch => Self::VaultMismatch,
             Lock::DecryptFailed => Self::DecryptFailed,
             Lock::RecoveryInvalid => Self::RecoveryInvalid,
+            Lock::SecretsUnread => Self::SecretsUnread,
+            Lock::Wait(seconds) => Self::LockWait(seconds.to_string()),
+            Lock::RowUnsupported => Self::VaultUnsupported,
+            Lock::RecoveryUnused => Self::RecoveryUnused,
+            Lock::VaultOpened => Self::VaultOpened,
+            Lock::RecoveryHeld => Self::RecoveryHeld,
+            Lock::Other(m) if m == veydan_lock::ERR_KEY_CHANGED => Self::KeyChanged,
             Lock::Other(m) => Self::Other(m),
         }
     }
@@ -130,6 +178,22 @@ mod tests {
                 AppError::RecoveryInvalid,
                 json!({ "code": "recovery_invalid" }),
             ),
+            (AppError::KeyChanged, json!({ "code": "key_changed" })),
+            (AppError::SecretsUnread, json!({ "code": "secrets_unread" })),
+            (
+                AppError::LockWait("30".into()),
+                json!({ "code": "lock_wait", "message": "30" }),
+            ),
+            (
+                AppError::VaultUnsupported,
+                json!({ "code": "vault_unsupported" }),
+            ),
+            (
+                AppError::RecoveryUnused,
+                json!({ "code": "recovery_unused" }),
+            ),
+            (AppError::VaultOpened, json!({ "code": "vault_opened" })),
+            (AppError::RecoveryHeld, json!({ "code": "recovery_held" })),
             (
                 AppError::other("o"),
                 json!({ "code": "other", "message": "o" }),
@@ -148,6 +212,13 @@ mod tests {
                 | AppError::VaultMismatch
                 | AppError::DecryptFailed
                 | AppError::RecoveryInvalid
+                | AppError::KeyChanged
+                | AppError::SecretsUnread
+                | AppError::LockWait(_)
+                | AppError::VaultUnsupported
+                | AppError::RecoveryUnused
+                | AppError::VaultOpened
+                | AppError::RecoveryHeld
                 | AppError::Other(_) => {}
             }
             assert_eq!(serde_json::to_value(&error).unwrap(), expected);
@@ -174,6 +245,13 @@ mod tests {
             (Lock::VaultMismatch, "vault_mismatch"),
             (Lock::DecryptFailed, "decrypt_failed"),
             (Lock::RecoveryInvalid, "recovery_invalid"),
+            (Lock::other(veydan_lock::ERR_KEY_CHANGED), "key_changed"),
+            (Lock::SecretsUnread, "secrets_unread"),
+            (Lock::Wait(30), "lock_wait"),
+            (Lock::RowUnsupported, "vault_unsupported"),
+            (Lock::RecoveryUnused, "recovery_unused"),
+            (Lock::VaultOpened, "vault_opened"),
+            (Lock::RecoveryHeld, "recovery_held"),
             (Lock::other("Wrong password"), "other"),
         ];
         for (error, code) in cases {
@@ -182,5 +260,8 @@ mod tests {
             assert_eq!(app.to_string(), text);
             assert_eq!(serde_json::to_value(&app).unwrap()["code"], code);
         }
+        // The wait reaches the screen as whole seconds.
+        let wait = serde_json::to_value(AppError::from(Lock::Wait(900))).unwrap();
+        assert_eq!(wait["message"], "900");
     }
 }

@@ -34,9 +34,9 @@ use messenger_evidence::{
 };
 use messenger_store::messages::{self as msgs, MessageRow};
 use messenger_store::{events_raw, groups as group_rows, reports as rows};
-use nostr::event::{Event, Kind, UnsignedEvent};
+use nostr::event::{Event, UnsignedEvent};
 use nostr::key::Keys;
-use nostr::nips::nip44::{self, v2::ConversationKey};
+use nostr::nips::nip44::v2::ConversationKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -553,6 +553,9 @@ impl MessengerRuntime {
     ) -> Result<Vec<std::result::Result<Proof, &'static str>>> {
         let mut out = Vec::with_capacity(run.len());
         let mut mine: HashMap<String, usize> = HashMap::new();
+        // The post-quantum keys of this device: a wrap may be a hybrid one,
+        // sealed to the key of now or to one it replaced.
+        let held = self.pq.slot().get();
         for (i, row) in run.iter().enumerate() {
             let wrap = match row.wire_id.as_deref() {
                 Some(id) => events_raw::raw_json(self.store(), id).await?,
@@ -561,7 +564,7 @@ impl MessengerRuntime {
             let proved = wrap
                 .as_deref()
                 .and_then(|json| serde_json::from_str::<Event>(json).ok())
-                .map(|wrap| messenger_evidence::dm_proof(keys, &wrap));
+                .map(|wrap| proof_of_wrap(keys, messenger_giftwrap::Kems::of(held.as_deref()), &wrap));
             out.push(match proved {
                 Some(Ok(proof)) => Ok(proof),
                 // Mine, with the peer's copy here or none: my own copy may be.
@@ -576,7 +579,7 @@ impl MessengerRuntime {
         if !mine.is_empty() {
             let bounds = mine.values().map(|&i| run[i].created_at);
             let (first, last) = (bounds.clone().min().unwrap_or(0), bounds.max().unwrap_or(0));
-            for (id, proof) in own_copies(self.store(), keys, &mine, first, last).await? {
+            for (id, proof) in own_copies(self.store(), keys, messenger_giftwrap::Kems::of(held.as_deref()), &mine, first, last).await? {
                 if let Some(&i) = mine.get(&id) {
                     out[i] = Ok(proof);
                 }
@@ -693,9 +696,10 @@ impl MessengerRuntime {
 /// to me and is left there; one sealed by me is opened with the one key a
 /// copy of mine is sealed with (mine to mine), and its rumor's id is
 /// compared. At most [`OWN_COPY_SCAN_MAX`] wraps, the newest first.
-async fn own_copies(
+async fn own_copies<'a>(
     store: &messenger_store::Store,
     keys: &Keys,
+    kem: impl Into<messenger_giftwrap::Kems<'a>>,
     wanted: &HashMap<String, usize>,
     first: i64,
     last: i64,
@@ -712,6 +716,7 @@ async fn own_copies(
         OWN_COPY_SCAN_MAX,
     )
     .await?;
+    let kem = kem.into();
     let me = keys.public_key();
     let to_myself = ConversationKey::derive(keys.secret_key(), &me)
         .map_err(|e| MessengerError::Crypto(e.to_string()))?;
@@ -723,13 +728,13 @@ async fn own_copies(
         let Ok(wrap) = serde_json::from_str::<Event>(&json) else {
             continue;
         };
-        let Ok(seal) = nip44::decrypt(keys.secret_key(), &wrap.pubkey, &wrap.content) else {
+        // The outer layer in either form (`messenger_giftwrap`): a hybrid
+        // copy opens with a post-quantum key of this device (the one of
+        // now, or one it replaced) or not at all.
+        let Ok(seal) = messenger_giftwrap::open_outer(keys, kem, &wrap) else {
             continue;
         };
-        let Ok(seal) = serde_json::from_str::<Event>(&seal) else {
-            continue;
-        };
-        if seal.pubkey != me || seal.kind != Kind::Seal {
+        if seal.pubkey != me {
             continue;
         }
         let Ok(payload) = STANDARD.decode(seal.content.as_bytes()) else {
@@ -746,22 +751,34 @@ async fn own_copies(
         if !wanted.contains_key(&id) || found.iter().any(|(f, _)| *f == id) {
             continue;
         }
-        if let Ok(proof) = messenger_evidence::dm_proof(keys, &wrap) {
+        if let Ok(proof) = messenger_evidence::dm_proof_of_seal(keys, seal) {
             found.push((id, proof));
         }
     }
     Ok(found)
 }
 
+/// The proof of a DM from the wrap it came in, whichever way its outer
+/// layer is closed: the proof is made of the seal, which is the same in
+/// both. A hybrid wrap this device cannot open is not mine to prove.
+fn proof_of_wrap(keys: &Keys, kem: messenger_giftwrap::Kems<'_>, wrap: &Event) -> std::result::Result<Proof, messenger_evidence::Error> {
+    if !messenger_giftwrap::is_hybrid(&wrap.content) {
+        return messenger_evidence::dm_proof(keys, wrap);
+    }
+    let seal = messenger_giftwrap::open_outer(keys, kem, wrap).map_err(|_| messenger_evidence::Error::NotMine)?;
+    messenger_evidence::dm_proof_of_seal(keys, seal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{ctx_of, pk_of};
+    use nostr::nips::nip44;
     use messenger_core::outbound::WireEvent;
     use messenger_core::{
         Envelope, EventId, EventSource, MessengerConfig, PubKey, RawEvent, RelayUrl, Timestamp,
     };
-    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
     use messenger_store::chats;
     use messenger_store::messages::NewMessage;
     use messenger_testkit::{open_dm, MemorySecretStore};
@@ -996,6 +1013,116 @@ mod tests {
         rt.shutdown().await;
     }
 
+    /// Under the hybrid seal the proofs are the same: the peer's message
+    /// is proved by the seal inside the wrap it came in, mine by my own
+    /// copy, both opened with the post-quantum secret of this device; the
+    /// operator gets the seals, never a wrap, and verifies them as before.
+    /// Without the secret no copy of mine is found.
+    #[tokio::test]
+    async fn messages_under_the_hybrid_seal_are_proved_as_the_others() {
+        let (_dir, rt, me) = started(false).await;
+        rt.identity().pq_create().await.unwrap();
+        let held = rt.pq.mine().await.unwrap().expect("the secret is here");
+        let kem = rt.identity().pq().await.unwrap().unwrap().secret.kem();
+        let bob = Keys::generate();
+
+        // His, sealed to my key.
+        let seal = messenger_dm::SealTo { peer: Some(held.key.clone()), me: None };
+        let w = messenger_dm::wrap::wrap_as_to(&bob, pk_of(&me), &Envelope::text("his").encode(), now() - 60, None, messenger_dm::wrap::Wake::Peer, &seal).unwrap();
+        let ev: Event = serde_json::from_value(w.to_peer.json.clone()).unwrap();
+        assert!(messenger_giftwrap::is_hybrid(&ev.content));
+        let raw = RawEvent {
+            id: w.to_peer.id.clone(),
+            kind: 1059,
+            pubkey: PubKey::parse(&ev.pubkey.to_hex()).unwrap(),
+            created_at: Timestamp(ev.created_at.as_secs() as i64),
+            json: w.to_peer.json.clone(),
+            source: EventSource::Relay { url: RelayUrl::parse("wss://r.example").unwrap() },
+        };
+        assert!(events_raw::insert_if_new(rt.store(), &raw).await.unwrap());
+        let msg = messenger_testkit::open_dm_with(&me, Some(&kem), &w.to_peer, false).expect("opens with the secret");
+        assert!(open_dm(&me, &w.to_peer, false).is_none(), "not with the nsec alone");
+        rt.dm().apply_inbound(msg, &ctx_of(&pk_of(&me), now())).await.unwrap();
+
+        // Mine: the copy to myself is sealed to the key of my account. The
+        // relays said bob has no key record, so his copy goes under NIP-44
+        // (without that word a device with a key of its own would not write).
+        let none = format!("{}{}", crate::pqkeys::KEY_NONE, pk_of(&bob).as_hex());
+        messenger_store::settings::set(rt.store(), &none, &now().to_string()).await.unwrap();
+        let p = rt.dm().prepare_text(&me, &pk_of(&bob), "mine", None).await.unwrap();
+        let Some(messenger_core::Outbound::PublishOwn { event }) = p.to_self else { panic!("a message has a copy of mine") };
+        let copy: Event = serde_json::from_value(event.json.clone()).unwrap();
+        assert!(messenger_giftwrap::is_hybrid(&copy.content));
+        let raw = RawEvent {
+            id: event.id.clone(),
+            kind: 1059,
+            pubkey: PubKey::parse(&copy.pubkey.to_hex()).unwrap(),
+            created_at: Timestamp(copy.created_at.as_secs() as i64),
+            json: event.json.clone(),
+            source: EventSource::Relay { url: RelayUrl::parse("wss://r.example").unwrap() },
+        };
+        assert!(events_raw::insert_if_new(rt.store(), &raw).await.unwrap());
+        let wanted: HashMap<String, usize> = HashMap::from([(p.message.id.clone(), 0)]);
+        let t = now();
+        assert_eq!(own_copies(rt.store(), &me, Some(&kem), &wanted, t - 3 * 86_400, t + 60).await.unwrap().len(), 1);
+        assert_eq!(own_copies(rt.store(), &me, None, &wanted, t - 3 * 86_400, t + 60).await.unwrap().len(), 0, "not without the secret");
+
+        let fake = Fake::default();
+        let r = rt.report_send(input(&bob, ReportContext::Dm), &fake).await.unwrap();
+        assert_eq!((r.attached, r.proved), (2, 2));
+        assert_eq!(ids(&fake.last()).len(), 2);
+        assert!(ids(&fake.last()).iter().all(|id| !id.starts_with("unverified")), "{:?}", ids(&fake.last()));
+        rt.shutdown().await;
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: `the_last_ten_messages_go_each_with_its_proof`
+    /// on two devices of the app ([`crate::testing::log_in_protected`])
+    /// over a local relay, everything through the relay and the ingress:
+    /// the peer's messages come in hybrid wraps, mine leave so and my own
+    /// copy comes back from my relay; the report carries every one of
+    /// them, each proved.
+    #[tokio::test]
+    async fn the_messages_on_the_devices_of_the_app_go_each_with_its_proof() {
+        use crate::pqkeys::tests::{families::protected_on, friends, until, wraps_on};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_a, rt, me_pk) = protected_on(&[&url]).await;
+        let (_b, bob, bob_pk) = protected_on(&[&url]).await;
+        friends(&rt, &bob_pk).await;
+        friends(&bob, &me_pk).await;
+        // The receipts this device sends by itself take the key held (wire §0).
+        assert!(rt.pq_seal_key(&bob_pk, true).await.unwrap().is_some(), "the key of the peer is held");
+        let (me, bob_keys) = (rt.session_keys().await.unwrap(), bob.session_keys().await.unwrap());
+        let mut sent = Vec::new();
+        for i in 0..4 {
+            let m = if i == 2 {
+                rt.dm_send_text(bob_pk.as_hex(), &format!("mine {i}"), None).await.unwrap()
+            } else {
+                bob.dm_send_text(me_pk.as_hex(), &format!("his {i}"), None).await.unwrap()
+            };
+            assert_eq!(m.seal.as_deref(), Some("hybrid"));
+            until("the message is in the chat here", || async { rt.dm().message(&m.id).await.unwrap().is_some() }).await;
+            sent.push(m.id);
+        }
+        let kem = rt.identity().pq().await.unwrap().unwrap().secret.kem();
+        let wanted: HashMap<String, usize> = HashMap::from([(sent[2].clone(), 0)]);
+        until("my own copy came back from my relay", || async {
+            let t = now();
+            own_copies(rt.store(), &me, Some(&kem), &wanted, t - 3_600, t + 60).await.unwrap().len() == 1
+        })
+        .await;
+        for whom in [&me_pk, &bob_pk] {
+            assert!(wraps_on(&url, whom).await.iter().all(|e| messenger_giftwrap::is_hybrid(&e.content)), "nothing under NIP-44");
+        }
+
+        let fake = Fake::default();
+        let r = rt.report_send(input(&bob_keys, ReportContext::Dm), &fake).await.unwrap();
+        assert_eq!(r, ReportResult { status: ReportStatus::Sent, attached: 4, proved: 4, blocked: false });
+        assert_eq!(ids(&fake.last()), sent, "oldest first, all proved");
+        rt.shutdown().await;
+        bob.shutdown().await;
+    }
+
     /// A message whose wrap this device no longer keeps goes with the word
     /// why, and proves nothing; the others still do.
     /// My copy of a message whose seal is not NIP-44 v2 proves nothing:
@@ -1008,7 +1135,7 @@ mod tests {
         let id = to_peer(&rt, &me, &bob, "mine").await;
         let wanted: HashMap<String, usize> = HashMap::from([(id.clone(), 0)]);
         let t = now();
-        let found = own_copies(rt.store(), &me, &wanted, t, t).await.unwrap();
+        let found = own_copies(rt.store(), &me, None, &wanted, t, t).await.unwrap();
         assert_eq!(found.len(), 1, "the copy as it stands opens");
 
         // The seal of that copy, its payload under another version byte,
@@ -1064,11 +1191,11 @@ mod tests {
             );
             assert!(events_raw::insert_if_new(rt.store(), &rewrap(&other, far + i as i64)).await.unwrap());
         }
-        let found = own_copies(rt.store(), &me, &wanted, far, far + 4).await.unwrap();
+        let found = own_copies(rt.store(), &me, None, &wanted, far, far + 4).await.unwrap();
         assert_eq!(found.len(), 0, "a seal of another version is not opened");
         // The same payload, its byte as it was, rewrapped the same way: found.
         assert!(events_raw::insert_if_new(rt.store(), &rewrap(&payload, far + 4)).await.unwrap());
-        let found = own_copies(rt.store(), &me, &wanted, far, far + 4).await.unwrap();
+        let found = own_copies(rt.store(), &me, None, &wanted, far, far + 4).await.unwrap();
         assert_eq!(found.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
         rt.shutdown().await;
     }

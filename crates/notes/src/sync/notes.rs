@@ -1247,6 +1247,19 @@ impl Handler for Notes {
         Ok(refs)
     }
 
+    /// The device moved to the successor of its vault: the states stay, the
+    /// names of blobs in them are put as the successor names them, and a
+    /// note newer than the successor holds is pushed again
+    /// (`state::move_note_states`). Without it the move would be a join: a
+    /// note edited here and not sent would give way to the vault.
+    async fn successor(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        moved: &veydan_sync_host::Moved<'_>,
+    ) -> CmdResult<()> {
+        super::state::move_note_states(tx, moved, ENTITY).await
+    }
+
     /// A version of a note pushed after `newest` was lost with its chunk: its state
     /// forgets the push, and the next collect publishes it again, or its
     /// tombstone.

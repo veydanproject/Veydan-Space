@@ -1380,9 +1380,14 @@ pub struct Tickets {
     pub tickets: Vec<Ticket>,
 }
 
-/// How many tickets one note carries: a bundle is about a kilobyte, a
-/// note stays well inside what a relay takes.
-pub const TICKETS_PER_NOTE: usize = 10;
+/// How many tickets one note carries. A ticket holds an `sd-v1` bundle of
+/// depth 24 (~9.7 KB, ~13.2 KB in base64): ten made a rumor of 132 KB, a
+/// seal of 219 KB and a wrap no relay takes (`maxEventSize` 131 072), so
+/// `channel.ticket` never reached a moderator (found by task 6 of
+/// internal/pq-plan.md, when the one builder of wraps began to refuse what
+/// does not fit). Four make a rumor of ~53 KB, within
+/// `messenger_giftwrap::MAX_RUMOR_BYTES` (57 344) in either form.
+pub const TICKETS_PER_NOTE: usize = 4;
 
 impl Tickets {
     pub fn check(&self) -> Check {

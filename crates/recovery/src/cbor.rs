@@ -242,6 +242,12 @@ impl<'d, 'a> MapReader<'d, 'a> {
         Ok(self.dec)
     }
 
+    /// How many pairs are still to be read: what tells one shape of a map
+    /// opened with [`MapReader::open_between`] from another.
+    pub fn remaining(&self) -> usize {
+        self.left
+    }
+
     pub fn close(self) -> Result<(), Malformed> {
         if self.left == 0 {
             Ok(())
@@ -376,6 +382,13 @@ mod tests {
         let mut d = Decoder::new(&bytes);
         let mut m = MapReader::open(&mut d, 1).unwrap();
         assert!(m.key("b").is_err());
+        // A map of one of several lengths says how many pairs it has.
+        let mut d = Decoder::new(&bytes);
+        let mut m = MapReader::open_between(&mut d, 1, 3).unwrap();
+        assert_eq!(m.remaining(), 1);
+        m.key("a").unwrap().uint().unwrap();
+        assert_eq!(m.remaining(), 0);
+        m.close().unwrap();
         // Trailing bytes.
         let mut d = Decoder::new(&[0x01, 0x02]);
         d.uint().unwrap();

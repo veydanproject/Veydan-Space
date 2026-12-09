@@ -60,3 +60,5 @@ tauri-plugin-veydan-media = { path = "../tauri-plugin-veydan-media" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# The post-quantum secret of an account in the test of the wake (src/wake.rs).
+veydan-pq = { path = "../pq" }

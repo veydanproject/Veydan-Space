@@ -161,6 +161,12 @@ internal data class PlainNotice(
   val title: String?,
   val muted: Boolean,
   val count: Int,
+  /**
+   * A hybrid wrap no key of the bundle opens, on a device without the
+   * post-quantum secret or one to be confirmed: a call or a message,
+   * nobody here knows. Told even for a push marked as a call.
+   */
+  val waits: Boolean = false,
 ) {
   companion object {
     fun from(json: JSONObject) = PlainNotice(
@@ -169,6 +175,7 @@ internal data class PlainNotice(
       title = json.str("title"),
       muted = json.optBoolean("muted", false),
       count = json.optInt("count", 1).coerceIn(1, 9999),
+      waits = json.optBoolean("waits", false),
     )
 
     /** What is known of a push without the core: its kind and its group. */

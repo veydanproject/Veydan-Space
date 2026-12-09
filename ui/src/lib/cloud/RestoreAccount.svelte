@@ -21,6 +21,7 @@
   import { appLock } from '$lib/core/lock/store.svelte';
   import { looksLikeWords } from '$lib/core/lock/words';
   import RestoreSecret from '$lib/cloud/RestoreSecret.svelte';
+  import { sentenceKey } from '$lib/cloud/vaultWords';
   import { holdArchiveGate } from '$lib/core/ui/archiveGate';
   import { emptySecretState, restoreSecretOf } from '$lib/cloud/restoreSecret';
   import {
@@ -79,8 +80,11 @@
         return tr('cloud_restore_wrong_old');
       case 'lock_secret_needed':
         return tr('cloud_restore_lock_needed');
-      default:
-        return e.message ? `${e.code}: ${e.message}` : e.code;
+      case 'storage':
+        return tr('cloud_err_storage');
+      default: {
+        return tr(sentenceKey(e.code));
+      }
     }
   }
 

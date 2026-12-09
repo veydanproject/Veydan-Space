@@ -178,7 +178,7 @@ pub(crate) async fn open_inbox(
     pool: Arc<RelayPool>,
     keys: Keys,
     dm: DmService,
-    groups: messenger_groups::GroupService,
+    groups: crate::groups::GroupsDriver,
     outbox: Outbox,
     me: PubKey,
     started_at: Timestamp,
@@ -222,9 +222,16 @@ pub(crate) async fn open_inbox(
         history_catch_up(store.clone(), pool.clone(), me.clone(), started_at, ui.clone(), server, archive.clone()).await;
     }
     // After the history, which may bring welcomes of my own: each group I
-    // am in gets one welcome to myself that my list can name, once.
-    match groups.welcomes_owed(&keys).await {
-        Ok(outs) => forward(&outbox, &ui, outs.into_iter().map(Effect::Send).collect()).await,
+    // am in gets one welcome to myself that my list can name, once. One
+    // that waits for the word of the home relays about my own account
+    // is not made now: the driver of the groups comes back to it
+    // (`Outcome::waits`, `GroupsDriver::words_waited`).
+    match groups.groups.welcomes_owed(&keys).await {
+        Ok(outcome) => {
+            if let Err(e) = groups.apply(outcome).await {
+                eprintln!("messenger groups: welcomes to myself: {e}");
+            }
+        }
         Err(e) => eprintln!("messenger groups: welcomes to myself: {e}"),
     }
     loop {

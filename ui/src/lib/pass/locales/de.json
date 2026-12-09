@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Keiner",
     "pw_field_tags": "Tags",
     "pw_btn_generate": "Generieren",
-    "pw_btn_reveal": "Aufdecken",
-    "pw_btn_hide": "Ausblenden",
     "pw_autohide_in": "Wird in {n} s ausgeblendet",
     "pw_delete_confirm": "Passwort „{name}“ löschen?",
     "pw_discard_confirm": "Änderungen verwerfen?",

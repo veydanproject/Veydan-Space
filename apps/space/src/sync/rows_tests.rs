@@ -31,12 +31,14 @@ use {
 /// What Space syncs, built once for the tests of this file.
 static REGISTRY: LazyLock<Registry> = LazyLock::new(crate::modules::sync_registry);
 
-/// A key row as 4.0.7 read it: without `recovery_version`, the column 5.x adds
-/// (platform-spec 8.1) and 4.0.7 does not know; every other row as it is.
+/// A key row as 4.0.7 read it: without `recovery_version` and
+/// `recovery_holder`, the columns 5.x adds (platform-spec 8.1) and 4.0.7
+/// does not know; every other row as it is.
 fn without_version(row: Option<Value>) -> Option<Value> {
     row.map(|mut row| {
         if let Some(map) = row.as_object_mut() {
             map.remove("recovery_version");
+            map.remove("recovery_holder");
         }
         row
     })

@@ -182,13 +182,17 @@ fn write_dir(dest: &Path, entries: &[(String, PathBuf)]) -> Result<(), AppError>
 /// Export notes to `dest`: a directory, a `.zip` file when `as_zip`,
 /// or an age-encrypted zip when `password` is given.
 #[tauri::command]
-pub async fn note_export(
+pub async fn note_export<R: tauri::Runtime>(
     ids: Vec<String>,
     dest: String,
     as_zip: bool,
     password: Option<String>,
     core: tauri::State<'_, Core>,
+    app: tauri::AppHandle<R>,
 ) -> CmdResult<ExportResult> {
+    // Behind an open lock only: the screen of an update the network asks
+    // for offers it without the lock's gate in front of it.
+    veydan_shell::unlocked(&app).await?;
     // The save dialog of iOS answers with a `file://` URL (`veydan_shell::picked_path`).
     let dest_path = PathBuf::from(veydan_shell::picked_path(&dest).as_ref());
     let password = password.filter(|p| !p.is_empty());
@@ -621,5 +625,49 @@ mod tests {
             export_file_name("Other", "md", &mut taken, Some(dir.path())),
             "Other.md"
         );
+    }
+}
+
+#[cfg(test)]
+mod behind_the_lock {
+    use crate::crud::note_list;
+    use crate::models::NoteFilter;
+    use tauri::Manager;
+    use veydan_core::AppError;
+
+    /// The screen of an update the network asks for offers the export with
+    /// no lock screen in front of it: the list and the export ask the lock
+    /// themselves, and give nothing while it is shut.
+    #[tokio::test]
+    async fn the_list_and_the_export_of_notes_are_refused_while_the_lock_is_shut() {
+        let (app, dir) = crate::testing::app().await;
+        let db = app.state::<veydan_core::Core>().db.clone();
+        let lock = veydan_lock::Lock::new(db);
+        lock.open_default().await.unwrap();
+        lock.set(Some("2468".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        lock.lock();
+        app.manage(lock);
+        let dest = dir.path().join("out.zip").to_string_lossy().into_owned();
+        let list = note_list(NoteFilter::default(), app.state(), app.handle().clone()).await;
+        assert!(matches!(list, Err(AppError::VaultLocked)), "{list:?}");
+        let export = super::note_export(
+            Vec::new(),
+            dest.clone(),
+            true,
+            None,
+            app.state(),
+            app.handle().clone(),
+        )
+        .await;
+        assert!(matches!(export, Err(AppError::VaultLocked)));
+        assert!(!std::path::Path::new(&dest).exists());
+
+        let lock = app.state::<veydan_lock::Lock>();
+        assert!(lock.unlock("2468").await.unwrap());
+        note_list(NoteFilter::default(), app.state(), app.handle().clone())
+            .await
+            .unwrap();
     }
 }

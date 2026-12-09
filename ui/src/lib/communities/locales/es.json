@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "Las claves de los canales en este dispositivo también se borrarán. Si este dispositivo es el custodio de uno de tus canales, recupera el custodio en la página del canal: sus lectores recibirán claves nuevas.",
     "chan_module": "Canales",
     "chan_title": "Canal",
     "chan_nav": "Canales",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "El otro dispositivo se perdió: recuperar aquí",
     "chan_keeper_emergency_cta": "Recuperar",
     "chan_keeper_emergency_confirm": "¿Recuperar el custodio aquí sin tu otro dispositivo? Todos los lectores recibirán claves nuevas y el dispositivo perdido ya no podrá repartirlas. Hazlo solo si ese dispositivo se perdió o se rompió.",
+    "chan_keeper_lost": "Las claves del custodio en este dispositivo se perdieron: los lectores nuevos esperan y las claves no cambian. Recupera el custodio aquí.",
+    "chan_keeper_lost_confirm": "¿Recuperar el custodio en este dispositivo? Todos los lectores recibirán claves nuevas; quienes expulsaste o vetaste seguirán fuera.",
     "chan_member_transfer": "Ceder el canal",
     "chan_transfer_confirm": "¿Ceder el canal a {name}? Cuando acepte, será el propietario y tú, administrador; su dispositivo será el custodio y los lectores pasarán a sus claves en una semana.",
     "chan_transfer_cta": "Ceder",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "Rechazar: {name}",
     "chan_level_req_refuse_hint": "El lector recibirá el rechazo con tu motivo. Sus niveles no cambian.",
     "chan_level_req_reason": "Motivo (opcional)",
-    "chan_err_not_found": "El archivo ya no está disponible en el almacenamiento."
+    "chan_err_not_found": "El archivo ya no está disponible en el almacenamiento.",
+    "chan_err_pq_peer_key_unknown": "No enviado: no se pudo comprobar si esta persona tiene la clave de protección. Tu texto se conserva. Inténtalo de nuevo cuando vuelva la conexión.",
+    "chan_err_pq_own_key_unknown": "Aún no enviado: tu app no pudo comprobar tu propia clave de protección con la red. Tu texto se conserva; inténtalo de nuevo en un momento.",
+    "chan_err_pq_needs_confirm": "Este dispositivo aún no está confirmado. Confírmalo desde otro dispositivo, con la copia de seguridad de la clave o con las 12 palabras.",
+    "chan_err_pq_relays_unreachable": "La red no responde. Comprueba tu conexión e inténtalo de nuevo.",
+    "chan_err_pq_unreadable": "La clave de protección guardada en este dispositivo no se puede leer. Vuelve a confirmar este dispositivo.",
+    "chan_err_pq_off": "Esta cuenta no tiene clave de protección, así que no hay nada que rehacer ni que transmitir."
   },
   "mobile": {}
 }

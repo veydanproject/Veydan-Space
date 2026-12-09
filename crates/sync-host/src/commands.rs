@@ -58,11 +58,17 @@ pub async fn sync_create_vault(
     sync: tauri::State<'_, SyncManager>,
 ) -> CmdResult<SyncStatus> {
     let db = &core.db;
-    // On the backend `cloud` the passphrase comes from the identity.
-    let passphrase = config::vault_passphrase(db, passphrase).await?;
-    if passphrase.len() < 8 {
-        return Err(AppError::other("passphrase must be at least 8 characters"));
-    }
+    // On the backend `cloud` the passphrase comes from the identity, and
+    // the module may refuse to make a vault (internal/cloud-recovery.md 14.4).
+    let make: config::VaultMaker = match config::vault_opener(db, passphrase).await? {
+        config::VaultOpener::Typed(passphrase) => {
+            if passphrase.len() < 8 {
+                return Err(AppError::other("passphrase must be at least 8 characters"));
+            }
+            Box::new(move || veydan_sync::Manifest::create(&passphrase))
+        }
+        config::VaultOpener::Cloud(module, _) => module.new_vault().await?,
+    };
     let cfg = load_config(db).await;
     let device = config::device_id(db).await?;
     let storage = build_storage(&cfg)?;
@@ -72,7 +78,7 @@ pub async fn sync_create_vault(
         .pause(CHANGE_STORAGE_WAIT)
         .await
         .ok_or_else(|| AppError::other(join::ERR_SYNC_RUNNING))?;
-    let (engine, vmk) = Engine::create(storage, &passphrase, &device)
+    let (engine, vmk) = Engine::create_with(storage, &device, make)
         .await
         .map_err(AppError::other)?;
     join::bind(db, sync.registry(), engine.vault_id(), &vmk).await?;
@@ -82,10 +88,16 @@ pub async fn sync_create_vault(
 }
 
 /// Join the vault found in the configured storage, with the slot of the
-/// cycle held (`join::join_held`).
+/// cycle held (`join::join_held`). `accept_v1` is the person's word to
+/// join a vault of Veydan Cloud that opens only by the passphrase derived
+/// from the identity alone although the account has a key record: the
+/// sha256 of the manifest they were shown (`refused_manifest` of the
+/// status), in hex; without it, or for another manifest, such a join is
+/// refused with `vault_downgraded` (internal/cloud-recovery.md 14.2).
 #[tauri::command]
 pub async fn sync_join_vault(
     passphrase: String,
+    accept_v1: Option<String>,
     app: AppHandle,
     core: tauri::State<'_, Core>,
     sync: tauri::State<'_, SyncManager>,
@@ -93,8 +105,9 @@ pub async fn sync_join_vault(
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         let host = Host::App(&app);
-        let passphrase = config::vault_passphrase(&core.db, passphrase).await?;
-        if join::join_held(&host, &core, &sync, &passphrase, CHANGE_STORAGE_WAIT).await? {
+        let ask = config::Ask { catalogue: false, accept_v1: config::accepted_manifest(accept_v1.as_deref())? };
+        let opener = config::vault_opener_with(&core.db, passphrase, ask).await?;
+        if join::join_held_with(&host, &core, &sync, &opener, CHANGE_STORAGE_WAIT).await? {
             join::key_row_changed(&host).await;
         }
         start_first_cycle(&app);
@@ -133,7 +146,10 @@ fn start_first_cycle(app: &AppHandle) {
     trigger_cycle(app, "join");
 }
 
-/// Forget the vault on this device. Nothing in the storage is touched. The
+/// Forget the vault on this device. Of the storage only the card of this
+/// device is touched: one that said «holds» is written over with
+/// `held: null` first, when the vault answers and the app does not stand
+/// still for an update (platform-spec 9.8); nothing else there changes. The
 /// slot of the cycle is held: a cycle that ended after the leave would
 /// write its states and positions back.
 #[tauri::command]
@@ -146,6 +162,8 @@ pub async fn sync_leave(
         .pause(CHANGE_STORAGE_WAIT)
         .await
         .ok_or_else(|| AppError::other(join::ERR_SYNC_RUNNING))?;
+    // A card that said «holds» says so no more (platform-spec 9.8).
+    crate::devices::withdraw_card(&core, &sync, crate::devices::now()).await;
     join::leave(&core.db, sync.registry()).await?;
     drop(slot);
     let _ = app.emit(EVENT_STATUS, ());
@@ -174,19 +192,60 @@ pub async fn sync_change_passphrase(
         .ok_or_else(|| AppError::other("no vault joined"))?;
     let vmk = Vmk::from_base64(&binding.vmk_b64).map_err(AppError::other)?;
     let device = config::device_id(db).await?;
-    let engine = Engine::with_key(build_storage(&cfg)?, &vmk, &binding.vault_id, &device);
+    let storage = config::bound_storage(db, &cfg).await?;
+    let engine = Engine::with_key(storage, &vmk, &binding.vault_id, &device);
     engine
         .change_passphrase(&vmk, &old, &new)
         .await
         .map_err(AppError::other)
 }
 
+/// The status of sync. `fresh_devices` (`freshDevices` from the UI): the
+/// screen of the devices of the vault asks for its list read anew, and on
+/// a storage that tells no times the next cycle reads the names and cards
+/// of the devices again (Veydan Cloud reads what was written anew anyway).
+/// Every other caller leaves it out: it is called at each event of the
+/// status, and the cards stay as they were read (platform-spec 9.8).
 #[tauri::command]
 pub async fn sync_status(
+    fresh_devices: Option<bool>,
     core: tauri::State<'_, Core>,
     sync: tauri::State<'_, SyncManager>,
 ) -> CmdResult<SyncStatus> {
-    status(&core, &sync).await
+    status_asked(&core, &sync, fresh_devices.unwrap_or(false)).await
+}
+
+/// [`sync_status`].
+pub(crate) async fn status_asked(
+    core: &Core,
+    sync: &SyncManager,
+    fresh_devices: bool,
+) -> CmdResult<SyncStatus> {
+    if fresh_devices {
+        sync.ask_devices();
+    }
+    status(core, sync).await
+}
+
+/// Forget a device of the vault (decision D31 of internal/pq-plan.md): it
+/// is hidden from the list of every device until it writes again; nothing
+/// in the vault is deleted. `confirm`: the person's word. Refused with
+/// `device_forget_unconfirmed`, `device_own`, `device_not_listed`,
+/// `device_confirmed`, `sync_not_joined`, `vault_unreachable`
+/// (`devices::refusal`).
+#[tauri::command]
+pub async fn sync_device_forget(
+    id: String,
+    confirm: Option<bool>,
+    core: tauri::State<'_, Core>,
+    sync: tauri::State<'_, SyncManager>,
+) -> CmdResult<SyncStatus> {
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        crate::devices::forget(&core, &sync, &id, confirm.unwrap_or(false), crate::devices::now()).await?;
+        status(&core, &sync).await
+    })
+    .await
 }
 
 /// Developer log: current toggle and the lines kept in memory.

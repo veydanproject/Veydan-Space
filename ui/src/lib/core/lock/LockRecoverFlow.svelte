@@ -8,7 +8,10 @@
   password, done — the words stay the same. An older lock with a code of 24
   characters: the code, a new PIN or password, and the Recovery Key of 12
   words that replaces the code, shown once. The version is the row's, never
-  the input's: one field takes both.
+  the input's: one field takes both. A lock of the 12 words also offers the
+  way of another module under the field (`ModuleDef.lockRecover`: «Слов нет?
+  Через доверенных людей»); it draws its own steps here and, once it opened
+  the lock, its words are step 3 as a key issued would be.
 -->
 <script lang="ts">
   import Icon from '$lib/core/Icon.svelte';
@@ -22,7 +25,9 @@
   import type { LockKind } from '$lib/core/types';
   import LockSecretFields from './LockSecretFields.svelte';
   import RecoveryKeyCard from './RecoveryKeyCard.svelte';
-  import { recoveryStep } from './gate';
+  import RecoveryHeldCard from './RecoveryHeldCard.svelte';
+  import { backOfOtherWay, offersOtherWay, recoveryStep } from './gate';
+  import { registry } from '$lib/core/registry';
 
   interface Props {
     onback: () => void;
@@ -46,9 +51,39 @@
   const hasRecovery = $derived(appLock.status.has_recovery);
   /** The row's wrap: 2 the words, 1 the code of an older lock. */
   const version = $derived(appLock.status.recovery_version ?? 2);
-  const steps = $derived(version === 2 ? 2 : 3);
+  // A key issued (a code of 24 characters gave way to the words) is step 3
+  // of 3 even after the row became one of the words.
+  const steps = $derived(newCode && !appLock.keyKept ? 3 : version === 2 ? 2 : 3);
   const secretValid = $derived(lockSecretIssue(kind, password, confirm) === null);
   const inputReady = $derived(version === 2 ? looksLikeWords(code) : looksLikeCode(code));
+  /** Another module's way beside the words (the trusted people). */
+  const way = $derived(registry.lockRecover());
+  const otherOffered = $derived(offersOtherWay({ hasWay: !!way, hasRecovery, version: appLock.status.recovery_version }));
+  const other = $derived(appLock.recoverOther && otherOffered && step !== 3);
+
+  /** The other way opened the lock: its words are step 3. */
+  function otherUnlocked(words: string, note: string | null) {
+    // The status follows the command at once, not the event of the backend.
+    void appLock.keepWords(words, note);
+    appLock.recoverOther = false;
+    step = 3;
+  }
+
+  /**
+   * The arrow of the header. Inside the other way with no request of it
+   * running it goes back to the words field; while a request runs it leaves
+   * to the locked screen, and «Забыл пароль» there opens the request again.
+   */
+  async function back() {
+    if (other && way) {
+      const running = await way.running().catch(() => false);
+      if (backOfOtherWay(running) === 'words') {
+        appLock.recoverOther = false;
+        return;
+      }
+    }
+    onback();
+  }
 
   /** Uppercase groups of 4 while typing a code; the backend ignores dashes anyway. */
   function formatCode(raw: string): string {
@@ -93,6 +128,8 @@
         // The words stay: nothing to show, the app is open.
         await appLock.recoverKeep(code, secret);
         step = 3;
+        // A request of the other way has nothing left to open.
+        void way?.forget().catch(() => {});
       } else {
         await appLock.recover(code, secret);
         step = 3;
@@ -102,18 +139,22 @@
 
 <div class="flow">
   <div class="head">
-    <button class="back" type="button" onclick={onback} aria-label={$t('lock_recover_back')} disabled={step === 3}>
+    <button class="back" type="button" onclick={back} aria-label={$t('lock_recover_back')} disabled={step === 3}>
       <Icon name="chevron-left" size={20} />
     </button>
     <div class="titles">
       <h3>{$t('lock_recover_title')}</h3>
-      <span class="step">
-        {steps === 2 ? $t('lock_recover_step_of_2', { n: String(step) }) : $t('lock_recover_step', { n: String(step) })}
-      </span>
+      {#if !other && !appLock.keyKept}
+        <span class="step">
+          {steps === 2 ? $t('lock_recover_step_of_2', { n: String(step) }) : $t('lock_recover_step', { n: String(step) })}
+        </span>
+      {/if}
     </div>
   </div>
 
-  {#if step === 1}
+  {#if other && way}
+    <way.component onback={() => (appLock.recoverOther = false)} onunlocked={otherUnlocked} />
+  {:else if step === 1}
     <p class="lead">{$t('lock_recover_step1')}</p>
     {#if hasRecovery}
       <p class="sub">{version === 2 ? $t('lock_recover_step1_words_hint') : $t('lock_recover_step1_hint')}</p>
@@ -146,6 +187,9 @@
           {$t('lock_recover_continue')}
         </button>
       </div>
+      {#if otherOffered && way}
+        <button class="other" type="button" onclick={() => (appLock.recoverOther = true)} disabled={busy}>{$t(way.title)}</button>
+      {/if}
     {:else}
       <p class="sub none">{$t('lock_recover_none')}</p>
       <button class="btn btn-ghost wide" type="button" onclick={onback}>{$t('lock_recover_back')}</button>
@@ -156,11 +200,20 @@
     <button class="btn btn-primary wide" type="button" onclick={recover} disabled={busy || !secretValid}>
       {$t('lock_recover_continue')}
     </button>
-  {:else if version === 2}
+  {:else if newCode && appLock.keyKept}
+    <!-- The words another way put together: the same key, written down once more. -->
+    <p class="lead kept"><Icon name="check" size={18} />{$t('lock_recover_kept')}</p>
+    {#if appLock.recoveryNote}<p class="sub">{appLock.recoveryNote}</p>{/if}
+    <RecoveryKeyCard code={newCode} {ondone} />
+  {:else if newCode}
+    <!-- A key of 24 characters gave way to the 12 words: the new key, once. -->
+    <RecoveryKeyCard code={newCode} title={$t('lock_recover_step3')} intro={$t('lock_recover_step3_hint')} {ondone} />
+  {:else if appLock.status.recovery_held}
+    <!-- The lock made no key: its recovery is the 12 words of the Cloud, and the card says so. -->
+    <RecoveryHeldCard written={appLock.status.has_recovery} {ondone} />
+  {:else}
     <p class="lead kept"><Icon name="check" size={18} />{$t('lock_recover_kept')}</p>
     <button class="btn btn-primary wide" type="button" onclick={ondone}>{$t('common_done')}</button>
-  {:else}
-    <RecoveryKeyCard code={newCode} title={$t('lock_recover_step3')} intro={$t('lock_recover_step3_hint')} {ondone} />
   {/if}
 
   {#if error}<p class="error-msg">{error}</p>{/if}
@@ -205,4 +258,16 @@
   .grow { flex: 1; justify-content: center; }
   .wide { width: 100%; justify-content: center; }
   .error-msg { margin: 0; }
+  .other {
+    align-self: center;
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    font: inherit;
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-bold);
+    cursor: pointer;
+  }
+  .other:hover { text-decoration: underline; }
+  .other:disabled { opacity: 0.45; cursor: default; }
 </style>

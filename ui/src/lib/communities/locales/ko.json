@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "이 기기에 있는 채널 키도 삭제됩니다. 이 기기가 내 채널의 키퍼라면 채널 페이지에서 키퍼를 복구하세요. 독자들은 새 키를 받습니다.",
     "chan_module": "채널",
     "chan_title": "채널",
     "chan_nav": "채널",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "다른 기기를 잃어버렸어요 — 여기서 복구",
     "chan_keeper_emergency_cta": "복구",
     "chan_keeper_emergency_confirm": "다른 기기 없이 여기서 키퍼를 복구할까요? 모든 독자가 새 키를 받고, 잃어버린 기기는 더 이상 키를 나눠줄 수 없습니다. 그 기기를 잃어버렸거나 고장 난 경우에만 하세요.",
+    "chan_keeper_lost": "이 기기의 키퍼 키가 사라졌습니다. 새 독자는 대기하고 키는 교체되지 않습니다. 여기서 키퍼를 복구하세요.",
+    "chan_keeper_lost_confirm": "이 기기에서 키퍼를 복구할까요? 모든 독자가 새 키를 받습니다. 제거되었거나 차단된 사람은 돌아오지 않습니다.",
     "chan_member_transfer": "채널 넘기기",
     "chan_transfer_confirm": "채널을 {name}님에게 넘길까요? 수락하면 그분이 소유자가 되고 당신은 관리자가 됩니다. 그분의 기기가 키퍼가 되고, 독자는 일주일 안에 그분의 키로 옮겨갑니다.",
     "chan_transfer_cta": "넘기기",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "거절: {name}",
     "chan_level_req_refuse_hint": "독자에게 거절과 함께 사유가 전달됩니다. 독자의 등급은 그대로입니다.",
     "chan_level_req_reason": "사유 (선택)",
-    "chan_err_not_found": "파일을 더 이상 저장소에서 사용할 수 없습니다."
+    "chan_err_not_found": "파일을 더 이상 저장소에서 사용할 수 없습니다.",
+    "chan_err_pq_peer_key_unknown": "보내지 않았습니다: 이 사람에게 보호 키가 있는지 확인하지 못했습니다. 입력한 글은 그대로 남아 있습니다. 연결이 돌아오면 다시 시도하세요.",
+    "chan_err_pq_own_key_unknown": "아직 보내지 않았습니다. 앱이 네트워크에서 내 보호 키를 확인하지 못했습니다. 텍스트는 그대로 두었으니 잠시 후 다시 시도하세요.",
+    "chan_err_pq_needs_confirm": "이 기기는 아직 확인되지 않았습니다. 다른 기기에서, 키 백업으로, 또는 12개 단어로 확인하세요.",
+    "chan_err_pq_relays_unreachable": "네트워크가 응답하지 않습니다. 연결을 확인하고 다시 시도하세요.",
+    "chan_err_pq_unreadable": "이 기기에 저장된 보호 키를 읽을 수 없습니다. 이 기기를 다시 확인하세요.",
+    "chan_err_pq_off": "이 계정에는 보호 키가 없어서 다시 만들거나 넘겨줄 것이 없습니다."
   },
   "mobile": {}
 }

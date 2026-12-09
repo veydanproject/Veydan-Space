@@ -390,6 +390,9 @@ pub async fn reread_peers_done(db: &Pool<Sqlite>, peers: &[String]) -> CmdResult
 
 /// The vault was read again without a gap.
 pub async fn reread_done(db: &Pool<Sqlite>) -> CmdResult<()> {
+    if settings::get(db, QUIET_REREAD_KEY).await.is_some() {
+        settings::delete(db, QUIET_REREAD_KEY).await?;
+    }
     settings::delete(db, REREAD_KEY).await?;
     settings::delete(db, REREAD_PEERS_KEY).await?;
     settings::delete(db, REREAD_STUCK_KEY).await
@@ -408,6 +411,60 @@ pub async fn set_reread_stuck(db: &Pool<Sqlite>, stuck: &BTreeMap<String, u32>) 
     } else {
         settings::set_json(db, REREAD_STUCK_KEY, stuck).await
     }
+}
+
+/// Set while the vault is read again for a quiet column (`Hooks::quiet`)
+/// the build before this one did not have (`rows::reread_new_quiet`): by
+/// type, then by row, the HLC of the op the value of the column is known
+/// from so far — an older op that is read later brings nothing.
+pub const QUIET_REREAD_KEY: &str = "sync_quiet_reread";
+
+/// What [`QUIET_REREAD_KEY`] holds.
+pub type QuietKnown = BTreeMap<String, BTreeMap<String, Hlc>>;
+
+pub async fn quiet_reread(db: &Pool<Sqlite>) -> Option<QuietKnown> {
+    settings::get_json(db, QUIET_REREAD_KEY).await
+}
+
+pub async fn set_quiet_reread(db: &Pool<Sqlite>, known: &QuietKnown) -> CmdResult<()> {
+    settings::set_json(db, QUIET_REREAD_KEY, known).await
+}
+
+/// The rows of `entity` are read again from the logs for their quiet
+/// column ([`reread_items`]); what is known of it already stays.
+pub async fn reread_quiet(db: &Pool<Sqlite>, registry: &Registry, entity: &str) -> CmdResult<()> {
+    let mut known = quiet_reread(db).await.unwrap_or_default();
+    known.entry(entity.into()).or_default();
+    set_quiet_reread(db, &known).await?;
+    reread_items(db, registry, &[&format!("entity:{entity}")]).await
+}
+
+/// The cycles in a row in which a word of a quiet column (`Hooks::quiet`)
+/// waited for a log that did not read (`cycle`, the push after the apply).
+pub const QUIET_WAIT_KEY: &str = "sync_quiet_wait";
+/// For how many cycles such a word waits: then it goes out over a log that
+/// stays unread, as a device that joined sends what it holds
+/// (`join::after_fresh_cycle`).
+pub const QUIET_WAIT_CYCLES: u32 = 5;
+
+/// Whether a word of a quiet column waits one more cycle for the logs this
+/// cycle could not read; counted.
+pub async fn quiet_waits(db: &Pool<Sqlite>) -> CmdResult<bool> {
+    let waited: u32 = settings::get_json(db, QUIET_WAIT_KEY).await.unwrap_or(0);
+    if waited >= QUIET_WAIT_CYCLES {
+        return Ok(false);
+    }
+    settings::set_json(db, QUIET_WAIT_KEY, &(waited + 1)).await?;
+    Ok(true)
+}
+
+/// The word went out, or a cycle read every log: the next word that
+/// waits is counted anew.
+pub async fn quiet_went(db: &Pool<Sqlite>) -> CmdResult<()> {
+    if settings::get(db, QUIET_WAIT_KEY).await.is_some() {
+        settings::delete(db, QUIET_WAIT_KEY).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

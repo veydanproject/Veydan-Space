@@ -643,12 +643,29 @@ async fn a_pending_epoch_is_not_replaced_past_the_gap_the_members_take() {
 /// its bundle nor a key. The page with the bundle is the shorter one
 /// (`MISSED_PAGE_BUNDLED`); every note stays under the limit with room,
 /// and the rest of the keys follow by `channel.missed`.
+///
+/// Under the hybrid post-quantum seal (internal/pq-plan.md, task 6) the
+/// notes are 1452 characters longer each and the same pages fit: the
+/// largest is measured in both forms.
 #[tokio::test]
 async fn a_thousand_missed_keys_reach_a_member_in_notes_the_relays_take() {
+    let nip44 = thousand_missed_keys(false).await;
+    let hybrid = thousand_missed_keys(true).await;
+    println!("MEASURED the largest note of missed keys: NIP-44 {nip44} bytes, hybrid {hybrid} bytes");
+    assert!(hybrid > nip44 && hybrid - nip44 < 1600, "{nip44} → {hybrid}");
+}
+
+/// The largest note of the scenario above, in bytes; `pq`: both people
+/// hold the secret of their accounts.
+async fn thousand_missed_keys(pq: bool) -> usize {
     use crate::testkit::MAX_EVENT_BYTES;
     let w = World::new();
     let owner = w.node().await;
     let reader = w.node().await;
+    if pq {
+        w.pq_on(&owner, 1);
+        w.pq_on(&reader, 2);
+    }
     let all = [&owner, &reader];
     let cid = create(&w, &owner, JoinMode::Open, History::FromJoin, &[H1, H2]).await;
     join_by_link(&w, &owner, &reader, &cid, &all).await;
@@ -676,6 +693,7 @@ async fn a_thousand_missed_keys_reach_a_member_in_notes_the_relays_take() {
     let notes = owner.net.wraps.load(Ordering::SeqCst) - wraps_before;
     assert!(notes >= 2, "the bundle with the first page, then the rest: {notes} notes");
     assert!(reader.errors().is_empty(), "{:?}", reader.errors());
+    largest
 }
 
 #[tokio::test]
@@ -3472,7 +3490,7 @@ async fn a_wrap_that_does_not_open_and_an_epoch_are_said_in_short_lines() {
     let stranger = nostr::key::Keys::generate();
     let other = nostr::key::Keys::generate();
     // A note to somebody else, put on my `#p` by a relay that lies.
-    let mut wrap = crate::notes::wrap_note(&stranger, &pk_of(&other), "{\"t\":\"channel.join\"}", w.clock.now()).unwrap_or_else(|e| panic!("wrap: {e}")).json;
+    let mut wrap = crate::notes::wrap_note(&stranger, &pk_of(&other), None, "{\"t\":\"channel.join\"}", w.clock.now()).unwrap_or_else(|e| panic!("wrap: {e}")).json;
     wrap["tags"] = serde_json::json!([["p", owner.me.as_hex()]]);
     assert!(owner.svc.on_wrap(&owner.keys, &wrap).await.unwrap_or_else(|e| panic!("wrap: {e}")).is_none());
     let line = lock(&lines).iter().find(|l| l.starts_with("a gift wrap ")).cloned().unwrap_or_default();
@@ -3799,7 +3817,7 @@ async fn a_wrap_of_the_messenger_is_opened_once_and_a_join_after_it_is_taken() {
     let reader = w.node().await;
     let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1, H2]).await;
     let dm = wire::note_envelope("text", &serde_json::json!({ "text": "hi" })).unwrap_or_else(|e| panic!("{e}"));
-    let wrap = crate::notes::wrap_note(&reader.keys, &owner.me, &dm, w.clock.now()).unwrap_or_else(|e| panic!("{e}")).json;
+    let wrap = crate::notes::wrap_note(&reader.keys, &owner.me, None, &dm, w.clock.now()).unwrap_or_else(|e| panic!("{e}")).json;
     let id = wrap["id"].as_str().unwrap_or_default().to_string();
     assert!(owner.svc.on_wrap(&owner.keys, &wrap).await.is_ok());
     assert!(lock(&owner.svc.foreign_wraps).contains(&id), "known as the messenger's");
@@ -3886,7 +3904,7 @@ async fn forged_joins(w: &World, owner: &Node, cid: &str, n: usize) -> Vec<(nost
             let who = PubKey::parse(&k.public_key().to_hex()).unwrap_or_else(|| panic!("key"));
             let join = wire::Join { community_id: cid.to_string(), proof: Some(wire::JoinProof { link_epoch: 0, mac: secret.join_mac(cid, &who, 0) }), admit_id: None, created_at: now };
             let content = wire::note_envelope(wire::T_JOIN, &join).unwrap_or_else(|e| panic!("{e}"));
-            let wrap = crate::notes::wrap_note(&k, &to, &content, now).unwrap_or_else(|e| panic!("{e}")).json;
+            let wrap = crate::notes::wrap_note(&k, &to, None, &content, now).unwrap_or_else(|e| panic!("{e}")).json;
             (k, wrap)
         })
         .collect()

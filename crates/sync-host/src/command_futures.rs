@@ -23,6 +23,9 @@ fn r3<A, B, C, R>(_: fn(A, B, C) -> R) -> usize {
 fn r4<A, B, C, D, R>(_: fn(A, B, C, D) -> R) -> usize {
     std::mem::size_of::<R>()
 }
+fn r5<A, B, C, D, E, R>(_: fn(A, B, C, D, E) -> R) -> usize {
+    std::mem::size_of::<R>()
+}
 
 /// The bound every command keeps: well below a stack of the bridge thread
 /// even when Tauri copies the future a few times.
@@ -36,11 +39,12 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("sync_set_config", r2(crate::commands::sync_set_config)));
     v.push(("sync_probe", r1(crate::commands::sync_probe)));
     v.push(("sync_create_vault", r4(crate::commands::sync_create_vault)));
-    v.push(("sync_join_vault", r4(crate::commands::sync_join_vault)));
+    v.push(("sync_join_vault", r5(crate::commands::sync_join_vault)));
     v.push(("sync_change_storage", r4(crate::commands::sync_change_storage)));
     v.push(("sync_leave", r3(crate::commands::sync_leave)));
     v.push(("sync_change_passphrase", r3(crate::commands::sync_change_passphrase)));
-    v.push(("sync_status", r2(crate::commands::sync_status)));
+    v.push(("sync_status", r3(crate::commands::sync_status)));
+    v.push(("sync_device_forget", r4(crate::commands::sync_device_forget)));
     v.push(("sync_debug_get", r2(crate::commands::sync_debug_get)));
     v.push(("sync_debug_set", r3(crate::commands::sync_debug_set)));
     v.push(("sync_debug_clear", r1(crate::commands::sync_debug_clear)));

@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Không có",
     "pw_field_tags": "Thẻ",
     "pw_btn_generate": "Tạo",
-    "pw_btn_reveal": "Hiện",
-    "pw_btn_hide": "Ẩn",
     "pw_autohide_in": "Sẽ ẩn sau {n} giây",
     "pw_delete_confirm": "Xóa mật khẩu “{name}”?",
     "pw_discard_confirm": "Bỏ các thay đổi?",

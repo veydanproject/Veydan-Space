@@ -38,7 +38,7 @@
   import { registry } from '$lib/core/registry';
   import { product } from '$lib/core/product';
   import { ABUSE_MAIL, LEGAL, openLegal } from '$lib/core/legal';
-  import type { Key, SettingsSection } from '$lib/core/module';
+  import { vaultResetNotes, type Key, type SettingsSection } from '$lib/core/module';
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -206,7 +206,8 @@
   // The demo data exists in English and Russian; every other language starts from English.
   let demoLocale = $state<'en' | 'ru'>(get(locale) === 'ru' ? 'ru' : 'en');
   // What goes with the lock's key when the demo data replaces it: each module's own sentence.
-  const demoLosses = $derived(registry.active.flatMap((m) => (m.vaultResetNote ? [m.vaultResetNote] : [])));
+  // The demo data empties every box, of the modules switched off too.
+  const demoLosses = $derived(registry.modules.flatMap((m) => vaultResetNotes(m)));
   let demoBusy = $state(false);
   let pendingData = $state<'load' | 'clear' | null>(null);
   let clearBusy = $state(false);

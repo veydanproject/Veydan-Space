@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { FormMark, registerBusy, typedRecently } from '$lib/core/ui/busy';
   import { get } from 'svelte/store';
   import { api } from '$lib/pass/api';
   import { t } from '$lib/core/i18n';
@@ -54,6 +55,10 @@
   let suggest = $state(false);
   let showPassword = $state(false);
   let error = $state('');
+  /** What the form holds, against what it was opened with (the note by its touch: it is revealed later). */
+  const form = new FormMark(() => ({
+    title, username, url, password, noteTouched, totpIds, tags, addTotp, totpName, totpIssuer, totpSecret,
+  }));
   // The field the error is about: its line goes under it; any other at the end of the form.
   const errField = $derived(!error ? '' : error === $t('pw_err_title') ? 'title' : error === $t('pw_err_password') ? 'password' : '');
 
@@ -119,6 +124,7 @@
     } else {
       tags = [...initialTags];
     }
+    form.mark();
   });
 
   function bindingKind(tag: string): string {
@@ -283,6 +289,10 @@
       saving = false;
     }
   }
+
+  // Changed since it was opened, or typed in lately: the update the network asks for does not take
+  // the screen from it (core/ui/busy) — the form does not save on its own.
+  $effect(() => registerBusy('editor', () => form.dirty() || typedRecently()));
 </script>
 
 <!-- A form: Enter in a field saves, as the Save button does. -->

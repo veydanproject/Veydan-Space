@@ -332,21 +332,62 @@ fn on_closed(why: &str, closed_before: u32) -> OnClosed {
 /// answered.
 #[derive(Default)]
 struct Live {
-    /// Id → the filter and the version of the request it came with.
-    subs: Mutex<HashMap<String, (Filter, u64)>>,
+    /// Id → the filter, the version of the request it came with, and when
+    /// that request was made.
+    subs: Mutex<HashMap<String, (Filter, u64, std::time::Instant)>>,
     next: AtomicU64,
     /// (relay, id) → closures since the last EOSE.
     closed: Mutex<HashMap<(String, String), u32>>,
+    /// (relay, id) → what the relay said to the end of the request of `id`
+    /// as it stands ([`Self::answered_by`]).
+    answers: Mutex<HashMap<(String, String), Answer>>,
+    /// The ids ever asked: the first request of one has no request before
+    /// it whose answer could still be on its way.
+    ever: Mutex<HashSet<String>>,
+}
+
+/// What a relay said to the end of a live request as it stands now.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    /// The EOSE that came under the id since the request was made.
+    eose: u32,
+    /// No EOSE of the request before can still be on its way: there was
+    /// none before, or the relay had answered it for sure, or the relay
+    /// was not connected when this one was made (it got this one alone).
+    fresh: bool,
+}
+
+impl Answer {
+    /// The relay answered this very request. A request sent again goes
+    /// under the id of the one before (CLOSE, then REQ), so the first EOSE
+    /// after it may be the old one's, unless none can be on its way; the
+    /// second cannot be.
+    fn certain(&self) -> bool {
+        self.eose >= 2 || (self.eose >= 1 && self.fresh)
+    }
 }
 
 impl Live {
-    fn put(&self, id: &str, filter: Filter) {
+    /// The request of `id` as it stands from now; `connected`: the relays
+    /// of its scope that are connected, by the address the pool knows them
+    /// under.
+    fn put(&self, id: &str, filter: Filter, connected: &[String]) {
         let version = self.next.fetch_add(1, Ordering::Relaxed);
-        self.subs.lock().unwrap().insert(id.to_string(), (filter, version));
+        self.subs.lock().unwrap().insert(id.to_string(), (filter, version, std::time::Instant::now()));
+        let first = self.ever.lock().unwrap().insert(id.to_string());
+        let mut answers = self.answers.lock().unwrap();
+        let before: HashMap<String, Answer> =
+            answers.iter().filter(|((_, sub), _)| sub == id).map(|((relay, _), a)| (relay.clone(), *a)).collect();
+        answers.retain(|(_, sub), _| sub != id);
+        for relay in connected {
+            let fresh = before.get(relay).map_or(first, Answer::certain);
+            answers.insert((relay.clone(), id.to_string()), Answer { eose: 0, fresh });
+        }
     }
 
     fn remove(&self, id: &str) {
         self.subs.lock().unwrap().remove(id);
+        self.answers.lock().unwrap().retain(|(_, sub), _| sub != id);
     }
 
     fn holds(&self, id: &str) -> bool {
@@ -354,12 +395,24 @@ impl Live {
     }
 
     fn version(&self, id: &str) -> Option<u64> {
-        self.subs.lock().unwrap().get(id).map(|(_, v)| *v)
+        self.subs.lock().unwrap().get(id).map(|(_, v, _)| *v)
     }
 
     /// The filter of `id` while it is still the request of `version`.
     fn filter_of(&self, id: &str, version: u64) -> Option<Filter> {
-        self.subs.lock().unwrap().get(id).filter(|(_, v)| *v == version).map(|(f, _)| f.clone())
+        self.subs.lock().unwrap().get(id).filter(|(_, v, _)| *v == version).map(|(f, _, _)| f.clone())
+    }
+
+    /// Whether the relays answered the request of `id` as it stands, to
+    /// its end: every one of `connected` did for sure ([`Answer::certain`]),
+    /// or one did and `patience` has passed since the request was made (a
+    /// relay that stalls does not hold the answer of the others for ever).
+    /// Never without a connected relay, nor for an id not held.
+    fn answered_by(&self, id: &str, connected: &[String], patience: Duration) -> bool {
+        let Some(since) = self.subs.lock().unwrap().get(id).map(|(_, _, at)| *at) else { return false };
+        let answers = self.answers.lock().unwrap();
+        let certain = connected.iter().filter(|relay| answers.get(&((*relay).clone(), id.to_string())).is_some_and(Answer::certain)).count();
+        certain > 0 && (certain == connected.len() || since.elapsed() >= patience)
     }
 
     /// One more closure of `id` by `relay`: how many there were before.
@@ -371,12 +424,23 @@ impl Live {
         before
     }
 
-    /// `relay` answered `id`: the next closure starts the backoff anew.
+    /// `relay` answered `id`: the next closure starts the backoff anew,
+    /// and the answer counts for the request as it stands. A relay not
+    /// known for this request was not connected when it was made: it got
+    /// this request alone, so its answer is this one's.
     fn answered(&self, relay: &str, id: &str) {
-        let mut closed = self.closed.lock().unwrap();
-        if !closed.is_empty() {
-            closed.remove(&(relay.to_string(), id.to_string()));
+        {
+            let mut closed = self.closed.lock().unwrap();
+            if !closed.is_empty() {
+                closed.remove(&(relay.to_string(), id.to_string()));
+            }
         }
+        if !self.holds(id) {
+            return;
+        }
+        let mut answers = self.answers.lock().unwrap();
+        let answer = answers.entry((relay.to_string(), id.to_string())).or_insert(Answer { eose: 0, fresh: true });
+        answer.eose = answer.eose.saturating_add(1);
     }
 }
 
@@ -485,7 +549,48 @@ pub struct RelayPool {
     live: Arc<Live>,
     /// The call for a catch-up (`Resync`).
     resync: Arc<Resync>,
+    /// Told of every change of the state of a relay (`until_connected_in`).
+    monitor: nostr_sdk::monitor::Monitor,
 }
+
+/// Which relays of a scope a question goes to
+/// ([`RelayPool::fetch_answered_by`]), by their address without its key.
+#[derive(Clone, Copy, Debug)]
+pub enum Pick<'a> {
+    All,
+    Only(&'a [String]),
+    Except(&'a [String]),
+}
+
+/// What one question to the relays of a scope got
+/// ([`RelayPool::fetch_answered_by`]).
+#[derive(Clone, Debug, Default)]
+pub struct Answered {
+    /// The events, checked, each once.
+    pub found: Vec<serde_json::Value>,
+    /// The relays that answered to their end.
+    pub answered: Vec<String>,
+    /// What each relay that answered sent: the ids of its events, checked
+    /// (an event two relays sent is in [`Self::found`] once and here under
+    /// both).
+    pub by: HashMap<String, Vec<String>>,
+    /// The connected relays that did not, within the patience (or refused).
+    pub silent: Vec<String>,
+    /// The relays of the scope whose first try to connect has not ended
+    /// yet: not asked, and their answer not known.
+    pub pending: Vec<String>,
+    /// The relays of the scope that tried and are not connected now (out
+    /// of reach, or between two tries): not asked, and as silent as one
+    /// that did not answer. A relay that fails is told to be «connecting»
+    /// at each new try, which is held up to a minute and more, so that
+    /// alone would make a relay out of reach a pending one for good (the
+    /// third re-review of the branch, 1).
+    pub down: Vec<String>,
+}
+
+/// How many changes of the state of the relays wait for a slow reader of
+/// `until_connected_in` (one that missed some looks again anyway).
+const STATUS_CHANGES: usize = 64;
 
 /// How long a relay that dropped waits before it is tried again, by
 /// nostr-sdk; the attempts of one outage wait longer, by the transport
@@ -508,7 +613,8 @@ impl RelayPool {
         let sockets = transport.sockets();
         let (lane, live, resync) = (Arc::<Lane>::default(), Arc::<Live>::default(), Arc::<Resync>::default());
         let admit = Admit { lane: lane.clone(), live: live.clone(), resync: resync.clone() };
-        let builder = Client::builder().websocket_transport(transport).admit_policy(admit);
+        let monitor = nostr_sdk::monitor::Monitor::new(STATUS_CHANGES);
+        let builder = Client::builder().websocket_transport(transport).admit_policy(admit).monitor(monitor.clone());
         let client = Arc::new(match signer {
             Some(keys) => builder.authenticator(SignerAuthenticator::new(keys)).build(),
             None => builder.build(),
@@ -545,6 +651,7 @@ impl RelayPool {
             lane,
             live,
             resync,
+            monitor,
         };
         pool.spawn_forwarder();
         pool
@@ -732,6 +839,22 @@ impl RelayPool {
     /// How many relays of `scope` are connected right now.
     pub async fn connected_in(&self, scope: &Scope) -> usize {
         self.members(scope).await.iter().filter(|m| m.connected()).count()
+    }
+
+    /// Until a relay of `scope` is connected: at once when one is, else
+    /// when a relay's state changes so (no polling). Never in silent mode,
+    /// nor while nothing connects: a caller bounds it.
+    pub async fn until_connected_in(&self, scope: &Scope) {
+        let mut changes = self.monitor.subscribe();
+        loop {
+            if !self.is_silent() && self.connected_in(scope).await > 0 {
+                return;
+            }
+            match changes.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+            }
+        }
     }
 
     pub async fn connect(&self) {
@@ -977,7 +1100,47 @@ impl RelayPool {
     }
 }
 
+/// How a relay of the pool stands for a sender that waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayLink {
+    Connected,
+    /// Not yet tried, or on its first way.
+    Connecting,
+    /// A try ended without a connection (or the relay is shut): it may be
+    /// on a later try now.
+    Down,
+}
+
 impl RelayPool {
+    /// Every relay of the pool, by its address, and how it stands now.
+    pub async fn links(&self) -> Vec<(String, RelayLink)> {
+        use nostr_sdk::relay::RelayStatus;
+        self.client
+            .relays()
+            .await
+            .iter()
+            .map(|(url, relay)| {
+                let status = relay.status();
+                // A try that is on its way counts as an attempt already: a
+                // relay on its second try failed its first.
+                let stats = relay.stats();
+                let on_its_way = usize::from(status == RelayStatus::Connecting);
+                let failed_before = stats.attempts() > stats.success() + on_its_way;
+                let link = match status {
+                    RelayStatus::Connected => RelayLink::Connected,
+                    RelayStatus::Disconnected | RelayStatus::Terminated | RelayStatus::Banned | RelayStatus::Shutdown => {
+                        RelayLink::Down
+                    }
+                    _ if failed_before => RelayLink::Down,
+                    RelayStatus::Initialized | RelayStatus::Pending | RelayStatus::Connecting | RelayStatus::Sleeping => {
+                        RelayLink::Connecting
+                    }
+                };
+                (url.to_string(), link)
+            })
+            .collect()
+    }
+
     /// How many relays of the pool are connected right now.
     pub async fn connected(&self) -> usize {
         self.client
@@ -1017,6 +1180,175 @@ impl RelayPool {
             .filter(|ev| ev.verify().is_ok())
             .filter_map(|ev| serde_json::to_value(ev).ok())
             .collect())
+    }
+}
+
+impl RelayPool {
+    /// Whether the relays of `scope` answered the live subscription `id`
+    /// as it stands now, to its end (EOSE): every connected one, or at
+    /// least one once `patience` has passed since the request was made.
+    /// What such a subscription did not bring by then is not there, and
+    /// what comes later comes with it: a caller that would ask the same
+    /// of the relays again need not. `false` for a subscription not held,
+    /// one sent again and not answered yet, or without a connected relay.
+    pub async fn live_answered(&self, id: &messenger_core::SubId, scope: &Scope, patience: Duration) -> bool {
+        let connected: Vec<String> =
+            self.members(scope).await.iter().filter(|m| m.connected()).map(|m| m.address.as_str().to_string()).collect();
+        self.live.answered_by(&id.0, &connected, patience)
+    }
+
+    /// [`Self::fetch`] for a caller who must know that "nothing" was said:
+    /// one REQ to every connected relay of `scope`, and only what a relay
+    /// answered to its end (EOSE) counts. The events found, each checked,
+    /// as JSON, and how many relays answered; none connected or none
+    /// answering within `patience` is an error, never an empty answer
+    /// (the turning on of the post-quantum protection creates nothing
+    /// blind, internal/messenger-wire.md §2a).
+    pub async fn fetch_answered(
+        &self,
+        filter: &messenger_core::outbound::Filter,
+        scope: &Scope,
+        patience: Duration,
+    ) -> Result<(Vec<serde_json::Value>, Vec<RelayUrl>)> {
+        let a = self.fetch_answered_by(filter, scope, patience, Pick::All).await?;
+        if a.answered.is_empty() {
+            return Err(MessengerError::Transport("no relay answered".into()));
+        }
+        Ok((a.found, a.answered.iter().filter_map(|u| RelayUrl::parse(u)).collect()))
+    }
+
+    /// [`Self::fetch_answered`] that says how many relays were asked too:
+    /// for a caller to whom «nothing» is an answer only when every
+    /// connected relay of the scope gave it (an empty answer of one relay
+    /// while another, slower one holds the event is no «none»).
+    pub async fn fetch_answered_of(
+        &self,
+        filter: &messenger_core::outbound::Filter,
+        scope: &Scope,
+        patience: Duration,
+    ) -> Result<(Vec<serde_json::Value>, usize, usize)> {
+        let a = self.fetch_answered_by(filter, scope, patience, Pick::All).await?;
+        if a.answered.is_empty() {
+            return Err(MessengerError::Transport("no relay answered".into()));
+        }
+        let asked = a.answered.len() + a.silent.len();
+        Ok((a.found, a.answered.len(), asked))
+    }
+
+    /// The relays of `scope` as [`Self::fetch_answered_by`] names them,
+    /// connected or not.
+    pub async fn names_in(&self, scope: &Scope) -> Vec<String> {
+        self.members(scope).await.iter().map(|m| crate::ws::base_of(m.address.as_str())).collect()
+    }
+
+    /// [`Self::names_in`], the connected ones only.
+    pub async fn connected_names_in(&self, scope: &Scope) -> Vec<String> {
+        self.members(scope).await.iter().filter(|m| m.connected()).map(|m| crate::ws::base_of(m.address.as_str())).collect()
+    }
+
+    /// [`Self::names_in`], those that may be written to only: what
+    /// [`Self::publish_only`] can reach.
+    pub async fn writable_names_in(&self, scope: &Scope) -> Vec<String> {
+        self.members(scope).await.iter().filter(|m| m.write).map(|m| crate::ws::base_of(m.address.as_str())).collect()
+    }
+
+    /// One question to the connected relays of `scope` that `pick` takes,
+    /// each answering to its end or
+    /// not within `patience`: what came, checked and each once, and which
+    /// relays answered and which did not; besides, the relays of the scope
+    /// whose first try has not ended (`pending`) and those not connected
+    /// after one (`down`). Relays by their
+    /// address without its key (`ws::base_of`). An error when none of
+    /// them is connected, or in silent mode; never for silence.
+    pub async fn fetch_answered_by(
+        &self,
+        filter: &messenger_core::outbound::Filter,
+        scope: &Scope,
+        patience: Duration,
+        pick: Pick<'_>,
+    ) -> Result<Answered> {
+        self.guard_send()?;
+        let f = Self::parse_filter(filter)?;
+        let base = |m: &Member| crate::ws::base_of(m.address.as_str());
+        let all: Vec<Member> = self
+            .members(scope)
+            .await
+            .into_iter()
+            .filter(|m| match pick {
+                Pick::All => true,
+                Pick::Only(o) => o.contains(&base(m)),
+                Pick::Except(o) => !o.contains(&base(m)),
+            })
+            .collect();
+        // Each relay's state and tries read once, and sorted from them
+        // (the fourth re-review of the branch, F9).
+        let (mut members, mut pending, mut down) = (Vec::new(), Vec::new(), Vec::new());
+        for m in all {
+            use nostr_sdk::relay::RelayStatus as S;
+            let (status, stats) = (m.relay.status(), m.relay.stats());
+            let first_try = match status {
+                S::Initialized | S::Pending => true,
+                S::Connecting => stats.attempts() <= 1 && stats.success() == 0,
+                _ => false,
+            };
+            if status == S::Connected {
+                members.push(m);
+            } else if first_try {
+                pending.push(base(&m));
+            } else {
+                down.push(base(&m));
+            }
+        }
+        if members.is_empty() {
+            return Err(none_connected(scope));
+        }
+        let asks = members.iter().map(|m| ask(&m.relay, f.clone(), patience));
+        let mut out = Answered { pending, down, ..Default::default() };
+        let mut seen: HashSet<String> = HashSet::new();
+        for (m, events) in members.iter().zip(futures_util::future::join_all(asks).await) {
+            let Some(events) = events else {
+                out.silent.push(base(m));
+                continue;
+            };
+            out.answered.push(base(m));
+            let sent = out.by.entry(base(m)).or_default();
+            for ev in events.into_iter().filter(|ev| ev.verify().is_ok()) {
+                sent.push(ev.id.to_hex());
+                if seen.insert(ev.id.to_hex()) {
+                    if let Ok(json) = serde_json::to_value(&ev) {
+                        out.found.push(json);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `event` to the connected relays of `scope` that may be written to
+    /// and whose address is among `only` (as `fetch_answered_by` names
+    /// them): a record that must not reach a relay whose answer is not
+    /// known. An error when none of them is connected.
+    pub async fn publish_only(&self, scope: &Scope, event: &messenger_core::outbound::WireEvent, only: &[String]) -> Result<Ack> {
+        self.guard_send()?;
+        let ev = Self::parse_event(&event.json)?;
+        let targets: Vec<String> = self
+            .members(scope)
+            .await
+            .into_iter()
+            .filter(|m| m.write && m.connected() && only.contains(&crate::ws::base_of(m.address.as_str())))
+            .map(|m| m.address.to_string())
+            .collect();
+        if targets.is_empty() {
+            return Err(none_connected(scope));
+        }
+        let res = self
+            .client
+            .send_event(&ev)
+            .to(targets)
+            .save_into_database(false)
+            .await
+            .map_err(|e| MessengerError::Transport(e.to_string()))?;
+        Ok(ack_from(&res))
     }
 }
 
@@ -1343,6 +1675,12 @@ fn to_raw(event: &Event, source: EventSource) -> Option<RawEvent> {
     })
 }
 
+/// The name of a relay as [`RelayPool::fetch_answered_by`] gives it (its
+/// address without its key), for an address of an [`Ack`].
+pub fn relay_name(url: &str) -> String {
+    crate::ws::base_of(url)
+}
+
 fn ack_from<T, S>(out: &Output<T, S>) -> Ack {
     Ack {
         accepted_by: out.success.keys().map(to_core_url).collect(),
@@ -1386,13 +1724,15 @@ impl Transport for RelayPool {
                 let _ = self.client.unsubscribe(&id).await;
                 // Every relay of the scope, connected or not, as a REQ to
                 // every relay of the pool went before servers.
+                let members = self.members(&scope).await;
+                let connected: Vec<String> = members.iter().filter(|m| m.connected()).map(|m| m.address.as_str().to_string()).collect();
                 let targets: Vec<(nostr_sdk::prelude::RelayUrl, Vec<Filter>)> =
-                    self.members(&scope).await.into_iter().map(|m| (m.address, vec![f.clone()])).collect();
+                    members.into_iter().map(|m| (m.address, vec![f.clone()])).collect();
                 if targets.is_empty() {
                     return Err(none_connected(&scope));
                 }
                 // Kept before the REQ goes, so that a CLOSED at once finds it.
-                self.live.put(id.as_str(), f.clone());
+                self.live.put(id.as_str(), f.clone(), &connected);
                 let out = self
                     .client
                     .subscribe(ReqTarget::manual(targets))
@@ -1546,6 +1886,43 @@ mod tests {
         assert!(pool.send(Outbound::PublishOwn { event: note.clone() }).await.unwrap().is_delivered());
         let got = tokio::time::timeout(WAIT, inbox.recv()).await.expect("our copy comes back").unwrap();
         assert_eq!(got.id, note.id);
+        pool.shutdown().await;
+    }
+
+    /// A live subscription the relay answered to its end is known as
+    /// answered, and again after it was sent anew; one not held never is.
+    #[tokio::test]
+    async fn a_live_subscription_is_known_as_answered_once_the_relay_said_so() {
+        let (_relay, url) = local_relay().await;
+        let alice = Keys::generate();
+        let pool = RelayPool::new(Some(alice.clone()));
+        let long = Duration::from_secs(3600);
+        let id = SubId("answered".into());
+        assert!(!pool.live_answered(&id, &Scope::Own, Duration::ZERO).await, "no relay, no subscription");
+        pool.set_relays(vec![RelayConfig { url, read: true, write: true, api_key: None, server_id: None }]).await.unwrap();
+        for _ in 0..50 {
+            if pool.status().await.relays.iter().all(|r| r.state == RelayState::Connected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!pool.live_answered(&id, &Scope::Own, Duration::ZERO).await, "not asked");
+        let filter = || CoreFilter(serde_json::json!({ "kinds": [10390], "authors": [alice.public_key().to_hex()] }));
+        for round in 0..2 {
+            pool.send(Outbound::Subscribe { id: id.clone(), filter: filter(), scope: Scope::Own }).await.unwrap();
+            let mut answered = false;
+            for _ in 0..50 {
+                answered = pool.live_answered(&id, &Scope::Own, long).await;
+                if answered {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(answered, "round {round}");
+        }
+        assert!(!pool.live_answered(&id, &server("elsewhere"), Duration::ZERO).await, "no relay of that scope");
+        pool.send(Outbound::Unsubscribe { id: id.clone() }).await.unwrap();
+        assert!(!pool.live_answered(&id, &Scope::Own, Duration::ZERO).await, "let go");
         pool.shutdown().await;
     }
 
@@ -2475,6 +2852,72 @@ mod tests {
         assert!(matches!(got.source, EventSource::Relay { .. }));
         sender.shutdown().await;
         receiver.shutdown().await;
+    }
+
+    /// Which EOSE answers a live request as it stands: a request sent
+    /// again goes under the id of the one before, so the first EOSE after
+    /// it counts only when none of the old one can be on its way.
+    #[test]
+    fn an_answer_counts_for_the_request_as_it_stands() {
+        let live = Live::default();
+        let f = || Filter::new().kind(Kind::from(10390));
+        let (a, b, c) = ("wss://a/".to_string(), "wss://b/".to_string(), "wss://c/".to_string());
+        let both = [a.clone(), b.clone()];
+        let long = Duration::from_secs(3600);
+        assert!(!live.answered_by("s", &both, Duration::ZERO), "not held");
+
+        // The first request of the id: its first EOSE is its own.
+        live.put("s", f(), &both);
+        assert!(!live.answered_by("s", &both, Duration::ZERO), "nobody answered");
+        live.answered(&a, "s");
+        assert!(!live.answered_by("s", &both, long), "one of two, and the other may still answer");
+        assert!(live.answered_by("s", &both, Duration::ZERO), "one of two, the patience over");
+        assert!(live.answered_by("s", std::slice::from_ref(&a), long), "every connected one");
+        assert!(!live.answered_by("s", &[], Duration::ZERO), "no relay connected");
+        live.answered(&b, "s");
+        assert!(live.answered_by("s", &both, long));
+        live.answered("wss://a/", "another");
+        assert!(!live.answered_by("another", &both, Duration::ZERO), "an EOSE of a request not held is nothing");
+
+        // Sent again once both had answered: no old EOSE is on its way.
+        live.put("s", f(), &both);
+        assert!(!live.answered_by("s", &both, Duration::ZERO), "the new request is not answered by the old answers");
+        live.answered(&a, "s");
+        live.answered(&b, "s");
+        assert!(live.answered_by("s", &both, long));
+
+        // Sent again, and again before anybody answered: the first EOSE
+        // may be of the request before; the second cannot be.
+        live.put("s", f(), &both);
+        live.put("s", f(), &both);
+        live.answered(&a, "s");
+        live.answered(&b, "s");
+        assert!(!live.answered_by("s", &both, Duration::ZERO), "maybe the answers of the request before");
+        live.answered(&a, "s");
+        assert!(live.answered_by("s", &both, Duration::ZERO));
+        assert!(!live.answered_by("s", &both, long));
+        live.answered(&b, "s");
+        assert!(live.answered_by("s", &both, long));
+
+        // A relay that was not connected when the request was made got it
+        // alone, when it connected: its first EOSE is this request's.
+        live.put("s", f(), &both);
+        live.answered(&c, "s");
+        assert!(live.answered_by("s", std::slice::from_ref(&c), long));
+        // And the one after: it had answered for sure.
+        live.put("s", f(), std::slice::from_ref(&c));
+        live.answered(&c, "s");
+        assert!(live.answered_by("s", std::slice::from_ref(&c), long));
+
+        // Let go and asked anew: an EOSE of the request let go may be on
+        // its way to a connected relay.
+        live.remove("s");
+        assert!(!live.answered_by("s", std::slice::from_ref(&c), Duration::ZERO));
+        live.put("s", f(), std::slice::from_ref(&c));
+        live.answered(&c, "s");
+        assert!(!live.answered_by("s", std::slice::from_ref(&c), Duration::ZERO));
+        live.answered(&c, "s");
+        assert!(live.answered_by("s", std::slice::from_ref(&c), long));
     }
 
     #[test]

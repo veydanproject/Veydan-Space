@@ -2034,6 +2034,72 @@ impl Handler for ProfileFiles {
         Ok(())
     }
 
+    /// The device moved to the successor of its vault (internal/cloud-recovery.md
+    /// 14.3; third review, D7). The states stay: a profile changed here and
+    /// not sent (`dirty`), the lease this device holds and `diverged` go on
+    /// as they were, where the default would forget them and the next cycle
+    /// would take the successor's snapshot as the truth. The names of blobs
+    /// in the manifest and in a snapshot that waits are put as the successor
+    /// names them; a snapshot of this device newer than the successor holds
+    /// is sent again, and so is a lease change of this device it lacks.
+    async fn successor(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        moved: &veydan_sync_host::Moved<'_>,
+    ) -> CmdResult<()> {
+        let device = veydan_core::settings::get(&mut *tx, "sync_device_id")
+            .await
+            .unwrap_or_default();
+        let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT profile_id, head_hlc, synced_hash, manifest_json, pending_manifest, lease_hlc
+             FROM sync_profile_files_state",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::db)?;
+        let renamed = |old: &str| moved.name(old).unwrap_or(old).to_string();
+        for (id, head, synced_hash, manifest_json, pending, lease_hlc) in rows {
+            let (mut synced_hash, mut manifest_json) = (synced_hash, manifest_json);
+            if let Ok(mut manifest) = Manifest::parse(&manifest_json) {
+                let was_synced = synced_hash == sha256_hex(manifest_json.as_bytes());
+                for file in &mut manifest.files {
+                    file.blob = renamed(&file.blob);
+                }
+                manifest_json = manifest.to_json();
+                if was_synced {
+                    synced_hash = sha256_hex(manifest_json.as_bytes());
+                }
+            }
+            let pending = match pending.is_empty() {
+                true => pending,
+                false => renamed(&pending),
+            };
+            let again = Hlc::decode(&head).is_some_and(|hlc| moved.behind(SNAPSHOT_ENTITY, &id, &hlc));
+            if again {
+                synced_hash.clear();
+            }
+            let lease_again = Hlc::decode(&lease_hlc)
+                .is_some_and(|hlc| hlc.device_id == device && moved.behind(LEASE_ENTITY, &id, &hlc));
+            sqlx::query(
+                "UPDATE sync_profile_files_state
+                 SET synced_hash = ?, manifest_json = ?, pending_manifest = ?,
+                     dirty = CASE WHEN ? THEN 1 ELSE dirty END,
+                     lease_synced = CASE WHEN ? THEN 0 ELSE lease_synced END
+                 WHERE profile_id = ?",
+            )
+            .bind(&synced_hash)
+            .bind(&manifest_json)
+            .bind(&pending)
+            .bind(again)
+            .bind(lease_again)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(AppError::db)?;
+        }
+        Ok(())
+    }
+
     /// A snapshot pushed after `newest` was lost with its chunk: the profile
     /// is collected again, as `heal_missing` does for one whose files went.
     async fn forget_pushed_after(
@@ -2515,6 +2581,50 @@ mod tests {
         .await
         .unwrap();
         profile.join("firefox-profile")
+    }
+
+    /// The device moves to the successor of its vault with a profile
+    /// changed here and not sent, the lease of it held here and a snapshot
+    /// of another profile the successor lacks (third review, D7): the change
+    /// and the lease stay to be sent, the names of the manifest are the
+    /// successor's, and the snapshot it lacks is sent again.
+    #[tokio::test]
+    async fn an_offline_change_of_a_profile_and_its_lease_survive_a_move() {
+        let state = crate::modules::TestStates::new().await;
+        let device = super::super::config::device_id(&state.core.db).await.unwrap();
+        ran(&state).await;
+        let before = files_state(&state, "pr-1").await;
+        assert!(before.dirty && before.lease_device == device && !before.lease_synced);
+
+        let head = Hlc { wall_ms: 5, counter: 0, device_id: device.clone() };
+        let manifest = Manifest {
+            files: vec![ManifestFile { path: "prefs.js".into(), blob: "old-blob".into(), size: 1, hash: "h".into() }],
+        };
+        let json = manifest.to_json();
+        let mut sent = ProfileFilesState::new("pr-2");
+        sent.head_hlc = Some(head.clone());
+        sent.synced_hash = sha256_hex(json.as_bytes());
+        sent.manifest_json = json;
+        save_profile_files_state(&state.core.db, &sent).await.unwrap();
+
+        let mut names = veydan_sync::Names::default();
+        names.names.insert("old-blob".into(), "new-blob".into());
+        let latest = HashMap::new();
+        let moved = veydan_sync_host::Moved { from: "v-old", to: "v-new", names: &names, latest: &latest };
+        let mut tx = state.core.db.begin().await.unwrap();
+        state.sync.registry().successor(&mut tx, &moved).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let after = files_state(&state, "pr-1").await;
+        assert!(after.dirty, "the change made offline is still to be sent");
+        assert_eq!((after.lease_device.as_str(), after.lease_synced), (device.as_str(), false), "the lease stays");
+        let sent = files_state(&state, "pr-2").await;
+        assert!(sent.manifest_json.contains("new-blob") && !sent.manifest_json.contains("old-blob"));
+        assert!(sent.dirty && sent.synced_hash.is_empty(), "a snapshot the successor lacks goes again");
+        assert_eq!(sent.head_hlc, Some(head));
+
+        state.core.db.close().await;
+        let _ = std::fs::remove_dir_all(&state.core.app_data_dir);
     }
 
     /// The browser of profile `id` ran here and stopped.

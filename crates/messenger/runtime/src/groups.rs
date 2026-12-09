@@ -13,7 +13,7 @@ use messenger_core::traits::{RelayState, SystemClock, UiEvent};
 use messenger_core::outbound::Filter;
 use messenger_core::{Clock, MessengerError, Outbound, PubKey, RelayUrl, Result, Scope, SubId, SyncItem, TextFormat, Timestamp, Transport};
 use messenger_dm::{ChatView, MessageView};
-use messenger_groups::{GroupKind, GroupService, GroupView, InviteView, OpBody, Outcome, Signal};
+use messenger_groups::{GroupKind, GroupPq, GroupPqView, GroupService, GroupView, InviteView, OpBody, Outcome, Signal};
 use messenger_archive::ArchiveScope;
 use messenger_ingress::{filters, Outbox};
 use messenger_store::{cursors, events_raw, groups as repo, servers, settings, Store};
@@ -23,7 +23,171 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 const SUB_GROUP_PROFILES: &str = "group-profiles";
+/// The key records (kind 10390) of the members of my private groups, of
+/// each server its own: what the mark «группа защищена» and the upgrade
+/// of a group's key wait for.
+const SUB_GROUP_PQ_KEYS: &str = "group-pq-keys";
+/// A key of a group that is missing on this device (`Signal::Keys`) is
+/// asked of the members this long after it was noticed, when it is still
+/// missing: past the last of the asks for its page (`PAGE_ASK_AFTER`,
+/// 378 s in all from the first), so that a page that is only late is
+/// never doubled by a request.
+const KEY_REQUEST_AFTER: Duration = Duration::from_secs(390);
+/// The key records heard of (`Signal::PqKey`) are gathered for this long
+/// before the groups look at them: a session starts with one of every
+/// member followed.
+const PQ_NEWS_SETTLE: Duration = Duration::from_secs(2);
+/// How often the secret of this device is looked at for a change
+/// (`GroupService::pq_secret_changes`).
+const PQ_SECRET_TICK: Duration = Duration::from_secs(5);
+
+/// The post-quantum keys as the group service needs them
+/// (`messenger_groups::GroupPq`), over what the runtime keeps of them
+/// (`crate::pqkeys`): the cache of key records, the secret of this
+/// device, one bounded look at the relays for records not held, and the
+/// word of the relays that somebody has none.
+pub(crate) struct GroupPqBridge {
+    pq: Arc<crate::pqkeys::PqKeys>,
+    identity: Arc<messenger_identity::IdentityService>,
+}
+
+impl GroupPqBridge {
+    pub(crate) fn new(pq: Arc<crate::pqkeys::PqKeys>, identity: Arc<messenger_identity::IdentityService>) -> Self {
+        Self { pq, identity }
+    }
+}
+
+#[async_trait::async_trait]
+impl GroupPq for GroupPqBridge {
+    /// The very answer the wraps are sealed by (`pqkeys::Directory`): a
+    /// note that carries a key of a group and the envelope of that key
+    /// never disagree on whether somebody has a post-quantum key.
+    async fn key_of(&self, who: &PubKey, me: &PubKey) -> Result<Option<veydan_pq::KemPublicKey>> {
+        self.pq.held(who, me).await
+    }
+
+    /// One question per 500 of `who` to the relays of `server`, the very
+    /// one the wraps ask (`PqKeys::look`, `PqKeys::ask_word`): what comes
+    /// goes through the ratchet of the key records, a whole answer leaves
+    /// the word «no record» about each of them still without a key, and
+    /// that word is what a classical envelope goes by ([`Self::no_record`]).
+    /// An account whose key was asked within `pqkeys::ASK_GAP_SECS` — here
+    /// or by the lookup of one key that a wrap starts — is not looked for
+    /// again; a look that was not answered whole does not count, whoever
+    /// let it run out: a relay that is connected and says nothing said
+    /// nothing of anybody, and marking its silence as asked kept a member
+    /// out of every look for an hour, a classical envelope each time (row
+    /// 138 of §11 of internal/pq-plan.md, round 7). A live subscription
+    /// of key records that names the account stands for no look: the pool
+    /// hears its end at once and what it brought waits for the ingress
+    /// (round 5).
+    async fn ensure(&self, who: &[PubKey], server: Option<&str>, me: &PubKey) {
+        let due = self.pq.asked_now(who, server);
+        if due.is_empty() {
+            return;
+        }
+        self.pq.look(&due, server, me, false).await;
+    }
+
+    /// One look for `who`, whatever was asked before and whatever a live
+    /// subscription answered: what lets in somebody out of the gate of the
+    /// ingress asks once more, so that a look an hour ago that found
+    /// nothing does not bring a new key in mixed envelopes now (the second
+    /// review of task 5б, G). Marked as asked, as any look. Asked only
+    /// when the relays answered whole or the key of each of `who` is held
+    /// after it: one that let the question run out may hold the key (the
+    /// third re-review of the branch, 7).
+    async fn ensure_now(&self, who: &[PubKey], server: Option<&str>, me: &PubKey) -> bool {
+        self.pq.mark_asked(who, server);
+        if self.pq.look(who, server, me, true).await {
+            return true;
+        }
+        for p in who {
+            if !matches!(self.pq.held(p, me).await, Ok(Some(_))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The word of the relays the wraps go by (`pqkeys::Directory`): a
+    /// whole «none» said within its hour about somebody else
+    /// (`PqKeys::none_known`), the word of the home relays of this session
+    /// about my own account.
+    async fn no_record(&self, who: &PubKey, server: Option<&str>, me: &PubKey) -> Result<bool> {
+        messenger_dm::PqDirectory::no_record(&crate::pqkeys::Directory(self.pq.clone()), me, who, server).await
+    }
+
+    /// The loop of the session asks behind and tells when the word came
+    /// (`PqKeys::want_word`, `pq.peer_word`).
+    fn word_wanted(&self, who: &PubKey, server: Option<&str>, me: &PubKey) {
+        messenger_dm::PqDirectory::word_wanted(&crate::pqkeys::Directory(self.pq.clone()), me, who, server);
+    }
+
+    /// A read that failed for a while (the database, a closed box) is an
+    /// `Err`, never «none»: the envelope it was read for is tried again
+    /// soon (`GroupService::pq_retry_round`), not kept until the secret
+    /// changes. A stored secret that is corrupt, or that the box no longer
+    /// decrypts (`StoredPq::Unreadable`, the `Crypto` of
+    /// `IdentityService::pq`), heals only when a secret is written again,
+    /// which moves `secret_changes` by itself: it is «no secret», or every
+    /// group would be looked at again for ever ([`secret_read`]).
+    async fn secret(&self) -> Result<Option<veydan_pq::KemSecret>> {
+        Ok(secret_read(self.identity.pq().await)?.map(|pq| pq.secret.kem()))
+    }
+
+    /// The earlier secrets: a stored list that does not read is none
+    /// already (`IdentityService::pq_earlier`); a failure of the store is
+    /// the `Err`, as of [`Self::secret`].
+    async fn earlier(&self) -> Result<Vec<veydan_pq::KemSecret>> {
+        Ok(self
+            .identity
+            .pq_earlier()
+            .await?
+            .iter()
+            .map(|pq| pq.secret.kem())
+            .collect())
+    }
+
+    /// `PqState::Ready` of `pqkeys`: the secret here is the one the
+    /// record of the account this device holds names. A state that does
+    /// not read (the database, the secret store) is no readiness: a hybrid
+    /// key is then not asked for, and the asking comes with the next
+    /// stir of the group.
+    async fn ready(&self, me: &PubKey) -> bool {
+        matches!(self.pq.state(me).await, Ok(crate::pqkeys::PqState::Ready))
+    }
+
+    fn secret_changes(&self) -> u64 {
+        self.identity.pq_changes()
+    }
+}
+
+/// What a read of the secret of this device tells the groups: a secret
+/// that does not read as stored (`Crypto`: a broken form, a box that no
+/// longer decrypts it) and no identity are «no secret», for nothing but a
+/// new secret heals them and its writing is a change of the secret; any
+/// other failure (the database, a closed box) is the error, retried.
+fn secret_read(
+    read: Result<Option<messenger_identity::PqIdentity>>,
+) -> Result<Option<messenger_identity::PqIdentity>> {
+    match read {
+        Err(MessengerError::Crypto(_) | MessengerError::NotLoggedIn) => Ok(None),
+        other => other,
+    }
+}
+
 const WAIT_FOR_RELAY: Duration = Duration::from_secs(60);
+/// The first gap before the key of an invited is asked again for a put-off
+/// admission, and the most it grows to (`GroupsDriver::admit_now`).
+const ADMIT_AGAIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(60) };
+const ADMIT_AGAIN_MAX: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(15 * 60) };
+/// The first gap before the care of the key comes back to a group a key
+/// of which waits for the word of the relays about somebody
+/// (`GroupsDriver::words_waited`), and the most it grows to: the gaps of
+/// the loop that asks for the word (`pqkeys::WORD_GAP`, `WORD_GAP_MAX`).
+const WORDS_AGAIN: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
+const WORDS_AGAIN_MAX: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(5 * 60) };
 /// After the history was asked for: time for it to be read before the
 /// keys are looked after.
 const SETTLE_AFTER_SYNC: Duration = Duration::from_secs(4);
@@ -43,6 +207,24 @@ const KIND_GROUP_EVENT: u16 = 9;
 const KIND_GROUP_JOURNAL: u16 = messenger_core::envelope::KIND_GROUP_JOURNAL;
 /// What a relay holds of a group and this device compares against it.
 const GROUP_KINDS: [u16; 2] = [KIND_GROUP_EVENT, KIND_GROUP_JOURNAL];
+/// A page of the key envelopes of a group operation
+/// (`messenger_core::envelope::KIND_GROUP_KEY_PAGE`): never listened to,
+/// never compared, asked for by its id when this device needs it.
+const KIND_GROUP_KEY_PAGE: u16 = messenger_core::envelope::KIND_GROUP_KEY_PAGE;
+/// A page of key envelopes this device waits for (`Signal::Pages`) is
+/// asked of the group's relay after each of these in turn, for as long as
+/// it is still waited for: the page is published before the operation
+/// that names it, but the outbox of its author sends several events at a
+/// time, and a relay may store the page a moment after the operation.
+const PAGE_ASK_AFTER: [Duration; 5] =
+    [Duration::from_millis(300), Duration::from_secs(3), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300)];
+/// After those, a page still waited for is asked for once in this long
+/// at most, when the group next stirs (an event of it, the start of a
+/// session, the care of its key).
+const PAGE_ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// The ids of pages remembered as asked for, at most (all groups
+/// together).
+const PAGE_IDS_MAX: usize = 2_000;
 /// `msg_settings`: what `heal_journal` found of the group's journal under
 /// its own kind, as `ops:<n>`: the journal of `n` operations was all there,
 /// or was published anew from this device. A journal grown since (an
@@ -176,6 +358,18 @@ pub(crate) async fn request_journal(store: &Store, transport: &dyn Transport, sc
     Ok(!ack.accepted_by.is_empty())
 }
 
+/// Ask the relays of `scope` (the group's server) for pages of key
+/// envelopes by the ids of their events, which the operations of the
+/// journal name. Nothing local goes along: a page is kept nowhere once
+/// its key is taken. A filter by ids passes the read policy of a relay
+/// whoever asks, and a page says nothing to one who has not the key of
+/// the group. Whether any relay answered.
+pub(crate) async fn request_pages(transport: &dyn Transport, scope: Scope, ids: &[String]) -> Result<bool> {
+    let filter = Filter(serde_json::json!({ "kinds": [KIND_GROUP_KEY_PAGE], "ids": ids }));
+    let ack = transport.send(Outbound::Sync { scope, filter, local: Vec::new() }).await?;
+    Ok(!ack.accepted_by.is_empty())
+}
+
 /// Ask the relays of `scope` (the group's server) for one window of a
 /// group's past: the newest `limit` events up to `before` that this device
 /// lacks. The local side of the comparison is this group's events of the
@@ -291,6 +485,27 @@ pub struct GroupsDriver {
     asked: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
     /// Groups whose journal was asked for, and when.
     asked_groups: Arc<Mutex<HashMap<String, tokio::time::Instant>>>,
+    /// Groups whose pages of key envelopes are being asked for now
+    /// (`pages_wanted`): one round of asks per group at a time.
+    paging: Arc<Mutex<HashSet<String>>>,
+    /// Ids of pages asked of the relay: how many times, and when last.
+    asked_pages: Arc<Mutex<HashMap<String, (usize, tokio::time::Instant)>>>,
+    /// The put-off admissions running now, as (group, invited): one at a
+    /// time each, whichever sweep or signal started it.
+    admitting: Arc<std::sync::Mutex<HashSet<(String, String)>>>,
+    /// The groups a key of which waits for the word of the relays, each
+    /// with its task ([`Self::words_waited`]).
+    wording: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    /// Groups a request for a missing key is due for (`keys_wanted`): one
+    /// wait per group at a time.
+    keying: Arc<Mutex<HashSet<String>>>,
+    /// The accounts whose key record came since the groups last looked
+    /// (`pq_key_heard`), and whether a look is on its way.
+    pq_news: Arc<Mutex<(HashSet<PubKey>, bool)>>,
+    /// Whether the members are about to be followed anew (`members_changed`).
+    following: Arc<Mutex<bool>>,
+    /// The servers whose members' key records are followed now.
+    pq_followed: Arc<Mutex<HashSet<Option<String>>>>,
 }
 
 impl GroupsDriver {
@@ -317,6 +532,14 @@ impl GroupsDriver {
             gaps: Arc::default(),
             asked: Arc::default(),
             asked_groups: Arc::default(),
+            paging: Arc::default(),
+            asked_pages: Arc::default(),
+            admitting: Arc::default(),
+            wording: Arc::default(),
+            keying: Arc::default(),
+            pq_news: Arc::default(),
+            following: Arc::default(),
+            pq_followed: Arc::default(),
         }
     }
 
@@ -429,12 +652,20 @@ impl GroupsDriver {
 
     /// Carry out what an action led to.
     pub(crate) async fn apply(&self, outcome: Outcome) -> Result<()> {
-        let publish = !outcome.publish.is_empty();
-        for out in outcome.publish {
-            self.outbox.enqueue(out).await?;
-        }
-        if publish {
+        // Everything of one outcome is queued as one: an operation whose
+        // key envelopes travel in pages is the pages and then itself, and
+        // a crash between two of them must not leave a half of it queued.
+        if !outcome.publish.is_empty() {
+            self.outbox.enqueue_all(outcome.publish).await?;
             self.outbox.kick();
+        }
+        // The notes are queued: the keys they hand over are owed no more.
+        // Not before — a process that stops between the two would lose
+        // both the note and the debt (`GroupService::serve_owed`).
+        if !outcome.handed.is_empty() {
+            if let Err(e) = self.groups.owed_handed(&outcome.handed).await {
+                eprintln!("messenger groups: keys handed over stay owed, and are handed over once more: {e}");
+            }
         }
         for ev in outcome.events {
             let _ = self.ui.send(ev);
@@ -456,6 +687,21 @@ impl GroupsDriver {
         }
         for g in outcome.gaps {
             self.journal_gap(g);
+        }
+        for g in outcome.pages {
+            self.pages_wanted(g);
+        }
+        for g in outcome.keys {
+            self.keys_wanted(g);
+        }
+        if outcome.members {
+            self.members_changed();
+        }
+        for (g, who) in outcome.admit {
+            self.admit_later(g, who);
+        }
+        for g in outcome.waits {
+            self.words_waited(g);
         }
         Ok(())
     }
@@ -613,6 +859,237 @@ impl GroupsDriver {
                 })
                 .await;
         }
+        self.follow_member_keys(&me).await;
+    }
+
+    /// The key records (kind 10390) of the members of my private groups:
+    /// one subscription a server, a filter of its own (never merged into
+    /// that of the profiles), at most `PQ_KEYS_AUTHORS_MAX` authors, the
+    /// groups I manage first. What comes is kept by the handler of the
+    /// key records and told to the groups (`Signal::PqKey`). A member past
+    /// the cap is looked for when a key is sealed to them
+    /// (`GroupPqBridge::ensure`).
+    async fn follow_member_keys(&self, me: &PubKey) {
+        let mut groups: Vec<GroupView> = self.groups.list(me).await.unwrap_or_default().into_iter().filter(|g| g.kind == "private" && g.membership == "joined").collect();
+        groups.sort_by_key(|g| !matches!(g.my_role.as_deref(), Some("owner" | "admin")));
+        let mut parts: BTreeMap<Option<String>, Vec<PubKey>> = BTreeMap::new();
+        for g in groups {
+            let authors = parts.entry(g.server_id.clone()).or_default();
+            for m in g.members {
+                if let Some(pk) = PubKey::parse(&m.pubkey) {
+                    if !authors.contains(&pk) && authors.len() < filters::PQ_KEYS_AUTHORS_MAX {
+                        authors.push(pk);
+                    }
+                }
+            }
+        }
+        let pool = self.relays.pool().await;
+        let gone: Vec<Option<String>> = {
+            let now: HashSet<Option<String>> = parts.iter().filter(|(_, a)| !a.is_empty()).map(|(s, _)| s.clone()).collect();
+            let mut followed = self.pq_followed.lock().await;
+            let gone = followed.difference(&now).cloned().collect();
+            *followed = now;
+            gone
+        };
+        for server in gone {
+            let _ = pool.send(Outbound::Unsubscribe { id: SubId(scopes::sub_id(SUB_GROUP_PQ_KEYS, server.as_deref())) }).await;
+        }
+        for (server, authors) in parts.into_iter().filter(|(_, a)| !a.is_empty()) {
+            let _ = pool
+                .send(Outbound::Subscribe {
+                    id: SubId(scopes::sub_id(SUB_GROUP_PQ_KEYS, server.as_deref())),
+                    filter: filters::pq_keys(&authors),
+                    scope: scopes::of_server(server.as_deref()),
+                })
+                .await;
+        }
+    }
+
+    /// Somebody came into a group of mine or went out of one
+    /// (`Signal::Members`): a moment later the profiles and the key
+    /// records of the members are followed as they now are.
+    pub(crate) fn members_changed(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if std::mem::replace(&mut *this.following.lock().await, true) {
+                return;
+            }
+            tokio::time::sleep(PQ_NEWS_SETTLE).await;
+            *this.following.lock().await = false;
+            if this.groups.signer().is_some() {
+                this.follow_members().await;
+            }
+        });
+    }
+
+    /// A key of the group is missing on this device (`Signal::Keys`):
+    /// `KEY_REQUEST_AFTER` later, when it still is, the members who hold
+    /// it are asked (`GroupService::request_keys`, which decides how
+    /// often anything goes out and keeps that with the group). One wait
+    /// per group at a time; the group stirring again starts the next.
+    pub(crate) fn keys_wanted(&self, group_id: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if !this.keying.lock().await.insert(group_id.clone()) {
+                return;
+            }
+            tokio::time::sleep(KEY_REQUEST_AFTER).await;
+            this.keying.lock().await.remove(&group_id);
+            let Some(keys) = this.groups.signer() else { return };
+            if !this.wait_for_relay().await {
+                return;
+            }
+            let lock = this.groups.lock_of(&group_id).await;
+            let outcome = {
+                let _guard = lock.lock().await;
+                this.groups.request_keys(&keys, &group_id).await
+            };
+            match outcome {
+                // The asking itself tells nothing more to ask for.
+                Ok(o) => {
+                    if let Err(e) = this.apply(Outcome { keys: vec![], ..o }).await {
+                        eprintln!("messenger groups: a key of a group not asked for: {e}");
+                    }
+                }
+                Err(e) => eprintln!("messenger groups: a key of a group not asked for: {e}"),
+            }
+        });
+    }
+
+    /// The key record of `author` came and is not the one seen before
+    /// (`Signal::PqKey`): a moment later, with whatever others came
+    /// meanwhile, the private groups they are in look at their mark again
+    /// (`pq_look`).
+    pub(crate) fn pq_key_heard(&self, author: PubKey) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut news = this.pq_news.lock().await;
+                news.0.insert(author);
+                if std::mem::replace(&mut news.1, true) {
+                    return;
+                }
+            }
+            tokio::time::sleep(PQ_NEWS_SETTLE).await;
+            let authors: Vec<PubKey> = {
+                let mut news = this.pq_news.lock().await;
+                news.1 = false;
+                news.0.drain().collect()
+            };
+            let groups = this.groups.groups_with(&authors).await.unwrap_or_default();
+            this.pq_look(groups).await;
+        });
+    }
+
+    /// The secret of this device changed (installed by another device of
+    /// the account, made anew, gone): every group looks again — the
+    /// envelopes kept for the secret are opened, and the pages of them
+    /// are no longer waited for.
+    async fn pq_secret_changed(&self) {
+        let ids = self.groups.watched().await.unwrap_or_default();
+        self.pq_look(ids).await;
+    }
+
+    /// A round of retry of what was kept because the secret did not read
+    /// (`GroupService::pq_retry_round`): the groups that keep an envelope
+    /// alone are looked at again. A round whose look could not run (the
+    /// list of groups or a look failed) is owed again.
+    async fn pq_retry_kept(&self) {
+        let watched = match self.groups.watched().await {
+            Ok(watched) => watched,
+            Err(e) => {
+                eprintln!("messenger groups: the groups that keep an envelope not looked at: {e}");
+                self.groups.pq_retry_owed();
+                return;
+            }
+        };
+        let mut kept = Vec::new();
+        for g in watched {
+            if self.groups.holds_kept(&g).await {
+                kept.push(g);
+            }
+        }
+        if !self.pq_look(kept).await {
+            self.groups.pq_retry_owed();
+        }
+    }
+
+    /// The pass of `at` (`messenger_groups::vault::vault_step`): every
+    /// group here marks its current key exposed when it was announced at
+    /// or before `at` (`GroupService::pq_vault_closed`, under the group's
+    /// lock; each group once for `at`). Whether every group was looked at
+    /// (one that failed is looked at by the pass made again at the next
+    /// note), and the groups that marked one: they are to look at their
+    /// mark again ([`Self::pq_look_soon`]).
+    pub(crate) async fn pq_vault_pass(&self, at: i64) -> (bool, Vec<String>) {
+        let ids = match self.groups.watched().await {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("messenger groups: the keys that sat in the sync vault not marked: {e}");
+                return (false, Vec::new());
+            }
+        };
+        let mut all = true;
+        let mut marked = Vec::new();
+        for g in ids {
+            let lock = self.groups.lock_of(&g).await;
+            let done = {
+                let _guard = lock.lock().await;
+                self.groups.pq_vault_closed(&g, at).await
+            };
+            match done {
+                Ok(true) => marked.push(g),
+                Ok(false) => {}
+                Err(e) => {
+                    all = false;
+                    eprintln!("messenger groups: the key of a group that sat in the sync vault not marked: {e}");
+                }
+            }
+        }
+        (all, marked)
+    }
+
+    /// [`Self::pq_look`] of `groups` (`None`: every group here) in a task
+    /// of its own: a manager's device brings a new key, a member's device
+    /// asks for one (`group.key.exposed`).
+    pub(crate) fn pq_look_soon(&self, groups: Option<Vec<String>>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let groups = match groups {
+                Some(groups) => groups,
+                None => this.groups.watched().await.unwrap_or_default(),
+            };
+            this.pq_look(groups).await;
+        });
+    }
+
+    /// `GroupService::pq_refresh` of each of `groups` under its lock, and
+    /// what it leads to. Whether no look failed (without a session none
+    /// is made: its start looks at every group).
+    async fn pq_look(&self, groups: Vec<String>) -> bool {
+        let Some(keys) = self.groups.signer() else {
+            return true;
+        };
+        let mut ran = true;
+        for g in groups {
+            let lock = self.groups.lock_of(&g).await;
+            let outcome = {
+                let _guard = lock.lock().await;
+                self.groups.pq_refresh(&keys, &g).await
+            };
+            match outcome {
+                Ok(o) => {
+                    if let Err(e) = self.apply(o).await {
+                        eprintln!("messenger groups: {e}");
+                    }
+                }
+                Err(e) => {
+                    ran = false;
+                    eprintln!("messenger groups: the protection of a group not looked at: {e}")
+                }
+            }
+        }
+        ran
     }
 
     async fn wait_for_relay(&self) -> bool {
@@ -676,14 +1153,20 @@ impl GroupsDriver {
             return;
         }
         tokio::time::sleep(SETTLE_AFTER_SYNC).await;
-        for g in asked {
-            self.maintain_now(&g).await;
-            self.heal_journal(&g).await;
+        for g in &asked {
+            self.maintain_now(g).await;
+            self.heal_journal(g).await;
             // What the catch-up left the journal waiting for.
-            if !self.groups.journal_missing(&g).await.unwrap_or_default().is_empty() {
-                self.journal_gap(g);
+            if !self.groups.journal_missing(g).await.unwrap_or_default().is_empty() {
+                self.journal_gap(g.clone());
             }
         }
+        // What an earlier session put off out of the gate and lost with
+        // the process, once the history of its group was read: the session
+        // has its signer and a relay (the reviews of the branch, F1 and 5).
+        // A history asked again (a relay that came back, the next session)
+        // sweeps again what is still marked.
+        self.honour_accepted(&asked).await;
     }
 
     /// A group made before the journal had its own kind has its journal on
@@ -783,6 +1266,81 @@ impl GroupsDriver {
             this.gaps.lock().await.remove(&group_id);
             this.ask_journal(&group_id).await;
         });
+    }
+
+    /// This device is to take a key of the group from a page of envelopes
+    /// it has not got (`Signal::Pages`, `GroupService::pages_wanted`): the
+    /// group's relay is asked for the page by its id, soon and then at
+    /// growing intervals (`PAGE_ASK_AFTER`) for as long as the page is
+    /// still waited for, later once in `PAGE_ASK_AGAIN` at most. What
+    /// comes goes the usual way (`GroupService::on_event`), and what
+    /// waited for the key is taken then. One round per group at a time;
+    /// which pages are waited for is read from the journal each time, so
+    /// nothing of it is lost with the session.
+    pub(crate) fn pages_wanted(&self, group_id: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            if !this.paging.lock().await.insert(group_id.clone()) {
+                return;
+            }
+            for wait in PAGE_ASK_AFTER {
+                tokio::time::sleep(wait).await;
+                if !this.ask_pages(&group_id).await {
+                    break;
+                }
+            }
+            this.paging.lock().await.remove(&group_id);
+        });
+    }
+
+    /// One ask for the pages the group waits for now. Whether any of them
+    /// is still within its first asks, so that the round goes on.
+    async fn ask_pages(&self, group_id: &str) -> bool {
+        let wanted = {
+            let lock = self.groups.lock_of(group_id).await;
+            let _guard = lock.lock().await;
+            self.groups.pages_wanted(group_id).await.unwrap_or_default()
+        };
+        let now = tokio::time::Instant::now();
+        let due: Vec<String> = {
+            let asked = self.asked_pages.lock().await;
+            wanted
+                .into_iter()
+                .filter(|id| asked.get(id).is_none_or(|(times, at)| *times < PAGE_ASK_AFTER.len() || now.duration_since(*at) >= PAGE_ASK_AGAIN))
+                .collect()
+        };
+        if due.is_empty() || !self.wait_for_relay().await {
+            return false;
+        }
+        let scope = match scopes::server_of_group(&self.store, group_id).await {
+            Ok(server) => scopes::of_server(server.as_deref()),
+            Err(_) => return false,
+        };
+        let pool = self.relays.pool().await;
+        match request_pages(pool.as_ref(), scope, &due).await {
+            Ok(true) => {}
+            // Nobody answered: nothing is counted, the next stir of the
+            // group asks again.
+            Ok(false) => return false,
+            Err(e) => {
+                eprintln!("messenger groups: a page of key envelopes not asked for: {e}");
+                return false;
+            }
+        }
+        let mut asked = self.asked_pages.lock().await;
+        if asked.len() >= PAGE_IDS_MAX {
+            asked.retain(|_, (_, at)| now.duration_since(*at) < PAGE_ASK_AGAIN);
+        }
+        let mut more = false;
+        for id in due {
+            if asked.len() >= PAGE_IDS_MAX && !asked.contains_key(&id) {
+                continue;
+            }
+            let entry = asked.entry(id).or_insert((0, now));
+            *entry = (entry.0 + 1, now);
+            more |= entry.0 < PAGE_ASK_AFTER.len();
+        }
+        more
     }
 
     async fn ask_journal(&self, group_id: &str) {
@@ -994,6 +1552,158 @@ impl GroupsDriver {
         self.apply(outcome).await
     }
 
+    /// An accepted invitation taken under the gate of the ingress while
+    /// no post-quantum key of the invited was held (`Signal::Admit`): let
+    /// in from a task of its own, under the lock of the group, where the
+    /// key is looked for first (`GroupService::admit_accepted`). Lost
+    /// when the process stops before it runs.
+    pub(crate) fn admit_later(&self, group_id: String, who: PubKey) {
+        let slot = (group_id.clone(), who.as_hex().to_string());
+        if !self.admitting.lock().unwrap().insert(slot.clone()) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.admit_now(&group_id, &who).await;
+            this.admitting.lock().unwrap().remove(&slot);
+        });
+    }
+
+    /// One put-off admission: a relay of the group first (bounded), then
+    /// the admission under the lock of the group, what it made handed on,
+    /// and only then its mark taken off (the second re-review of the
+    /// branch, 1 and 6). Whatever fails keeps the mark for the next sweep;
+    /// the key of the invited not asked yet is asked again here, after a
+    /// gap that grows ([`ADMIT_AGAIN`] to [`ADMIT_AGAIN_MAX`]), for as long
+    /// as the session and the mark last, so that the rule that counts a
+    /// silent relay out of the answers can come into play (the fourth
+    /// re-review of the branch, F2).
+    async fn admit_now(&self, group_id: &str, who: &PubKey) {
+        let mut gap = ADMIT_AGAIN;
+        loop {
+            let Some(keys) = self.groups.signer() else { return };
+            let server = scopes::server_of_group(&self.store, group_id).await.ok().flatten();
+            let pool = self.relays.pool().await;
+            if tokio::time::timeout(WAIT_FOR_RELAY, pool.until_connected_in(&scopes::of_server(server.as_deref()))).await.is_err() {
+                eprintln!("messenger groups: an accepted invitation waits for a relay of its group");
+                return;
+            }
+            let lock = self.groups.lock_of(group_id).await;
+            let outcome = {
+                let _guard = lock.lock().await;
+                self.groups.admit_accepted(&keys, group_id, who).await
+            };
+            match outcome {
+                Ok(o) => match self.apply(o).await {
+                    Ok(()) => {
+                        if let Err(e) = self.groups.put_off_done(group_id, who).await {
+                            eprintln!("messenger groups: the mark of an honoured invitation stays: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("messenger groups: {e}"),
+                },
+                Err(MessengerError::Transport(e)) if e == messenger_groups::service::ERR_KEY_NOT_ASKED => {
+                    let marked = settings::get(&self.store, &messenger_groups::service::GroupService::put_off_mark(group_id, who)).await;
+                    if !matches!(marked, Ok(Some(_))) {
+                        return;
+                    }
+                    tokio::time::sleep(gap).await;
+                    gap = (gap * 2).min(ADMIT_AGAIN_MAX);
+                    continue;
+                }
+                Err(e) => eprintln!("messenger groups: an accepted invitation could not be honoured: {e}"),
+            }
+            return;
+        }
+    }
+
+    /// A key of the group waits for the word of the relays about
+    /// somebody it is to go to (`Signal::Words`, `Outcome::waits`): the
+    /// care of the key is called again after a gap that grows
+    /// ([`WORDS_AGAIN`] to [`WORDS_AGAIN_MAX`]) for as long as the group
+    /// says it still waits — it hands the key to whoever the word has
+    /// come about and wants the word about the rest again
+    /// (`GroupService::serve_owed`). One such wait a group at a time; the
+    /// word itself coming (`pq.peer_word`, a key record) calls the care
+    /// at once, beside this. Lost with the process: the start of a
+    /// session looks at every group.
+    ///
+    /// A signal that comes while the wait of the group runs is kept, not
+    /// dropped (the flag of `wording`): the look that is under way may
+    /// have been made before what the signal tells of — a key owed since,
+    /// a request that came — and would end the wait without it. The flag
+    /// is taken down as a look begins, and a wait that would end with it
+    /// up goes round once more, from the first gap.
+    pub(crate) fn words_waited(&self, group_id: String) {
+        {
+            let mut wording = self.wording.lock().unwrap();
+            if let Some(told) = wording.get_mut(&group_id) {
+                *told = true;
+                return;
+            }
+            wording.insert(group_id.clone(), false);
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut gap = WORDS_AGAIN;
+            loop {
+                tokio::time::sleep(gap).await;
+                gap = (gap * 2).min(WORDS_AGAIN_MAX);
+                if let Some(told) = this.wording.lock().unwrap().get_mut(&group_id) {
+                    *told = false;
+                }
+                let Some(keys) = this.groups.signer() else { break };
+                let lock = this.groups.lock_of(&group_id).await;
+                let outcome = {
+                    let _guard = lock.lock().await;
+                    this.groups.maintain(&keys, &group_id).await
+                };
+                let again = match outcome {
+                    Ok(mut o) => {
+                        let again = std::mem::take(&mut o.waits).contains(&group_id);
+                        if let Err(e) = this.apply(o).await {
+                            eprintln!("messenger groups: {e}");
+                        }
+                        again
+                    }
+                    Err(e) => {
+                        eprintln!("messenger groups: a key that waits for the word of the relays was not looked at: {e}");
+                        break;
+                    }
+                };
+                if again {
+                    continue;
+                }
+                // Nothing waits by this look. Told meanwhile: once more;
+                // else the wait ends, in one step with the check, so that
+                // a signal after it starts a wait of its own.
+                let mut wording = this.wording.lock().unwrap();
+                if wording.get(&group_id) == Some(&true) {
+                    gap = WORDS_AGAIN;
+                    continue;
+                }
+                wording.remove(&group_id);
+                return;
+            }
+            this.wording.lock().unwrap().remove(&group_id);
+        });
+    }
+
+    /// The accepted invitations of `groups` put off out of the gate and
+    /// still to be honoured here (`GroupService::accepted_waiting`), each
+    /// let in as then (the second review of task 5б, E).
+    async fn honour_accepted(&self, groups: &[String]) {
+        let Some(keys) = self.groups.signer() else { return };
+        match self.groups.accepted_waiting(&keys).await {
+            Ok(waiting) => {
+                for (g, who) in waiting.into_iter().filter(|(g, _)| groups.contains(g)) {
+                    self.admit_later(g, who);
+                }
+            }
+            Err(e) => eprintln!("messenger groups: the accepted invitations not looked at: {e}"),
+        }
+    }
+
     /// Several managers may be online; the owner goes first and the
     /// others a little later, when there is most likely nothing left to do.
     pub(crate) fn maintain_later(&self, group_id: String) {
@@ -1018,19 +1728,54 @@ impl GroupsDriver {
     pub(crate) async fn run(self, mut signals: mpsc::UnboundedReceiver<Signal>) {
         let mut told = self.ui.subscribe();
         let mut open = true;
+        let mut secret_tick = tokio::time::interval(PQ_SECRET_TICK);
+        secret_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut secret_seen = self.groups.pq_secret_changes();
+        // From 0, not a look at the round: a look hands out a round owed,
+        // and one owed before the loop is to be tried in it.
+        let mut retry_seen = 0;
         loop {
             tokio::select! {
                 s = signals.recv() => match s {
                     Some(Signal::Resubscribe) => self.resubscribe().await,
                     Some(Signal::Maintain(g)) => self.maintain_later(g),
                     Some(Signal::JournalGap(g)) => self.journal_gap(g),
+                    Some(Signal::Pages(g)) => self.pages_wanted(g),
+                    Some(Signal::Keys(g)) => self.keys_wanted(g),
+                    Some(Signal::PqKey(author)) => self.pq_key_heard(author),
+                    Some(Signal::Members) => self.members_changed(),
+                    Some(Signal::Admit(g, who)) => self.admit_later(g, who),
+                    Some(Signal::Words(g)) => self.words_waited(g),
                     Some(Signal::Note(n)) => eprintln!("messenger groups: {n}"),
                     None => return,
+                },
+                _ = secret_tick.tick() => {
+                    let now = self.groups.pq_secret_changes();
+                    let retry = self.groups.pq_retry_round();
+                    if now != secret_seen {
+                        // Every group is looked at: the kept ones among them.
+                        (secret_seen, retry_seen) = (now, retry);
+                        let this = self.clone();
+                        tokio::spawn(async move { this.pq_secret_changed().await });
+                    } else if retry != retry_seen {
+                        retry_seen = retry;
+                        let this = self.clone();
+                        tokio::spawn(async move { this.pq_retry_kept().await });
+                    }
                 },
                 ev = told.recv(), if open => match ev {
                     Ok(ev) if ev.name == crate::private::UI_EVENT_SERVERS_UPDATED => self.servers_changed().await,
                     Ok(ev) if ev.name == messenger_dm::snapshot::UI_EVENT_GROUPS_FORGOTTEN => self.groups_forgotten().await,
                     Ok(ev) if ev.name == messenger_dm::snapshot::UI_EVENT_GROUPS_WANTED => self.groups_wanted(&ev.payload).await,
+                    // The word of the relays about somebody came (a key,
+                    // or that they have none): the groups they are in
+                    // look again, and a key that waited for it is handed
+                    // over (`GroupService::pq_refresh`, `serve_owed`).
+                    Ok(ev) if ev.name == crate::pqkeys::UI_EVENT_PQ_PEER_WORD => {
+                        if let Some(peer) = ev.payload["peer"].as_str().and_then(PubKey::parse) {
+                            self.pq_key_heard(peer);
+                        }
+                    }
                     Ok(_) => {}
                     // Missed events may have been one of them.
                     Err(broadcast::error::RecvError::Lagged(_)) => self.servers_changed().await,
@@ -1118,6 +1863,16 @@ impl MessengerRuntime {
     pub async fn group_list(&self) -> Result<Vec<GroupView>> {
         let me = self.session_pubkey().await.ok_or(MessengerError::NotLoggedIn)?;
         self.groups().list(&me).await
+    }
+
+    /// What this device knows of the post-quantum protection of a group
+    /// (`messenger_groups::GroupPqView`): whether the mark «группа
+    /// защищена» stands, which members have no post-quantum key here, and
+    /// whether this device waits for the secret of the account to open a
+    /// key of the group. Told again as `group.pq` when it changes.
+    pub async fn group_pq_state(&self, group_id: &str) -> Result<GroupPqView> {
+        let me = self.session_pubkey().await.ok_or(MessengerError::NotLoggedIn)?;
+        self.groups().pq_state(group_id, &me).await
     }
 
     pub async fn group_get(&self, group_id: &str) -> Result<GroupView> {
@@ -1352,10 +2107,76 @@ impl MessengerRuntime {
     }
 }
 
+/// The post-quantum care of a private group through the runtime.
+#[cfg(test)]
+mod pq_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use messenger_testkit::FakeTransport;
+
+    /// Row 151, second review: the secret as the groups read it through the
+    /// bridge of the runtime. A failure of the store (the database for a
+    /// moment) is the error, tried again with a backoff; a stored secret
+    /// that is corrupt or that the box no longer decrypts is «no secret» —
+    /// nothing but a new secret heals it, and its writing moves
+    /// `secret_changes` — or every group would be looked at again for ever.
+    #[tokio::test]
+    async fn a_secret_that_does_not_read_for_a_moment_is_an_error_and_a_corrupt_one_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(messenger_testkit::MemorySecretStore::unlocked());
+        let rt = MessengerRuntime::start(
+            messenger_core::MessengerConfig::new(dir.path().join("messenger")),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        rt.relays().set_silent(true).await.unwrap();
+        crate::testing::log_in(&rt).await;
+        let bridge = GroupPqBridge::new(rt.pq.clone(), rt.identity.clone());
+        assert!(bridge.secret().await.unwrap().is_none(), "nothing stored");
+        let pq = messenger_identity::PqIdentity {
+            secret: veydan_pq::AccountSecret::from_bytes([7; 32]),
+            generation: 1,
+        };
+        rt.secrets()
+            .put(messenger_identity::PQ_SECRET_REF, &pq.to_stored()[..])
+            .await
+            .unwrap();
+        let held = bridge.secret().await.unwrap().expect("the secret");
+        assert_eq!(held.public_key(), pq.secret.kem().public_key());
+
+        // The database does not answer once: the error, then the secret.
+        store.fail_next_get(messenger_identity::PQ_SECRET_REF);
+        assert!(matches!(
+            bridge.secret().await,
+            Err(MessengerError::Storage(_))
+        ));
+        assert!(bridge.secret().await.unwrap().is_some());
+        store.fail_every_get(true);
+        assert!(bridge.earlier().await.is_err(), "the earlier ones as well");
+        store.fail_every_get(false);
+
+        // The box no longer decrypts it, or its stored form is broken: the
+        // identity says so, the groups read no secret.
+        store.spoil(messenger_identity::PQ_SECRET_REF);
+        assert!(matches!(
+            rt.identity().pq().await,
+            Err(MessengerError::Crypto(_))
+        ));
+        assert!(bridge.secret().await.unwrap().is_none());
+        store.heal(messenger_identity::PQ_SECRET_REF);
+        rt.secrets()
+            .put(messenger_identity::PQ_SECRET_REF, &[0x01, 2, 3])
+            .await
+            .unwrap();
+        assert!(matches!(
+            rt.identity().pq().await,
+            Err(MessengerError::Crypto(_))
+        ));
+        assert!(bridge.secret().await.unwrap().is_none());
+    }
 
     /// `n` events of `group`, one per second from `from`, straight into the
     /// store: the row-by-row insert is too slow for tens of thousands.
@@ -1396,6 +2217,27 @@ mod tests {
         let t = FakeTransport::new();
         request_since(&store, &t, Scope::Server { id: "s".into() }, std::slice::from_ref(&g), None).await.unwrap();
         assert_eq!(sync_of(&t.sent()[0]).1.len(), 13, "of a server's group too");
+    }
+
+    /// A page of key envelopes is asked for by the id of its event alone,
+    /// under its own kind, with nothing local beside it: it is no part of
+    /// what a group's subscription or its reconciliation carries.
+    #[tokio::test]
+    async fn a_page_of_key_envelopes_is_asked_for_by_its_id() {
+        let ids = vec!["1".repeat(64), "2".repeat(64)];
+        let live = Relays { inner: FakeTransport::new(), answered: true };
+        assert!(request_pages(&live, Scope::Server { id: "s".into() }, &ids).await.unwrap());
+        let sent = live.inner.sent();
+        assert_eq!(sent.len(), 1);
+        let (filter, local) = sync_of(&sent[0]);
+        assert_eq!(filter, &serde_json::json!({ "kinds": [1010], "ids": ids }));
+        assert!(local.is_empty());
+        assert!(matches!(&sent[0], Outbound::Sync { scope: Scope::Server { id }, .. } if id == "s"));
+        let dead = Relays { inner: FakeTransport::new(), answered: false };
+        assert!(!request_pages(&dead, Scope::Own, &ids).await.unwrap(), "no relay answered");
+        // The subscription of a group and its reconciliation do not name the kind.
+        let filter = filters::group_events(&["a".repeat(64)], None);
+        assert!(!filter.0["kinds"].as_array().unwrap().contains(&serde_json::json!(1010)));
     }
 
     fn sync_of(out: &Outbound) -> (&serde_json::Value, &Vec<SyncItem>) {

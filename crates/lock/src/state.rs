@@ -100,6 +100,11 @@ impl VaultState {
         matches!(*self.phase.lock().expect("vault"), Phase::Mismatch)
     }
 
+    /// The lock is closed: no key, no key-encryption key, no mismatch.
+    pub fn is_closed(&self) -> bool {
+        matches!(*self.phase.lock().expect("vault"), Phase::Locked)
+    }
+
     pub fn open_key(&self) -> Option<(SecretKey, String)> {
         match &*self.phase.lock().expect("vault") {
             Phase::Open { key, vault_id, .. } => Some((key.clone_key(), vault_id.clone())),
@@ -133,6 +138,14 @@ impl VaultState {
         let replaced = self.replaced.lock().expect("vault");
         let (_, key) = replaced.iter().find(|(id, _)| id == vault_id)?;
         Some(key.clone_key())
+    }
+
+    /// Drop the held key of `vault_id`.
+    pub fn drop_replaced(&self, vault_id: &str) {
+        self.replaced
+            .lock()
+            .expect("vault")
+            .retain(|(id, _)| id != vault_id);
     }
 
     /// Drop the held keys but those of `vault_ids`.

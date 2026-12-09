@@ -164,6 +164,21 @@ pub struct Hooks {
     /// Collect: asked for a row with no sync state yet.
     pub publish_new: Option<PublishNew>,
     pub sanitize: Option<Sanitize>,
+    /// A column of the row, 0 or 1, that this device writes on its own
+    /// word and not on the person's (the key row's `recovery_holder`:
+    /// who holds the recovery of the lock). A row is published whole and
+    /// the newest op wins, so a write of that column alone would send
+    /// the row of a device that fell behind over the edits of the others
+    /// — a secret changed, a wrap written. So a row that differs from
+    /// what was synced by this column alone is not an edit of this
+    /// device: the collect of the cycle leaves it, an op that comes is
+    /// applied over it and the column keeps its local value, and the row
+    /// goes out after the apply of the same cycle, as the vault has it
+    /// now (`rows::collect_quiet`). Its default is 0: a build that
+    /// starts to sync the column takes the rows synced without it as
+    /// synced at 0 (`rows::adopt_row_shape`), so a 1 written since goes
+    /// out.
+    pub quiet: Option<&'static str>,
     /// Before the row is written: change the payload, keep columns local,
     /// give the defaults of an insert, merge with a twin.
     pub before_upsert: Option<BeforeUpsert>,
@@ -171,6 +186,13 @@ pub struct Hooks {
     pub on_delete: Option<OnDelete>,
     /// Once after the cycle, when an op of the entity was applied.
     pub after_apply: Option<AfterApply>,
+    /// Right after a row of the entity was written or removed, by an op
+    /// of sync or a join, before anything else of the apply: what must
+    /// follow the row at once, whatever a later step of the cycle does
+    /// (the key in memory of the lock follows its key row). Runs after the
+    /// hash of the written row is taken: what the hook writes into the row
+    /// is published by the next collect.
+    pub after_write: Option<AfterApply>,
     /// Right after an op of a row was applied — the row written, or gone —
     /// with its id: where the owner publishes or retracts its label.
     pub after_row: Option<AfterRow>,
@@ -317,6 +339,26 @@ pub trait Handler: Send + Sync {
         Ok(())
     }
 
+    /// The device moved to the successor of its vault
+    /// (`join::move_to_successor`, internal/cloud-recovery.md 14.3): the
+    /// same rows under another master key, so every name the handler
+    /// remembers that is keyed by the vault — of a blob, of the manifest
+    /// or the file of a large file — has another value there
+    /// ([`Moved::name`]), and what the handler knows to be newer than the
+    /// successor holds ([`Moved::behind`]) is to be published again. In
+    /// the transaction of the move. The default forgets the states of the
+    /// handler: for it the move is a join, the vault is the truth.
+    async fn successor(&self, tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>) -> CmdResult<()> {
+        let _ = moved;
+        for table in self.state_tables() {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(&mut *tx)
+                .await
+                .map_err(veydan_core::AppError::db)?;
+        }
+        Ok(())
+    }
+
     /// The storage lost the chunks of this device's log after `newest`
     /// (`state::forget_pushed_after`): the states of what `device` pushed
     /// after it forget the push, so the next collect publishes it again.
@@ -328,6 +370,37 @@ pub trait Handler: Send + Sync {
         _newest: Option<&Hlc>,
     ) -> CmdResult<()> {
         Ok(())
+    }
+}
+
+/// What a handler is told of the successor its device moved to
+/// ([`Handler::successor`]).
+pub struct Moved<'a> {
+    /// The vault the device was bound to, and the one it is bound to now.
+    pub from: &'a str,
+    pub to: &'a str,
+    /// A name under a vault before → the name in the successor.
+    pub names: &'a veydan_sync::Names,
+    /// The newest op of each row in the successor, by type and id.
+    pub latest: &'a std::collections::HashMap<(String, String), Hlc>,
+}
+
+impl Moved<'_> {
+    /// The name in the successor of what the vault before called `old`;
+    /// none for an object that was not carried (a collection had taken
+    /// it): nothing in the successor answers to it.
+    pub fn name(&self, old: &str) -> Option<&str> {
+        self.names.get(old)
+    }
+
+    /// Is the successor behind what this device knows of the row: it has
+    /// no op of it, or an older one than `head`? Such a row was written to
+    /// the old vault after the carry read it; the device publishes it again.
+    pub fn behind(&self, entity: &str, id: &str, head: &Hlc) -> bool {
+        match self.latest.get(&(entity.to_string(), id.to_string())) {
+            Some(newest) => newest < head,
+            None => true,
+        }
     }
 }
 
@@ -786,6 +859,15 @@ impl Registry {
     ) -> CmdResult<()> {
         for entry in &self.handlers {
             entry.handler.device_rotated(tx, old, new).await?;
+        }
+        Ok(())
+    }
+
+    /// Every handler hears that the device moved to the successor of its
+    /// vault, in the order they registered.
+    pub async fn successor(&self, tx: &mut sqlx::SqliteConnection, moved: &Moved<'_>) -> CmdResult<()> {
+        for entry in &self.handlers {
+            entry.handler.successor(tx, moved).await?;
         }
         Ok(())
     }

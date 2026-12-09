@@ -26,8 +26,14 @@ nostr.workspace = true
 async-trait.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+# rt: the look for key records behind a handler of the ingress (pq.rs,
+# `pq_ensure`).
+tokio = { workspace = true, features = ["sync", "rt"] }
 getrandom.workspace = true
+# The hybrid envelope of a group key (internal/messenger-wire.md §2a, §4):
+# sealed to the npub and the post-quantum key of a member, opened with the
+# nsec and the secret of the account together.
+veydan-pq.workspace = true
 # The clock of a posting schedule: a time zone by name, its rules bundled
 # with the app, so that every device reads "09:00 in Europe/Berlin" the same
 # way, whatever its system holds. iOS and every computer read the bundled
@@ -42,4 +48,7 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bun
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# The tests open the gift wraps the service builds as the app does, in
+# both forms, and tell the hybrid one by its frame.
+messenger-giftwrap.workspace = true
 zeroize.workspace = true

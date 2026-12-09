@@ -11,9 +11,15 @@ import {
   healthKey,
   helpInputOf,
   HelpStore,
+  forgetLockRequest,
+  lockRequestRunning,
   RecoverStore,
+  runsForLock,
+  sharesSent,
+  showsDelivery,
   shortKey,
   socialErrorKey,
+  trusteeMark,
   trusteesLine,
   TrusteesStore,
 } from '$lib/cloud/social.svelte';
@@ -27,8 +33,8 @@ const people = [
 ];
 const configured: CloudTrustees = {
   configured: true, k: 2, n: 3, generation: 1,
-  people: people.slice(0, 3).map((p, i) => ({ ...p, index: i + 1, health: i === 2 ? 'waiting' : 'alive', acked_at: 1, checked_at: i === 2 ? null : 1_791_000_000 })),
-  acked: 2, alive: 2, checked_at: 1_791_000_000,
+  people: people.slice(0, 3).map((p, i) => ({ ...p, index: i + 1, health: i === 2 ? 'waiting' : 'alive', acked_at: 1, checked_at: i === 2 ? null : 1_791_000_000, owed: false })),
+  acked: 2, alive: 2, checked_at: 1_791_000_000, stale: false,
 };
 
 function refuse(code: string) {
@@ -50,6 +56,18 @@ describe('the words of the screens', () => {
     expect(shortKey('short')).toBe('short');
     expect(trusteesLine(configured, { of: (k, n) => `${k} of ${n}`, alive: (a, n) => `alive ${a}/${n}` })).toBe('2 of 3 · alive 2/3');
     expect(trusteesLine(NO_TRUSTEES, { of: () => 'x', alive: () => 'y' })).toBe('');
+    expect(sharesSent(configured)).toBe(true);
+    expect(sharesSent({ ...configured, people: configured.people.map((p, i) => ({ ...p, owed: i === 1 })) })).toBe(false);
+    expect(sharesSent(NO_TRUSTEES)).toBe(false);
+    // Round 9, 2a: a stale set says nothing of how its shares went.
+    const stale = { ...configured, stale: true };
+    expect(sharesSent(stale)).toBe(false);
+    expect(showsDelivery(configured)).toBe(true);
+    expect(showsDelivery(stale)).toBe(false);
+    expect(trusteeMark(stale, stale.people[0])).toBeNull();
+    expect(trusteeMark(configured, { ...configured.people[0], health: 'not_delivered' })).toEqual({ tone: 'bad', key: 'cloud_trustee_not_delivered' });
+    expect(trusteeMark(configured, { ...configured.people[0], health: 'alive' })).toEqual({ tone: 'ok', key: 'cloud_trustee_alive' });
+    expect(trusteesLine(stale, { of: (k, n) => `${k} of ${n}`, alive: (a, n) => `alive ${a}/${n}` })).toBe('2 of 3');
   });
 
   it('read the link of a card into the input of the help', () => {
@@ -179,8 +197,15 @@ describe('the request of a clean install', () => {
     mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected', confirmed: [{ npub: people[0].pubkey, index: 1, forged: false }, { npub: people[1].pubkey, index: 2, forged: true }] });
     await store.poll();
     expect(store.view.phase).toBe('collected');
-    // Nothing more is asked once the key is together.
+    // The key together is still followed: a poll that fails changes nothing…
     mockCommand('cloud_recover_poll', refuse('never'));
+    await store.poll();
+    expect(store.view.phase).toBe('collected');
+    // …and a key found not to be the account's sends the request back to waiting.
+    mockCommand('cloud_recover_poll', { ...waiting, tried: 1 });
+    await store.poll();
+    expect(store.view).toMatchObject({ phase: 'waiting', tried: 1 });
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected', tried: 1 });
     await store.poll();
     expect(store.view.phase).toBe('collected');
     mockCommand('cloud_recover_finish', {
@@ -194,6 +219,62 @@ describe('the request of a clean install', () => {
     expect(store.view.phase).toBe('restored');
   });
 
+  it('follows the request after a look or a restore that found no key', async () => {
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected' });
+    const store = new RecoverStore();
+    await store.load(false);
+    expect(store.view.phase).toBe('collected');
+    // The look dropped the only key: the screen goes back to waiting.
+    mockCommand('cloud_recover_peek', refuse('not_found'));
+    mockCommand('cloud_recover_poll', { ...waiting, tried: 1 });
+    expect(await store.peek()).toBeNull();
+    expect(store.view).toMatchObject({ phase: 'waiting', tried: 1 });
+    // The same after a restore.
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected', tried: 1 });
+    await store.poll();
+    mockCommand('cloud_recover_finish', refuse('other_account'));
+    mockCommand('cloud_recover_poll', { ...waiting, tried: 2 });
+    expect(await store.finish({ password: '4821', kind: 'pin', hint: null, old: false })).toBe(false);
+    expect(store.view).toMatchObject({ phase: 'waiting', tried: 2 });
+    expect(store.error?.code).toBe('other_account');
+  });
+
+  it('looks again while the look drops keys and clears the error of the last look', async () => {
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected' });
+    const store = new RecoverStore();
+    await store.load(false);
+    // The first look drops a key and stops; another key is together.
+    let peeks = 0;
+    mockCommand('cloud_recover_peek', () => {
+      peeks += 1;
+      if (peeks === 1) throw { code: 'not_found', message: 'not_found', request_id: null };
+      return { lock: true };
+    });
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected', tried: 1 });
+    expect(await store.look()).toEqual({ lock: true, tried: 1 });
+    expect(peeks).toBe(2);
+    expect(store.error).toBeNull();
+    // A look that fails and drops nothing is not repeated.
+    mockCommand('cloud_recover_peek', () => {
+      peeks += 1;
+      throw { code: 'storage', message: 'storage', request_id: null };
+    });
+    expect(await store.look()).toEqual({ lock: null, tried: 1 });
+    expect(peeks).toBe(3);
+    expect(store.error?.code).toBe('storage');
+  });
+
+  it('takes a look the request did not make for no error', async () => {
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected' });
+    const store = new RecoverStore();
+    await store.load(false);
+    // The keys together are not of the set of the owner, or enough were
+    // looked at: the secret is asked and the restore tries them.
+    mockCommand('cloud_recover_peek', refuse('not_collected'));
+    expect(await store.look()).toEqual({ lock: null, tried: 0 });
+    expect(store.error).toBeNull();
+  });
+
   it('keeps the refusal of the server and cancels', async () => {
     mockCommand('cloud_recover_start', refuse('frozen'));
     const store = new RecoverStore();
@@ -204,6 +285,70 @@ describe('the request of a clean install', () => {
     await store.cancel();
     expect(store.view).toEqual(IDLE_REQUEST);
     expect(store.error).toBeNull();
+  });
+});
+
+describe('the request from the locked screen', () => {
+  const waiting: CloudRequestView = {
+    ...IDLE_REQUEST, phase: 'waiting', npub: OWNER, request_id: '9d', code: 'AB7K-2QZD-9MXP',
+    link: `veydan://recover/${OWNER}?c=AB7K-2QZD-9MXP`, k: 2, n: 3, created_at: 1, expires_at: 1801, for_lock: true,
+  };
+
+  it('names a key of another account and a key that does not open the lock', () => {
+    expect(socialErrorKey({ code: 'not_this_account', message: '', request_id: null })).toBe('cloud_recover_err_not_this_account');
+    expect(socialErrorKey({ code: 'not_this_lock', message: '', request_id: null })).toBe('cloud_recover_err_not_this_lock');
+  });
+
+  it('starts for the lock, reopens on a running request and opens the lock with the words', async () => {
+    let asked: unknown = null;
+    mockCommand('cloud_recover_start', (args: unknown) => {
+      asked = args;
+      return waiting;
+    });
+    const store = new RecoverStore();
+    await store.start(OWNER, true);
+    expect(asked).toEqual({ npub: OWNER, lock: true });
+    expect(store.view.for_lock).toBe(true);
+
+    // The locked screen asks the backend: a request for the lock runs, one of a clean install does not count.
+    mockCommand('cloud_recover_poll', waiting);
+    expect(await lockRequestRunning()).toBe(true);
+    expect(runsForLock({ ...waiting, phase: 'collected' })).toBe(true);
+    expect(runsForLock({ ...waiting, phase: 'expired' })).toBe(false);
+    expect(runsForLock({ ...waiting, for_lock: false })).toBe(false);
+    const again = new RecoverStore();
+    await again.load(true);
+    expect(again.view.phase).toBe('waiting');
+    mockCommand('cloud_recover_poll', { ...waiting, for_lock: false });
+    expect(await lockRequestRunning()).toBe(false);
+    await again.load(true);
+    expect(again.view).toEqual(IDLE_REQUEST);
+
+    // A refusal of the lock keeps the key together; the screen reads the request again.
+    mockCommand('cloud_recover_unlock', refuse('not_this_lock'));
+    mockCommand('cloud_recover_poll', { ...waiting, phase: 'collected' });
+    expect(await store.unlock({ password: '4821', kind: 'pin', hint: null })).toBeNull();
+    expect(socialErrorKey(store.error)).toBe('cloud_recover_err_not_this_lock');
+    expect(store.view.phase).toBe('collected');
+    mockCommand('cloud_recover_unlock', { words: 'a b c d e f g h i j k l', closed: true });
+    expect(await store.unlock({ password: '4821', kind: 'pin', hint: null })).toEqual({ words: 'a b c d e f g h i j k l', closed: true });
+    expect(store.view).toEqual(IDLE_REQUEST);
+  });
+
+  it('is let go when the lock opened another way, and only a request for the lock', async () => {
+    let cancelled = 0;
+    mockCommand('cloud_recover_cancel', () => {
+      cancelled++;
+    });
+    mockCommand('cloud_recover_poll', { ...waiting, for_lock: false });
+    await forgetLockRequest();
+    expect(cancelled).toBe(0);
+    mockCommand('cloud_recover_poll', IDLE_REQUEST);
+    await forgetLockRequest();
+    expect(cancelled).toBe(0);
+    mockCommand('cloud_recover_poll', waiting);
+    await forgetLockRequest();
+    expect(cancelled).toBe(1);
   });
 });
 

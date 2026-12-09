@@ -202,7 +202,7 @@ async fn a_forged_create_for_a_row_that_waits_for_its_journal_is_refused_when_th
     w.tick();
     let out = {
         let d = &w.devices[bob];
-        let body = d.svc.welcome_body(&g, false).await.unwrap();
+        let body = d.svc.welcome_body(&g, false, &d.pk(), &d.pk()).await.unwrap();
         assert_eq!(body.creator.as_deref(), Some(w.pk(alice).as_hex()), "the welcome names the maker");
         d.svc.dm(&d.keys, &g, &d.pk(), crate::wire::dm_envelope(crate::wire::T_WELCOME, &body).unwrap(), false, messenger_dm::wrap::Wake::Peer).await.unwrap()
     };

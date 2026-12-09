@@ -8,6 +8,8 @@ use crate::envelope::{self, Kind};
 use crate::hlc::Hlc;
 use crate::keys::{Keys, Manifest, Vmk, MANIFEST_KEY};
 use crate::large_files::{LargeFileConfig, LargeFileStore};
+use crate::names::{Names, NAMES_IDENT, NAMES_KEY, NAMES_MAX};
+use crate::origin::{Origin, ORIGIN_IDENT, ORIGIN_KEY, ORIGIN_MAX};
 use crate::log::{
     blob_key, chunk_ident, chunk_key, device_from_key, fold_latest, seq_from_key, snapshot_ident,
     snapshot_key, Chunk, LocalState, Op, PeerHead, Snapshot,
@@ -89,10 +91,10 @@ pub struct EveryLog {
 }
 
 pub struct Engine {
-    storage: Box<dyn Storage>,
-    vault_id: String,
-    device_id: String,
-    keys: Keys,
+    pub(crate) storage: Box<dyn Storage>,
+    pub(crate) vault_id: String,
+    pub(crate) device_id: String,
+    pub(crate) keys: Keys,
 }
 
 fn name_key(device_id: &str) -> String {
@@ -164,7 +166,33 @@ impl Engine {
             Probe::Foreign => return Err(SyncError::ForeignStorage),
         }
         let pass = Zeroizing::new(passphrase.to_owned());
-        let (manifest, vmk) = off_runtime(move || Manifest::create(&pass)).await?;
+        Self::create_made(storage, device_id, move || Manifest::create(&pass)).await
+    }
+
+    /// [`Self::create`] with the manifest made by the caller: for a
+    /// passphrase that is derived from the id of the vault
+    /// ([`Manifest::create_with_id`]). `make` runs off the runtime, as the
+    /// key of a passphrase does. The storage must be empty, as for
+    /// [`Self::create`].
+    pub async fn create_with(
+        storage: Box<dyn Storage>,
+        device_id: &str,
+        make: impl FnOnce() -> Result<(Manifest, Vmk)> + Send + 'static,
+    ) -> Result<(Engine, Vmk)> {
+        match Self::probe(storage.as_ref()).await? {
+            Probe::Empty => {}
+            Probe::Vault(_) => return Err(SyncError::VaultExists),
+            Probe::Foreign => return Err(SyncError::ForeignStorage),
+        }
+        Self::create_made(storage, device_id, make).await
+    }
+
+    async fn create_made(
+        storage: Box<dyn Storage>,
+        device_id: &str,
+        make: impl FnOnce() -> Result<(Manifest, Vmk)> + Send + 'static,
+    ) -> Result<(Engine, Vmk)> {
+        let (manifest, vmk) = off_runtime(make).await?;
         // Two devices creating in one empty folder at once: the second must
         // not replace the first one's manifest (its key, its vault id).
         let json = manifest.to_json()?;
@@ -217,6 +245,27 @@ impl Engine {
         Ok((engine, vmk))
     }
 
+    /// The master key of `manifest` under the first of `passphrases` that
+    /// opens it, and which one it was; `WrongPassphrase` when none does.
+    /// Each try is the Argon2id of a passphrase, off the runtime.
+    pub async fn unlock_any(
+        manifest: &Manifest,
+        passphrases: Vec<Zeroizing<String>>,
+    ) -> Result<(usize, Vmk)> {
+        let manifest = manifest.clone();
+        off_runtime(move || {
+            for (at, pass) in passphrases.iter().enumerate() {
+                match manifest.unlock(pass) {
+                    Ok(vmk) => return Ok((at, vmk)),
+                    Err(SyncError::WrongPassphrase) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(SyncError::WrongPassphrase)
+        })
+        .await
+    }
+
     /// Reopen with a stored master key; `vault_id` is what the device joined.
     pub fn with_key(
         storage: Box<dyn Storage>,
@@ -240,6 +289,95 @@ impl Engine {
             Probe::Empty => Err(SyncError::NoVault),
             Probe::Foreign => Err(SyncError::ForeignStorage),
         }
+    }
+
+    /// Wraps the master key of this vault under `new` in place of whatever
+    /// passphrase the manifest is under now: for a holder of the key whose
+    /// passphrase is derived and has changed (the backend `cloud`,
+    /// internal/cloud-recovery.md 14.2). The caller answers for `vmk`
+    /// being the key of this vault: nothing here can tell. Only the
+    /// manifest is written, as by [`Self::change_passphrase`].
+    pub async fn rewrap_manifest(&self, vmk: &Vmk, new: &str) -> Result<()> {
+        let bytes = self.storage.get(MANIFEST_KEY).await?.ok_or(SyncError::NoVault)?;
+        let mut manifest = Manifest::from_json(&bytes)?;
+        if manifest.vault_id != self.vault_id {
+            return Err(SyncError::VaultMismatch);
+        }
+        let (new, vmk) = (Zeroizing::new(new.to_owned()), vmk.clone());
+        let manifest = off_runtime(move || {
+            manifest.rewrap(&vmk, &new)?;
+            Ok(manifest)
+        })
+        .await?;
+        let json = manifest.to_json()?;
+        self.storage.put(MANIFEST_KEY, &json).await?;
+        Self::read_back_manifest(self.storage.as_ref(), &json).await
+    }
+
+    /// The manifest of this vault as the storage holds it now, with its
+    /// bytes: `VaultMismatch` when it is of another vault.
+    pub async fn manifest(&self) -> Result<(Manifest, Vec<u8>)> {
+        let bytes = self.storage.get(MANIFEST_KEY).await?.ok_or(SyncError::NoVault)?;
+        let manifest = Manifest::from_json(&bytes)?;
+        if manifest.vault_id != self.vault_id {
+            return Err(SyncError::VaultMismatch);
+        }
+        Ok((manifest, bytes))
+    }
+
+    /// The origin of the vault ([`crate::origin`]); none in a vault no
+    /// build that knows of origins has touched. An object that does not
+    /// open under the key of this vault is an error, never «none».
+    pub async fn read_origin(&self) -> Result<Option<Origin>> {
+        let Some(bytes) = self.storage.get(ORIGIN_KEY).await? else {
+            return Ok(None);
+        };
+        let pt = envelope::open_limited(&self.keys.blob, &self.vault_id, Kind::Blob, ORIGIN_IDENT, &bytes, ORIGIN_MAX)?;
+        Ok(Some(serde_json::from_slice(&pt)?))
+    }
+
+    /// [`Self::read_origin`] of the vault `vault_id` under `vmk` in a
+    /// storage that is only lent: what a device reads of a vault before it
+    /// is bound to it.
+    pub async fn origin_in(storage: &dyn Storage, vmk: &Vmk, vault_id: &str) -> Result<Option<Origin>> {
+        let Some(bytes) = storage.get(ORIGIN_KEY).await? else {
+            return Ok(None);
+        };
+        let keys = Keys::derive(vmk, vault_id);
+        let pt = envelope::open_limited(&keys.blob, vault_id, Kind::Blob, ORIGIN_IDENT, &bytes, ORIGIN_MAX)?;
+        Ok(Some(serde_json::from_slice(&pt)?))
+    }
+
+    /// Writes the origin of the vault in place of the one there. One
+    /// that would not open again ([`ORIGIN_MAX`]) is not written: the
+    /// origin there stays as it is.
+    pub async fn write_origin(&self, origin: &Origin) -> Result<()> {
+        let plain = serde_json::to_vec(origin)?;
+        if plain.len() > ORIGIN_MAX {
+            return Err(SyncError::Format(format!(
+                "the origin of the vault is {} bytes, more than the {ORIGIN_MAX} it opens to: not written",
+                plain.len()
+            )));
+        }
+        let bytes = envelope::seal(&self.keys.blob, &self.vault_id, Kind::Blob, ORIGIN_IDENT, &plain)?;
+        self.storage.put(ORIGIN_KEY, &bytes).await
+    }
+
+    /// The table of names of a vault carried over from another
+    /// ([`crate::names`]); none in a vault that was not.
+    pub async fn read_names(&self) -> Result<Option<Names>> {
+        let Some(bytes) = self.storage.get(NAMES_KEY).await? else {
+            return Ok(None);
+        };
+        let pt = envelope::open_limited(&self.keys.blob, &self.vault_id, Kind::Blob, NAMES_IDENT, &bytes, NAMES_MAX)?;
+        Ok(Some(serde_json::from_slice(&pt)?))
+    }
+
+    /// Writes the table of names in place of the one there.
+    pub async fn write_names(&self, names: &Names) -> Result<()> {
+        let bytes =
+            envelope::seal(&self.keys.blob, &self.vault_id, Kind::Blob, NAMES_IDENT, &serde_json::to_vec(names)?)?;
+        self.storage.put(NAMES_KEY, &bytes).await
     }
 
     pub async fn change_passphrase(&self, vmk: &Vmk, old: &str, new: &str) -> Result<()> {
@@ -266,6 +404,11 @@ impl Engine {
         let json = manifest.to_json()?;
         self.storage.put(MANIFEST_KEY, &json).await?;
         Self::read_back_manifest(self.storage.as_ref(), &json).await
+    }
+
+    /// The storage this engine works over.
+    pub fn storage(&self) -> &dyn Storage {
+        self.storage.as_ref()
     }
 
     pub fn vault_id(&self) -> &str {
@@ -783,7 +926,7 @@ impl Engine {
 
     /// Authenticated but undecodable content is a real fault, not a partial
     /// download, so it surfaces as `Integrity` instead of a silent `Format` skip.
-    fn open_chunk(&self, device: &str, seq: u64, bytes: &[u8]) -> Result<Chunk> {
+    pub(crate) fn open_chunk(&self, device: &str, seq: u64, bytes: &[u8]) -> Result<Chunk> {
         let pt = envelope::open(
             &self.keys.log,
             &self.vault_id,
@@ -795,7 +938,7 @@ impl Engine {
             .map_err(|e| SyncError::Integrity(format!("chunk {device}/{seq}: {e}")))
     }
 
-    async fn read_snapshot(&self, device: &str) -> Result<Option<Snapshot>> {
+    pub(crate) async fn read_snapshot(&self, device: &str) -> Result<Option<Snapshot>> {
         let Some(bytes) = self.storage.get(&snapshot_key(device)).await? else {
             return Ok(None);
         };

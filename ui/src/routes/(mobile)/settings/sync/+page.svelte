@@ -15,6 +15,8 @@
   import { directory } from '$lib/core/directory';
   import { formatBytes } from '$lib/core/utils';
   import { storageOf } from '$lib/core/sync/storage';
+  import DeviceList from '$lib/core/sync/DeviceList.svelte';
+  import { CUT_OFF_HREF, deviceCount } from '$lib/core/sync/devices';
   import { CLOUD_BACKEND, asksForProfileFiles, fullestPool, loadCloud, usageTone, type CloudView } from '$lib/core/sync/cloud';
 
   let cfg = $state<SyncConfig | null>(null);
@@ -272,7 +274,7 @@
   // The form is saved once the device has left: another storage in it is never saved under the vault it leaves.
   const doLeave = () =>
     run(async () => {
-      if (!(await ask({ title: $t('settings_sync_leave'), message: $t('settings_sync_leave_confirm'), confirmLabel: $t('settings_sync_leave') }))) return;
+      if (!(await ask({ title: $t('settings_sync_leave'), message: `${$t('settings_sync_leave_confirm')}\n\n${$t('settings_sync_leave_late')}`, confirmLabel: $t('settings_sync_leave') }))) return;
       status = await api.sync.leave();
       if (cfg) cfg.enabled = false;
       await store();
@@ -352,23 +354,13 @@
           <span class="m-row-label">{$t('settings_sync_device_id')}</span>
           <span class="m-row-value mono">{status.device_id}</span>
         </div>
-        <div class="m-row">
-          <span class="m-row-label">{$t('settings_sync_peers')}</span>
-          <span class="m-row-value">{status.peers}</span>
-        </div>
         <button type="button" class="m-row" onclick={() => (devicesOpen = !devicesOpen)}>
           <span class="m-row-label">{$t('settings_sync_storage_devices')}</span>
-          <span class="m-row-value">{status.storage_devices.length}</span>
+          <span class="m-row-value">{deviceCount(status.storage_devices)}</span>
           <Icon name={devicesOpen ? 'chevron-down' : 'chevron-right'} size={16} />
         </button>
         {#if devicesOpen}
-          {#each status.storage_devices as d (d.id)}
-            <div class="m-row device-card">
-              <span class="device-name">{d.name || $t('settings_sync_device_unnamed')}</span>
-              {#if d.own}<span class="device-own">{$t('settings_sync_device_id')}</span>{/if}
-              <span class="device-id mono">{d.id}</span>
-            </div>
-          {/each}
+          <DeviceList devices={status.storage_devices} onstatus={(s) => (status = s)} cutOffHref={CUT_OFF_HREF} />
         {/if}
         <div class="m-row">
           <span class="m-row-label">{$t('settings_sync_last_applied')}</span>

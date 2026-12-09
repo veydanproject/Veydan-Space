@@ -15,6 +15,7 @@ publish.workspace = true
 messenger-core.workspace = true
 messenger-store.workspace = true
 messenger-identity.workspace = true
+messenger-giftwrap.workspace = true
 nostr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,8 @@ futures-util.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 
 [dev-dependencies]
+# The tests make post-quantum keys of their own (`AccountSecret::kem`).
+veydan-pq.workspace = true
 messenger-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

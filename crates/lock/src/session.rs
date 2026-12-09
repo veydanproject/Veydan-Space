@@ -3,13 +3,14 @@
 // Additional terms of the licence (its section 7): NOTICE.md
 
 //! The open session: when the user was last active, what the session was
-//! opened with, how many wrong secrets came in a row.
+//! opened with, how many wrong recovery keys came in a row (the wrong
+//! secrets of the lock are counted in the data file: `attempts`).
 
 use crate::vault::LockMeta;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Wrong attempts in a row before each further one waits.
+/// Wrong recovery keys in a row before each further one waits.
 const FAIL_FREE_ATTEMPTS: u32 = 3;
 const FAIL_DELAY: Duration = Duration::from_secs(1);
 
@@ -64,7 +65,9 @@ impl Session {
         self.meta.lock().unwrap().as_ref().map(|m| m.hash.clone())
     }
 
-    /// Slows brute force: after a few wrong secrets each attempt pauses first.
+    /// After a few wrong recovery keys each attempt pauses first. A key of
+    /// 12 words or 24 characters is not guessed: the pause only keeps a
+    /// loop of the screen from spinning the KDF.
     pub(crate) async fn throttle(&self) {
         let failed = *self.failed_attempts.lock().unwrap();
         if failed >= FAIL_FREE_ATTEMPTS {
@@ -80,12 +83,6 @@ impl Session {
     /// The right secret came: the wrong ones before it are forgotten.
     pub(crate) fn forgive(&self) {
         *self.failed_attempts.lock().unwrap() = 0;
-    }
-
-    /// Wrong secrets in a row.
-    #[cfg(test)]
-    pub(crate) fn failures(&self) -> u32 {
-        *self.failed_attempts.lock().unwrap()
     }
 
     /// The user was last active `ago` before now.

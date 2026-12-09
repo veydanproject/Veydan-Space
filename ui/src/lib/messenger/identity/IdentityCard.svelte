@@ -10,6 +10,8 @@
   import { messengerStore } from '../store.svelte';
   import { messengerError, type MessengerIdentity } from '../api';
   import CopyField from './CopyField.svelte';
+  import { pqStore } from '../pq/pqStore.svelte';
+  import { goneCopy } from '../pq/logic';
 
   interface Props { identity: MessengerIdentity }
   let { identity }: Props = $props();
@@ -22,8 +24,14 @@
   let exported = $state('');
 
   const locked = $derived(!messengerStore.secretsUnlocked);
+  /** The protection key leaves with the key (D19): whether a copy of it is kept, as the status says now (row 24). */
+  const gone = $derived(goneCopy(pqStore.status));
 
-  function open(p: Panel) { panel = p; error = ''; exported = ''; exportPassword = ''; }
+  function open(p: Panel) {
+    panel = p; error = ''; exported = ''; exportPassword = '';
+    // A backup made a moment ago counts: the copies are read again before the warning is read.
+    if (p === 'delete') pqStore.reload().catch(() => {});
+  }
 
   async function doExport() {
     error = '';
@@ -80,7 +88,14 @@
     </div>
   {:else if panel === 'delete'}
     <div class="panel">
-      <p class="warn">{$t('msg_id_delete_warning')}</p>
+      <div class="warn">
+        <p>{$t('msg_id_delete_warning')}</p>
+        {#if gone === 'kept'}
+          <p>{$t('msg_pq_gone_kept')}</p>
+        {:else if gone === 'none'}
+          <p>{$t('msg_pq_gone_none')} {$t('msg_id_delete_pq_export')}</p>
+        {/if}
+      </div>
       {#if error}<Notice tone="danger">{error}</Notice>{/if}
       <div class="actions end">
         <button class="btn btn-ghost" disabled={busy} onclick={() => open('none')}>{$t('common_back')}</button>
@@ -111,9 +126,11 @@
     border-top: 1px solid var(--border); padding-top: var(--sp-3);
   }
   .warn {
+    display: flex; flex-direction: column; gap: var(--sp-2);
     margin: 0; font-size: var(--fs-sm); color: var(--text-body);
     background: var(--danger-bg); border-radius: var(--radius-md); padding: var(--sp-2) var(--sp-3);
   }
+  .warn p { margin: 0; }
   .field { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); }
   .field span { color: var(--text-2); font-size: var(--fs-sm); font-weight: var(--fw-bold); }
   .field input {

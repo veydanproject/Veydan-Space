@@ -10,14 +10,19 @@
   import CustomSelect from '$lib/core/ui/CustomSelect.svelte';
   import { appLock } from '$lib/core/lock/store.svelte';
   import { registry } from '$lib/core/registry';
-  import { t, type TranslationKey } from '$lib/core/i18n';
+  import { t } from '$lib/core/i18n';
   import { formatError } from '$lib/core/utils';
   import { passwordErrorKey } from '$lib/core/password-error';
   import { lockInputAttrs, lockSecretIssue } from '$lib/core/lock/secret';
+  import { offersOwnRecoveryKey, offersVaultReset, showsHeldCard } from '$lib/core/lock/gate';
+  import { keepsKeys, resetConfirmKeys, resetIfStillMismatched, resetReady } from '$lib/core/lock/reset';
+  import { asksRecoveryFirst } from '$lib/core/lock/rescue';
   import { isMobile } from '$lib/core/platform';
   import type { LockKind } from '$lib/core/types';
   import LockSecretFields from './LockSecretFields.svelte';
   import RecoveryKeyCard from './RecoveryKeyCard.svelte';
+  import RecoveryHeldCard from './RecoveryHeldCard.svelte';
+  import LockRescue from './LockRescue.svelte';
 
   const TIMEOUTS = [0, 1, 5, 15, 30, 60];
 
@@ -31,11 +36,16 @@
   /** Set right after a key is created; the card replaces the form until acknowledged. */
   let recoveryCode = $state<string | null>(null);
   let recoveryTitle = $state<string | undefined>(undefined);
+  /** The lock was turned on and made no key: the words of the Cloud hold its recovery (`recovery_held`). */
+  let heldCard = $state(false);
+  /** The person's word, before a reset, that the recovery key of the vault is not to be had (`recovery_unused`). */
+  let saidNoRecovery = $state(false);
 
   const enabled = $derived(appLock.status.enabled);
   const currentAttrs = $derived(lockInputAttrs(appLock.status.kind));
   const secretValid = $derived(lockSecretIssue(kind, password, confirm) === null);
   const canSave = $derived(secretValid && (!enabled || current.length > 0));
+  const asksRecovery = $derived(asksRecoveryFirst(appLock.status));
 
   let synced = false;
   $effect(() => {
@@ -73,6 +83,7 @@
 
   const save = () =>
     run(async () => {
+      const wasEnabled = enabled;
       const code = await appLock.setSecret(
         { password: password.trim(), kind, hint: hint.trim() || null },
         current || undefined,
@@ -80,6 +91,8 @@
       if (code) {
         recoveryTitle = undefined;
         recoveryCode = code;
+      } else if (showsHeldCard({ recoveryHeld: appLock.status.recovery_held, madeKey: code, wasEnabled })) {
+        heldCard = true;
       }
     });
 
@@ -95,25 +108,46 @@
     run(() => appLock.setTimeout(Number(v)));
 
   /**
-   * Last resort when the synced vault cannot be opened: the module that owns
-   * the key's data (pass) deletes it, the lock stays. The messenger's key on
-   * this device is under the same key and goes too: the confirmation adds
-   * what each module says it loses (`ModuleDef.vaultResetNote`, platform-spec 8).
+   * Last resort when the synced vault cannot be opened: a new key under the same lock. The module that owns
+   * the key's data (pass) deletes the saved passwords no key at hand reads — on every device: the deletes sync;
+   * what a key at hand reads moves to the new key, and so does every key the other modules keep under the lock,
+   * or the backend refuses the whole (`secrets_unread`). So the confirmation names no module's loss: the module
+   * notes (`ModuleDef.vaultResetNote`, platform-spec 8) are for the give-up and the demo data
+   * (`resetConfirmKeys`). Not offered while the boxes hold values nothing reads now (`offersVaultReset`): the
+   * notice of the mismatch stays, the way on is the recovery key. Where the reset would ask about the recovery
+   * key (`asks_recovery`: the vault has one and this session does not hold the key of the vault), the form says
+   * it opens the vault without a reset, offers to lock now (the recovery key is used on the lock screen) and
+   * asks the person to say it is not to be had, as the give-up does (`asksRecoveryFirst`, `recovery_unused`). Once the person said yes the status is read again, and the
+   * reset goes only while it is still offered (`resetIfStillMismatched`); the backend refuses a vault the lock
+   * opens (`ERR_NOT_MISMATCH`) whatever the screen read.
    */
   const vaultReset = registry.active.find((m) => m.vaultReset)?.vaultReset;
-  const resetNotes = registry.active.flatMap((m) => (m.vaultResetNote ? [m.vaultResetNote] : []));
+  /** Locks now: the recovery key is used on the lock screen, which the form names (`pw_reset_recovery`). */
+  const lockNow = () => run(() => appLock.lock());
   const resetVault = () =>
     run(async () => {
       if (!vaultReset) return;
-      const text = [$t('pw_reset_confirm'), ...resetNotes.map((key) => $t(key as TranslationKey))].join('\n\n');
-      if (!(await ask({ title: $t('pw_reset'), message: text, confirmLabel: $t('pw_reset') }))) return;
-      await vaultReset(current);
-      await appLock.refresh();
+      const text = resetConfirmKeys(keepsKeys(registry)).map((key) => $t(key)).join('\n\n');
+      try {
+        await resetIfStillMismatched({
+          confirm: () => ask({ title: $t('pw_reset'), message: text, confirmLabel: $t('pw_reset') }),
+          status: async () => {
+            await appLock.refresh();
+            return appLock.status;
+          },
+          hasReset: true,
+          reset: () => vaultReset(current, saidNoRecovery),
+        });
+      } finally {
+        await appLock.refresh();
+      }
     });
 </script>
 
 {#if recoveryCode}
   <RecoveryKeyCard code={recoveryCode} title={recoveryTitle} ondone={() => (recoveryCode = null)} />
+{:else if heldCard}
+  <RecoveryHeldCard written={appLock.status.has_recovery} ondone={() => (heldCard = false)} />
 {:else}
   <!-- Off: the warning, then one card of the new secret, the enable at its foot. On: a card of the current
        secret and the new one (the disable on the left of its foot, the save on the right), then a card of
@@ -179,7 +213,9 @@
           <span class="words">
             <span class="title">{$t('settings_lock_recovery')}</span>
             <strong class="kind" class:missing={!appLock.status.has_recovery}>
-              {#if appLock.status.recovery_version === 2}
+              {#if appLock.status.recovery_held && !appLock.status.has_recovery}
+                {$t('settings_lock_recovery_held_none')}
+              {:else if appLock.status.recovery_version === 2}
                 {$t('settings_lock_recovery_words')}
               {:else if appLock.status.recovery_version === 1}
                 {$t('settings_lock_recovery_code')}
@@ -189,7 +225,9 @@
             </strong>
             <!-- The Recovery Key of 12 words is reissued only by the cloud (platform-spec 8.1): the escrow and the shares follow it. -->
             <span class="sub">
-              {#if appLock.status.recovery_version === 2}
+              {#if appLock.status.recovery_held}
+                {appLock.status.has_recovery ? $t('settings_lock_recovery_held_hint') : $t('settings_lock_recovery_held_none_hint')}
+              {:else if appLock.status.recovery_version === 2}
                 {$t('settings_lock_recovery_v2_hint')}
               {:else if appLock.status.recovery_version === 1}
                 {$t('settings_lock_recovery_v1_hint')}
@@ -198,7 +236,7 @@
               {/if}
             </span>
           </span>
-          {#if appLock.status.recovery_version !== 2}
+          {#if offersOwnRecoveryKey({ recoveryHeld: appLock.status.recovery_held, version: appLock.status.recovery_version })}
             <button type="button" class="btn btn-ghost" disabled={busy || !current} onclick={regenerate}>
               {$t('settings_lock_recovery_new')}
             </button>
@@ -211,13 +249,26 @@
           <Icon name="alert-triangle" size={18} />
           <span class="mismatch-words">
             <span>{$t('pw_err_mismatch')}</span>
-            <button class="reset" type="button" disabled={busy || !current} onclick={resetVault}>
-              {$t('pw_reset')}
-            </button>
+            {#if appLock.status.reset_carries}<span class="carries">{$t('pw_reset_carries')}</span>{/if}
+            {#if offersVaultReset({ hasReset: !!vaultReset, vault: appLock.status.vault, secretsUnread: appLock.status.secrets_unread, resetCarries: appLock.status.reset_carries, unsupported: appLock.status.unsupported })}
+              {#if asksRecovery}
+                <span class="carries">{$t('pw_reset_recovery')}</span>
+                <!-- The way to the lock screen and its «Forgot PIN or password?»: the phone has no other. -->
+                <button class="reset lock-now" type="button" disabled={busy} onclick={lockNow}>{$t('cmd_app_lock')}</button>
+                <label class="check">
+                  <input type="checkbox" bind:checked={saidNoRecovery} disabled={busy} />
+                  <span>{$t('lock_giveup_no_recovery')}</span>
+                </label>
+              {/if}
+              <button class="reset" type="button" disabled={busy || !resetReady({ current, asksRecovery, saidNoRecovery })} onclick={resetVault}>
+                {$t('pw_reset')}
+              </button>
+            {/if}
           </span>
         </div>
       {/if}
     {/if}
+    <LockRescue />
   </div>
 {/if}
 
@@ -282,7 +333,11 @@
     text-decoration: underline;
     cursor: pointer;
   }
+  .carries { font-size: var(--fs-sm); color: var(--text-2); }
+  .check { display: flex; align-items: flex-start; gap: var(--sp-2); font-size: var(--fs-sm); line-height: var(--lh-snug); cursor: pointer; color: var(--text-body); }
+  .check input { margin-top: 1px; }
   .reset:disabled { opacity: 0.45; cursor: default; }
+  .reset.lock-now { color: var(--accent-text); }
   .lock-field.pin { -webkit-text-security: disc; }
   .mobile .lock-field { height: auto; min-height: var(--sp-12); font-size: var(--fs-md); }
   .mobile .foot { flex-direction: column-reverse; align-items: stretch; }

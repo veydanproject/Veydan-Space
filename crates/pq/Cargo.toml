@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 Veydan Project
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
+
+[package]
+name = "veydan-pq"
+description = "Post-quantum protection of Veydan: the secret of an account and the keys derived from it, the ML-KEM-768 key, the hybrid seal to a person (secp256k1 ECDH and ML-KEM-768) for the outer layer of a gift wrap and for the envelope of a group key, the content of the key record"
+version = "0.1.0"
+edition = "2021"
+authors = ["Veydan Project"]
+license-file = "../../LICENSE"
+publish = false
+
+# A pure crate (internal/pq-plan.md §3, internal/messenger-wire.md §2a): no
+# crate of the repository, no nostr, no Tauri, no network. The messenger,
+# the Bot SDK and the servers take the same code, and the formats are
+# tested without the app.
+[dependencies]
+# ML-KEM-768 (FIPS 203): the key from its seed, encapsulation,
+# decapsulation, the check of an encapsulation key. Formally verified
+# (hax, F*), pure Rust; a version 0.0.x names one release exactly.
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+# The classical half: ECDH on secp256k1 exactly as NIP-44 computes it, the
+# same crate and version as nostr and crates/recovery.
+secp256k1 = "0.30"
+# The combiner (HKDF-SHA256) and the body of NIP-44 v2 (ChaCha20,
+# HMAC-SHA256) under the key the combiner gives.
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+chacha20 = { version = "0.9", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+# The system random source: the secret, the randomness of an
+# encapsulation, nonces, one-time keys.
+getrandom = "0.3"
+base64 = "0.22"
+# The content of the key record.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+hex = "0.4"
+# The second implementation of ML-KEM-768 (AWS-LC, the one the TLS of the
+# apps runs on): each side encapsulates to the other.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+# The NIP-44 v2 the products run: its payloads against the body of this
+# crate, its refusal of a hybrid content.
+nostr = { version = "0.45", default-features = false, features = ["std", "nip44"] }

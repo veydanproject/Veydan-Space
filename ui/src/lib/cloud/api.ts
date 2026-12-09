@@ -7,6 +7,7 @@
 // deletion of the account.
 
 import { call, mockCommand } from '$lib/core/api';
+import { formatError } from '$lib/core/utils';
 
 /** The state of an account (services/cloud/spec/cloud-api.md 2.4). */
 export type CloudAccountState = 'free' | 'paid' | 'grace' | 'suspended';
@@ -24,6 +25,8 @@ export interface CloudRecoveryInfo {
   k: number | null;
   n: number | null;
   generation: number | null;
+  /** The deal recorded with the config (vcloud 0.4.2); absent from an older vcloud. */
+  deal?: string;
 }
 
 /** The plan that starts when the current one ends (cloud-api.md 4.3 `next`). */
@@ -80,6 +83,8 @@ export interface CloudKeptAccount {
   last_seen_at: number | null;
   /** When this device last heard the account from the server. */
   refreshed_at: number;
+  /** Whether trusted people are configured (`recovery.configured`); absent in a kept account of before. */
+  trusted?: boolean | null;
 }
 
 /** A price of a plan (cloud-api.md 4.5): the amount in the minor units of the currency, for `period_days`. */
@@ -180,9 +185,18 @@ export function isCloudError(e: unknown): e is CloudError {
 /** The storage of the vault an escrow or a link names is not within reach of this device (cloud-recovery.md §7). */
 export const VAULT_UNREACHABLE = 'vault_unreachable';
 
-/** Any rejection as a `CloudError`; one that is not keeps its text under `code` `unknown`. */
+/**
+ * Any rejection as a `CloudError`. An error of the app that carries its
+ * code alone (`AppError`: `secrets_unread`, `vault_locked`, …) keeps the
+ * code, with the words the core has for it or the code itself as its
+ * message — never «[object Object]»; anything else keeps its text under
+ * `code` `unknown`.
+ */
 export function asCloudError(e: unknown): CloudError {
   if (isCloudError(e)) return { code: e.code, message: e.message, request_id: e.request_id ?? null };
+  if (typeof e === 'object' && e !== null && typeof (e as { code?: unknown }).code === 'string') {
+    return { code: (e as { code: string }).code, message: formatError(e), request_id: null };
+  }
   return { code: 'unknown', message: e instanceof Error ? e.message : String(e), request_id: null };
 }
 
@@ -201,12 +215,29 @@ export interface CloudDeleteRequest {
   revokeShares: boolean;
 }
 
-/** The Recovery Key as `cloud_recovery_key_show_once` and `…_reissue` hand it out, once. */
+/**
+ * The Recovery Key as `cloud_recovery_key_show_once` and `…_reissue` show it. The words are
+ * prepared, not in force yet: the old ones stand until `cloud_recovery_key_confirm`, and asked
+ * again before it the same words come.
+ */
 export interface CloudRecoveryKeyIssued {
   /** The 12 words, one space between. */
   words: string;
   generation: number;
+  /** The trusted people of this device went stale in this reissue, and why (round 11); absent otherwise. */
+  trustees_stale?: CloudStaleReason;
+  /** Names these very words: `cloud_recovery_key_confirm` and `…_cancel` act on the words of this token alone. */
+  token: string;
 }
+
+/** `lock_words` of `cloud_recovery_status`. */
+export type CloudLockWords = 'no_lock' | 'under' | 'none' | 'other' | 'unknown';
+/**
+ * `lock_words_wait` of `cloud_recovery_status`. `not_confirmed`: the account does not confirm yet that the words of this
+ * device are its words in force (the app looks again by itself). `other_escrow`: another set of words of the account
+ * is kept beside them, and only new words make one set again (row 168).
+ */
+export type CloudLockWordsWait = 'no_key_here' | 'words_wait' | 'not_confirmed' | 'other_escrow' | 'offline';
 
 /** The answer of `cloud_recovery_status`: what this device knows of the Recovery Key. */
 export interface CloudRecoveryKeyStatus {
@@ -217,6 +248,69 @@ export interface CloudRecoveryKeyStatus {
   escrow_written_at: number | null;
   /** The recovery wrap of the lock: 1 a code, 2 the words, null without. */
   lock_recovery_version: 1 | 2 | null;
+  /**
+   * Whether the words of the account open the lock of this device: `no_lock`; `under` they do; `none` the lock has
+   * no second wrap yet (`lock_words_wait` says what the app waits for); `other` the lock is under other words than
+   * those in force (the way on is new words, `cloud_recovery_key_reissue`); `unknown` this device cannot tell.
+   * Absent from an older backend.
+   */
+  lock_words?: CloudLockWords;
+  /** With `lock_words: none`, why the wrap is not written, when known. */
+  lock_words_wait?: CloudLockWordsWait | null;
+  /**
+   * The escrow of the words in force carried the secret of the account while shares of the words are, or may be,
+   * with trusted people: new words «for the trusted people» are needed before people are set up (D25). Not an alarm:
+   * shown on entering the settings of the trusted people only.
+   */
+  shares_need_reissue?: boolean;
+  /** An escrow with the secret stood under the words in force while shares of them are, or were, out. */
+  escrow_exposed_to_shares?: boolean;
+  /** What stands at the address of the words does not open with them and this device may not write over it. */
+  escrow_unreadable?: boolean;
+  /** Why this device writes the escrow without the secret it holds: `shares`, `answers`, `shares_unknown`, `set_before_protection`. */
+  escrow_pq_withheld?: string | null;
+  /** This device is to be confirmed: it writes no escrow until it is. */
+  escrow_blocked?: boolean;
+  /** New words were shown here and are not in force yet: the old ones (or none) still are. */
+  words_prepared: boolean;
+  /** While `words_prepared`: the token of those words, sent as `again` with the call that shows them once more. Absent from an older backend. */
+  words_token?: string | null;
+  /** The person confirmed them (`cloud_recovery_key_confirm`) and the app is still putting them in force; false while they wait for that word. */
+  words_confirmed: boolean;
+  /**
+   * While `words_confirmed`: the code the last try to put them in force ended with. `shares_not_acked` or a word
+   * of the network finishes by itself; `reissue_secret_needed`, `recovery_reissue_first`, `pq_needs_confirm` and
+   * `escrow_full` need the person, and so does `reissue_confirm_again` (the words are shown and confirmed once
+   * more). Absent after a try that has not failed.
+   */
+  words_confirmed_stuck?: string | null;
+  /** Unix seconds since when the tries of this confirmation end with `words_confirmed_stuck`: what «finishes by itself» for longer than a day needs the person. */
+  words_confirmed_stuck_since?: number | null;
+  /**
+   * Unix seconds of the first try that ended because the trusted people did not answer (`shares_not_acked`), and of
+   * the latest one. Kept through tries that ended on the network; absent once the people answered or were turned
+   * off. A day or more apart: the row says that the people do not answer (`peopleSilent`).
+   */
+  words_confirmed_people_since?: number | null;
+  words_confirmed_people_last?: number | null;
+  /**
+   * While `words_confirmed`: the copy for recovery of these words took the place of every other one of the account
+   * (or the request that does so left): the old words may open nothing any more, `cloud_recovery_key_cancel` is
+   * refused with `reissue_pending`, and only the lock is left to follow. Absent from an older backend.
+   */
+  words_final?: boolean;
+  /**
+   * This device learnt that its words were replaced on another device: it keeps no copy for recovery of them any
+   * more, and a reissue is refused with `issued_elsewhere` unless sent `anyway`. Absent from an older backend.
+   */
+  replaced_elsewhere?: boolean;
+}
+
+/** The answer of `cloud_recovery_key_confirm`: the words shown are in force. */
+export interface CloudRecoveryKeyConfirmed {
+  generation: number;
+  /** As in `CloudRecoveryKeyIssued`, found at the confirmation. */
+  trustees_stale?: CloudStaleReason;
 }
 
 /** Where a restore from the 12 words stands (event `cloud://restore`). */
@@ -257,15 +351,199 @@ export interface CloudPeeked {
   lock: boolean;
 }
 
+/** Why the vault is not closed against whoever computes the nsec later (cloud-recovery.md 14.6). */
+export type CloudVaultExposed = 'passphrase_v1' | 'rewrapped_only' | 'escrow_shares' | 'pq_reset' | 'origin_unverified';
+
+/** Where a re-creation of the vault stands (14.5); `none` when this device runs none and another one does (`elsewhere`). */
+export type CloudVaultMoveStage = 'made' | 'carrying' | 'switched' | 'deleting' | 'ended' | 'none';
+
+/** Why a re-creation waits; it goes on by itself, or by a new start, once the reason is gone. */
+export type CloudVaultMovePause =
+  | 'quota'
+  | 'read_only'
+  | 'offline'
+  | 'locked'
+  | 'no_identity'
+  | 'key_unreadable'
+  | 'log_broken'
+  | 'not_holder'
+  | 'elsewhere'
+  | 'not_verified'
+  | 'escrow_behind'
+  | 'escrow_refused'
+  | 'not_converging'
+  | 'old_in_use'
+  | 'successor_closed'
+  | 'keys_lost';
+
+/** What lifts a pause that does not go by itself (14.6): `cancel` with `not_converging`, with `not_holder` before the switch and with `keys_lost` at any stage; `confirm_device` with `successor_closed` on a device that does not hold the secret the relays name now (none on the holder: only leaving the sync ends it). */
+export type CloudVaultMoveWayOut = 'recovery_key_reissue' | 'cancel' | 'confirm_device';
+
+/** Why a course ended on this device (`stage = ended`); dismissed by `vaultMoveCancel()`. */
+export type CloudVaultMoveEnded = 'left' | 'not_cloud' | 'superseded';
+
+/** The warning of the sync settings: the vault of a protected account is not closed. */
+export type CloudVaultWarning = 'vault_v1' | 'vault_rewrapped' | 'vault_exposed';
+
+/** What lifts the warning: make the vault anew; issue the twelve words anew first (shares of those in force are, or may be, out); confirm this device first (it holds no secret of the account). None: nothing this device can do now (it keeps no words, a re-creation runs, it is not the holder now, or its own storage). */
+export type CloudVaultRemedy = 'recreate' | 'reissue_words' | 'confirm_device';
+
+/** Why the vault does not open on this device (14.6); other words may come from a newer backend. */
+export type CloudVaultWhyNot =
+  | 'needs_confirm'
+  | 'other_secret'
+  | 'newer'
+  | 'unreachable'
+  | 'downgraded'
+  | 'moved'
+  | 'rolled_back'
+  | 'started_anew'
+  | (string & {});
+
+/** `move` of the vault status: the re-creation this device runs, or that another one does (`elsewhere`). */
+export interface CloudVaultMove {
+  stage: CloudVaultMoveStage;
+  /** Objects and log files carried, and about how many there are. */
+  done: number;
+  total: number;
+  paused: CloudVaultMovePause | null;
+  /** A catalogue of a re-creation of another device is on the server. */
+  elsewhere: boolean;
+  /** When the old vault is deleted, unix seconds; after the switch. */
+  delete_at: number | null;
+  way_out?: CloudVaultMoveWayOut | null;
+  ended?: CloudVaultMoveEnded | null;
+  /** The reasons of the check, with `not_verified` and `not_converging`; what refused the write of the escrow, with `escrow_refused` (no `way_out`: new words do not mend it). */
+  why?: string | null;
+}
+
+/** The answer of `cloud_vault_status`, `cloud_vault_move_start` and `cloud_vault_move_cancel` (14.6). */
+export interface CloudVaultStatus {
+  storage: 'none' | 'cloud' | 'own';
+  vault: 'none' | 'own' | 'v1' | 'rewrapped' | 'v2' | 'unknown';
+  opens: boolean;
+  why_not: CloudVaultWhyNot | null;
+  /** The vault is closed against whoever computes the nsec later. */
+  closed: boolean;
+  exposed: CloudVaultExposed[];
+  generation: number;
+  since: number;
+  move: CloudVaultMove | null;
+  /** The vault before a re-creation is still on the server. */
+  old_left: boolean;
+  /** The server counts a vault in a catalogue: a re-creation may start. */
+  server_ready: boolean;
+  /** The warning of the sync settings: the vault of a protected account is not closed (offer to make it anew). */
+  warning?: CloudVaultWarning | null;
+  remedy?: CloudVaultRemedy | null;
+  /** Joined under the passphrase of before while the relays were silent (14.2). */
+  pq_unverified?: boolean;
+  /** With `why_not = downgraded`: the sha256 of the manifest refused, for `accept_v1`. */
+  refused_manifest?: string | null;
+  /** An escrow of the twelve words was read as written over by an app of an older build, which names the vault before a re-creation (14.3): that vault is not deleted (`move.paused = escrow_behind`) until the words are issued anew or `cloud_vault_old_build_gone` is called. */
+  escrow_old_build?: boolean;
+  /** A vault of the first kind (v1) waits for a copy of the key outside this device before it is locked under that key. */
+  rewrap_waits_copy?: boolean;
+  /** A vault started anew (14.13): this device's start, another device's (`elsewhere`), or whether a start is offered. */
+  anew?: CloudAnew | null;
+}
+
+/** Where a start anew stands (`anew.stage`). */
+export type CloudAnewStage = 'none' | 'made' | 'switched' | 'deleting' | 'elsewhere';
+
+/** What «delete the old vault anyway» may lose (`way_out.may_lose`). */
+export type CloudMayLose = 'rows_not_pulled' | 'files_not_downloaded';
+
+/** A device that left its mark in the old vault. `name` is empty today; `at` 0 means the mark did not read. */
+export interface CloudAnewMark {
+  device: string;
+  at: number;
+  name?: string | null;
+}
+
+/** What the screen of «delete the old vault anyway» shows (14.13); `read_at` is sent back as `readAt`. */
+export interface CloudAnewWayOut {
+  word: string;
+  marks: CloudAnewMark[];
+  written_after: boolean;
+  may_lose: CloudMayLose[];
+  read_at: number;
+}
+
+/** `anew` of the vault status (cloud-recovery.md 14.6, 14.13). */
+export interface CloudAnew {
+  stage: CloudAnewStage;
+  /** A start is offered: every fact was read now and none stands against it. */
+  offered?: boolean;
+  /** Why it is not offered: an `anew_*` or `vault_*` word. */
+  why_not?: string | null;
+  /** The sha256 of the manifest that would be replaced: the `manifest` of the command. */
+  manifest?: string | null;
+  /** `stands`: an escrow of the 12 words is on the server and the start needs `wordsLost`. */
+  escrow?: 'none' | 'stands' | null;
+  watch_until?: number | null;
+  last_write_at?: number | null;
+  /** When the start was made, unix seconds. */
+  at?: number;
+  /** When the old vault is deleted; with `elsewhere`, until when the start is taken back. */
+  delete_at?: number;
+  old_left?: boolean;
+  /** Why the course waits: a word of the move's pauses (`old_in_use` among them). */
+  paused?: CloudVaultMovePause | null;
+  can_undo?: boolean;
+  way_out?: CloudAnewWayOut | null;
+}
+
 export const cloudApi = {
   status: () => call<CloudStatus>('cloud_status'),
+  /** Where the sync vault stands: closed or why not, and its re-creation. */
+  vaultStatus: () => call<CloudVaultStatus>('cloud_vault_status'),
+  /** Makes the vault anew under the secret of the account (14.5); refusals are `vault_*` codes. */
+  vaultMoveStart: () => call<CloudVaultStatus>('cloud_vault_move_start'),
+  /** The person's word that the device of an older build (`escrow_old_build`) is updated or gone; answers the status (14.3). */
+  vaultOldBuildGone: () => call<CloudVaultStatus>('cloud_vault_old_build_gone'),
+  /** Cancels the re-creation of this device before its switch, or with `elsewhere` takes away the one another device left. */
+  vaultMoveCancel: (elsewhere = false) => call<CloudVaultStatus>('cloud_vault_move_cancel', { elsewhere }),
+  /**
+   * Starts the vault anew where nothing opens it (14.13). `manifest`: `anew.manifest` of the status shown;
+   * `noOtherDevice`: the person's word that no device of theirs that syncs is left; `wordsLost`: their word that the
+   * 12 words are lost, asked for when `anew.escrow` is `stands`.
+   */
+  vaultStartAnew: (manifest: string, noOtherDevice: boolean, wordsLost = false) =>
+    call<CloudVaultStatus>('cloud_vault_start_anew', { manifest, noOtherDevice, wordsLost }),
+  /** Takes a start anew back on the device that made it, while the old vault lies there. `dropNew`: drop what another device wrote into the new one. */
+  vaultStartAnewUndo: (dropNew = false) => call<CloudVaultStatus>('cloud_vault_start_anew_undo', { dropNew }),
+  /** Deletes the old vault though a device holds it or something was written there; `readAt` is `way_out.read_at` of the status shown. */
+  vaultStartAnewDeleteOld: (readAt: number) => call<CloudVaultStatus>('cloud_vault_start_anew_delete_old', { confirm: true, readAt }),
   recoveryStatus: () => call<CloudRecoveryKeyStatus>('cloud_recovery_status'),
-  /** The first setup of recovery: the words come once. `current` is the secret of the lock. `anyway` issues although the key was issued on another device (`issued_elsewhere`). */
-  recoveryKeyShowOnce: (current: string | null, anyway = false) =>
-    call<CloudRecoveryKeyIssued>('cloud_recovery_key_show_once', { current, anyway }),
-  /** A new Recovery Key in place of the one in force, all or nothing. */
-  recoveryKeyReissue: (current: string | null, anyway = false) =>
-    call<CloudRecoveryKeyIssued>('cloud_recovery_key_reissue', { current, anyway }),
+  /**
+   * The first setup of recovery: the words are shown and wait for `recoveryKeyConfirm`. `current` is the secret of
+   * the lock. `anyway` is the person's word to issue anew, after a refusal `issued_elsewhere` (the key was issued on
+   * another device: vcloud says so, or the storage holds a copy this device knows nothing of).
+   */
+  recoveryKeyShowOnce: (current: string | null, anyway = false, again: string | null = null) =>
+    call<CloudRecoveryKeyIssued>('cloud_recovery_key_show_once', { current, anyway, again }),
+  /**
+   * New words in place of the ones in force: shown, and in force only after `recoveryKeyConfirm`. Refused with
+   * `escrow_full` (the storage holds two copies of the account already: another device has words of its own) or
+   * `issued_elsewhere` (the words of this device were replaced on another one) until sent `anyway`.
+   *
+   * `again` (here and in `recoveryKeyShowOnce`): the `words_token` of the status, when the call is «show the words
+   * that wait once more». Those very words come back; when they wait no more (they were put in force meanwhile, or
+   * given up) the answer is `reissue_not_prepared`, no other words are made, and the screen reads the status again.
+   */
+  recoveryKeyReissue: (current: string | null, anyway = false, again: string | null = null, forShares = false) =>
+    call<CloudRecoveryKeyIssued>('cloud_recovery_key_reissue', { current, anyway, again, forShares }),
+  /**
+   * The words of `token` are written down: only now they replace the old ones. A confirmation that
+   * cannot end at once stays the person's word and is carried on by the app; asked again, it goes on.
+   * `reissue_not_prepared`: these are not the words that wait. `reissue_secret_needed`: the lock
+   * changed since they were shown — they are shown again with its secret (`current` may carry it).
+   */
+  recoveryKeyConfirm: (token: string, current: string | null = null) =>
+    call<CloudRecoveryKeyConfirmed>('cloud_recovery_key_confirm', { token, current }),
+  /** The words not in force yet are given up — those of `token`, or whichever wait; the old ones stay in force. */
+  recoveryKeyCancel: (token: string | null = null) => call<void>('cloud_recovery_key_cancel', { token }),
   /**
    * A clean install and the 12 words: the account restored in the order of §7.
    * `withoutVault` is the answer to `vault_unreachable`: the identity and the lock alone.
@@ -381,11 +659,34 @@ mockCommand('cloud_recovery_status', {
   generation: 0,
   escrow_written_at: null,
   lock_recovery_version: null,
+  words_prepared: false,
+  words_confirmed: false,
 } satisfies CloudRecoveryKeyStatus);
 mockCommand('cloud_recovery_key_show_once', refuse);
 mockCommand('cloud_recovery_key_reissue', refuse);
+mockCommand('cloud_recovery_key_confirm', refuse);
+mockCommand('cloud_recovery_key_cancel', refuse);
 mockCommand('cloud_restore_peek', refuse);
 mockCommand('cloud_restore_with_words', refuse);
+mockCommand('cloud_vault_status', {
+  storage: 'none',
+  vault: 'none',
+  opens: false,
+  why_not: null,
+  closed: false,
+  exposed: [],
+  generation: 0,
+  since: 0,
+  move: null,
+  old_left: false,
+  server_ready: false,
+} satisfies CloudVaultStatus);
+mockCommand('cloud_vault_start_anew', refuse);
+mockCommand('cloud_vault_start_anew_undo', refuse);
+mockCommand('cloud_vault_start_anew_delete_old', refuse);
+mockCommand('cloud_vault_move_start', refuse);
+mockCommand('cloud_vault_move_cancel', refuse);
+mockCommand('cloud_vault_old_build_gone', refuse);
 
 // ── Social Recovery (cloud-recovery.md §8, stage C5) ─────────────────────
 
@@ -407,6 +708,8 @@ export interface CloudTrustee {
   acked_at: number | null;
   /** The last pong with «have»: «проверено N дней назад». */
   checked_at: number | null;
+  /** Their share has not left yet: the pass sends it. */
+  owed: boolean;
 }
 
 /** The answer of `cloud_trustees_status`, and the payload of `cloud://trustees`. */
@@ -419,7 +722,14 @@ export interface CloudTrustees {
   acked: number;
   alive: number;
   checked_at: number | null;
+  /** Another device of the owner set people up above this set: nothing of it is sent from here. */
+  stale: boolean;
+  /** Why it is stale (round 11): another device dealt above it, or the recovery was turned off elsewhere; round 12: or «Выключить» on this device got no answer and is not finished. */
+  stale_reason?: CloudStaleReason | null;
 }
+
+/** Why a set of trusted people is stale; the words are the task 2е. */
+export type CloudStaleReason = 'superseded' | 'turned_off' | 'turned_off_here';
 
 /** What «Подтвердить восстановление» shows (`cloud_help_lookup`). */
 export interface CloudHelpView {
@@ -468,6 +778,26 @@ export interface CloudRequestView {
   confirmed: CloudConfirmation[];
   attempts: number;
   error: CloudError | null;
+  /** Made from the locked screen of this device: it ends by opening the lock (`cloud_recover_unlock`). */
+  for_lock: boolean;
+  /** How many keys put together were found not to be the key: the copy is read again when it changes. */
+  tried: number;
+  /** Answers that came of another set than the one whose hash vcloud keeps (0 when it keeps none). */
+  other_sets: number;
+}
+
+/** The answer of `cloud_recover_unlock`: the lock of this device is open, the words once more. */
+export interface CloudUnlocked {
+  words: string;
+  /** Whether the server took the close of the request. */
+  closed: boolean;
+}
+
+/** The new secret of the lock a request from the locked screen opens it with. */
+export interface CloudLockSecret {
+  password: string;
+  kind: 'pin' | 'password';
+  hint: string | null;
 }
 
 /** The answer of `cloud_recover_finish`: the account restored, the words once more. */
@@ -507,22 +837,25 @@ export const socialApi = {
   helpLookup: (input: string) => call<CloudHelpView>('cloud_help_lookup', { input }),
   helpConfirm: (spoke: boolean) => call<CloudHelpSent>('cloud_help_confirm', { spoke }),
   helpClose: () => call<void>('cloud_help_close'),
-  recoverStart: (npub: string) => call<CloudRequestView>('cloud_recover_start', { npub }),
+  /** `lock`: from the locked screen of this device, for its lock. */
+  recoverStart: (npub: string, lock = false) => call<CloudRequestView>('cloud_recover_start', { npub, lock }),
   recoverPoll: () => call<CloudRequestView>('cloud_recover_poll'),
   /** The key is together: whether the account has a lock, before anything is written. */
   recoverPeek: () => call<CloudPeeked>('cloud_recover_peek'),
   recoverFinish: (secret: CloudRestoreSecret, withoutVault = false) =>
     call<CloudRecovered>('cloud_recover_finish', { ...secret, withoutVault }),
+  /** The key is together on a request for the lock: the lock opens under the new secret, the words once more. */
+  recoverUnlock: (secret: CloudLockSecret) => call<CloudUnlocked>('cloud_recover_unlock', { ...secret }),
   recoverCancel: () => call<void>('cloud_recover_cancel'),
   alerts: () => call<CloudAlert[]>('cloud_recovery_alerts'),
   cancelRequest: (requestId: string) => call<CloudCancelled>('cloud_recovery_cancel', { requestId }),
   dismissAlert: (id: string) => call<void>('cloud_recovery_alert_dismiss', { id }),
 };
 
-export const NO_TRUSTEES: CloudTrustees = { configured: false, k: 3, n: 5, generation: 0, people: [], acked: 0, alive: 0, checked_at: null };
+export const NO_TRUSTEES: CloudTrustees = { configured: false, k: 3, n: 5, generation: 0, people: [], acked: 0, alive: 0, checked_at: null, stale: false };
 export const IDLE_REQUEST: CloudRequestView = {
   phase: 'idle', npub: null, request_id: null, code: null, link: null, k: 0, n: 0,
-  created_at: null, expires_at: null, confirmed: [], attempts: 0, error: null,
+  created_at: null, expires_at: null, confirmed: [], attempts: 0, error: null, for_lock: false, tried: 0, other_sets: 0,
 };
 mockCommand('cloud_trustees_status', NO_TRUSTEES);
 mockCommand('cloud_contacts_approved', []);
@@ -536,6 +869,7 @@ mockCommand('cloud_recover_start', refuse);
 mockCommand('cloud_recover_poll', IDLE_REQUEST);
 mockCommand('cloud_recover_peek', refuse);
 mockCommand('cloud_recover_finish', refuse);
+mockCommand('cloud_recover_unlock', refuse);
 mockCommand('cloud_recover_cancel', undefined);
 mockCommand('cloud_recovery_alerts', []);
 mockCommand('cloud_recovery_cancel', refuse);

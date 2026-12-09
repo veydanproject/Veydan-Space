@@ -179,6 +179,9 @@ impl Start {
         }
         directory.attach(app.handle().clone());
         app.manage(Core::new(db, data_dir, directory));
+        // What the network asks of this build, from the manifest kept at
+        // the last start: known before any module or page asks.
+        crate::required::manage(app, self.product.id);
 
         let shell = Shell::new(app.handle().clone(), self.product, self.parts);
         tauri::async_runtime::block_on(shell.load_switches(fresh));
@@ -187,18 +190,83 @@ impl Start {
         app.manage(shell);
         crate::lock::start(app, self.key_users);
         app.manage(SyncManager::new(self.sync));
+        // The card of this device in the vault asks the messenger, when the
+        // product has one, at the moment it is written.
+        app.state::<SyncManager>()
+            .set_pq_source(std::sync::Arc::new(crate::sync_card::SeamSource { app: app.handle().clone() }));
         #[cfg(desktop)]
         crate::services::follow_synced_tray_settings(app);
 
         for (id, setup) in self.setups {
             setup(app).map_err(|e| format!("setup of module `{id}` failed: {e}"))?;
         }
+        // A block known from the last start, obeyed at once: the modules
+        // that talk to the network do not start and sync stands still,
+        // until it is lifted; a block obeyed later stops them
+        // (`required::follow`). One change at a time, from here on.
+        let go = crate::required::at_start(app.handle());
+        let turn = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        crate::required::on_still(
+            app.handle(),
+            follow_the_block(app.handle().clone(), turn.clone()),
+        );
         // The cycle carries the data of the modules: it starts once they are
         // set up, whether they are on or off — what is off keeps syncing.
         veydan_sync_host::start(app.handle());
-        // The background work of the modules the user keeps on.
-        tauri::async_runtime::block_on(app.state::<Shell>().start_modules());
+        // A product none of whose modules keeps the manifest asks for it itself.
+        crate::required::run_fetch(app);
+        // The background work of the modules the user keeps on, started
+        // here. Under a block their stop instead, which quiets what a module
+        // left behind the last run (the push handler of a phone), runs off
+        // the setup: a plugin of an iPhone answers on the main thread, which
+        // the setup holds, and an await of it here would never end (the
+        // white page of `ios-main-thread-deadlock`). Nothing under this
+        // `block_on` stops a module, whatever comes meanwhile.
+        if go {
+            tauri::async_runtime::block_on(start_unless_still(app.handle(), &turn));
+        } else {
+            follow_the_block(app.handle().clone(), turn)();
+        }
         Ok(true)
+    }
+}
+
+/// The modules stop when a block comes to stand in place of the app and
+/// start again when it is lifted: one change at a time (`turn`), each doing
+/// what the state is by then.
+fn follow_the_block(
+    app: tauri::AppHandle,
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+) -> Box<dyn Fn() + Send + Sync> {
+    Box::new(move || {
+        let (app, turn) = (app.clone(), turn.clone());
+        tauri::async_runtime::spawn(async move { settle(&app, &turn).await });
+    })
+}
+
+/// The start of the modules at the start of the app: only a start, never a
+/// stop (a block that came meanwhile stops them through
+/// [`follow_the_block`], off the setup), and no wait for the turn: a turn
+/// taken already is a [`settle`] that leaves the modules as the block is,
+/// and may await the main thread this start holds.
+async fn start_unless_still(app: &tauri::AppHandle, turn: &tokio::sync::Mutex<()>) {
+    let Ok(_turn) = turn.try_lock() else {
+        return;
+    };
+    if !crate::required::stands_still(app) {
+        app.state::<Shell>().start_modules().await;
+    }
+}
+
+/// The modules as the block is now: stopped while it stands in place of the
+/// app, the ones on started otherwise.
+async fn settle(app: &tauri::AppHandle, turn: &tokio::sync::Mutex<()>) {
+    let _turn = turn.lock().await;
+    let shell = app.state::<Shell>();
+    if crate::required::stands_still(app) {
+        shell.stop_modules().await;
+    } else {
+        shell.start_modules().await;
     }
 }
 
@@ -343,9 +411,19 @@ fn failed(path: &Path, error: &dyn std::fmt::Display) -> StartError {
 /// when the modules register for sync what the plan of the product does not
 /// hold.
 pub fn run(context: tauri::Context, product: Product, modules: Vec<Module>) {
+    // Before any handshake of any module: the default provider of rustls
+    // for the process, aws-lc-rs with the hybrid post-quantum key exchange
+    // X25519MLKEM768 offered first and X25519 beside it. Two providers are
+    // linked, so rustls would pick none by itself; what takes the default
+    // (reqwest, the updater) takes this one. The websocket of a relay names
+    // its own configuration (messenger_http::tls_config), the hybrid first too.
+    client_tls::install_default();
     // The lines of the modules reach the log of the system on a phone.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::phone_log::redirect();
+    // Said once the log reaches the system's, and checked in a debug build.
+    eprintln!("{}", client_tls::default_line("shell"));
+    debug_assert!(client_tls::default_is_hybrid_first(), "the default TLS provider of the process offers X25519MLKEM768 first");
     let mut context = context;
     #[cfg(desktop)]
     let workdir = match crate::workdir::init(&context.config().identifier) {
@@ -496,9 +574,13 @@ pub fn run(context: tauri::Context, product: Product, modules: Vec<Module>) {
                         crate::links::resumed(_app);
                         crate::shares::resumed(_app);
                         veydan_sync_host::edits::app_moved(true);
+                        crate::required::app_moved(true);
                     }
                     // What was just written leaves before the system stops the app.
-                    tauri::WindowEvent::Suspended => veydan_sync_host::edits::app_moved(false),
+                    tauri::WindowEvent::Suspended => {
+                        veydan_sync_host::edits::app_moved(false);
+                        crate::required::app_moved(false);
+                    }
                     _ => {}
                 }
             }
@@ -598,10 +680,12 @@ mod tests {
             "lock_timeout_set",
             "lock_recovery_regenerate",
             "vault_replaced_keys_open",
+            "vault_replaced_keys_give_up",
             "demo_seed",
             "app_clear_data",
             "sync_set_config",
             "sync_leave",
+            "sync_device_forget",
             "update_open",
             "updater_check",
             "updater_install",

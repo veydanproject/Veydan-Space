@@ -52,7 +52,7 @@ const KEY_TAKE_BACK: &str = "push.take_back";
 /// Tickets kept to take back at most; a gateway gives eight per device.
 const TAKE_BACK_MAX: usize = 64;
 /// The `SecretStore` key of the push key of identity `<pubkey>`.
-const SECRET_PUSH_KEY_PREFIX: &str = "push.key.";
+pub(crate) const SECRET_PUSH_KEY_PREFIX: &str = "push.key.";
 /// Its public half, in the settings: the fingerprint of the handler's
 /// bundle reads it without a secret.
 const KEY_PUSH_KEY_PUB_PREFIX: &str = "push.key_pub.";

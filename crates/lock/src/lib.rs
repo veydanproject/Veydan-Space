@@ -16,6 +16,7 @@
 //! data file, gives its schema steps to whoever opens the file, and tells
 //! what happens through a stream of [`Event`]s.
 
+mod attempts;
 mod crypto;
 mod error;
 mod legacy;
@@ -25,16 +26,19 @@ mod session;
 mod state;
 mod vault;
 
+pub use attempts::Clock;
 pub use crypto::SecretKey;
 pub use error::{Error, Result};
-pub use secrets::SecretBox;
+pub use secrets::{BoxFailure, SecretBox, ERR_KEY_CHANGED, ERR_REPLACED_WAITS};
 pub use vault::{
-    decrypt_field, encrypt_field, key_id, recovery_wrap, store_lock_meta, synced_lock, LockMeta,
-    SyncedLock, DEFAULT_SECRET, ERR_JOIN_OWN_LOCK, ROW_ID,
+    decrypt_field, encrypt_field, key_id, key_id_in, key_row_is, recovery_wrap, store_lock_meta,
+    synced_lock, LockMeta, SyncedLock, DEFAULT_SECRET, ERR_JOIN_OWN_LOCK, ERR_NOTHING_WAITS,
+    ERR_NOT_CONFIRMED, ERR_NOT_MISMATCH, ERR_NO_VAULT, GIVE_UP_WORD, ROW_ID,
 };
 
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
+use attempts::{Attempts, Scope};
 use serde::Serialize;
 use session::Session;
 use sqlx::{Pool, Sqlite, SqliteConnection};
@@ -81,6 +85,19 @@ pub const SCHEMA_STEPS: &[&str] = &[
     // Recovery Key of 12 words (platform-spec 8.1). Synced with the wrap; a
     // row from a client without the column keeps the default.
     "ALTER TABLE password_vault ADD COLUMN recovery_version INTEGER NOT NULL DEFAULT 1",
+    // The lock's own bookkeeping on this device: the generation of the
+    // replaced keys (`vault_replaced_gen`). Local, never synced, no setting
+    // of the app.
+    "CREATE TABLE lock_state (
+            key   TEXT PRIMARY KEY NOT NULL,
+            value INTEGER NOT NULL
+        )",
+    // Who holds the recovery of the row: 0 the lock itself (or nobody says:
+    // every row made before the column), 1 the Recovery Key of the account
+    // — the lock then issues no words of its own (platform-spec 8.1).
+    // Synced with the row; a row from a client without the column keeps
+    // the value this device has.
+    "ALTER TABLE password_vault ADD COLUMN recovery_holder INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// A table as sync carries it: the entity type, the table and its key, the
@@ -94,7 +111,8 @@ pub struct SyncTable {
 
 /// The key row as a sync entity. Part of the frozen vault format: the
 /// columns are those 4.0.7 publishes and reads, plus `recovery_version`
-/// (platform-spec 8.1, 9.5: a column with a default may be added).
+/// and `recovery_holder` (platform-spec 8.1, 9.5: a column with a default
+/// may be added).
 pub const SYNC_TABLE: SyncTable = SyncTable {
     entity: "password_vault",
     table: "password_vault",
@@ -111,6 +129,7 @@ pub const SYNC_TABLE: SyncTable = SyncTable {
         "recovery_salt",
         "recovery_wrapped_key",
         "recovery_version",
+        "recovery_holder",
         "lock_hash",
         "lock_kind",
         "lock_hint",
@@ -192,7 +211,8 @@ pub enum Event {
     /// or replaced keys opened.
     Changed,
     /// The key was replaced by a new one: what the old one encrypted, the
-    /// secret boxes among it, is gone.
+    /// secret boxes among it, is gone — but for what a reset in a mismatch
+    /// carried to the new key ([`Lock::reset`]).
     Reset,
 }
 
@@ -212,6 +232,54 @@ pub struct LockStatus {
     /// Recovery Key of 12 words; `None` without a second wrap. The screen of
     /// the lock labels its field by it (platform-spec 8.1).
     pub recovery_version: Option<u8>,
+    /// The recovery of the lock is held by the Recovery Key of the account
+    /// (`recovery_holder` of the key row, platform-spec 8.1): the account
+    /// has one set of words, the Cloud's, and the lock issues none of its
+    /// own — [`Lock::set`] hands out no words, [`Lock::recovery_regenerate`]
+    /// is refused with [`Error::RecoveryHeld`]. With `has_recovery` false
+    /// the second wrap is not written yet: the module `cloud` of a device
+    /// that holds the key writes it, and until then no words open the
+    /// lock. False in a product whose account has no such key.
+    pub recovery_held: bool,
+    /// This device keeps something nothing open now reads and a key of it
+    /// may still open ([`Lock::secrets_unread`]): a replaced key waits for
+    /// its secret with a value of the boxes or an entry of a module under
+    /// it, or the lock does not open the key of the row (`vault`:
+    /// `mismatch`) and the boxes hold values. A reset would delete it
+    /// unread and is refused ([`Error::SecretsUnread`]), so the screen does
+    /// not offer one. False behind an ordinarily closed lock with no
+    /// replaced key: the lock's own secret reads everything then.
+    pub secrets_unread: bool,
+    /// The vault holds something a newer app wrote and this build does not
+    /// read: the key row, the list of replaced keys or one of them, a
+    /// value of the boxes. A reset and giving up what waits are refused
+    /// with [`Error::RowUnsupported`]; the screen says to update the app
+    /// instead of offering them. False when the data file does not answer.
+    pub unsupported: bool,
+    /// A reset would go and carry to its new key what a replaced key the
+    /// session holds reads — the values of the boxes, the entries of the
+    /// modules ([`Lock::reset`] in a true mismatch). True only with
+    /// `vault`: `mismatch`; the screen offers the reset by it though
+    /// `secrets_unread` is true. Told without the secret of the lock:
+    /// false is no refusal, the reset finds a key only that secret opens.
+    /// Always false with `unsupported`: that reset is refused.
+    pub reset_carries: bool,
+    /// The boxes of the lock (`messenger`, `communities`, `cloud`,
+    /// `recovery_shares`) that hold a value giving up what is closed would
+    /// delete ([`Lock::give_up_unread`]): no key this session holds reads
+    /// it. The screen names what the modules of these boxes lose, switched
+    /// on or off. Empty behind a closed lock and while the vault is open
+    /// and no replaced key waits; empty too when the data file does not
+    /// answer.
+    pub give_up_boxes: Vec<String>,
+    /// A reset or a give-up here would ask the person's word that the
+    /// recovery key of the row is not to be had ([`Error::RecoveryUnused`]):
+    /// `vault` is `mismatch`, the row has a recovery key, and the session
+    /// does not hold the key of the row — the rule they ask it by. A reset
+    /// that carries the key of the row loses nothing under it and asks
+    /// nothing, so the screen shows the question only while this is true.
+    /// False when the data file does not answer.
+    pub asks_recovery: bool,
 }
 
 /// The wrap of version 2 of the vault key under a Recovery Key the module
@@ -235,6 +303,40 @@ impl RecoveryPreparedV2 {
     }
 }
 
+impl RecoveryPreparedV2 {
+    /// The wrap without the words it was made under: what a reissue keeps
+    /// between its steps and writes with [`Lock::recovery_store_wrap_v2`].
+    pub fn wrap(&self) -> RecoveryWrapV2 {
+        let (vault_id, salt_b64, wrapped) = self.prepared.parts();
+        RecoveryWrapV2 {
+            vault_id: vault_id.to_string(),
+            salt_b64: salt_b64.to_string(),
+            wrapped: wrapped.to_string(),
+        }
+    }
+}
+
+/// The wrap of version 2 of the vault key under a Recovery Key, as the key
+/// row stores it and nothing more: the row it is for, the salt, the key
+/// wrapped. It holds no words and opens nothing without them, so the
+/// module `cloud` may keep it through a restart between the two steps of
+/// a reissue (platform-spec 8.1).
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryWrapV2 {
+    /// The key row the wrap belongs to.
+    pub vault_id: String,
+    pub salt_b64: String,
+    pub wrapped: String,
+}
+
+impl std::fmt::Debug for RecoveryWrapV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryWrapV2")
+            .field("vault_id", &self.vault_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for RecoveryPreparedV2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecoveryPreparedV2")
@@ -249,6 +351,8 @@ pub struct Lock {
     db: Pool<Sqlite>,
     vault: VaultState,
     session: Session,
+    /// Wrong secrets in a row, kept in the data file, and the wait they cost.
+    attempts: Attempts,
     timeout_min: AtomicU32,
     /// The lock an earlier build kept in its settings, until the key row
     /// names a lock or none.
@@ -258,6 +362,13 @@ pub struct Lock {
     events: broadcast::Sender<Event>,
     /// What the modules keep under the key.
     key_users: Vec<KeyUser>,
+    /// Moves what a replaced key encrypted to the key in use; false for a
+    /// lock made [`Lock::without_adoption`].
+    adopts: bool,
+    /// Points where a test holds an operation to run another one in
+    /// between (`testing::Pause`).
+    #[cfg(test)]
+    pauses: Mutex<std::collections::HashMap<&'static str, std::sync::Arc<testing::Pause>>>,
 }
 
 pub(crate) fn hash_password(password: &str) -> Result<String> {
@@ -312,16 +423,127 @@ impl Lock {
     /// They are known before anything opens: a key the lock gives up or
     /// moves away from must not hold what a module it does not know kept.
     pub fn with_key_users(db: Pool<Sqlite>, key_users: Vec<KeyUser>) -> Self {
+        Self::made(db, key_users, true)
+    }
+
+    /// The lock of a process over the data file of a product that is not
+    /// the product (the share extension): it opens the vault and the boxes
+    /// as the product does, and never moves what a replaced key encrypted
+    /// to the key in use, nor gives a replaced key up — it does not know
+    /// what the modules of the product keep under the key, which would be
+    /// left under a key given up. A value under a replaced key reads as
+    /// [`BoxFailure::Store`] here until the product moved it.
+    pub fn without_adoption(db: Pool<Sqlite>) -> Self {
+        Self::made(db, Vec::new(), false)
+    }
+
+    fn made(db: Pool<Sqlite>, key_users: Vec<KeyUser>, adopts: bool) -> Self {
         Self {
             db,
             vault: VaultState::default(),
             session: Session::default(),
+            attempts: Attempts::default(),
             timeout_min: AtomicU32::new(DEFAULT_TIMEOUT_MIN),
             legacy: Mutex::new(None),
             not_taken_over: AtomicBool::new(false),
             events: broadcast::channel(16).0,
             key_users,
+            adopts,
+            #[cfg(test)]
+            pauses: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// The same lock with `clock` as the wall clock of its limit of wrong
+    /// secrets (seconds since the Unix epoch). A product never names one:
+    /// the clock is the system's. A test does, to pass a wait without
+    /// waiting.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.attempts = Attempts::with_clock(clock);
+        self
+    }
+
+    /// The print of the lock in force for the count of its wrong secrets
+    /// ([`attempts::lock_print`]); none without a key row, or when it
+    /// cannot be read.
+    async fn lock_print(&self) -> Option<i64> {
+        let row = vault::lock_of_row(&self.db).await.ok()??;
+        Some(attempts::lock_print(&row.0, row.1.as_deref()))
+    }
+
+    /// Whether a secret of `scope` is looked at now ([`Error::Wait`] while
+    /// the wait of the wrong ones before it runs). The count of the lock
+    /// is first dropped when it was of another lock than the one in force.
+    pub(crate) async fn admit(&self, scope: Scope) -> Result<()> {
+        if scope == Scope::Lock {
+            if let Some(print) = self.lock_print().await {
+                self.attempts.only_of(&self.db, print).await?;
+            }
+        }
+        self.attempts.admit(&self.db, scope).await
+    }
+
+    /// A wrong secret of `scope` came: it is counted with those before it
+    /// ([`attempts`]). A count that could not be written is told and
+    /// changes nothing of the answer.
+    pub(crate) async fn wrong(&self, scope: Scope) {
+        let mut counted = self.attempts.failed(&self.db, scope).await;
+        if let (Ok(()), Scope::Lock, Some(print)) = (&counted, scope, self.lock_print().await) {
+            counted = self.attempts.of_lock(&self.db, print).await;
+        }
+        if let Err(e) = counted {
+            eprintln!("lock: a wrong secret was not counted: {e}");
+        }
+    }
+
+    /// The right secret of `scope` came: the wrong ones before it are forgotten.
+    pub(crate) async fn right(&self, scope: Scope) {
+        if let Err(e) = self.attempts.forgive(&self.db, scope).await {
+            eprintln!("lock: the wrong secrets before the right one were not forgotten: {e}");
+        }
+    }
+
+    /// Wrong secrets of `scope` in a row, as the data file counts them
+    /// for the lock in force.
+    #[cfg(test)]
+    pub(crate) async fn failures(&self, scope: Scope) -> u32 {
+        if let (Scope::Lock, Some(print)) = (scope, self.lock_print().await) {
+            self.attempts
+                .only_of(&self.db, print)
+                .await
+                .expect("attempts");
+        }
+        self.attempts.failures(&self.db, scope).await
+    }
+
+    /// Holds the next pass through `point` until the test lets it go.
+    #[cfg(test)]
+    pub(crate) fn pause(&self, point: &'static str) -> std::sync::Arc<testing::Pause> {
+        let pause = std::sync::Arc::new(testing::Pause::default());
+        self.pauses.lock().expect("pauses").insert(point, pause.clone());
+        pause
+    }
+
+    /// No more holds at `point`.
+    #[cfg(test)]
+    pub(crate) fn unpause(&self, point: &'static str) {
+        self.pauses.lock().expect("pauses").remove(point);
+    }
+
+    /// A pass through `point`: held while a test pauses there.
+    #[cfg(test)]
+    pub(crate) async fn paused_at(&self, point: &'static str) {
+        let pause = self.pauses.lock().expect("pauses").get(point).cloned();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
+    }
+
+    /// A read of a box between the read that did not decrypt and its judgement.
+    #[cfg(test)]
+    pub(crate) async fn read_paused(&self) {
+        self.paused_at(testing::PAUSE_READ).await;
     }
 
     /// The events from now on.
@@ -373,6 +595,9 @@ impl Lock {
             None => (KIND_PASSWORD.into(), None),
         };
         let recovery_version = vault::recovery_version(&self.db).await.unwrap_or(None);
+        // Asked only here, not by `is_locked`: every command asks that.
+        // A data file that does not answer hides the reset.
+        let secrets_unread = self.secrets_unread().await.unwrap_or(true);
         LockStatus {
             enabled,
             locked,
@@ -382,12 +607,21 @@ impl Lock {
             hint,
             has_recovery: recovery_version.is_some(),
             recovery_version,
+            recovery_held: vault::recovery_held(&self.db).await.unwrap_or(false),
+            secrets_unread,
+            unsupported: self.unsupported().await.unwrap_or(false),
+            reset_carries: self.reset_carries().await.unwrap_or(false),
+            give_up_boxes: self.give_up_boxes().await.unwrap_or_default(),
+            asks_recovery: self.asks_recovery().await.unwrap_or(false),
         }
     }
 
-    /// True while what the lock guards must not be shown.
+    /// True while what the lock guards must not be shown: as `locked` of
+    /// [`Lock::status`], without the rest of it.
     pub async fn is_locked(&self) -> bool {
-        self.status().await.locked
+        let form = self.form().await.unwrap_or(SyncedLock::Unstated);
+        let enabled = matches!(form, SyncedLock::Meta(_) | SyncedLock::Unstated);
+        enabled && !self.session.is_unlocked(self.timeout())
     }
 
     /// Minutes of inactivity before the session closes; 0 never.
@@ -427,17 +661,23 @@ impl Lock {
     /// there is no lock, and the row says so from now on; it does not — the
     /// row is behind a lock, and the vault stays closed for its secret.
     pub async fn open_default(&self) -> Result<()> {
+        self.open_default_then(true).await
+    }
+
+    /// [`Self::open_default`]; with `adopt` false the replaced keys are not
+    /// moved (the caller moves them later).
+    async fn open_default_then(&self, adopt: bool) -> Result<()> {
         match self.form().await? {
             SyncedLock::Meta(_) => Ok(()),
             SyncedLock::NoRow | SyncedLock::Default => {
-                self.open_with_password(DEFAULT_SECRET).await
+                self.open_with_password_then(DEFAULT_SECRET, adopt).await
             }
             SyncedLock::Unstated => {
                 // A session the lock of an earlier build opened keeps its mismatch.
                 let mismatch = self.vault.is_mismatch();
-                self.open_with_password(DEFAULT_SECRET).await?;
-                if self.vault.open_key().is_some() {
-                    store_lock_meta(&self.db, None).await?;
+                self.open_with_password_then(DEFAULT_SECRET, adopt).await?;
+                if let Some((_, vault_id)) = self.vault.open_key() {
+                    store_lock_meta(&self.db, &vault_id, None).await?;
                     self.drop_legacy().await;
                 } else if !mismatch {
                     self.vault.relock();
@@ -450,6 +690,10 @@ impl Lock {
     /// Enable, change or (with `password = None`) remove the lock.
     /// `current` is required whenever a secret is already set. The first
     /// enable also creates the recovery key and returns it; it is shown once.
+    /// Not where the recovery is held by the Recovery Key of the account
+    /// ([`Lock::recovery_held`]): no words are made, and a row without a
+    /// second wrap stays without until the module `cloud` writes it under
+    /// that key ([`Lock::recovery_restore_v2`]).
     pub async fn set(
         &self,
         password: Option<String>,
@@ -459,29 +703,23 @@ impl Lock {
     ) -> Result<Option<String>> {
         let form = self.form().await?;
         // A wrong `current` counts as a wrong secret of `unlock` and waits
-        // as it does: changing the lock is no way around the pause.
-        if matches!(form, SyncedLock::Meta(_) | SyncedLock::Unstated) {
-            self.session.throttle().await;
+        // as it does: changing the lock is no way around the wait.
+        let guarded = matches!(form, SyncedLock::Meta(_) | SyncedLock::Unstated);
+        if guarded {
+            self.admit(Scope::Lock).await?;
         }
         // The secret the key is wrapped with now; without a lock the built-in one.
         let current_secret = match &form {
             SyncedLock::Meta(meta) => match current.as_deref() {
                 Some(c) if verify_hash(c, &meta.hash) => c.to_string(),
                 _ => {
-                    self.session.record_failure();
+                    self.wrong(Scope::Lock).await;
                     return Err(Error::other(ERR_CURRENT));
                 }
             },
             // Only the wrap can tell whether `current` is the secret.
             SyncedLock::Unstated => current.clone().ok_or_else(|| Error::other(ERR_CURRENT))?,
             SyncedLock::NoRow | SyncedLock::Default => DEFAULT_SECRET.to_string(),
-        };
-        let unstated = |e: Error| match (&form, e) {
-            (SyncedLock::Unstated, Error::VaultMismatch) => {
-                self.session.record_failure();
-                Error::other(ERR_CURRENT)
-            }
-            (_, e) => e,
         };
         let password = password
             .map(|p| p.trim().to_string())
@@ -496,13 +734,17 @@ impl Lock {
                     kind: Some(kind),
                     hint: clean_hint(hint),
                 };
-                let prepared = vault::prepare_rewrap(&self.db, &current_secret, &p)
-                    .await
-                    .map_err(unstated)?;
-                if prepared.has_row() {
-                    let mut tx = self.db.begin().await.map_err(Error::db)?;
+                let prepared = match vault::prepare_rewrap(&self.db, &current_secret, &p).await {
+                    Ok(prepared) => prepared,
+                    Err(e) => return Err(self.not_current(&form, e).await),
+                };
+                if let Some(vault_id) = prepared.vault_id() {
+                    #[cfg(test)]
+                    self.paused_at(testing::PAUSE_REWRAP).await;
+                    let mut tx = vault::begin_write(&self.db).await?;
                     vault::apply_rewrap(&mut tx, &prepared).await?;
-                    store_lock_meta(&mut *tx, Some(&meta)).await?;
+                    store_lock_meta(&mut *tx, vault_id, Some(&meta)).await?;
+                    vault::own_wrap_follows(&mut tx).await?;
                     tx.commit().await.map_err(Error::db)?;
                     self.vault.apply(prepared.memory);
                     self.session.open(meta);
@@ -517,16 +759,23 @@ impl Lock {
                 }
                 self.drop_legacy().await;
                 self.reopen_replaced_keys(&current_secret).await;
-                recovery_key = self.ensure_recovery().await?;
+                if !vault::recovery_held(&self.db).await? {
+                    recovery_key = self.ensure_recovery().await?;
+                }
             }
             None => {
                 // Turning the lock off keeps every password: the vault is rewrapped with the built-in secret.
-                let prepared = vault::prepare_rewrap(&self.db, &current_secret, DEFAULT_SECRET)
-                    .await
-                    .map_err(unstated)?;
-                let mut tx = self.db.begin().await.map_err(Error::db)?;
+                let prepared =
+                    match vault::prepare_rewrap(&self.db, &current_secret, DEFAULT_SECRET).await {
+                        Ok(prepared) => prepared,
+                        Err(e) => return Err(self.not_current(&form, e).await),
+                    };
+                let mut tx = vault::begin_write(&self.db).await?;
                 vault::apply_rewrap(&mut tx, &prepared).await?;
-                store_lock_meta(&mut *tx, None).await?;
+                if let Some(vault_id) = prepared.vault_id() {
+                    store_lock_meta(&mut *tx, vault_id, None).await?;
+                }
+                vault::own_wrap_follows(&mut tx).await?;
                 tx.commit().await.map_err(Error::db)?;
                 self.vault.apply(prepared.memory);
                 self.drop_legacy().await;
@@ -534,8 +783,22 @@ impl Lock {
                 self.session.clear();
             }
         }
+        if guarded {
+            self.right(Scope::Lock).await;
+        }
         self.emit(Event::Unlocked);
         Ok(recovery_key)
+    }
+
+    /// The error of the rewrap of [`Lock::set`]: under a row that does not
+    /// say what wraps its key, a key that did not open says `current` was
+    /// not the secret, and it is counted.
+    async fn not_current(&self, form: &SyncedLock, e: Error) -> Error {
+        if matches!((form, &e), (SyncedLock::Unstated, Error::VaultMismatch)) {
+            self.wrong(Scope::Lock).await;
+            return Error::other(ERR_CURRENT);
+        }
+        e
     }
 
     /// Create the Recovery Key (12 words) once the key row exists and has no
@@ -552,10 +815,17 @@ impl Lock {
         Ok(Some(words.to_string()))
     }
 
-    /// Open the session with `password`. False when there is no lock to open.
+    /// Open the session with `password`. False when there is no lock to
+    /// open. After wrong secrets in a row the next one is not looked at
+    /// before its wait is over ([`Error::Wait`]): the count is kept in the
+    /// data file, and only the right secret forgives it.
     pub async fn unlock(&self, password: &str) -> Result<bool> {
-        self.session.throttle().await;
-        match self.form().await? {
+        let form = self.form().await?;
+        if matches!(form, SyncedLock::NoRow | SyncedLock::Default) {
+            return Ok(false);
+        }
+        self.admit(Scope::Lock).await?;
+        match form {
             SyncedLock::NoRow | SyncedLock::Default => return Ok(false),
             SyncedLock::Unstated => {
                 // The row does not say what wraps the key: the secret that
@@ -565,7 +835,7 @@ impl Lock {
                 // the session alone, as that build did, and is not written.
                 let own = self.legacy_for(password);
                 self.open_with_password(password).await?;
-                if self.vault.open_key().is_some() {
+                if let Some((_, vault_id)) = self.vault.open_key() {
                     let meta = match own {
                         Some(meta) => meta,
                         None => LockMeta {
@@ -574,20 +844,20 @@ impl Lock {
                             hint: None,
                         },
                     };
-                    store_lock_meta(&self.db, Some(&meta)).await?;
+                    store_lock_meta(&self.db, &vault_id, Some(&meta)).await?;
                     self.drop_legacy().await;
                     self.session.open(meta);
                 } else if let Some(meta) = own {
                     self.session.open(meta);
                 } else {
                     self.vault.relock();
-                    self.session.record_failure();
+                    self.wrong(Scope::Lock).await;
                     return Err(Error::other(ERR_WRONG));
                 }
             }
             SyncedLock::Meta(meta) => {
                 if !verify_hash(password, &meta.hash) {
-                    self.session.record_failure();
+                    self.wrong(Scope::Lock).await;
                     return Err(Error::other(ERR_WRONG));
                 }
                 self.open_with_password(password).await?;
@@ -598,7 +868,14 @@ impl Lock {
                 }
             }
         }
+        self.right(Scope::Lock).await;
         self.emit(Event::Unlocked);
+        // The lock does not open the key of the row: what else of this
+        // device its secret opens is held for a reset to carry. After the
+        // right secret was counted and told: the derivations are slow.
+        if self.vault.is_mismatch() {
+            self.hold_keys_at_hand(password).await;
+        }
         Ok(true)
     }
 
@@ -617,16 +894,17 @@ impl Lock {
         if matches!(form, SyncedLock::NoRow | SyncedLock::Default) {
             return Err(Error::VaultLocked);
         }
-        self.session.throttle().await;
+        self.admit(Scope::Lock).await?;
         let right = match form {
             SyncedLock::Meta(meta) => verify_hash(secret, &meta.hash),
             _ => self.legacy_for(secret).is_some() || vault::opens_row(&self.db, secret).await?,
         };
         if right {
             self.session.forgive();
+            self.right(Scope::Lock).await;
             Ok(())
         } else {
-            self.session.record_failure();
+            self.wrong(Scope::Lock).await;
             Err(Error::other(ERR_WRONG))
         }
     }
@@ -636,12 +914,14 @@ impl Lock {
     /// with [`ERR_REGENERATE_V2`]: its key is reissued only by the flow of
     /// the module `cloud` ([`Lock::recovery_prepare_v2`] and
     /// [`Lock::recovery_store_v2`]), or the escrow and the shares would
-    /// silently die.
+    /// silently die. A row whose recovery is held by the Recovery Key of the
+    /// account ([`Lock::recovery_held`]) is refused with
+    /// [`Error::RecoveryHeld`] whatever its second wrap, or lack of one:
+    /// words of the lock's own would stand beside the account's.
     pub async fn recovery_regenerate(&self, current: &str) -> Result<String> {
-        self.session.throttle().await;
-        if let Err(e) = self.verify(current).await {
-            self.session.record_failure();
-            return Err(e);
+        self.verify(current).await?;
+        if vault::recovery_held(&self.db).await? {
+            return Err(Error::RecoveryHeld);
         }
         if vault::recovery_version(&self.db).await? == Some(RECOVERY_VERSION_WORDS) {
             return Err(Error::other(ERR_REGENERATE_V2));
@@ -669,13 +949,19 @@ impl Lock {
     /// the used code; the row is of version 2 from here. A row of version 2
     /// is refused with [`ERR_RECOVERY_V2`]: its key is kept by
     /// [`Lock::recover_keep`].
+    ///
+    /// Where the recovery is held by the Recovery Key of the account
+    /// ([`Lock::recovery_held`]) the new secret is set and the session
+    /// opens all the same, but no words are made and `None` comes back:
+    /// the code stays the second wrap of the row and keeps opening it,
+    /// until a reissue of the account's words takes its place.
     pub async fn recover(
         &self,
         code: &str,
         password: String,
         kind: Option<String>,
         hint: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         self.session.throttle().await;
         if vault::recovery_version(&self.db).await? == Some(RECOVERY_VERSION_WORDS) {
             return Err(Error::other(ERR_RECOVERY_V2));
@@ -688,16 +974,23 @@ impl Lock {
             }
         };
         let (meta, prepared) = self.prepare_new_secret(&key, &vault_id, password, kind, hint).await?;
-        let recovery = vault::prepare_recovery(&key, &vault_id).await?;
+        let recovery = if vault::recovery_held(&self.db).await? {
+            None
+        } else {
+            Some(vault::prepare_recovery(&key, &vault_id).await?)
+        };
 
-        let mut tx = self.db.begin().await.map_err(Error::db)?;
+        let mut tx = vault::begin_write(&self.db).await?;
         vault::apply_rewrap(&mut tx, &prepared).await?;
-        vault::store_recovery(&mut *tx, &recovery).await?;
-        store_lock_meta(&mut *tx, Some(&meta)).await?;
+        if let Some(recovery) = &recovery {
+            vault::store_recovery(&mut *tx, recovery).await?;
+        }
+        store_lock_meta(&mut *tx, &vault_id, Some(&meta)).await?;
+        vault::own_wrap_follows(&mut tx).await?;
         tx.commit().await.map_err(Error::db)?;
 
-        self.finish_recovery(prepared, meta).await;
-        Ok(recovery.code.to_string())
+        self.finish_recovery(prepared, meta, code).await;
+        Ok(recovery.map(|recovery| recovery.code.to_string()))
     }
 
     /// Step 2 of recovery for a row of version 2 (cloud-recovery.md §5, §7):
@@ -726,12 +1019,13 @@ impl Lock {
         };
         let (meta, prepared) = self.prepare_new_secret(&key, &vault_id, password, kind, hint).await?;
 
-        let mut tx = self.db.begin().await.map_err(Error::db)?;
+        let mut tx = vault::begin_write(&self.db).await?;
         vault::apply_rewrap(&mut tx, &prepared).await?;
-        store_lock_meta(&mut *tx, Some(&meta)).await?;
+        store_lock_meta(&mut *tx, &vault_id, Some(&meta)).await?;
+        vault::own_wrap_follows(&mut tx).await?;
         tx.commit().await.map_err(Error::db)?;
 
-        self.finish_recovery(prepared, meta).await;
+        self.finish_recovery(prepared, meta, words).await;
         Ok(())
     }
 
@@ -757,12 +1051,23 @@ impl Lock {
         Ok((meta, prepared))
     }
 
-    /// After the transaction of a recovery: the key in memory, the session open.
-    async fn finish_recovery(&self, prepared: vault::RewrapPrepared, meta: LockMeta) {
+    /// After the transaction of a recovery: the key in memory, the session
+    /// open. The recovery key that opened the row (`recovery`: the code or
+    /// the words) is tried on the kept wraps of the replaced keys as well:
+    /// a key whose row carried the same recovery key opens, and what it
+    /// encrypted on this device moves to the key in use. One it does not
+    /// open stays kept, and the recovery stands.
+    async fn finish_recovery(
+        &self,
+        prepared: vault::RewrapPrepared,
+        meta: LockMeta,
+        recovery: &str,
+    ) {
         self.vault.apply(prepared.memory);
         self.drop_legacy().await;
-        self.reopen_replaced_keys(DEFAULT_SECRET).await;
+        self.reopen_replaced_keys_with_recovery(recovery).await;
         self.session.open(meta);
+        self.right(Scope::Lock).await;
         self.emit(Event::Unlocked);
     }
 
@@ -777,11 +1082,7 @@ impl Lock {
         current: &str,
         rk: &[u8; RK_LEN],
     ) -> Result<RecoveryPreparedV2> {
-        self.session.throttle().await;
-        if let Err(e) = self.verify(current).await {
-            self.session.record_failure();
-            return Err(e);
-        }
+        self.verify(current).await?;
         let (key, vault_id) = self.ensure_key().await?;
         let prepared = vault::prepare_recovery_with(&key, &vault_id, rk).await?;
         Ok(RecoveryPreparedV2 {
@@ -793,15 +1094,167 @@ impl Lock {
     /// Step 6 of the reissue: one transaction puts the prepared wrap in
     /// place of the second wrap and sets `recovery_version = 2`; the first
     /// wrap and the lock fields stay. Refused when the key row changed
-    /// since the wrap was prepared. The row goes to sync as usual.
+    /// since the wrap was prepared. The row goes to sync as usual. The wrap
+    /// is under a key of the account, so the row says from here on that
+    /// its recovery is held by it ([`Lock::recovery_held`]).
     pub async fn recovery_store_v2(&self, prepared: &RecoveryPreparedV2) -> Result<()> {
-        let current = key_id(&self.db).await?;
-        if current.as_deref() != Some(prepared.vault_id.as_str()) {
-            return Err(Error::other("the key row changed since the wrap was prepared"));
-        }
-        vault::store_recovery(&self.db, &prepared.prepared).await?;
+        // The statement that stores it checks the key of the row.
+        let mut tx = vault::begin_write(&self.db).await?;
+        vault::store_recovery(&mut *tx, &prepared.prepared).await?;
+        vault::set_holder(&mut *tx, vault::HOLDER_CLOUD).await?;
+        vault::own_wrap_follows(&mut tx).await?;
+        tx.commit().await.map_err(Error::db)?;
         self.emit(Event::Changed);
         Ok(())
+    }
+
+    /// [`Lock::recovery_store_v2`] of a wrap kept without its words
+    /// ([`RecoveryPreparedV2::wrap`]): the same transaction and the same
+    /// refusal when the key row changed since the wrap was prepared
+    /// ([`Error::is_row_changed`]). The wrap came back from where the
+    /// caller kept it: one that has not the shape of a wrap — a salt, a
+    /// key wrapped — is refused before the row is touched
+    /// ([`Error::is_wrap_malformed`]), or the row would keep a second
+    /// wrap no words open.
+    pub async fn recovery_store_wrap_v2(&self, wrap: &RecoveryWrapV2) -> Result<()> {
+        if !(crypto::is_salt(&wrap.salt_b64) && crypto::is_wrapped_key(&wrap.wrapped)) {
+            return Err(Error::other(vault::ERR_WRAP_MALFORMED));
+        }
+        let prepared = vault::RecoveryPrepared::of_parts(
+            wrap.vault_id.clone(),
+            wrap.salt_b64.clone(),
+            wrap.wrapped.clone(),
+        );
+        let mut tx = vault::begin_write(&self.db).await?;
+        vault::store_recovery(&mut *tx, &prepared).await?;
+        vault::set_holder(&mut *tx, vault::HOLDER_CLOUD).await?;
+        vault::own_wrap_follows(&mut tx).await?;
+        tx.commit().await.map_err(Error::db)?;
+        self.emit(Event::Changed);
+        Ok(())
+    }
+
+    /// Whether the recovery of the lock is held by the Recovery Key of the
+    /// account: as `recovery_held` of [`Lock::status`], without the rest
+    /// of it (platform-spec 8.1).
+    pub async fn recovery_held(&self) -> Result<bool> {
+        vault::recovery_held(&self.db).await
+    }
+
+    /// The row says from here on that its recovery is held by the Recovery
+    /// Key of the account: the lock issues no words of its own
+    /// ([`Lock::set`], [`Lock::recovery_regenerate`], [`Lock::recover`]).
+    /// Said by the module `cloud` when the account has such a key —
+    /// also of a row without a second wrap (an account without a lock,
+    /// a key this device cannot confirm) and of one whose wrap is under
+    /// other words: the wraps and the lock are not touched, and what
+    /// opens the row today keeps opening it. A device without a key row
+    /// makes it first when it can (no lock, or an open session). True
+    /// when the row was written; it goes to sync as usual, and a reset
+    /// carries the word to its new row. No secret is asked: nothing the
+    /// lock guards is given out or changed.
+    pub async fn recovery_hold(&self) -> Result<bool> {
+        if vault::key_id(&self.db).await?.is_none() && self.ensure_key().await.is_err() {
+            return Ok(false);
+        }
+        let written = vault::set_holder(&self.db, vault::HOLDER_CLOUD).await?;
+        if written {
+            self.emit(Event::Changed);
+        }
+        Ok(written)
+    }
+
+    /// [`Lock::recovery_hold`] taken back: the account has no Recovery Key
+    /// any more (it was deleted, or another identity without one took the
+    /// device), and the lock issues its own words again where its row has
+    /// no second wrap. A wrap in place stays and keeps opening the row.
+    /// True when the row was written.
+    pub async fn recovery_release(&self) -> Result<bool> {
+        let written = vault::set_holder(&self.db, vault::HOLDER_LOCK).await?;
+        if written {
+            self.emit(Event::Changed);
+        }
+        Ok(written)
+    }
+
+    /// Whether the second wrap of the row opens under the Recovery Key
+    /// `rk`: `None` without a second wrap, false for a wrap under other
+    /// words or a code. What the module `cloud` tells its status by —
+    /// the words of the account open the lock, or the lock is still under
+    /// words of its own (platform-spec 8.1). One derivation, nothing
+    /// counted and nothing changed: the caller holds the key.
+    pub async fn recovery_is_under(&self, rk: &[u8; RK_LEN]) -> Result<Option<bool>> {
+        vault::recovery_is_under(&self.db, rk).await
+    }
+
+    /// A second wrap left from when a lock was set, dropped where none is
+    /// set now, unless it opens under the Recovery Key `rk`: turning the
+    /// lock off keeps the second wrap, and a lock set again would open
+    /// with the words that wrap is under — the lock's own of before, or
+    /// retired ones — beside the words of the account. Called by the
+    /// module `cloud` where it puts `rk` in force without a lock (step 6
+    /// of the reissue, a restore): the row is left without a second wrap,
+    /// held ([`Lock::recovery_hold`]), and a lock set later gets the wrap
+    /// of the account's key and no other. No secret is asked: without a
+    /// lock the row opens with the built-in one, and nothing it guards is
+    /// given out. False, and nothing written, with a lock set, without a
+    /// second wrap, and for a wrap under `rk`.
+    pub async fn recovery_drop_other(&self, rk: &[u8; RK_LEN]) -> Result<bool> {
+        if self.enabled().await {
+            return Ok(false);
+        }
+        let dropped = vault::drop_recovery_not_under(&self.db, rk).await?;
+        if dropped {
+            self.emit(Event::Changed);
+        }
+        Ok(dropped)
+    }
+
+    /// Whether the key row has a second wrap (a code or the words): as
+    /// `has_recovery` of [`Lock::status`], without the rest of it.
+    pub async fn has_recovery(&self) -> Result<bool> {
+        vault::has_recovery(&self.db).await
+    }
+
+    /// The second wrap put back (platform-spec 8.1). A reset that carried
+    /// the boxes to a new key ([`Lock::reset`] in a mismatch) leaves its row
+    /// without a second wrap, while the Recovery Key the old row was
+    /// wrapped under came along in the box of the module `cloud`: `rk` is
+    /// that key, and the open key of the row is wrapped under it as
+    /// version 2. No secret of the lock is asked: the session is open, and
+    /// whoever holds `rk` took it from a box this key reads. Only where a
+    /// lock is set and its row has no second wrap — one in place is never
+    /// replaced here (that is the reissue, [`Lock::recovery_prepare_v2`]),
+    /// also when it came while the wrap was made. True when the wrap was
+    /// written; [`Lock::set`] then issues no words of its own
+    /// (`ensure_recovery`). The row goes to sync as usual. Whether `rk` is
+    /// the key in force of the account is the caller's to know: the lock
+    /// cannot tell a key in force from a retired one.
+    pub async fn recovery_restore_v2(&self, rk: &[u8; RK_LEN]) -> Result<bool> {
+        if !self.enabled().await {
+            return Ok(false);
+        }
+        if self.is_locked().await {
+            return Err(Error::VaultLocked);
+        }
+        let Some((key, vault_id)) = self.vault.open_key() else {
+            return Err(Error::VaultLocked);
+        };
+        if vault::has_recovery(&self.db).await? {
+            return Ok(false);
+        }
+        let prepared = vault::prepare_recovery_with(&key, &vault_id, rk).await?;
+        #[cfg(test)]
+        self.paused_at(testing::PAUSE_RESTORE).await;
+        let mut tx = vault::begin_write(&self.db).await?;
+        if !vault::store_recovery_where_none(&mut tx, &prepared).await? {
+            return Ok(false);
+        }
+        vault::set_holder(&mut *tx, vault::HOLDER_CLOUD).await?;
+        vault::own_wrap_follows(&mut tx).await?;
+        tx.commit().await.map_err(Error::db)?;
+        self.emit(Event::Changed);
+        Ok(true)
     }
 
     /// The lock of a restore whose key row did not open with the words
@@ -829,32 +1282,91 @@ impl Lock {
         };
         let fresh = vault::fresh_key_of(&password, vault_key, vault_id.to_string()).await?;
         let recovery = vault::prepare_recovery_with(&fresh.key, vault_id, rk).await?;
-        let mut tx = self.db.begin().await.map_err(Error::db)?;
+        let mut tx = vault::begin_write(&self.db).await?;
         vault::replace_row(&mut tx, &fresh, Some(&meta)).await?;
         vault::store_recovery(&mut *tx, &recovery).await?;
+        vault::set_holder(&mut *tx, vault::HOLDER_CLOUD).await?;
         sqlx::query("DELETE FROM lock_secrets")
             .execute(&mut *tx)
             .await
             .map_err(Error::db)?;
         vault::delete_setting(&mut *tx, vault::REPLACED_KEYS).await?;
+        vault::bump_replaced_gen(&mut *tx).await?;
         tx.commit().await.map_err(Error::db)?;
         self.vault.lock();
         self.vault.set_open(fresh.kek, fresh.key, fresh.vault_id);
         self.drop_legacy().await;
         self.session.open(meta);
+        self.right(Scope::Lock).await;
         self.emit(Event::Reset);
         Ok(())
     }
 
-    /// Check `secret`, then put a new key in place of the old one: the key
-    /// row is made anew, wrapped by the same secret under the same lock, and
-    /// every secret box is emptied — what the old key encrypted cannot be
-    /// read any more. `clear` removes the caller's own rows under the old key
-    /// in the same transaction; nothing is removed before the new key is ready.
-    pub async fn reset<F>(&self, secret: &str, clear: F) -> Result<()>
+    /// Check `secret`, then put a new key in place of the key of a vault
+    /// the lock does not open (a mismatch): the key row is made anew,
+    /// wrapped by the same secret under the same lock. `clear` removes the
+    /// caller's own rows under the keys that go, in the same transaction;
+    /// nothing is removed before the new key is ready.
+    ///
+    /// Only a mismatch is reset (2026-12-09; `judge_reset`): a vault the
+    /// lock opens — open now, or behind a closed lock whose `secret` opens
+    /// the row — is refused with `Error::Other(`[`ERR_NOT_MISMATCH`]`)`, a
+    /// device with no key row with `Error::Other(`[`ERR_NO_VAULT`]`)`
+    /// (behind [`Lock::verify`], which refuses it first: a row that went
+    /// while the person confirmed), nothing removed. The rule is
+    /// asked by the judgement the reset stands on, and the row it judged
+    /// is compared again in the write transaction: a vault that opened
+    /// while the person confirmed is never emptied.
+    ///
+    /// In a true mismatch — nothing at hand opens the key of the row —
+    /// nothing can be moved to that key, so the reset is the move: the
+    /// values of the boxes and the entries of the modules that a replaced
+    /// key at hand reads are written again under the new key in the same
+    /// transaction, and are there after it — the entries also when the
+    /// boxes are empty. With values in the boxes it goes only when those
+    /// keys read every one of them: so no
+    /// value of the boxes is lost by a reset, and what goes are the
+    /// entries of the modules no key at hand reads. `clear` runs after the
+    /// new key row is in place and leaves the entries under its key
+    /// ([`key_id_in`]) alone.
+    ///
+    /// What goes are deleted on every device: `clear` deletes rows that
+    /// sync (pass: the passwords no key at hand reads), and the new key
+    /// row syncs too. The key of the row not carried, its recovery key
+    /// would read them: while the row has one, the reset is refused with
+    /// [`Error::RecoveryUnused`], nothing removed, unless
+    /// `recovery_unused` is the person's word that it is not to be had —
+    /// as [`Lock::give_up_unread`] asks it. Asked after every other
+    /// refusal.
+    ///
+    /// Refused with [`Error::SecretsUnread`], nothing removed, while a
+    /// value of the boxes would be deleted that no key at hand reads and
+    /// that may still be read later: the key of the messenger and what
+    /// stands beside it may have no other copy. The ways out of a refusal
+    /// are the recovery key of the row ([`Lock::recover`],
+    /// [`Lock::recover_keep`]: it opens the vault and moves what the
+    /// replaced keys it opens hold) and the word that gives up what nobody
+    /// opens ([`Lock::give_up_unread`]); the secret of a replaced key
+    /// ([`Lock::open_replaced_keys`]) is named only in a vault already
+    /// open.
+    ///
+    /// A mismatch that is none — the secret, or the built-in one, opens
+    /// the wrap of the row after all: the vault is opened and the reset
+    /// is refused with [`Error::VaultOpened`], nothing removed. So is a
+    /// reset behind a closed lock whose row only the built-in secret
+    /// opens: the session opens with the vault.
+    ///
+    /// Refused with [`Error::RowUnsupported`], before the secret is looked
+    /// at, while the vault holds something a newer app wrote
+    /// ([`LockStatus::unsupported`]): a reset would remove what this build
+    /// cannot judge.
+    pub async fn reset<F>(&self, secret: &str, recovery_unused: bool, clear: F) -> Result<()>
     where
         F: for<'c> FnOnce(&'c mut SqliteConnection) -> ResetFuture<'c> + Send,
     {
+        if self.unsupported().await? {
+            return Err(Error::RowUnsupported);
+        }
         self.verify(secret).await?;
         let meta = match self.form().await? {
             SyncedLock::Meta(meta) => meta,
@@ -867,8 +1379,27 @@ impl Lock {
                 },
             },
         };
+        let plan = match self.judge_reset(secret, recovery_unused).await {
+            Err(Error::VaultOpened) => {
+                // The vault is open, as after an unlock: behind a closed
+                // lock the session opens with it.
+                if self.is_locked().await {
+                    self.session.open(meta);
+                    self.emit(Event::Unlocked);
+                } else {
+                    self.emit(Event::Changed);
+                }
+                return Err(Error::VaultOpened);
+            }
+            plan => plan?,
+        };
         let fresh = vault::fresh_key(secret).await?;
-        self.replace_key(Some(&fresh), Some(&meta), clear).await?;
+        #[cfg(test)]
+        self.paused_at(testing::PAUSE_RESET).await;
+        self.replace_key(Some(&fresh), Some(&meta), Some(&plan), clear)
+            .await?;
+        // No replaced key is left for a guess to have been at.
+        self.right(Scope::Replaced).await;
         self.vault.lock();
         self.vault.set_open(fresh.kek, fresh.key, fresh.vault_id);
         self.drop_legacy().await;
@@ -881,8 +1412,11 @@ impl Lock {
     /// keys without a secret: the demo data that replaces everything starts
     /// from here. The lock is gone with the row.
     pub async fn wipe(&self) -> Result<()> {
-        self.replace_key(None, None, |_| Box::pin(async { Ok(()) }))
+        self.replace_key(None, None, None, |_| Box::pin(async { Ok(()) }))
             .await?;
+        // The lock and the replaced keys the wrong secrets were of are gone.
+        self.right(Scope::Lock).await;
+        self.right(Scope::Replaced).await;
         self.session.clear();
         self.vault.lock();
         self.drop_legacy().await;
@@ -892,18 +1426,71 @@ impl Lock {
     }
 
     /// One transaction: the key row gives way to `fresh` (or goes), and
-    /// nothing encrypted with any earlier key is left.
+    /// nothing encrypted with any earlier key is left. With `plan`, only
+    /// while the key row and the replaced keys are those a reset judged
+    /// the boxes by: a synced row that came since may have put values
+    /// under a key the judgement did not see. What the keys of
+    /// `plan.carried` read is written again under `fresh` and stays; a
+    /// value of the boxes none of them reads, come since the judgement,
+    /// refuses the whole ([`Error::SecretsUnread`]), and so does a value a
+    /// newer app wrote ([`Error::RowUnsupported`]). `clear` runs after the
+    /// new row is written.
     async fn replace_key<F>(
         &self,
         fresh: Option<&vault::FreshKey>,
         meta: Option<&LockMeta>,
+        plan: Option<&vault::ResetPlan>,
         clear: F,
     ) -> Result<()>
     where
         F: for<'c> FnOnce(&'c mut SqliteConnection) -> ResetFuture<'c> + Send,
     {
-        let mut tx = self.db.begin().await.map_err(Error::db)?;
-        clear(&mut tx).await?;
+        let mut tx = vault::begin_write(&self.db).await?;
+        let mut carried_values: Vec<(String, String, String)> = Vec::new();
+        if let (Some(plan), Some(fresh)) = (plan, fresh) {
+            vault::still_as_judged(&mut tx, &plan.judged, &self.key_users, &plan.carried).await?;
+            let stored: Vec<(String, String, String)> =
+                sqlx::query_as("SELECT box, key, value FROM lock_secrets")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(Error::db)?;
+            if stored
+                .iter()
+                .any(|(_, _, value)| crypto::later_envelope(value))
+            {
+                return Err(Error::RowUnsupported);
+            }
+            if !plan.carried.is_empty() {
+                for (name, key, value) in stored {
+                    let Some(plain) = vault::carry_value(&plan.carried, &name, &key, &value) else {
+                        return Err(Error::SecretsUnread);
+                    };
+                    let moved = encrypt_field(
+                        &fresh.key,
+                        &secrets::aad(&name, &key),
+                        secrets::FIELD,
+                        &plain,
+                    )?;
+                    carried_values.push((name, key, moved));
+                }
+                for (from_id, from) in &plan.carried {
+                    for user in &self.key_users {
+                        // An entry its own key does not read stays under
+                        // the old id, for `clear` to remove.
+                        (user.rekey)(
+                            &mut tx,
+                            Rekey {
+                                from,
+                                from_id,
+                                to: &fresh.key,
+                                to_id: &fresh.vault_id,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
         match fresh {
             Some(fresh) => vault::replace_row(&mut tx, fresh, meta).await?,
             None => {
@@ -913,11 +1500,22 @@ impl Lock {
                     .map_err(Error::db)?;
             }
         }
+        clear(&mut tx).await?;
         sqlx::query("DELETE FROM lock_secrets")
             .execute(&mut *tx)
             .await
             .map_err(Error::db)?;
+        for (name, key, value) in carried_values {
+            sqlx::query("INSERT INTO lock_secrets (box, key, value) VALUES (?, ?, ?)")
+                .bind(name)
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(Error::db)?;
+        }
         vault::delete_setting(&mut *tx, vault::REPLACED_KEYS).await?;
+        vault::bump_replaced_gen(&mut *tx).await?;
         tx.commit().await.map_err(Error::db)
     }
 
@@ -927,20 +1525,43 @@ impl Lock {
     }
 
     /// A synced key row arrived: reopen or close the key in memory and take
-    /// over the lock the row carries. A row that says nothing about the lock
-    /// and opens with the key of the session gets the session's lock. A
-    /// session opened with another hash closes.
+    /// over the lock the row carries, then move what the replaced keys
+    /// encrypted. A row that says nothing about the lock and opens with the
+    /// key of the session gets the session's lock. A session opened with
+    /// another hash closes.
     pub async fn refresh_after_sync(&self) {
+        self.refresh(true).await;
+    }
+
+    /// [`Self::refresh_after_sync`] without the move of the replaced keys:
+    /// what sync does right after it wrote the key row, before the rest of
+    /// the same batch. An entry later in the batch may still come under the
+    /// key the row replaced; the move runs once the batch is in
+    /// (`refresh_after_sync` from `after_apply`), or that key would be
+    /// dropped before the entry lands under it (review round 11, 2.1).
+    pub async fn follow_synced_row(&self) {
+        self.refresh(false).await;
+    }
+
+    async fn refresh(&self, adopt: bool) {
         if self.not_taken_over.load(Ordering::Relaxed) {
             return;
         }
-        self.refresh_key().await;
+        if self.follow_row().await && adopt {
+            self.reopen_replaced_keys(DEFAULT_SECRET).await;
+        }
+        // The kept wrap of the row's own key follows a row sync wrote with
+        // a new wrap of the same key (a PIN changed on another device;
+        // review round 11, 1.1).
+        if let Err(e) = vault::own_wrap_follows_row(&self.db).await {
+            eprintln!("lock: {e}");
+        }
         let Ok(mut form) = synced_lock(&self.db).await else {
             return;
         };
-        if form == SyncedLock::Unstated && self.vault.open_key().is_some() {
+        if let (SyncedLock::Unstated, Some((_, vault_id))) = (&form, self.vault.open_key()) {
             let meta = self.session.meta();
-            if store_lock_meta(&self.db, meta.as_ref()).await.is_ok() {
+            if store_lock_meta(&self.db, &vault_id, meta.as_ref()).await.is_ok() {
                 form = meta.map_or(SyncedLock::Default, SyncedLock::Meta);
             }
         }
@@ -956,9 +1577,10 @@ impl Lock {
         if current != self.session.hash() {
             self.session.clear();
             self.vault.relock();
+            self.drop_held_key_of_row().await;
             self.emit(Event::Locked);
         }
-        if let Err(e) = self.open_default().await {
+        if let Err(e) = self.open_default_then(adopt).await {
             eprintln!("lock: {e}");
         }
         self.emit(Event::Changed);
@@ -969,8 +1591,40 @@ impl Lock {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+
+    /// `SecretBox::read`: after the read that did not decrypt, before its judgement.
+    pub(crate) const PAUSE_READ: &str = "read";
+    /// `adopt_replaced_keys`: after the keys were moved, before the list is changed.
+    pub(crate) const PAUSE_ADOPT: &str = "adopt";
+    /// `open_with_password`: the key of the row it read is derived, not yet in memory.
+    pub(crate) const PAUSE_OPEN: &str = "open";
+    /// `Lock::set`: the new wrap is made, not yet written.
+    pub(crate) const PAUSE_REWRAP: &str = "rewrap";
+    /// `Lock::recovery_restore_v2`: the wrap is made, not yet written.
+    pub(crate) const PAUSE_RESTORE: &str = "restore";
+    /// `Lock::reset`: the boxes are judged and the new key is made, nothing is removed yet.
+    pub(crate) const PAUSE_RESET: &str = "reset";
+    /// `Lock::give_up_unread`: what goes is judged, nothing is removed yet.
+    pub(crate) const PAUSE_GIVE_UP: &str = "give-up";
+
+    /// A point where an operation waits: `reached` when it gets there, `go`
+    /// lets it on.
+    #[derive(Default)]
+    pub(crate) struct Pause {
+        pub(crate) reached: tokio::sync::Notify,
+        pub(crate) go: tokio::sync::Notify,
+    }
     use crate::crypto::{derive_kek, random_salt, wrap_key, KdfParams};
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    /// A wall clock a test moves: the seconds it shows, and the clock.
+    pub(crate) fn clock(start: u64) -> (Arc<AtomicU64>, Clock) {
+        let now = Arc::new(AtomicU64::new(start));
+        let shown = now.clone();
+        (now, Arc::new(move || shown.load(Ordering::SeqCst)))
+    }
 
     pub(crate) async fn pool() -> (Pool<Sqlite>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1058,7 +1712,18 @@ pub(crate) mod testing {
         vault_id: &str,
     ) -> String {
         let code = crate::recovery::generate();
-        let canonical = crate::recovery::normalize_code(&code).unwrap();
+        install_recovery_v1_under(db, key, vault_id, &code).await;
+        code
+    }
+
+    /// [`install_recovery_v1`] under a code the caller holds.
+    pub(crate) async fn install_recovery_v1_under(
+        db: &Pool<Sqlite>,
+        key: &SecretKey,
+        vault_id: &str,
+        code: &str,
+    ) {
+        let canonical = crate::recovery::normalize_code(code).unwrap();
         let salt = random_salt();
         let kek = derive_kek(&canonical, &KdfParams::production(salt)).unwrap();
         let wrapped = wrap_key(key, &kek, vault_id).unwrap();
@@ -1071,7 +1736,19 @@ pub(crate) mod testing {
         .execute(db)
         .await
         .unwrap();
-        code
+    }
+
+    /// The one state a reset is for (2026-12-09), as a synced row brings
+    /// it: the wrap of the key row no longer opens with the secret of its
+    /// lock — here its salt is another one —, while the key, the vault id,
+    /// the lock, the second wrap and the holder of the row stay.
+    pub(crate) async fn wrap_nothing_opens(db: &Pool<Sqlite>) {
+        sqlx::query("UPDATE password_vault SET kdf_salt = ? WHERE id = ?")
+            .bind(B64.encode(random_salt()))
+            .bind(ROW_ID)
+            .execute(db)
+            .await
+            .unwrap();
     }
 
     /// A key row wrapped by `secret` that says nothing about the lock, with a
@@ -1122,6 +1799,20 @@ mod tests {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
     }
 
+    /// A lock over the same data file that finds the vault a mismatch —
+    /// its secret right, the wrap of the row closed to it —: the one a
+    /// reset is for (2026-12-09). A true one: nothing at hand opens the
+    /// key of the row, so a reset of a row with a recovery key takes the
+    /// person's word that it is not to be had (`recovery_unused`).
+    async fn mismatched(db: &Pool<Sqlite>, secret: &str) -> Lock {
+        testing::wrap_nothing_opens(db).await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        assert!(lock.unlock(secret).await.unwrap());
+        assert_eq!(lock.status().await.vault, "mismatch");
+        lock
+    }
+
     /// The row with lock fields: what the row names is the lock.
     #[tokio::test]
     async fn a_row_with_a_lock_is_that_lock() {
@@ -1132,7 +1823,7 @@ mod tests {
             kind: Some("pin".into()),
             hint: Some("the usual".into()),
         };
-        store_lock_meta(&db, Some(&meta)).await.unwrap();
+        store_lock_meta(&db, "theirs", Some(&meta)).await.unwrap();
         let lock = Lock::new(db.clone());
         lock.open_default().await.unwrap();
 
@@ -1158,12 +1849,94 @@ mod tests {
         db.close().await;
     }
 
+    /// Review round 6, F3: a new secret is set while a synced row with
+    /// another key comes. The wrap of the key in memory is not written into
+    /// the row of the other key (that row would open with nothing): the
+    /// change is refused, the row and memory stay as they are.
+    #[tokio::test]
+    async fn a_new_secret_is_not_written_into_the_row_of_a_key_that_came_meanwhile() {
+        let (db, _dir) = pool().await;
+        key_row(&db, "own", DEFAULT_SECRET).await;
+        let lock = std::sync::Arc::new(Lock::new(db.clone()));
+        lock.open_default().await.unwrap();
+
+        let pause = lock.pause(testing::PAUSE_REWRAP);
+        let setting = {
+            let lock = lock.clone();
+            tokio::spawn(async move {
+                lock.set(Some(PIN.into()), None, Some("pin".into()), None).await
+            })
+        };
+        pause.reached.notified().await;
+        sqlx::query("DELETE FROM password_vault")
+            .execute(&db)
+            .await
+            .unwrap();
+        key_row(&db, "theirs", DEFAULT_SECRET).await;
+        pause.go.notify_one();
+
+        let refused = setting.await.unwrap().unwrap_err();
+        assert_eq!(refused.to_string(), vault::ERR_ROW_CHANGED);
+        assert!(vault::opens_row(&db, DEFAULT_SECRET).await.unwrap(), "the new row opens as it came");
+        assert_eq!(synced_lock(&db).await.unwrap(), SyncedLock::Unstated);
+        assert_eq!(lock.require_open().unwrap().1, "own", "memory untouched");
+        db.close().await;
+    }
+
+    /// The wrap of a reissue kept without its words
+    /// ([`RecoveryPreparedV2::wrap`]) is stored as the prepared one is:
+    /// the words open the row after it, a lock opened anew stores it (it
+    /// went through serde, as the box of the module `cloud` keeps it), and
+    /// a row of another key refuses it with [`Error::is_row_changed`].
+    #[tokio::test]
+    async fn a_wrap_kept_without_its_words_is_stored_or_refused_as_the_prepared_one() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap();
+        let rk = [0x5a; RK_LEN];
+        let prepared = lock.recovery_prepare_v2(PIN, &rk).await.unwrap();
+        let words = prepared.words().to_string();
+        let kept = serde_json::to_string(&prepared.wrap()).unwrap();
+        assert!(!kept.contains(words.split(' ').next().unwrap()), "no word in what is kept");
+        drop(prepared);
+        assert!(lock.recovery_check(&words).await.is_err(), "nothing is stored yet");
+
+        let again = Lock::new(db.clone());
+        again.open_default().await.unwrap();
+        assert!(again.unlock(PIN).await.unwrap());
+        let wrap: RecoveryWrapV2 = serde_json::from_str(&kept).unwrap();
+        again.recovery_store_wrap_v2(&wrap).await.unwrap();
+        again.recovery_check(&words).await.unwrap();
+
+        let other = RecoveryWrapV2 { vault_id: "another".into(), ..wrap.clone() };
+        let refused = again.recovery_store_wrap_v2(&other).await.unwrap_err();
+        assert!(refused.is_row_changed(), "{refused}");
+        again.recovery_check(&words).await.unwrap();
+
+        // What is not a wrap never reaches the row: the words stored
+        // before still open it.
+        let cut = wrap.wrapped[..wrap.wrapped.len() - 4].to_string();
+        for spoilt in [
+            RecoveryWrapV2 { salt_b64: String::new(), ..wrap.clone() },
+            RecoveryWrapV2 { salt_b64: "not base64".into(), ..wrap.clone() },
+            RecoveryWrapV2 { wrapped: String::new(), ..wrap.clone() },
+            RecoveryWrapV2 { wrapped: wrap.wrapped.trim_start_matches("v1:").to_string(), ..wrap.clone() },
+            RecoveryWrapV2 { wrapped: cut, ..wrap.clone() },
+        ] {
+            let refused = again.recovery_store_wrap_v2(&spoilt).await.unwrap_err();
+            assert!(refused.is_wrap_malformed(), "{refused}");
+            again.recovery_check(&words).await.unwrap();
+        }
+        db.close().await;
+    }
+
     /// The row marked `none`: no lock, the key opens with the built-in secret.
     #[tokio::test]
     async fn a_row_without_a_lock_opens_by_itself() {
         let (db, _dir) = pool().await;
         key_row(&db, "theirs", DEFAULT_SECRET).await;
-        store_lock_meta(&db, None).await.unwrap();
+        store_lock_meta(&db, "theirs", None).await.unwrap();
         let lock = Lock::new(db.clone());
         lock.open_default().await.unwrap();
 
@@ -1264,36 +2037,110 @@ mod tests {
     }
 
     /// A wrong `current` of `set` and a wrong secret of `verify` count as
-    /// wrong secrets of `unlock`: after the third, whichever asked, each
-    /// attempt waits. Activity forgives none of them, the right secret all.
+    /// wrong secrets of `unlock`: after the third, whichever asked, the
+    /// next secret is not looked at before its wait is over — the right one
+    /// neither — and the wait grows with every further wrong one. Activity
+    /// forgives none of them, the right secret all. (Pq-plan §11, row 113;
+    /// the clock is the test's: nothing waits.)
     #[tokio::test]
-    async fn wrong_secrets_of_set_and_verify_are_counted_and_slowed() {
+    async fn wrong_secrets_of_set_and_verify_are_counted_and_cost_a_growing_wait() {
         let (db, _dir) = pool().await;
-        let lock = Lock::new(db);
+        let (now, time) = testing::clock(1_000_000);
+        let lock = Lock::new(db.clone()).with_clock(time);
         lock.open_default().await.unwrap();
         lock.set(Some(PIN.into()), None, Some("pin".into()), None)
             .await
             .unwrap();
         for _ in 0..2 {
-            assert!(lock
-                .set(Some("5555".into()), Some("0000".into()), None, None)
-                .await
-                .is_err());
+            assert_eq!(
+                lock.set(Some("5555".into()), Some("0000".into()), None, None)
+                    .await
+                    .unwrap_err(),
+                Error::other(ERR_CURRENT)
+            );
         }
-        assert!(lock.verify("0000").await.is_err());
+        assert_eq!(
+            lock.verify("0000").await.unwrap_err(),
+            Error::other(ERR_WRONG)
+        );
         lock.touch();
-        assert_eq!(lock.session.failures(), 3);
+        assert_eq!(lock.failures(Scope::Lock).await, 3);
 
-        let started = std::time::Instant::now();
-        assert!(lock
-            .set(Some("5555".into()), Some("1111".into()), None, None)
-            .await
-            .is_err());
-        assert!(started.elapsed() >= Duration::from_millis(900));
-        assert_eq!(lock.session.failures(), 4);
+        // The wait of the third: nothing is looked at, nothing is counted.
+        assert_eq!(lock.verify(PIN).await.unwrap_err(), Error::Wait(1));
+        assert_eq!(
+            lock.set(Some("5555".into()), Some(PIN.into()), None, None)
+                .await
+                .unwrap_err(),
+            Error::Wait(1)
+        );
+        lock.lock();
+        assert_eq!(lock.unlock(PIN).await.unwrap_err(), Error::Wait(1));
+        assert!(lock.status().await.locked);
+        assert_eq!(lock.failures(Scope::Lock).await, 3);
 
+        // Each further wrong secret waits longer.
+        let mut at = 1_000_000;
+        for (failed, wait) in [(4, 5), (5, 30), (6, 60), (7, 300), (8, 900), (9, 900)] {
+            at += attempts::wait_after(failed - 1);
+            now.store(at - 1, Ordering::SeqCst);
+            assert_eq!(lock.unlock("1111").await.unwrap_err(), Error::Wait(1));
+            now.store(at, Ordering::SeqCst);
+            assert_eq!(
+                lock.unlock("1111").await.unwrap_err(),
+                Error::other(ERR_WRONG)
+            );
+            assert_eq!(lock.failures(Scope::Lock).await, failed);
+            assert_eq!(lock.unlock(PIN).await.unwrap_err(), Error::Wait(wait));
+        }
+
+        // The right secret, once the wait is over, forgives them all.
+        now.store(at + 900, Ordering::SeqCst);
+        assert!(lock.unlock(PIN).await.unwrap());
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        assert_eq!(
+            lock.verify("0000").await.unwrap_err(),
+            Error::other(ERR_WRONG)
+        );
         lock.verify(PIN).await.unwrap();
-        assert_eq!(lock.session.failures(), 0);
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        db.close().await;
+    }
+
+    /// The count of wrong secrets is in the data file: closing the app
+    /// forgives nothing and the wait runs on while it is closed. Without
+    /// a lock there is nothing to count.
+    #[tokio::test]
+    async fn a_restart_keeps_the_wrong_secrets_and_their_wait() {
+        let (db, _dir) = pool().await;
+        let (now, time) = testing::clock(500);
+        let lock = Lock::new(db.clone()).with_clock(time.clone());
+        lock.open_default().await.unwrap();
+        assert!(
+            !lock.unlock("0000").await.unwrap(),
+            "no lock: nothing to open"
+        );
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        lock.lock();
+        for _ in 0..3 {
+            assert!(lock.unlock("0000").await.is_err());
+        }
+        now.store(501, Ordering::SeqCst);
+        assert!(lock.unlock("0000").await.is_err());
+        drop(lock);
+
+        let restarted = Lock::new(db.clone()).with_clock(time);
+        restarted.open_default().await.unwrap();
+        assert_eq!(restarted.failures(Scope::Lock).await, 4);
+        assert_eq!(restarted.unlock(PIN).await.unwrap_err(), Error::Wait(5));
+        assert!(restarted.status().await.locked);
+        now.store(506, Ordering::SeqCst);
+        assert!(restarted.unlock(PIN).await.unwrap());
+        assert_eq!(restarted.failures(Scope::Lock).await, 0);
+        db.close().await;
     }
 
     #[tokio::test]
@@ -1460,7 +2307,8 @@ mod tests {
         let words = lock
             .recover(&code, "7777".into(), Some("pin".into()), None)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the words that replace the code");
         assert!(!lock.status().await.locked);
         assert_eq!(words.split(' ').count(), 12);
         assert_eq!(lock.status().await.recovery_version, Some(RECOVERY_VERSION_WORDS));
@@ -1480,6 +2328,193 @@ mod tests {
         assert_eq!(regenerated.split(' ').count(), 12);
         assert_eq!(lock.status().await.recovery_version, Some(RECOVERY_VERSION_WORDS));
         lock.recovery_check(&regenerated).await.unwrap();
+        db.close().await;
+    }
+
+    /// Review of pq/lock-rescue, m2: the wrong secrets counted were guesses
+    /// at one lock. When sync brings the row of another lock, or a wipe
+    /// removes the lock and a new one is set, the count is of nothing: the
+    /// first secret for the new lock is looked at, with no wait left over.
+    /// The status of an ordinarily closed lock shows nothing unread.
+    #[tokio::test]
+    async fn the_wrong_secrets_of_a_lock_do_not_outlive_it() {
+        let (db, _dir) = pool().await;
+        let (_now, time) = testing::clock(1_000);
+        let lock = Lock::new(db.clone()).with_clock(time);
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        lock.secret_box("messenger")
+            .put("identity.nsec", b"the key")
+            .await
+            .unwrap();
+        lock.lock();
+        assert!(
+            !lock.status().await.secrets_unread,
+            "an ordinarily closed lock: its own secret reads everything"
+        );
+        for _ in 0..3 {
+            assert!(lock.unlock("0000").await.is_err());
+        }
+        assert_eq!(lock.unlock(PIN).await.unwrap_err(), Error::Wait(1));
+
+        // The row of another device, behind another PIN, comes by sync.
+        replaced_by_a_row_behind_another_pin(&db, &lock).await;
+        lock.refresh_after_sync().await;
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        assert!(
+            lock.unlock("2222").await.unwrap(),
+            "no wait of the lock that went"
+        );
+
+        // A wipe removes the lock; the one set after it starts clean.
+        lock.lock();
+        for _ in 0..3 {
+            assert!(lock.unlock("0000").await.is_err());
+        }
+        assert_eq!(lock.unlock("2222").await.unwrap_err(), Error::Wait(1));
+        lock.wipe().await.unwrap();
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        lock.set(Some("3333".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        lock.lock();
+        assert!(lock.unlock("3333").await.unwrap());
+        db.close().await;
+    }
+
+    /// The row of another device, behind the PIN `2222`, takes the place of
+    /// this device's while it is locked, as sync does it: the wrap of the
+    /// key in use is kept first. Returns the key of the new row.
+    async fn replaced_by_a_row_behind_another_pin(db: &Pool<Sqlite>, lock: &Lock) -> SecretKey {
+        lock.lock();
+        lock.keep_replaced_key(Some("theirs")).await.unwrap();
+        sqlx::query("DELETE FROM password_vault")
+            .execute(db)
+            .await
+            .unwrap();
+        let theirs = key_row(db, "theirs", "2222").await;
+        let meta = LockMeta {
+            hash: hash_password("2222").unwrap(),
+            kind: Some("pin".into()),
+            hint: None,
+        };
+        store_lock_meta(db, "theirs", Some(&meta)).await.unwrap();
+        theirs
+    }
+
+    /// Pq-plan §11, row 131 (c): the Recovery Key of an account wraps the
+    /// key of every lock of it. A synced row behind another PIN replaced
+    /// this device's, and what the device kept (the post-quantum secret of
+    /// the account) stays under the replaced key. A person who remembers
+    /// neither PIN recovers with the 12 words: they open the row — and the
+    /// kept wrap of the replaced key, so the value is back, not left to
+    /// wait for a PIN nobody knows.
+    #[tokio::test]
+    async fn the_words_of_a_recovery_open_the_replaced_keys_they_wrap() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let (entropy, words) = recovery::generate_words();
+        let prepared = lock.recovery_prepare_v2(PIN, &entropy).await.unwrap();
+        lock.recovery_store_v2(&prepared).await.unwrap();
+        let messenger = lock.secret_box("messenger");
+        messenger.put("identity.pq", b"the secret").await.unwrap();
+
+        let theirs = replaced_by_a_row_behind_another_pin(&db, &lock).await;
+        let wrap = vault::prepare_recovery_with(&theirs, "theirs", &entropy)
+            .await
+            .unwrap();
+        vault::store_recovery(&db, &wrap).await.unwrap();
+        lock.refresh_after_sync().await;
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+
+        lock.recover_keep(&words, "7777".into(), Some("pin".into()), None)
+            .await
+            .unwrap();
+        assert!(!lock.status().await.locked);
+        assert_eq!(lock.require_open().unwrap().1, "theirs");
+        assert_eq!(
+            lock.closed_keys().await.unwrap(),
+            0,
+            "the words opened the kept wrap"
+        );
+        assert_eq!(
+            messenger
+                .read("identity.pq")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"the secret"
+        );
+        assert!(!lock.status().await.secrets_unread);
+        db.close().await;
+    }
+
+    /// The same with a recovery code of version 1 (`recover`): the code
+    /// that opened the row opens the kept wrap made under it, though the
+    /// row itself moves to new words. A kept key under another recovery
+    /// key stays kept, and the recovery stands.
+    #[tokio::test]
+    async fn the_code_of_a_recovery_opens_the_replaced_keys_it_wraps() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let (key, vault_id) = lock.require_open().unwrap();
+        sqlx::query("UPDATE password_vault SET recovery_version = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let code = testing::install_recovery_v1(&db, &key, &vault_id).await;
+        let messenger = lock.secret_box("messenger");
+        messenger.put("nsec", b"the messenger key").await.unwrap();
+
+        let theirs = replaced_by_a_row_behind_another_pin(&db, &lock).await;
+        testing::install_recovery_v1_under(&db, &theirs, "theirs", &code).await;
+        lock.refresh_after_sync().await;
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+
+        lock.recover(&code, "7777".into(), Some("pin".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(lock.closed_keys().await.unwrap(), 0);
+        assert_eq!(
+            messenger.read("nsec").await.unwrap().unwrap().as_slice(),
+            b"the messenger key"
+        );
+
+        // A row under another code replaces this one: its code opens the
+        // row and not the kept wrap, which waits on.
+        messenger.put("nsec", b"again").await.unwrap();
+        lock.lock();
+        lock.keep_replaced_key(Some("third")).await.unwrap();
+        sqlx::query("DELETE FROM password_vault")
+            .execute(&db)
+            .await
+            .unwrap();
+        let third = key_row(&db, "third", "3333").await;
+        let meta = LockMeta {
+            hash: hash_password("3333").unwrap(),
+            kind: Some("pin".into()),
+            hint: None,
+        };
+        store_lock_meta(&db, "third", Some(&meta)).await.unwrap();
+        let other_code = testing::install_recovery_v1(&db, &third, "third").await;
+        lock.refresh_after_sync().await;
+        lock.recover(&other_code, "8888".into(), Some("pin".into()), None)
+            .await
+            .unwrap();
+        assert!(!lock.status().await.locked);
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+        assert!(lock.status().await.secrets_unread);
         db.close().await;
     }
 
@@ -1519,11 +2554,110 @@ mod tests {
         );
         assert_eq!(lock.status().await.recovery_version, Some(RECOVERY_VERSION_WORDS));
 
-        // A wrap prepared for a row that is gone is not written.
+        // A wrap prepared for a row that is gone (a reset of a mismatch
+        // over the same data file) is not written.
         let (other_entropy, _) = recovery::generate_words();
         let stale = lock.recovery_prepare_v2(PIN, &other_entropy).await.unwrap();
-        lock.reset(PIN, |_| Box::pin(async { Ok(()) })).await.unwrap();
+        let other = mismatched(&db, PIN).await;
+        other.reset(PIN, true, |_| Box::pin(async { Ok(()) })).await.unwrap();
         assert!(lock.recovery_store_v2(&stale).await.is_err());
+        assert!(other.recovery_store_v2(&stale).await.is_err());
+        db.close().await;
+    }
+
+    /// Review round 6, 1: a reset leaves the new row without a second
+    /// wrap, and the next change of the PIN issued words of the lock's own
+    /// — while the Recovery Key of the cloud, carried in its box, stayed
+    /// another one. The holder of that key puts the wrap back without the
+    /// secret of the lock: its words open the row, and a change of the PIN
+    /// issues none. A wrap in place is never replaced this way, and a
+    /// closed lock writes nothing.
+    #[tokio::test]
+    async fn the_second_wrap_is_put_back_under_a_key_at_hand_only_where_the_row_has_none() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        let (entropy, words) = recovery::generate_words();
+        assert!(
+            !lock.recovery_restore_v2(&entropy).await.unwrap(),
+            "no lock: no wrap to make"
+        );
+        let own = lock
+            .set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap()
+            .expect("recovery key");
+        assert!(
+            !lock.recovery_restore_v2(&entropy).await.unwrap(),
+            "a wrap in place is not replaced"
+        );
+        lock.recovery_check(&own).await.unwrap();
+
+        // A reset (of a mismatch, the only one there is) makes the new row.
+        let lock = mismatched(&db, PIN).await;
+        lock.reset(PIN, true, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(lock.status().await.recovery_version, None);
+        assert!(!lock.has_recovery().await.unwrap());
+        let mut events = lock.subscribe();
+        assert!(lock.recovery_restore_v2(&entropy).await.unwrap());
+        assert_eq!(drain(&mut events), [Event::Changed]);
+        assert!(lock.has_recovery().await.unwrap());
+        assert_eq!(
+            lock.status().await.recovery_version,
+            Some(RECOVERY_VERSION_WORDS)
+        );
+        lock.recovery_check(&words).await.unwrap();
+        assert!(!lock.recovery_restore_v2(&entropy).await.unwrap(), "once");
+
+        let issued = lock
+            .set(
+                Some("1357".into()),
+                Some(PIN.into()),
+                Some("pin".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued, None, "the lock issues no words of its own");
+        lock.recovery_check(&words).await.unwrap();
+
+        // A wrap that came while this one was made stays: here the
+        // reissue of the cloud stored its own.
+        let lock = mismatched(&db, "1357").await;
+        lock.reset("1357", true, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        let lock = std::sync::Arc::new(lock);
+        let (theirs, their_words) = recovery::generate_words();
+        let pause = lock.pause(testing::PAUSE_RESTORE);
+        let putting = {
+            let (lock, entropy) = (lock.clone(), entropy.clone());
+            tokio::spawn(async move { lock.recovery_restore_v2(&entropy).await })
+        };
+        pause.reached.notified().await;
+        let prepared = lock.recovery_prepare_v2("1357", &theirs).await.unwrap();
+        lock.recovery_store_v2(&prepared).await.unwrap();
+        pause.go.notify_one();
+        assert!(
+            !putting.await.unwrap().unwrap(),
+            "not over a wrap that came"
+        );
+        lock.unpause(testing::PAUSE_RESTORE);
+        lock.recovery_check(&their_words).await.unwrap();
+
+        // Behind a closed lock nothing is written.
+        let lock = mismatched(&db, "1357").await;
+        lock.reset("1357", true, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        lock.lock();
+        assert_eq!(
+            lock.recovery_restore_v2(&entropy).await.unwrap_err(),
+            Error::VaultLocked
+        );
+        assert_eq!(lock.status().await.recovery_version, None);
         db.close().await;
     }
 
@@ -1607,7 +2741,8 @@ mod tests {
             hint: None,
         };
         drain(&mut events);
-        store_lock_meta(&db, Some(&other)).await.unwrap();
+        let vault_id = key_id(&db).await.unwrap().unwrap();
+        store_lock_meta(&db, &vault_id, Some(&other)).await.unwrap();
         lock.refresh_after_sync().await;
         assert_eq!(drain(&mut events), [Event::Locked, Event::Changed]);
         assert!(lock.status().await.locked);
@@ -1690,6 +2825,285 @@ mod tests {
         assert!(b.unlock("7777").await.unwrap());
         assert!(Error::other(ERR_CURRENT).is_wrong_secret());
         assert!(!Error::RecoveryInvalid.is_wrong_secret());
+        db.close().await;
+    }
+
+    /// The fork of words (platform-spec 8.1, `recovery_holder`): while the
+    /// recovery is held by the Recovery Key of the account the lock makes
+    /// no words of its own — not at the first PIN, not at a change of it,
+    /// not on the button of its settings — and the row stays without a
+    /// second wrap until the key of the account is wrapped around it. A
+    /// row nobody holds issues its words as before.
+    #[tokio::test]
+    async fn a_held_row_gets_no_words_of_the_lock() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        assert!(!lock.status().await.recovery_held);
+        let mut events = lock.subscribe();
+        // An account without a lock whose words were issued: the row is
+        // made and says who holds its recovery.
+        assert!(lock.recovery_hold().await.unwrap());
+        assert_eq!(drain(&mut events), [Event::Changed]);
+        assert!(!lock.recovery_hold().await.unwrap(), "said already");
+        assert!(lock.recovery_held().await.unwrap());
+
+        // The first PIN: no words, no second wrap.
+        let words = lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap();
+        assert_eq!(words, None);
+        let status = lock.status().await;
+        assert!(status.enabled && status.recovery_held && !status.has_recovery);
+        // The button «new recovery key» of the settings of the lock.
+        assert_eq!(lock.recovery_regenerate(PIN).await.unwrap_err(), Error::RecoveryHeld);
+        assert!(lock.recovery_regenerate("0000").await.unwrap_err().is_wrong_secret());
+        assert!(!lock.has_recovery().await.unwrap());
+
+        // The key of the account takes the place that was kept for it.
+        let (rk, account_words) = recovery::generate_words();
+        assert_eq!(lock.recovery_is_under(&rk).await.unwrap(), None);
+        assert!(lock.recovery_restore_v2(&rk).await.unwrap());
+        assert_eq!(lock.recovery_is_under(&rk).await.unwrap(), Some(true));
+        let (other, _) = recovery::generate_words();
+        assert_eq!(lock.recovery_is_under(&other).await.unwrap(), Some(false));
+        lock.recovery_check(&account_words).await.unwrap();
+        // A change of the PIN afterwards hands out nothing either.
+        let words = lock.set(Some("7777".into()), Some(PIN.into()), Some("pin".into()), None).await.unwrap();
+        assert_eq!(words, None);
+        lock.recovery_check(&account_words).await.unwrap();
+        db.close().await;
+
+        // Nobody holds the recovery: the lock issues its own words.
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        let words = lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap().expect("words");
+        assert_eq!(words.split(' ').count(), 12);
+        let status = lock.status().await;
+        assert!(status.has_recovery && !status.recovery_held);
+        db.close().await;
+    }
+
+    /// What a reset of a true mismatch deletes is under the key of the row
+    /// — pass deletes those passwords, and the deletes reach every device —
+    /// and the recovery key of the row would read it: while the row has
+    /// one, the reset is refused with `RecoveryUnused`, the row and
+    /// everything under it untouched, until the person says it is not to
+    /// be had (2026-12-09, as the give-up asks). A reset that carries the
+    /// key of the row (another device changed the PIN while this one held
+    /// the key) loses nothing under it and asks nothing. The status asks
+    /// the screen for the word by the same rule (`asks_recovery`): never
+    /// where the reset would not ask it.
+    #[tokio::test]
+    async fn a_reset_of_a_true_mismatch_asks_for_the_recovery_key_first() {
+        let row = |db: Pool<Sqlite>| async move {
+            let row: (String, String) =
+                sqlx::query_as("SELECT vault_id, wrapped_key FROM password_vault")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            row
+        };
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap()
+            .expect("recovery key");
+        let lock = mismatched(&db, PIN).await;
+        let before = row(db.clone()).await;
+        assert!(lock.status().await.has_recovery);
+        // A clear that ran would come back as its own error.
+        assert_eq!(
+            lock.reset(PIN, false, |_| Box::pin(async { Err(Error::other("cleared")) }))
+                .await
+                .unwrap_err(),
+            Error::RecoveryUnused
+        );
+        assert_eq!(row(db.clone()).await, before);
+        let status = lock.status().await;
+        assert!(status.vault == "mismatch" && status.has_recovery, "{status:?}");
+        assert!(status.asks_recovery, "the screen asks what the reset asks");
+
+        lock.reset(PIN, true, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_ne!(row(db.clone()).await.0, before.0);
+        let status = lock.status().await;
+        assert!(status.vault == "ok" && !status.has_recovery, "{status:?}");
+        assert!(!status.asks_recovery);
+        db.close().await;
+
+        // The key of the row at hand: another device changed the PIN.
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None)
+            .await
+            .unwrap()
+            .expect("recovery key");
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let theirs = Lock::new(db.clone());
+        theirs.open_default().await.unwrap();
+        assert!(theirs.unlock(PIN).await.unwrap());
+        theirs
+            .set(Some("9999".into()), Some(PIN.into()), Some("pin".into()), None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE password_vault SET lock_hash = ?")
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+        lock.refresh_after_sync().await;
+        let status = lock.status().await;
+        assert!(status.vault == "mismatch" && status.has_recovery, "{status:?}");
+        // The screen asks no word the reset does not ask (review, round 2, 2).
+        assert!(!status.asks_recovery, "the key of the row is held");
+        lock.reset(PIN, false, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(lock.status().await.vault, "ok");
+        db.close().await;
+    }
+
+    /// A reset (of a mismatch) makes a new key row: who holds the recovery
+    /// goes over to it, so the PIN changed after a reset issues no words beside the
+    /// account's. `wipe` removes the row and the word with it; a release
+    /// gives the lock its own words back.
+    #[tokio::test]
+    async fn a_reset_carries_the_holder_and_a_release_takes_it_back() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap().expect("own words");
+        // The words of the account take the place of the lock's (step 6).
+        let (rk, _) = recovery::generate_words();
+        let prepared = lock.recovery_prepare_v2(PIN, &rk).await.unwrap();
+        lock.recovery_store_v2(&prepared).await.unwrap();
+        assert!(lock.status().await.recovery_held, "a wrap under a key of the account says who holds");
+
+        let lock = mismatched(&db, PIN).await;
+        lock.reset(PIN, true, |_| Box::pin(async { Ok(()) })).await.unwrap();
+        let status = lock.status().await;
+        assert!(status.recovery_held && !status.has_recovery, "{status:?}");
+        let words = lock.set(Some("7777".into()), Some(PIN.into()), Some("pin".into()), None).await.unwrap();
+        assert_eq!(words, None, "no words of the lock after a reset of a held row");
+        assert_eq!(lock.recovery_regenerate("7777").await.unwrap_err(), Error::RecoveryHeld);
+
+        // The account is gone: the lock is on its own again.
+        let mut events = lock.subscribe();
+        assert!(lock.recovery_release().await.unwrap());
+        assert_eq!(drain(&mut events), [Event::Changed]);
+        assert!(!lock.recovery_release().await.unwrap());
+        let words = lock.set(Some(PIN.into()), Some("7777".into()), Some("pin".into()), None).await.unwrap();
+        assert_eq!(words.expect("own words again").split(' ').count(), 12);
+
+        // The key a restore installs is under a key of the account.
+        let (key, vault_id) = lock.require_open().unwrap();
+        lock.install_key(key, &vault_id, &rk, PIN.into(), Some("pin".into()), None).await.unwrap();
+        assert!(lock.status().await.recovery_held);
+        lock.wipe().await.unwrap();
+        assert!(!lock.status().await.recovery_held);
+        db.close().await;
+    }
+
+    /// Turning the lock off keeps its second wrap, and a lock set again
+    /// opens with the words of before. Where the key of the account is
+    /// put in force without a lock, that wrap goes — unless it is under
+    /// that key —, and never the wrap of a lock that is set.
+    #[tokio::test]
+    async fn a_wrap_left_by_a_lock_turned_off_is_dropped_unless_it_is_under_the_key_of_the_account() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        let own = lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap().expect("own words");
+        let (rk, account_words) = recovery::generate_words();
+        assert!(!lock.recovery_drop_other(&rk).await.unwrap(), "a lock is set: its wrap is its own");
+        lock.recovery_check(&own).await.unwrap();
+        lock.set(None, Some(PIN.into()), None, None).await.unwrap();
+        assert!(lock.has_recovery().await.unwrap(), "turning the lock off keeps the second wrap");
+
+        let mut events = lock.subscribe();
+        assert!(lock.recovery_drop_other(&rk).await.unwrap());
+        assert_eq!(drain(&mut events), [Event::Changed]);
+        assert!(!lock.has_recovery().await.unwrap());
+        assert!(!lock.recovery_drop_other(&rk).await.unwrap(), "nothing to drop");
+        // The lock set again: the words of before open nothing, and the
+        // key of the account takes the place kept for it.
+        lock.recovery_hold().await.unwrap();
+        assert_eq!(lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap(), None);
+        assert!(lock.recovery_check(&own).await.is_err());
+        assert!(lock.recovery_restore_v2(&rk).await.unwrap());
+        lock.recovery_check(&account_words).await.unwrap();
+
+        // A wrap under the key of the account stays when the lock is off.
+        lock.set(None, Some(PIN.into()), None, None).await.unwrap();
+        assert!(!lock.recovery_drop_other(&rk).await.unwrap());
+        assert_eq!(lock.recovery_is_under(&rk).await.unwrap(), Some(true));
+        // And one under another key of it (retired words) goes.
+        let (newer, _) = recovery::generate_words();
+        assert!(lock.recovery_drop_other(&newer).await.unwrap());
+        assert!(!lock.has_recovery().await.unwrap());
+        assert!(lock.recovery_held().await.unwrap(), "who holds the recovery is not touched");
+        db.close().await;
+    }
+
+    /// «Забыл пароль» with a code of 24 chars on a held row: the new
+    /// secret is set and the session opens, the code stays the second
+    /// wrap and keeps opening the row, and no words of the lock are made
+    /// in its place.
+    #[tokio::test]
+    async fn a_code_recovers_a_held_row_and_no_words_take_its_place() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        lock.recovery_hold().await.unwrap();
+        lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap();
+        let (key, vault_id) = lock.require_open().unwrap();
+        // The wrap a client before the Recovery Key wrote, under its code.
+        let code = testing::install_recovery_v1(&db, &key, &vault_id).await;
+        lock.secret_box("messenger").put("nsec", b"the key").await.unwrap();
+        lock.lock();
+
+        let words = lock.recover(&code, "7777".into(), Some("pin".into()), None).await.unwrap();
+        assert_eq!(words, None);
+        let status = lock.status().await;
+        assert!(!status.locked && status.recovery_held);
+        assert_eq!(status.recovery_version, Some(RECOVERY_VERSION_CODE));
+        assert_eq!(lock.secret_box("messenger").get("nsec").await.unwrap().unwrap().as_slice(), b"the key");
+        lock.lock();
+        assert!(lock.unlock(PIN).await.is_err());
+        lock.recovery_check(&code).await.unwrap();
+        assert!(lock.unlock("7777").await.unwrap());
+        db.close().await;
+    }
+
+    /// A data file the app has not moved to step 5 of the schema (the
+    /// share extension opens it as it is): the row reads as held by
+    /// nobody, and the status and an unlock work as before the column.
+    #[tokio::test]
+    async fn a_data_file_before_the_holder_column_reads_as_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("app.db").display());
+        let db = sqlx::sqlite::SqlitePoolOptions::new().connect(&url).await.unwrap();
+        let settings = "CREATE TABLE app_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)";
+        for step in SCHEMA_STEPS[..4].iter().chain([settings].iter()) {
+            sqlx::query(*step).execute(&db).await.unwrap();
+        }
+        assert!(SCHEMA_STEPS[4].contains("recovery_holder"), "step 5 adds the column");
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        let words = lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap();
+        assert!(words.is_some());
+        let status = lock.status().await;
+        assert!(status.enabled && status.has_recovery && !status.recovery_held);
+        lock.lock();
+        assert!(lock.unlock(PIN).await.unwrap());
+        assert!(!lock.recovery_held().await.unwrap());
         db.close().await;
     }
 }

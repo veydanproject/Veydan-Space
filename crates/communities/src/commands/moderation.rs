@@ -326,15 +326,23 @@ pub async fn channel_moderation_requests_count(community_id: String, state: taur
 
 /// What the keeper's last turn left (`ChannelService::keeper_status`):
 /// never the keeper's lock, which a turn holds across its uploads, so the
-/// page is answered at once whatever the keeper is doing.
+/// page is answered at once whatever the keeper is doing (whether its
+/// secrets are gone, `keeper_lost`, is a look in the map of the keepers,
+/// which loads one the turn has not loaded yet).
 async fn keeper_status(d: &Driver, community_id: &str) -> CmdResult<KeeperStatus> {
     let log = d.service.log(community_id).await.map_err(map_err)?;
     let keeper = log.as_ref().and_then(|l| l.state().keeper().map(|k| k.pubkey.as_hex().to_string()));
     let me = d.service.signer().map(|k| k.public_key().to_hex());
     let owner = log.as_ref().is_some_and(|l| me.as_deref() == Some(l.state().owner.as_hex()));
-    // A keeper the journal has gone past is on its way out (wire §15): not kept here any more.
+    // A keeper the journal has gone past is on its way out (wire §15).
     let handing = d.service.keeper_handing(community_id).await.map_err(map_err)?;
-    let kept_here = db::keeper::keeper(d.service.db(), community_id).await.map_err(map_err)?.is_some() && !handing;
+    // One whose secrets are gone from this device: the owner recovers it here.
+    let secrets_lost = d.service.keeper_lost(community_id).await.map_err(map_err)?;
+    // Kept here: the rows of the series the journal names now (not of one
+    // gone past, nor of one this device takes the next series from itself),
+    // with its secrets.
+    let row = db::keeper::keeper(d.service.db(), community_id).await.map_err(map_err)?;
+    let kept_here = row.is_some_and(|r| keeper.as_deref() == Some(r.keeper_pubkey.as_str())) && !secrets_lost;
     let take = d.service.keeper_take_status(community_id).await.map_err(map_err)?;
     let has_root = owner && d.service.holds_root(community_id).await.map_err(map_err)?;
     let next_wake = d.next_wake.read().map(|w| *w).unwrap_or(None).and_then(|w| i64::try_from(w).ok());
@@ -359,6 +367,7 @@ async fn keeper_status(d: &Driver, community_id: &str) -> CmdResult<KeeperStatus
         taking_since: take.as_ref().map(|t| t.started_at),
         handing,
         has_root,
+        secrets_lost,
         storage_error: st.as_ref().and_then(|s| s.storage_error.clone()).filter(|_| kept_here),
     })
 }

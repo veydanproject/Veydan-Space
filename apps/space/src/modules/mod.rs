@@ -653,7 +653,7 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            ["browser", "core", "lock", "messenger", "notes", "pass", "ssh", "sync"]
+            ["browser", "cloud", "core", "lock", "messenger", "notes", "pass", "ssh", "sync"]
         );
     }
 

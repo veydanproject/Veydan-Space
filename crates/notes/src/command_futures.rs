@@ -59,7 +59,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("sync_conflict_resolve", r7(crate::sync::commands::sync_conflict_resolve)));
     v.push(("note_sync_info", r2(crate::sync::commands::note_sync_info)));
     v.push(("sync_attachment_cancel", r3(crate::sync::commands::sync_attachment_cancel)));
-    v.push(("note_list", r2(crate::crud::note_list)));
+    v.push(("note_list", r3(crate::crud::note_list::<tauri::Wry>)));
     v.push(("note_get", r2(crate::crud::note_get)));
     v.push(("note_create", r3(crate::crud::note_create)));
     v.push(("note_update", r4(crate::crud::note_update)));
@@ -110,7 +110,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("note_attachment_save", r5(crate::attachments::note_attachment_save)));
     #[cfg(desktop)]
     v.push(("note_attachments_gc", r2(crate::attachments::note_attachments_gc)));
-    v.push(("note_export", r5(crate::transfer::note_export)));
+    v.push(("note_export", r6(crate::transfer::note_export::<tauri::Wry>)));
     v.push(("note_import", r5(crate::transfer::note_import)));
     v.push(("note_open_window", r2(crate::window::note_open_window)));
     v.push(("open_quick_capture", r1(crate::quick_capture::open_quick_capture)));

@@ -292,6 +292,9 @@ pub async fn backup_list(core: tauri::State<'_, Core>) -> CmdResult<Vec<BackupFi
 /// reported via `backup://progress`, `backup://done`, `backup://error`.
 #[tauri::command]
 pub async fn backup_run_now(app: AppHandle) -> CmdResult<()> {
+    // Behind an open lock only: the screen of an update the network asks
+    // for offers it without the lock's gate in front of it.
+    veydan_shell::unlocked(&app).await?;
     tauri::async_runtime::spawn(async move {
         if let Err(e) = perform_backup(&app).await {
             let _ = app.emit("backup://error", e);
@@ -3138,7 +3141,13 @@ mod tests {
         let kept = swap_in_at(&data, &staging, &custom_place(&custom), TS).unwrap();
 
         let previous = outside.join(format!("Notes.before-restore-{KEPT_DATE}"));
-        assert_eq!(kept, std::slice::from_ref(&previous));
+        // The swap follows a link to the folder (`plan_external`), so the
+        // path it names is the real one: on macOS the temporary directory
+        // is `/var/…`, a link to `/private/var/…`.
+        let real = std::fs::canonicalize(&outside)
+            .unwrap()
+            .join(previous_name());
+        assert_eq!(kept, std::slice::from_ref(&real));
         assert_eq!(text(&data.join(DB_FILE)), "restored db");
         assert_eq!(tree(&custom), files(&[("c1.md", "restored")]));
         assert_eq!(

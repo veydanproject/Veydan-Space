@@ -28,6 +28,7 @@
   import { activating, cloudPage } from '$lib/cloud/status.svelte';
   import type { CloudPlanOffer } from '$lib/cloud/api';
   import { dateOf, errorKeyOf, normalizeKey, shownAccount, viewOf } from '$lib/cloud/account';
+  import { sentenceKey } from '$lib/cloud/vaultWords';
   import { cardShown } from '$lib/cloud/retention';
   import { distribution } from '$lib/core/store/distribution.svelte';
   import { planName } from '$lib/cloud/plans';
@@ -122,9 +123,8 @@
     document.getElementById('plans')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   }
 
-  function words(code: string, message: string): string {
-    const key = errorKeyOf(code);
-    return key ? $t(key) : message || code;
+  function words(code: string, _message: string): string {
+    return $t(errorKeyOf(code) ?? sentenceKey(code));
   }
 
   /** The key of the dialog: a refusal is said there, so the page does not repeat it under itself. */
@@ -225,7 +225,7 @@
 
     <div class="panel" role="tabpanel" id="cloud-panel-sync" aria-labelledby="cloud-tab-sync" hidden={tab !== 'sync'}>
       <!-- Sync is the core's: every product has it, with a cloud account or without. -->
-      <AccountSync anchor={refresh ? '' : 'sync'} />
+      <AccountSync anchor={refresh ? '' : 'sync'} onwords={() => (picked = 'access')} visible={tab === 'sync'} />
     </div>
 
     {#if hasAccess}

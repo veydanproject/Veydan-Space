@@ -77,6 +77,11 @@ async fn a_stream_goes_through_the_bridge_and_names_its_host() {
     there_and_back(&mut stream, "through the bridge").await;
     assert_eq!(*fake.asked.lock().unwrap(), vec![format!("{OURS}:443")]);
     assert_eq!(net.current().await, Some(fake.bridge.clone()));
+    // The app and a bridge of this version: the hybrid post-quantum key
+    // exchange on the outer TLS.
+    let groups = fake.groups.lock().unwrap().clone();
+    assert!(!groups.is_empty());
+    assert!(groups.iter().all(|g| *g == Some(rustls::NamedGroup::X25519MLKEM768)), "{groups:?}");
 
     // What the rule sends directly is not carried, even when asked.
     assert!(matches!(

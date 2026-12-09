@@ -343,6 +343,24 @@ pub async fn stop_bridge(app: &tauri::AppHandle, rt: &messenger_runtime::Messeng
     let _ = push.set_context(false, None).await;
 }
 
+/// The push handler opens nothing more: muted, without its keys, no chat
+/// on the screen. What [`stop_bridge`] does to it, without a runtime; once
+/// more after it does nothing new.
+#[cfg(mobile)]
+pub async fn quiet_handler(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(push) = app.try_state::<VeydanPush<tauri::Wry>>() else {
+        return;
+    };
+    if let Err(e) = push.set_muted(true).await {
+        eprintln!("messenger push: the push handler was not muted: {e}");
+    }
+    if let Err(e) = push.clear_keys().await {
+        eprintln!("messenger notify: the handler's keys were not taken back: {e}");
+    }
+    let _ = push.set_context(false, None).await;
+}
+
 /// The chat the page shows on this phone, by its words to
 /// `messenger_focus`, numbered as they came: a word older than the one
 /// taken is dropped, as the runtime drops it (`PresenceDriver::set_focus`).
@@ -633,6 +651,15 @@ pub struct NotifySettings {
     pub lockscreen_supported: bool,
 }
 
+/// Rounds in a row a fingerprint may fail to read before the handler's
+/// keys are taken away (`keep_handler_keys`), and the time the failures
+/// must span: kicks come in bursts, and three failures within a second are
+/// one passing failure of the store.
+#[cfg(target_os = "android")]
+const FINGERPRINT_TRIES: u32 = 3;
+#[cfg(target_os = "android")]
+const FINGERPRINT_SPAN: std::time::Duration = std::time::Duration::from_secs(40);
+
 #[cfg(target_os = "android")]
 static KEYS_KICK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -660,25 +687,58 @@ async fn keep_handler_keys(app: tauri::AppHandle, rt: std::sync::Arc<messenger_r
     // What the handler has now: a fingerprint of the bundle, or nothing.
     // Unknown at start, so the first round always speaks.
     let mut given: Option<Option<String>> = None;
+    // Rounds in a row whose fingerprint did not read, since when.
+    let mut unread = 0u32;
+    let mut unread_since: Option<std::time::Instant> = None;
     loop {
         let wanted = match app.try_state::<Lock>() {
             Some(lock) => !lock.enabled().await,
             None => false,
         };
-        let fingerprint = if wanted { rt.notify_fingerprint().await.unwrap_or(None) } else { None };
-        if given.as_ref() != Some(&fingerprint) {
-            let done = match &fingerprint {
-                Some(_) => match rt.notify_bundle().await {
-                    Ok(Some(bundle)) => push.store_keys(&bundle.to_json()).await.map_err(|e| e.to_string()),
-                    Ok(None) => push.clear_keys().await.map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                },
-                None => push.clear_keys().await.map_err(|e| e.to_string()),
-            };
-            match done {
-                Ok(()) => given = Some(fingerprint),
-                Err(e) => eprintln!("messenger notify: the handler's keys were not updated: {e}"),
+        // A fingerprint that does not read says nothing: the handler keeps
+        // what it has, and the next round asks again (were it «none», a
+        // passing failure of the store would take the handler's keys away).
+        // One that does not read FINGERPRINT_TRIES rounds in a row over at
+        // least FINGERPRINT_SPAN is no passing failure: the handler's keys,
+        // of a state nothing can check any more, are taken away until a
+        // fingerprint reads again.
+        let fingerprint = if wanted { rt.notify_fingerprint().await } else { Ok(None) };
+        if fingerprint.is_ok() {
+            unread = 0;
+            unread_since = None;
+        }
+        match fingerprint {
+            Err(e) => {
+                unread = unread.saturating_add(1);
+                let since = *unread_since.get_or_insert_with(std::time::Instant::now);
+                if unread == 1 {
+                    eprintln!("messenger notify: the fingerprint of the handler's keys did not read, asked again: {e}");
+                }
+                if unread >= FINGERPRINT_TRIES && since.elapsed() >= FINGERPRINT_SPAN && given != Some(None) {
+                    match push.clear_keys().await {
+                        Ok(()) => {
+                            given = Some(None);
+                            eprintln!("messenger notify: the fingerprint did not read {unread} rounds in a row; the handler's keys are taken away: {e}");
+                        }
+                        Err(clear) => eprintln!("messenger notify: the handler's keys were not taken away: {clear}"),
+                    }
+                }
             }
+            Ok(fingerprint) if given.as_ref() != Some(&fingerprint) => {
+                let done = match &fingerprint {
+                    Some(_) => match rt.notify_bundle().await {
+                        Ok(Some(bundle)) => push.store_keys(&bundle.to_json()).await.map_err(|e| e.to_string()),
+                        Ok(None) => push.clear_keys().await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    None => push.clear_keys().await.map_err(|e| e.to_string()),
+                };
+                match done {
+                    Ok(()) => given = Some(fingerprint),
+                    Err(e) => eprintln!("messenger notify: the handler's keys were not updated: {e}"),
+                }
+            }
+            Ok(_) => {}
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(20)) => {}

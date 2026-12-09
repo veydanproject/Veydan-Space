@@ -619,6 +619,8 @@ mod tests {
         assert!(secret_is_archived("group.ab12.key.0f3a"));
         assert!(secret_is_archived("group.ab12.link.3"));
         assert!(!secret_is_archived("identity.nsec"));
+        assert!(!secret_is_archived("identity.pq"));
+        assert!(!secret_is_archived("identity.pq.prev"));
         assert!(!secret_is_archived("media.x.secret"));
         assert!(!secret_is_archived("call.device.node"));
         assert!(!secret_is_archived("push.key.abcd"));

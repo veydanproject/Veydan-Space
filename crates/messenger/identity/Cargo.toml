@@ -17,7 +17,17 @@ messenger-store.workspace = true
 nostr.workspace = true
 serde.workspace = true
 zeroize.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+# The post-quantum secret of the account (`identity.pq`) and its stored form.
+veydan-pq.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+# The backup v2 of the key (`keys::encrypt_backup`): NIP-49's scrypt and
+# XChaCha20-Poly1305 over a longer plaintext and under our own bech32
+# prefix. All of them are in the tree already, at these versions.
+scrypt = { version = "0.12", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
+unicode-normalization.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 messenger-testkit.workspace = true

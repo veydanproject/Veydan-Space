@@ -47,6 +47,9 @@ if [ -z "$task" ]; then
   exit 1
 fi
 cp "$model" "$task"
+# The plugin classpath of buildSrc comes from Maven Central and Google first
+# (the Plugin Portal alone is unreliable on CI); tauri writes no such file.
+cp "${model%/buildSrc/*}/buildSrc/settings.gradle.kts" "$GEN_ANDROID/buildSrc/settings.gradle.kts"
 gradle="$GEN_ANDROID/app/build.gradle.kts"
 sed -i -E 's|^( *rootDirRel = ).*|\1"../../../"|' "$gradle"
 grep -qF 'rootDirRel = "../../../"' "$gradle" || {

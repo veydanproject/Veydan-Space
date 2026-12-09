@@ -10,6 +10,7 @@
   import { isMobile } from '$lib/core/platform';
   import { appLock } from '$lib/core/lock/store.svelte';
   import { linkErrorKey, OldDeviceLink } from '$lib/cloud/link.svelte';
+  import { sentenceKey } from '$lib/cloud/vaultWords';
   import Actions from '$lib/cloud/Actions.svelte';
   import QrScanner from '$lib/core/ui/QrScanner.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
@@ -23,7 +24,9 @@
 
   const errorText = $derived.by(() => {
     const key = linkErrorKey(link.error);
-    return key ? $t(key) : (link.error?.message ?? '');
+    if (key) return $t(key);
+    // A code nobody wrote a sentence for gets the general one: never the developer's text.
+    return link.error ? $t(sentenceKey(link.error.code)) : '';
   });
   /** The lock guards the account: its password is asked before it goes. */
   const needsPassword = $derived(appLock.status.enabled);

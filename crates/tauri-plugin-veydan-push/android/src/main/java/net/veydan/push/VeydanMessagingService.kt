@@ -124,7 +124,7 @@ class VeydanMessagingService : FirebaseMessagingService() {
     return when (outcome) {
       null -> plain(push, PlainNotice.of(push), "no answer from the core")
       is Outcome.Show -> if (Notifier.show(this, outcome.notice)) shown(outcome.notice.kind, outcome.notice.muted) else "not shown, notifications are off"
-      is Outcome.Plain -> plain(push, outcome.plain, "the core says only that something came")
+      is Outcome.Plain -> plain(push, outcome.plain, if (outcome.plain.waits) "waits for the secret" else "the core says only that something came")
       // Another device of mine is reading the chat now: nothing at all.
       is Outcome.Quiet -> if (outcome.reason == READ_ELSEWHERE) "not shown, read elsewhere" else "quiet: ${outcome.reason}"
       is Outcome.Call -> Notifier.ring(this, outcome.call)
@@ -141,10 +141,13 @@ class VeydanMessagingService : FirebaseMessagingService() {
    * notification of nothing (the phone had no keys, the event could not
    * be had, or the core found no call in it); the app shows a missed
    * call when it runs. The core answers `quiet` for every such case it
-   * sees; this is the phone's word on the ones it does not.
+   * sees; this is the phone's word on the ones it does not. The one
+   * exception is a wrap the core marked `waits`: it waits for the
+   * post-quantum secret of the account, whatever is inside, and the
+   * person learns at least that something came.
    */
   private fun plain(push: Push, notice: PlainNotice, why: String): String {
-    if (push.call) return "not shown, a call that could not be opened ($why)"
+    if (push.call && !notice.waits) return "not shown, a call that could not be opened ($why)"
     return if (Notifier.showPlain(this, notice)) "shown plain ($why)${Notifier.quietNote(this, notice.kind)}" else "not shown, notifications are off ($why)"
   }
 

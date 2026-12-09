@@ -23,6 +23,57 @@ pub enum Inbound {
     Ignored { kind: u16, reason: String },
 }
 
+tokio::task_local! {
+    /// Set while a gift wrap that waited for the post-quantum secret of
+    /// the account goes through its handler ([`as_waited`]): how many of
+    /// its kind landed as messages not read yet.
+    static WAITED: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
+/// `work` as the handling of a gift wrap that waited for the post-quantum
+/// secret of the account on this device (`msg_pq_pending`) and opens only
+/// now. It came while the device could not read it, so what it brings is
+/// history to everything that tells live from old (no ring, no receipt
+/// of «just now») and yet news to the person: a handler asks [`waited`]
+/// and counts an incoming message as not read whatever its date, and says
+/// so with [`waited_landed`], which `landed` adds up.
+pub async fn as_waited<T>(landed: std::sync::Arc<std::sync::atomic::AtomicU64>, work: impl std::future::Future<Output = T>) -> T {
+    WAITED.scope(landed, work).await
+}
+
+/// Whether the caller handles a wrap that waited ([`as_waited`]).
+pub fn waited() -> bool {
+    WAITED.try_with(|_| ()).is_ok()
+}
+
+/// A message of a wrap that waited landed as one not read yet. Nothing
+/// outside [`as_waited`].
+pub fn waited_landed() {
+    let _ = WAITED.try_with(|landed| landed.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+}
+
+tokio::task_local! {
+    /// Set while an event goes through its handler under the gate of the
+    /// ingress ([`as_gated`]).
+    static GATED: ();
+}
+
+/// `work` as the handling of one inbound event under the gate of the
+/// ingress: events go through one at a time, so whatever `work` waits for
+/// every other event waits for too. Nothing in it may wait for a relay —
+/// whoever could asks [`gated`] and does not; what needs such an answer
+/// (a note to my own devices on a device that does not know the key of
+/// its account yet) is handed out of the handler and built outside it.
+pub async fn as_gated<T>(work: impl std::future::Future<Output = T>) -> T {
+    GATED.scope((), work).await
+}
+
+/// Whether the caller runs under the gate of the ingress ([`as_gated`]).
+/// A task it spawns does not.
+pub fn gated() -> bool {
+    GATED.try_with(|_| ()).is_ok()
+}
+
 impl Inbound {
     pub fn ignored(kind: u16, reason: impl Into<String>) -> Self {
         Self::Ignored { kind, reason: reason.into() }
@@ -73,6 +124,13 @@ pub struct DmInbound {
     /// `None` on a rumor of the home chat and of other clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srv: Option<String>,
+    /// The gift wrap that brought the rumor was the hybrid one
+    /// (`messenger_giftwrap::Opened::hybrid`): known of a wrap the ingress
+    /// opened, false for anything else. Never serialized: the archive
+    /// keeps the rumor as it kept it before, and a rumor read again from
+    /// it (`EventSource::Archive`) says nothing of how its wrap came.
+    #[serde(skip)]
+    pub hybrid: bool,
 }
 
 fn dm_rumor_kind() -> u16 {
@@ -140,6 +198,10 @@ pub enum MetaInbound {
     /// service, with the keys, reads it. `id` tells a revision of another
     /// device from the echo of my own.
     Relations { author: PubKey, id: EventId, created_at: Timestamp, page: usize, content: String },
+    /// The key record of an account (kind 10390, `crate::pqkey`), checked
+    /// for its signature and nothing more: `content` is as the relay has
+    /// it, and only the runtime reads it (`veydan_pq::KeyRecord::parse`).
+    PqKey { author: PubKey, id: EventId, created_at: Timestamp, content: String },
 }
 
 #[cfg(test)]

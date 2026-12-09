@@ -17,6 +17,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
@@ -198,7 +200,23 @@ class PeerConnection : webrtc::PeerConnectionObserver {
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> pc_factory_;
   rust::Box<PeerConnectionObserverWrapper> observer_;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer_connection_;
+
+  // Veydan (PATCH.md, section 5): what the DTLS handshake of each
+  // transport agreed on goes into a table of the process by the local ICE
+  // ufrag of the transport, where dtls_info_by_ice_ufrag finds it; these
+  // are the keys this connection put there, taken out by the destructor.
+  // Guarded by the mutex of the table.
+  void RecordDtls(bool log);
+  std::vector<std::string> dtls_keys_;
 };
+
+// Veydan (PATCH.md, section 5): what the DTLS handshake of the transport
+// whose local ICE ufrag is `ice_ufrag` agreed on, as
+// DtlsTransportInterface::Information() told it when the connection came
+// up (and again after every renegotiation while it is up: an ICE restart
+// changes the ufrag, not the DTLS). `found` is false for a ufrag no live
+// connection of this process has reported.
+DtlsInfo dtls_info_by_ice_ufrag(rust::Str ice_ufrag);
 
 static std::shared_ptr<PeerConnection> _shared_peer_connection() {
   return nullptr;  // Ignore

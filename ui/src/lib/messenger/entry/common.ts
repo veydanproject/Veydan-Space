@@ -9,6 +9,8 @@
 import type { AccountLink, ModuleDef } from '$lib/core/module';
 import { profileLabel } from '../api';
 import { messengerStore } from '../store.svelte';
+import { pqStore } from '../pq/pqStore.svelte';
+import { goneCopy } from '../pq/logic';
 import { BASE } from '../mobile/routes';
 import AccountStep from '../onboarding/AccountStep.svelte';
 import ProfileStep from '../onboarding/ProfileStep.svelte';
@@ -49,8 +51,13 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   title: 'nav_messenger',
   icon: 'message-circle',
   routes: [BASE],
-  // The messenger's key on this device is kept under the lock's key: a vault reset loses it too.
-  vaultResetNote: 'pw_reset_confirm_messenger',
+  // The messenger's key on this device is kept under the lock's key: a vault reset loses it too, and the protection key
+  // with it (D19): whether a copy of that one is kept is said as the status has it now (row 24).
+  vaultBoxes: ['messenger'],
+  vaultResetNote: () => {
+    const gone = goneCopy(pqStore.status);
+    return ['pw_reset_confirm_messenger', ...(gone === 'kept' ? (['msg_pq_gone_kept'] as const) : gone === 'none' ? (['msg_pq_gone_none'] as const) : [])];
+  },
   // The first start: the account, after the modules and before sync, then its name and picture once it is there.
   onboarding: [
     { id: 'account', title: 'msg_ob_step', order: 20, component: AccountStep },

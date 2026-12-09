@@ -12,7 +12,6 @@
 use crate::MessengerRuntime;
 use messenger_core::traits::SystemClock;
 use messenger_core::{Clock, Outbound, Result};
-use messenger_dm::wrap::wrap_own;
 use messenger_dm::DmService;
 use messenger_ingress::Outbox;
 use nostr::key::Keys;
@@ -22,7 +21,7 @@ use std::collections::BTreeMap;
 /// `DmService::ui_prefs_due`). `true` when one was queued.
 pub(crate) async fn send_ui_prefs_if_due(dm: &DmService, outbox: &Outbox, keys: &Keys, now: i64) -> Result<bool> {
     let Some(note) = dm.ui_prefs_due(now).await? else { return Ok(false) };
-    let event = wrap_own(keys, &note.encode(), now)?;
+    let event = dm.wrap_own(keys, &note.encode(), now).await?;
     outbox.enqueue(Outbound::PublishOwn { event }).await?;
     dm.ui_prefs_sent(now).await?;
     Ok(true)

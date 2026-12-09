@@ -27,6 +27,7 @@ mod cycle;
 mod debug;
 pub mod edits;
 mod fs_hash;
+pub mod devices;
 pub mod gc;
 pub mod join;
 mod registry;
@@ -40,11 +41,12 @@ pub use cycle::{
     reconcile_own_log, run_cycle, start, status, trigger_cycle, vault_active, Gathered, Pending, Ran,
     PushFailed, Saves, StorageDevice, SyncStatus,
 };
+pub use devices::{DeviceKey, PqSource, PqStanding};
 pub use debug::{debug_on, trace, trace_skip, SyncDebugEntry, SyncDebugState};
 pub use fs_hash::HashCache;
 pub use registry::{
     AfterApply, AfterRow, Applied, BeforeUpsert, Collected, Commit, ConflictInfo, Conflicts, Cycle,
-    Delete, Deletion, Handler, Hooks, LeaseInfo, Leases, LinkSpec, OnDelete, Part, Plan,
+    Delete, Deletion, Handler, Hooks, LeaseInfo, Leases, LinkSpec, Moved, OnDelete, Part, Plan,
     PublishNew, Ref, Registry, Sanitize, StatusParts, Step, Table, TableSpec, Twin, Upsert,
 };
 pub use rows::EVENT_CHANGED;
@@ -62,6 +64,9 @@ use veydan_sync::CancelFlag;
 pub const EVENT_STATUS: &str = "sync://status";
 pub const EVENT_PROGRESS: &str = "sync://progress";
 pub const EVENT_DEBUG: &str = "sync://debug";
+/// Why a cycle waits while the update the network asks for stands in place
+/// of the app ([`SyncManager::stand_still`]).
+pub const STILL_FOR_UPDATE: &str = "update_required";
 
 /// The sync loop's own tables (unused while sync is disabled).
 pub const SCHEMA: Schema = Schema {
@@ -195,6 +200,19 @@ pub struct SyncManager {
     /// A cycle was asked for while they waited: the scheduler runs it as
     /// soon as they no longer do, not an interval later.
     held: AtomicBool,
+    /// The network asks this build to update and its screen stands in place
+    /// of the app (`veydan_shell::required`): no cycle goes out, and the
+    /// transfers in flight are cancelled.
+    still: AtomicBool,
+    /// Wakes a cycle that runs when the app comes to stand still
+    /// ([`SyncManager::stood_still`]).
+    stilled: tokio::sync::Notify,
+    /// What the card of this device says, as the product tells it
+    /// ([`SyncManager::set_pq_source`]); none writes no card.
+    pq: std::sync::RwLock<Option<devices::Source>>,
+    /// The person asked for the status of sync: the next list of devices
+    /// reads the names and cards again on a storage that tells no times.
+    devices_asked: AtomicBool,
     registry: Registry,
 }
 
@@ -209,8 +227,73 @@ impl SyncManager {
             ready: AtomicBool::new(false),
             waiting: Mutex::new(None),
             held: AtomicBool::new(false),
+            still: AtomicBool::new(false),
+            stilled: tokio::sync::Notify::new(),
+            pq: std::sync::RwLock::new(None),
+            devices_asked: AtomicBool::new(false),
             registry,
         }
+    }
+
+    /// How the card of this device learns the post-quantum standing of the
+    /// account and the build (`devices`): set by the shell, which asks the
+    /// seam of the messenger. A later call replaces it.
+    pub fn set_pq_source(&self, source: std::sync::Arc<dyn PqSource>) {
+        *self.pq.write().unwrap_or_else(|e| e.into_inner()) = Some(source);
+    }
+
+    /// The person asked for the status of sync (`sync_status`).
+    pub fn ask_devices(&self) {
+        self.devices_asked.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_devices_asked(&self) -> bool {
+        self.devices_asked.swap(false, Ordering::SeqCst)
+    }
+
+    pub(crate) fn pq_source(&self) -> Option<devices::Source> {
+        self.pq.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Stand still while the update the network asks for is in place of the
+    /// app (`on`), or go on: a cycle asked for waits
+    /// ([`STILL_FOR_UPDATE`]) and is held, a transfer in flight is
+    /// cancelled.
+    pub fn stand_still(&self, on: bool) {
+        self.still.store(on, Ordering::SeqCst);
+        if on {
+            self.stilled.notify_waiters();
+            let transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            for flag in transfers.values() {
+                flag.cancel();
+            }
+        }
+    }
+
+    /// [`SyncManager::stand_still`].
+    pub fn stands_still(&self) -> bool {
+        self.still.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the app stands still (at once if it does): what a
+    /// running cycle races its pull against.
+    pub(crate) async fn stood_still(&self) {
+        let woken = self.stilled.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if self.stands_still() {
+            return;
+        }
+        woken.await;
+    }
+
+    /// The cycle stops here when the app stands still: a step boundary
+    /// where nothing of the cycle is half written.
+    pub(crate) fn halt(&self) -> veydan_core::CmdResult<()> {
+        if self.stands_still() {
+            return Err(veydan_core::AppError::other(STILL_FOR_UPDATE));
+        }
+        Ok(())
     }
 
     /// The start checks went through: cycles may run.

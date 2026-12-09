@@ -924,6 +924,10 @@ impl DmService {
     /// book); a copy marks nothing as owed, unless it took the place of the
 /// revision this device published (`Published::lost_to`).
     pub async fn apply_relations_snapshot(&self, keys: &Keys, pieces: &[Piece]) -> Result<(Applied, Vec<Effect>)> {
+        self.in_turn(self.apply_relations_snapshot_in_turn(keys, pieces)).await
+    }
+
+    async fn apply_relations_snapshot_in_turn(&self, keys: &Keys, pieces: &[Piece]) -> Result<(Applied, Vec<Effect>)> {
         let me = keys.public_key();
         let mut headers: Vec<(i64, Header)> = Vec::new();
         let mut pages: Vec<(usize, Page)> = Vec::new();
@@ -1884,5 +1888,110 @@ mod tests {
         assert!(h.invites.is_empty() && h.servers.as_ref().unwrap().is_empty() && h.deleted.is_empty());
         assert!(h.servers_removed.is_empty() && !h.chats.is_empty() && h.chats.len() < 700, "{} choices left", h.chats.len());
         assert!(plain.len() <= HEADER_MAX_BYTES, "the choices of chats last: {} left", h.chats.len());
+    }
+
+    // The list is classical (the owner's decision of 2026-12-05,
+    // internal/messenger-wire.md §3): the proofs of it.
+
+    async fn published(dm: &DmService, keys: &Keys) -> Vec<WireEvent> {
+        dm.set_relations_heard(true);
+        dm.relations_publication(keys, now()).await.unwrap().expect("a list to publish").1
+    }
+
+    /// The plain text the build before task 5б wrote for the rows of
+    /// `the_classical_list_is_these_bytes`.
+    const PLAIN_OF_BEFORE: &str = r#"{"v":1,"rev":1,"at":1760000200,"pages":1,"complete":true,"dm_from":"anyone","keep_days":7,"settings_at":0,"invites":[],"chats":[],"deleted":[],"servers":[],"servers_removed":[],"private_peers":[],"peers":[["0000000000000000000000000000000000000000000000000000000000000001","n",1,1760000000],["0000000000000000000000000000000000000000000000000000000000000002","a",0,1760000100]]}"#;
+
+    /// «Byte for byte as before», shown: for a fixed account, rows and
+    /// time the classical list is these events — kind, tags, date and the
+    /// plain text under NIP-44 v2 to myself, the one part drawn at random
+    /// being the nonce of NIP-44.
+    #[tokio::test]
+    async fn the_classical_list_is_these_bytes() {
+        let keys = Keys::parse("4242424242424242424242424242424242424242424242424242424242424242").unwrap();
+        let a = device(&keys).await;
+        decided(&a, &peer(1), MyContact::None, true, 1_760_000_000).await;
+        decided(&a, &peer(2), MyContact::Approved, false, 1_760_000_100).await;
+        a.set_relations_heard(true);
+        let (rev, events) = a.relations_publication(&keys, 1_760_000_200).await.unwrap().unwrap();
+        assert_eq!((rev, events.len()), (1, 1));
+        let ev: Event = serde_json::from_value(events[0].json.clone()).unwrap();
+        assert_eq!((ev.kind.as_u16(), ev.created_at.as_secs()), (KIND_RELATIONS, 1_760_000_200));
+        assert_eq!(serde_json::to_string(&ev.tags).unwrap(), r#"[["d","veydan.relations.v1"]]"#);
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&ev.content).unwrap();
+        assert_eq!(bytes[0], 2, "a NIP-44 v2 payload, nothing before it");
+        let plain = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ev.content).unwrap();
+        assert_eq!(plain, PLAIN_OF_BEFORE);
+    }
+
+    /// A device whose clock runs an hour fast blocks; the other device
+    /// unblocks a moment later by its own clock. The unblock stands when
+    /// the fast device's list comes again: a copy is dated as its device
+    /// dated it, and the unblock is dated after it (the second review of
+    /// task 5б, D: the clamp of a copy to the clock plus the skew re-blocked
+    /// here).
+    #[tokio::test]
+    async fn an_unblock_after_a_block_of_a_fast_clock_stands() {
+        struct TestClock(std::sync::atomic::AtomicI64);
+        impl messenger_core::Clock for TestClock {
+            fn now(&self) -> messenger_core::Timestamp {
+                messenger_core::Timestamp(self.0.load(Ordering::SeqCst))
+            }
+        }
+        let keys = Keys::generate();
+        let a = device(&keys).await;
+        let clock = Arc::new(TestClock(std::sync::atomic::AtomicI64::new(now())));
+        let store = Store::open_in_memory().await.unwrap();
+        let profiles = ProfileService::new(store.clone());
+        let contacts = ContactService::new(store.clone(), profiles.clone());
+        let b = DmService::new(store, contacts, profiles, clock.clone());
+        b.set_signer(Some(keys.clone()));
+        let t = now();
+        decided(&a, &peer(1), MyContact::None, true, t + 3600).await;
+        let first = published(&a, &keys).await;
+        b.apply_relations_snapshot(&keys, &pieces(&first, &keys.public_key())).await.unwrap();
+        assert!(relation(&b, &peer(1)).await.1, "blocked here too");
+        clock.0.store(t + 11, Ordering::SeqCst);
+        b.act(&keys, &peer(1), Action::Unblock).await.unwrap();
+        assert!(!relation(&b, &peer(1)).await.1);
+        // The fast device lists again (another decision of it); the copy of
+        // the block comes a minute later by this device's clock.
+        decided(&a, &peer(2), MyContact::Approved, false, t + 3601).await;
+        let again = published(&a, &keys).await;
+        clock.0.store(t + 70, Ordering::SeqCst);
+        b.apply_relations_snapshot(&keys, &pieces(&again, &keys.public_key())).await.unwrap();
+        assert!(!relation(&b, &peer(1)).await.1, "the later unblock stands");
+    }
+
+    /// A list a development build of the withdrawn hybrid seal wrote
+    /// (`0x52 ‖ generation ‖ …`, never released) is a piece this device
+    /// cannot read: skipped, nothing of the list here is lost, and the
+    /// next list of this device is dated after it, so the relay keeps
+    /// this one.
+    #[tokio::test]
+    async fn a_frame_of_a_development_build_is_skipped_and_nothing_is_lost() {
+        use base64::Engine as _;
+        let keys = Keys::generate();
+        let a = device(&keys).await;
+        a.act(&keys, &peer(1), Action::Block).await.unwrap();
+        let mut bytes = vec![0x52u8];
+        bytes.extend_from_slice(&3u32.to_be_bytes());
+        bytes.extend_from_slice(&[2u8; 120]);
+        let at = now() + 60;
+        let frame = EventBuilder::new(Kind::from(KIND_RELATIONS), base64::engine::general_purpose::STANDARD.encode(bytes))
+            .tag(Tag::identifier(relations_d(0)))
+            .custom_created_at(Timestamp::from_secs(at as u64))
+            .finalize(&keys)
+            .unwrap();
+        let piece = Piece::of_json(&serde_json::to_value(&frame).unwrap(), &keys.public_key()).unwrap();
+        let (applied, effects) = a.apply_relations_snapshot(&keys, &[piece]).await.unwrap();
+        assert!(applied.rev.is_none() && effects.is_empty(), "nothing taken from it");
+        assert!(relation(&a, &peer(1)).await.1, "the block stands");
+        let events = published(&a, &keys).await;
+        let ev: Event = serde_json::from_value(events[0].json.clone()).unwrap();
+        assert!(ev.created_at.as_secs() as i64 > at, "dated after the frame");
+        let plain = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ev.content).unwrap();
+        assert!(plain.contains(peer(1).as_hex()), "the list goes out whole");
     }
 }

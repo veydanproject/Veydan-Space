@@ -77,8 +77,11 @@ mod tests {
     /// What the demo data of platform-stage-4 left in a fresh data file, the
     /// same in both locales: the rows of each table, the files of notes and
     /// profiles. Captured with the code of that stage.
-    const STAGE_4_COUNTS: [(&str, i64); 28] = [
+    const STAGE_4_COUNTS: [(&str, i64); 31] = [
         ("app_settings", 1),
+        ("cloud_vault_move", 0),
+        ("cloud_vault_move_logs", 0),
+        ("cloud_vault_move_names", 0),
         ("lock_secrets", 0),
         // The sync positions of the archive of the messenger (platform-spec 9.6): the demo seeds none.
         ("messenger_archive_secrets", 0),
@@ -135,15 +138,16 @@ mod tests {
         ),
     ];
 
-    /// The rows of every table but those of sync, of the search index inside
-    /// and the labels, which name what the parts wrote, and the files of
-    /// notes and profiles.
+    /// The rows of every table but those of sync, of the search index inside,
+    /// the labels, which name what the parts wrote, and the lock's own
+    /// bookkeeping (`lock_state`: a reset of the key counts there), and the
+    /// files of notes and profiles.
     async fn counts(core: &Core) -> Vec<(String, i64)> {
         let db = &core.db;
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table'
              AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'notes_fts_%'
-             AND name NOT LIKE 'sync_%' AND name NOT IN ('schema_modules', 'labels')
+             AND name NOT LIKE 'sync_%' AND name NOT IN ('schema_modules', 'labels', 'lock_state')
              ORDER BY name",
         )
         .fetch_all(db)

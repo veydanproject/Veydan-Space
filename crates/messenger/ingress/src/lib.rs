@@ -23,13 +23,14 @@
 
 pub mod classify;
 pub mod dispatch;
+pub mod earlier;
 pub mod filters;
 pub mod outbox;
 pub mod push_inbox;
 pub mod r#loop;
 pub mod typing;
 
-pub use classify::classify;
+pub use classify::{classify, classify_noting_earlier, classify_sealed, Classified};
 pub use dispatch::{Dispatcher, EffectSink, Fanout};
 pub use outbox::Outbox;
-pub use r#loop::{is_transient, Ingress, IngressLoop, IngressStats, Kept, KeptSink, Processed, TRANSIENT_KINDS};
+pub use r#loop::{is_transient, Ingress, IngressLoop, IngressStats, Kept, KeptSink, Processed, Retried, TRANSIENT_KINDS};

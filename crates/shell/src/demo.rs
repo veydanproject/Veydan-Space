@@ -60,8 +60,9 @@ fn demo_in_build(build: bool) -> CmdResult<()> {
 }
 
 /// The confirmation of a dangerous action: the lock is open and, when one is
-/// set, `secret` is its own (`seams::lock_confirm`, which waits after wrong
-/// secrets as `unlock` does and counts a wrong one with them).
+/// set, `secret` is its own (`seams::lock_confirm`, which counts a wrong
+/// secret with those of `unlock`; while their wait runs no secret is looked
+/// at and the answer is `lock_wait` with the seconds left).
 async fn confirm<R: Runtime>(app: &AppHandle<R>, secret: Option<&str>) -> CmdResult<()> {
     if app.state::<Lock>().is_locked().await {
         return Err(AppError::VaultLocked);
@@ -69,6 +70,7 @@ async fn confirm<R: Runtime>(app: &AppHandle<R>, secret: Option<&str>) -> CmdRes
     match seams::lock_confirm(app, secret).await {
         Ok(LockConfirm::NoLock | LockConfirm::Confirmed) => Ok(()),
         Ok(LockConfirm::Wrong) => Err(AppError::other(veydan_lock::ERR_WRONG)),
+        Err(e) if e.is(seams::code::LOCK_WAIT) => Err(AppError::LockWait(e.message)),
         Err(e) => Err(AppError::other(e.message)),
     }
 }
@@ -252,6 +254,13 @@ mod tests {
     }
 
     async fn app() -> (tauri::App<MockRuntime>, tempfile::TempDir) {
+        app_with(|lock| lock).await
+    }
+
+    /// [`app`] with the lock as `fit` leaves it (a clock of the test's).
+    async fn app_with(
+        fit: impl FnOnce(Lock) -> Lock,
+    ) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let schemas = [
             veydan_core::SCHEMA,
@@ -262,7 +271,7 @@ mod tests {
             .await
             .unwrap();
         let app = tauri::test::mock_app();
-        app.manage(Lock::new(pool.clone()));
+        app.manage(fit(Lock::new(pool.clone())));
         app.manage(Core::new(pool, dir.path().to_owned(), Directory::default()));
         app.manage(Log::default());
         app.manage(SyncManager::new(veydan_sync_host::Registry::new()));
@@ -331,10 +340,19 @@ mod tests {
     }
 
     /// A wrong secret clears nothing and counts as one of `unlock`: after
-    /// the third, each further one waits.
+    /// the third the next one is not looked at until its wait is over —
+    /// the right one too is answered `lock_wait` with the seconds left, not
+    /// as a wrong one. The clock is the test's: nothing waits.
     #[tokio::test]
     async fn a_wrong_secret_clears_nothing_and_is_counted() {
-        let (app, _dir) = app().await;
+        let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let shown = now.clone();
+        let (app, _dir) = app_with(|lock| {
+            lock.with_clock(std::sync::Arc::new(move || {
+                shown.load(std::sync::atomic::Ordering::SeqCst)
+            }))
+        })
+        .await;
         with_pin(&app).await;
         let wrong =
             |r: CmdResult<()>| matches!(r, Err(AppError::Other(m)) if m == veydan_lock::ERR_WRONG);
@@ -346,13 +364,11 @@ mod tests {
                 clear_data(app.handle(), &[part_a()], Some("0000"), ClearScope::All).await
             ));
         }
-        let started = std::time::Instant::now();
-        assert!(wrong(
-            clear_data(app.handle(), &[part_a()], Some("1111"), ClearScope::All).await
-        ));
-        assert!(started.elapsed() >= Duration::from_millis(900));
+        let wait = clear_data(app.handle(), &[part_a()], Some("4821"), ClearScope::All).await;
+        assert!(matches!(wait, Err(AppError::LockWait(left)) if left == "1"));
         assert!(log(&app).is_empty());
 
+        now.store(1_001, std::sync::atomic::Ordering::SeqCst);
         clear_data(app.handle(), &[part_a()], Some("4821"), ClearScope::All)
             .await
             .unwrap();

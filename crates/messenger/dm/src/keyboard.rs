@@ -30,7 +30,6 @@ use crate::peer::DmPeer;
 use crate::relationship::{outbound_permission, DenyReason, OutboundPermission};
 use crate::service::DmService;
 use crate::view::MessageView;
-use crate::wrap::wrap_note;
 use messenger_core::keyboard::{press_of, Keyboard, PRESS_DEDUP_SECS, PRESS_REPEAT_SECS};
 use messenger_core::traits::UiEvent;
 use messenger_core::{Envelope, MessengerError, Outbound, PubKey, Result};
@@ -166,9 +165,20 @@ impl DmService {
 
     /// An edit of the author was applied to `id`: its keyboard (already
     /// judged by `kb_to_keep`) replaces the one there, none takes it away,
-    /// and the press I made is forgotten either way.
+    /// and the press I made is forgotten either way. A write of its own,
+    /// after the one of the text: whoever applies an edit takes
+    /// [`Self::apply_edit`], which does both at once.
     pub async fn edit_keyboard(&self, id: &str, kb: Option<Keyboard>) -> Result<()> {
         repo::set_keyboard(&self.store, id, KbState::json_of(kb).as_deref()).await
+    }
+
+    /// An edit of the author applied to `id` in one write: its text, how
+    /// it is written and when, and its keyboard as [`Self::edit_keyboard`]
+    /// leaves it. The text and the buttons change together, so nobody
+    /// reads the new text above the old buttons and the press made on
+    /// them.
+    pub async fn apply_edit(&self, id: &str, text: &str, format: messenger_core::TextFormat, at: i64, kb: Option<Keyboard>) -> Result<()> {
+        repo::set_text_and_keyboard(&self.store, id, text, format, at, KbState::json_of(kb).as_deref()).await
     }
 
     /// Whether the kind 0 of the key `hex` says it is a bot.
@@ -276,14 +286,12 @@ impl DmService {
             };
             return Err(MessengerError::Invalid(code.into()));
         }
-        let w = wrap_note(
-            keys,
-            &peer,
-            &Envelope::press(&row.id, d).encode(),
-            now,
-            false,
-            None,
-        )?;
+        // The data of a button is words for the bot: under NIP-44 only on
+        // the word of the relays, and refused before the press is kept.
+        self.seal_for_note(keys, &peer).await?;
+        let w = self
+            .wrap_note(keys, &peer, &Envelope::press(&row.id, d).encode(), now, false, None)
+            .await?;
         let to_peer = self.route_to_peer(&peer, w.to_peer).await?;
         self.record_press(&row.id, state, d, now).await?;
         let message = self

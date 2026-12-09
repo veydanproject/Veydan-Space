@@ -1,0 +1,39 @@
+{
+  "about": "a statement of a set of shares (cloud-recovery.md 8.5, cloud-api 5.1): the app and vcloud verify the same one",
+  "generation": 4,
+  "npub": "66904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da",
+  "shares_hex": [
+    "0166904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da0000000402030122bc27d7863a5deb1b31df2254985d742732cf1981f3242c455d2c8ad8bc3a4ffd2be1c2f54b134635c07ffb99dd1b23",
+    "0166904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da000000040203026f20ab9f4cceb1050080ec80261022d52732cf1981f3242c455d2c8ad8bc3a4f2e57967fb3b4f333aaf4a6cf9ea4306b",
+    "0166904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da00000004020303545426a70a6b1c5f09effd170868fe432732cf1981f3242c455d2c8ad8bc3a4f795b0ba8f3ab091b696a1ce6259a0576"
+  ],
+  "statement": {
+    "event": {
+      "content": "",
+      "created_at": 1791000000,
+      "id": "9f5a5cdb49a122c1dd998220b527085ce5ee9ecac162d3ac7531bc5beef3a2af",
+      "kind": 27235,
+      "pubkey": "66904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da",
+      "sig": "97f268d1b13dbe5fb03133bc52d25b2ba19487741acd063654318981a5b454925d4595780f387db499fc860109455ca010e303f489f1f916a922c18491d5444f",
+      "tags": [
+        [
+          "u",
+          "https://veydan-recovery-set.invalid/1"
+        ],
+        [
+          "method",
+          "SET"
+        ],
+        [
+          "salt",
+          "5a17c0ffee5a17c0"
+        ],
+        [
+          "payload",
+          "c0f5d0d6c275c58fa2e861edccb0405db389d44fb42ede6a8a2aaa373037d16e"
+        ]
+      ]
+    },
+    "set": "{\"v\":1,\"npub\":\"66904a12c47d604b5f8a679700926efaee0dfca6664f93dc53ded3fb0c9dd0da\",\"generation\":4,\"k\":2,\"n\":3,\"set_hash\":\"f42eb4cd0eddcadb67037f8a139d7a67f7fb8b649df071dc8ed3217a95205dfb\",\"shares\":[\"724dcba7f755184e7c2ecf40f78d9c2ef76e33d586222176806f1b541bc6d9d0\",\"d2e59d9ad5592669da604bea485f6f48145ae20edd8805dd525e7562fc970644\",\"1f41365b6e30b2b2c45a5adac846591f86122b1a93474456841d6addf07fb4b4\"]}"
+  }
+}

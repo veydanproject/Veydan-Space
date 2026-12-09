@@ -909,6 +909,38 @@ mod tests {
         rt.shutdown().await;
     }
 
+    /// Row 188 of §11 of internal/pq-plan.md: the answer to a request on
+    /// two devices of the app ([`crate::testing::log_in_protected`]) over
+    /// a local relay. A stranger's first word comes in a hybrid wrap and
+    /// waits in the queue; accepted from the queue, the stranger is in the
+    /// book, the queue is empty, and the accept reaches the stranger in a
+    /// hybrid wrap, whose chat is a full one then. The accept carries no
+    /// secret and takes the key held (internal/messenger-wire.md §0, «Что
+    /// не под правилом»): the key is held here first.
+    #[tokio::test]
+    async fn an_answer_on_the_device_of_the_app_reaches_the_stranger_hybrid() {
+        use crate::pqkeys::tests::{families::protected_on, ids, until, wraps_on, wraps_since};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_a, rt, me) = protected_on(&[&url]).await;
+        let (_b, anna, anna_pk) = protected_on(&[&url]).await;
+        let sent = anna.dm_send_text(me.as_hex(), "hi", None).await.unwrap();
+        assert_eq!(sent.seal.as_deref(), Some("hybrid"));
+        until("the request waits in the queue", || async { rt.requests_count().await.unwrap() == 1 }).await;
+        assert_eq!(rt.requests(None, 50).await.unwrap().items[0].text, "hi");
+        assert!(rt.pq_seal_key(&anna_pk, true).await.unwrap().is_some(), "her key is held");
+        let before = ids(&wraps_on(&url, &anna_pk).await);
+
+        rt.request_act(anna_pk.as_hex(), RequestAction::Accept).await.unwrap();
+        assert!(rt.contacts().is_contact(&anna_pk).await.unwrap(), "in the address book");
+        assert_eq!(rt.requests_count().await.unwrap(), 0);
+        until("her chat is a full one", || async { anna.dm_relation(me.as_hex()).await.unwrap().mode == "full_chat" }).await;
+        let to_her = wraps_since(&url, &anna_pk, &before).await;
+        assert!(!to_her.is_empty() && to_her.iter().all(|e| messenger_giftwrap::is_hybrid(&e.content)), "the accept is a hybrid wrap");
+        rt.shutdown().await;
+        anna.shutdown().await;
+    }
+
     /// What the outbox holds besides the snapshot of my relations: wraps
     /// for the home set (an inbox or my relays) and wraps for one server.
     async fn queued_by_scope(rt: &MessengerRuntime) -> (usize, Vec<String>) {

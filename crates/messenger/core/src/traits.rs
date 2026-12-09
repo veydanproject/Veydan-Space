@@ -62,6 +62,9 @@ pub trait Transport: Send + Sync {
 /// keychain or a file). Values are zeroized on drop.
 #[async_trait]
 pub trait SecretStore: Send + Sync {
+    /// `Crypto`: a value is stored under `key` and does not decrypt (it is
+    /// there and unreadable until written again); every other error is a
+    /// failure of the store that says nothing of what it holds.
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>>;
     async fn put(&self, key: &str, value: &[u8]) -> Result<()>;
     async fn delete(&self, key: &str) -> Result<()>;

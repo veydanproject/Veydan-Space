@@ -8,7 +8,7 @@ import { TAKE_STALL_SECS, keeperBackground, keeperMove } from './keeper';
 
 const status = (over: Partial<KeeperStatus> = {}): KeeperStatus => ({
   kept_here: true, online: true, readers: 0, generations: 1, garbage: 0, rotate_asked: false,
-  background: false, keep_on: false, background_running: false, owner: false, handing: false, has_root: false, ...over,
+  background: false, keep_on: false, background_running: false, owner: false, handing: false, has_root: false, secrets_lost: false, ...over,
 });
 
 describe('the keeper in the background (Android, 2026-10-22)', () => {
@@ -45,6 +45,23 @@ describe('the keeper between the owner’s devices (wire §15, 2026-10-23)', () 
     expect(keeperMove(taking, true, now)).toEqual({ place: 'taking', emergency: false });
     expect(keeperMove({ ...taking, taking_since: now - TAKE_STALL_SECS }, true, now)).toEqual({ place: 'taking', emergency: true });
     expect(keeperMove({ ...taking, taking_since: now - TAKE_STALL_SECS, has_root: false }, true, now).emergency).toBe(false);
-    expect(keeperMove({ ...taking, taking: 'emergency', taking_since: now - TAKE_STALL_SECS }, true, now).emergency).toBe(false);
+  });
+
+  it('offers the owner to resume at once a recovery that stopped half-way, with no root here (2026-12-09)', () => {
+    const stopped = status({ kept_here: false, owner: true, taking: 'emergency', taking_since: now - 5, has_root: false });
+    expect(keeperMove(stopped, true, now)).toEqual({ place: 'taking', emergency: true });
+    // A reader is offered nothing; keys found lost come first.
+    expect(keeperMove({ ...stopped, owner: false }, true, now)).toEqual({ place: 'taking', emergency: false });
+    expect(keeperMove({ ...stopped, secrets_lost: true }, true, now)).toEqual({ place: 'lost', emergency: true });
+  });
+
+  it('offers the owner the recovery at once on the device whose keeper keys are lost, with no root here (2026-12-09)', () => {
+    const lost = status({ kept_here: false, owner: true, secrets_lost: true, has_root: false });
+    expect(keeperMove(lost, true, now)).toEqual({ place: 'lost', emergency: true });
+    // Anybody else is told, and offered nothing.
+    expect(keeperMove({ ...lost, owner: false }, true, now)).toEqual({ place: 'lost', emergency: false });
+    // A device that still holds the keys is untouched; a keeper on its way out stays «Передаём…».
+    expect(keeperMove(status({ owner: true }), true, now)).toEqual({ place: 'here', emergency: false });
+    expect(keeperMove({ ...lost, handing: true }, true, now)).toEqual({ place: 'handing', emergency: false });
   });
 });

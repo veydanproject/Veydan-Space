@@ -25,6 +25,7 @@ import {
 } from '../api';
 import { focusOf, groupStatusText, holdFocus, seatSendsVideo, seatVideoWord, FOCUS_HOLD_MS, type GroupOver, type Layer } from './group';
 import { VIDEO_LOST_MS } from './video';
+import { registerBusy } from '$lib/core/ui/busy';
 
 /** How long the screen shows how a group call ended for me. */
 export const GROUP_OVER_SHOWN_MS = 2500;
@@ -803,3 +804,6 @@ class GroupCallStore {
 }
 
 export const groupCallStore = new GroupCallStore();
+
+// A call of a group under way: the update the network asks for waits for its end (core/ui/busy).
+registerBusy('call', () => !!groupCallStore.call && groupCallStore.call.phase !== 'left');

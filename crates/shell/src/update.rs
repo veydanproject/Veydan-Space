@@ -171,7 +171,7 @@ pub(crate) async fn check(input: Input<'_>, fetcher: &impl Fetcher) -> Result<(U
 }
 
 /// The first updater endpoint of the product's Tauri config.
-fn endpoint<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+pub(crate) fn endpoint<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     app.config()
         .plugins
         .0
@@ -292,7 +292,7 @@ pub async fn update_open(app: tauri::AppHandle, core: tauri::State<'_, Core>) ->
 /// The opener plugin: a computer, and a phone that is not Android (iOS opens
 /// the page in Safari through it).
 #[cfg(not(target_os = "android"))]
-fn open<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> CmdResult<()> {
+pub(crate) fn open<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
@@ -301,7 +301,7 @@ fn open<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> CmdResult<()
 
 /// An `ACTION_VIEW` intent: the browser of the phone opens the page.
 #[cfg(target_os = "android")]
-fn open<R: tauri::Runtime>(_app: &tauri::AppHandle<R>, url: &str) -> CmdResult<()> {
+pub(crate) fn open<R: tauri::Runtime>(_app: &tauri::AppHandle<R>, url: &str) -> CmdResult<()> {
     use jni::objects::JValue;
     let (tx, rx) = std::sync::mpsc::channel();
     let url = url.to_string();

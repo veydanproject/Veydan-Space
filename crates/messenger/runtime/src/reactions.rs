@@ -11,7 +11,7 @@
 use crate::MessengerRuntime;
 use messenger_core::traits::{SystemClock, UiEvent};
 use messenger_core::{Clock, Envelope, Outbound, Result, Transport};
-use messenger_dm::wrap::{wrap_own, wrap_typing};
+use messenger_dm::wrap::wrap_typing;
 use messenger_dm::{DmService, MessageView, UI_EVENT_DM_UPDATED};
 use messenger_ingress::Outbox;
 use nostr::key::Keys;
@@ -26,15 +26,15 @@ pub const REACTION_TTL_SECS: i64 = 7 * 86_400;
 pub(crate) async fn send_emoji_snapshot(dm: &DmService, outbox: &Outbox, keys: &Keys, now: i64, closing: bool) -> Result<bool> {
     let due = if closing { dm.emoji_snapshot_now(now).await? } else { dm.emoji_snapshot_if_due(now).await? };
     let Some(note) = due else { return Ok(false) };
-    if let Err(e) = tell_own(outbox, keys, &note, now).await {
+    if let Err(e) = tell_own(dm, outbox, keys, &note, now).await {
         dm.emoji_snapshot_again().await?;
         return Err(e);
     }
     Ok(true)
 }
 
-async fn tell_own(outbox: &Outbox, keys: &Keys, note: &Envelope, now: i64) -> Result<()> {
-    let event = wrap_own(keys, &note.encode(), now)?;
+async fn tell_own(dm: &DmService, outbox: &Outbox, keys: &Keys, note: &Envelope, now: i64) -> Result<()> {
+    let event = dm.wrap_own(keys, &note.encode(), now).await?;
     outbox.enqueue(Outbound::PublishOwn { event }).await?;
     Ok(())
 }

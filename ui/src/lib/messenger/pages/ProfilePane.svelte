@@ -10,6 +10,7 @@
   import { messengerStore } from '../store.svelte';
   import OwnProfileCard from '../contacts/OwnProfileCard.svelte';
   import IdentityCard from '../identity/IdentityCard.svelte';
+  import PqCopies from '../pq/PqCopies.svelte';
   import ArchiveCard from '../archive/ArchiveCard.svelte';
   import { openSettings, settingsUi } from './settingsTab.svelte';
 
@@ -30,6 +31,7 @@
   {#if messengerStore.identity}
     <OwnProfileCard onopenmedia={openMedia} />
     <IdentityCard identity={messengerStore.identity} />
+    <PqCopies />
     <!-- The archive of chats, as under «Profile and key» of the settings: whichever way the profile is opened. -->
     <ArchiveCard />
   {/if}

@@ -62,9 +62,12 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::broadcast;
 
-    /// A runtime with a session on the relay `url`, and its events.
+    /// A runtime with a session on the relay `url`, and its events: of
+    /// the world without the layer ([`crate::testing::log_in`]) or, with
+    /// `protected`, the device of the app ([`crate::testing::log_in_protected`]).
     async fn device(
         url: &str,
+        protected: bool,
     ) -> (
         tempfile::TempDir,
         MessengerRuntime,
@@ -79,10 +82,14 @@ mod tests {
         .await
         .unwrap();
         let ui = rt.ui_events();
-        rt.relays().add_user(url, None).await.unwrap();
-        rt.servers_use_own().await.unwrap();
-        crate::testing::log_in(&rt).await;
-        assert!(rt.refresh_signer().await.unwrap());
+        if protected {
+            crate::testing::log_in_protected(&rt, &[url]).await;
+        } else {
+            rt.relays().add_user(url, None).await.unwrap();
+            rt.servers_use_own().await.unwrap();
+            crate::testing::log_in(&rt).await;
+            assert!(rt.refresh_signer().await.unwrap());
+        }
         for _ in 0..300 {
             if rt
                 .relays()
@@ -142,20 +149,52 @@ mod tests {
         }
     }
 
+    /// The type of every envelope the relay `url` holds for `rt`, opened
+    /// with what `rt` holds, and whether its wrap was the hybrid one.
+    async fn forms(url: &str, rt: &MessengerRuntime) -> Vec<(String, bool)> {
+        let keys = rt.session_keys().await.unwrap();
+        let kem = rt.identity().pq().await.unwrap().map(|pq| pq.secret.kem());
+        let me = rt.session_pubkey().await.unwrap();
+        let mut out = Vec::new();
+        for wrap in crate::pqkeys::tests::wraps_on(url, &me).await {
+            let opened =
+                messenger_giftwrap::open(&keys, kem.as_ref(), &wrap).expect("a wrap to me opens");
+            out.push((
+                messenger_core::Envelope::parse(&opened.rumor.content)
+                    .unwrap()
+                    .t,
+                opened.hybrid,
+            ));
+        }
+        out
+    }
+
     /// The whole way on one relay: the bot sends a text with buttons, the
     /// person sees them once the bot's profile says `bot`, presses one, the
     /// bot hears the press, edits the message without buttons, and the
     /// person's message has no buttons and no press left.
     #[tokio::test]
     async fn a_bot_sends_buttons_a_person_presses_the_bot_hears_and_edits_them_away() {
+        buttons_pressed_and_edited_away(false).await;
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: the same on two devices of
+    /// the app. The text, the press and the edit go in hybrid wraps, where
+    /// in the world without the layer they go under NIP-44.
+    #[tokio::test]
+    async fn on_the_devices_of_the_app_buttons_are_pressed_and_edited_away_in_hybrid_wraps() {
+        buttons_pressed_and_edited_away(true).await;
+    }
+
+    async fn buttons_pressed_and_edited_away(protected: bool) {
         let relay = messenger_testkit::local_relay().await;
         let url = relay
             .url()
             .await
             .as_str_without_trailing_slash()
             .to_string();
-        let (_b, bot, mut bot_ui, bot_pk) = device(&url).await;
-        let (_p, person, _person_ui, person_pk) = device(&url).await;
+        let (_b, bot, mut bot_ui, bot_pk) = device(&url, protected).await;
+        let (_p, person, _person_ui, person_pk) = device(&url, protected).await;
         let (bot_chat, person_chat) = (
             format!("dm:{}", person_pk.as_hex()),
             format!("dm:{}", bot_pk.as_hex()),
@@ -248,6 +287,25 @@ mod tests {
         assert!(
             matches!(person.dm_press(&sent.id, "a:78fe6469").await, Err(MessengerError::Invalid(c)) if c == "press_no_button")
         );
+        // What carries words — the texts, the press, the edit — went in
+        // the form of the world of the test.
+        let words = [
+            messenger_core::envelope::T_TEXT,
+            messenger_core::keyboard::T_PRESS,
+            messenger_core::envelope::T_EDIT,
+        ];
+        let (to_bot, to_person) = (forms(&url, &bot).await, forms(&url, &person).await);
+        for t in words {
+            assert!(
+                to_bot.iter().chain(&to_person).any(|(of, _)| of == t),
+                "a {t} went: {to_bot:?} {to_person:?}"
+            );
+        }
+        for (t, hybrid) in to_bot.iter().chain(&to_person) {
+            if words.contains(&t.as_str()) {
+                assert_eq!(*hybrid, protected, "{t}: {to_bot:?} {to_person:?}");
+            }
+        }
         bot.shutdown().await;
         person.shutdown().await;
     }

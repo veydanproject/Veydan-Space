@@ -15,6 +15,7 @@
   import Countdown from '$lib/cloud/Countdown.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
   import WordChips from '$lib/cloud/WordChips.svelte';
+  import { sentenceKey } from '$lib/cloud/vaultWords';
   import Notice from '$lib/core/ui/Notice.svelte';
 
   const link = new NewDeviceLink();
@@ -37,7 +38,8 @@
 
   const errorText = $derived.by(() => {
     const key = linkErrorKey(link.error);
-    return key ? $t(key) : (link.error?.message ?? '');
+    if (key) return $t(key);
+    return link.error ? $t(sentenceKey(link.error.code)) : '';
   });
 
   async function begin() {

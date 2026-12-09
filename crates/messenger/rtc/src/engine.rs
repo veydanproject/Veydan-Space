@@ -54,6 +54,18 @@ impl Engine {
     /// the platform device with `CreateAudioDeviceModule`, which there is
     /// libwebrtc's own iOS device over RTCAudioSession, and no Java or
     /// context has to be handed over first.
+    ///
+    /// The DTLS of every session of the engine offers the post-quantum
+    /// hybrid X25519MLKEM768 first, with X25519 beside it (the field trial
+    /// `WebRTC-EnableDtlsPqc` of the vendored bridge, PATCH.md section 5):
+    /// two engines of this crate agree on the hybrid over DTLS 1.3, a peer
+    /// without it on X25519 in the same round trip, the SFU of a call node
+    /// (DTLS 1.2) on a classical group as before; what was agreed is
+    /// [`Session::dtls`](crate::Session::dtls). The way out, for a network
+    /// that drops the larger first flight of the handshake (about 2.3 KB
+    /// and two datagrams more): `VEYDAN_WEBRTC_DTLS_PQC=0` in the
+    /// environment when the engine is made leaves the hybrid off for its
+    /// sessions; any other value, or none, leaves it on.
     pub fn new(mode: AudioMode) -> Result<Engine> {
         platform_ready()?;
         let factory = PeerConnectionFactory::default();

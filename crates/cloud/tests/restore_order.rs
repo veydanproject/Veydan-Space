@@ -32,14 +32,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use veydan_cloud::escrow::{self, EscrowStore, HttpEscrowStore};
 use veydan_cloud::restore::{
-    self, adopt_and_bind, LockOutcome, MemorySigner, NewSecret, Phase, RestoreEnv, Vault,
+    self, adopt_and_bind, LockOutcome, MemorySigner, NewSecret, Phase, RestoreEnv, Taken, Vault,
 };
 use veydan_core::{db, BoxFuture, Core, Directory, Schema};
 use veydan_lock::Lock;
 use veydan_recovery::{Escrow, LockKey, RecoveryKey, RecoveryParams, Storage, SyncKeys};
 use veydan_shell::seams::{
-    code, CloudError, CloudReach, Http, HttpRequest, HttpResponse, LockBox, SeamFuture, Signer,
-    StorageHost, VaultHosts,
+    code, pq_code, CloudError, CloudReach, Http, HttpRequest, HttpResponse, LockBox, PqAccount,
+    PqAdopted, PqCarried, PqHeld, SeamFuture, Signer, StorageHost, VaultHosts,
 };
 use veydan_sync::{Engine, Hlc, LocalDir, LocalState, Op, Vmk};
 use veydan_sync_host::{Host, Plan, Registry, States, Step};
@@ -66,6 +66,9 @@ struct Objects {
     escrow: Mutex<HashMap<String, Vec<u8>>>,
     /// Requests seen, `(method, id)`.
     requests: Mutex<Vec<(String, String)>>,
+    /// The host does not tell what the account holds (vstore before
+    /// 0.4.2): its usage has no `escrow`.
+    untold: Mutex<bool>,
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -131,6 +134,39 @@ async fn escrow_get(
     }
 }
 
+/// `HEAD` by the identity (vstore.md §8): whether an escrow stands there.
+/// The fake keeps one account, so any identity that signs is its owner.
+async fn escrow_head(
+    State(objects): State<Arc<Objects>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    objects.requests.lock().unwrap().push(("HEAD".into(), id.clone()));
+    if signer_of(&headers, "HEAD", &format!("/vault/v1/escrow/{id}")).is_none() {
+        return error(StatusCode::UNAUTHORIZED, "auth_invalid");
+    }
+    match objects.escrow.lock().unwrap().get(&id) {
+        Some(body) => (StatusCode::OK, [("etag", format!("\"{}\"", body.len()))]).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `GET /vault/v1/usage?escrow=1` (vstore.md §6): the escrows the account
+/// holds now, by a host that speaks for every host of its bucket.
+async fn usage(State(objects): State<Arc<Objects>>, headers: HeaderMap) -> Response {
+    objects.requests.lock().unwrap().push(("GET".into(), "usage".into()));
+    if signer_of(&headers, "GET", "/vault/v1/usage?escrow=1").is_none() {
+        return error(StatusCode::UNAUTHORIZED, "auth_invalid");
+    }
+    if *objects.untold.lock().unwrap() {
+        return (StatusCode::OK, "{}").into_response();
+    }
+    let mut ids: Vec<String> = objects.escrow.lock().unwrap().keys().cloned().collect();
+    ids.sort();
+    let body = serde_json::json!({ "escrow": { "records": ids.len(), "ids": ids, "across_hosts": true } });
+    (StatusCode::OK, body.to_string()).into_response()
+}
+
 async fn escrow_put(
     State(objects): State<Arc<Objects>>,
     Path(id): Path<String>,
@@ -170,8 +206,9 @@ async fn serve_vstore() -> (String, Arc<Objects>) {
     let app = Router::new()
         .route(
             "/vault/v1/escrow/{id}",
-            get(escrow_get).put(escrow_put).delete(escrow_delete),
+            get(escrow_get).head(escrow_head).put(escrow_put).delete(escrow_delete),
         )
+        .route("/vault/v1/usage", get(usage))
         .with_state(objects.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -381,7 +418,109 @@ struct Device {
     registry: Registry,
     identity: FakeIdentity,
     vault_dir: std::path::PathBuf,
+    /// The messenger's seam of the post-quantum secret, in a product
+    /// that has one.
+    pq: Option<Arc<TestPq>>,
     _dir: tempfile::TempDir,
+}
+
+/// The messenger's side of the post-quantum secret, in memory: what this
+/// device holds, what the record of the account says, what it was told.
+#[derive(Default)]
+struct TestPq {
+    secret: Mutex<Option<(u32, [u8; 32])>>,
+    /// The record of the account on the relays: its generation and the
+    /// secret its key comes from.
+    record: Mutex<Option<(u32, [u8; 32])>>,
+    noted: Mutex<Vec<(u32, Option<String>)>>,
+    looked: Mutex<u32>,
+    /// No relay answers (S17).
+    silent: Mutex<bool>,
+    /// What was done to the messenger, in order: the turning on by itself
+    /// held back and let go, the key of the account put in, a secret
+    /// brought.
+    did: Arc<Mutex<Vec<&'static str>>>,
+}
+
+/// The hold of [`PqAccount::hold_enabling`]: says when it is let go.
+struct Held(Arc<Mutex<Vec<&'static str>>>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("let go");
+    }
+}
+
+impl TestPq {
+    fn of_account(record: Option<(u32, [u8; 32])>) -> Arc<Self> {
+        Arc::new(Self { record: Mutex::new(record), ..Self::default() })
+    }
+    fn state(&self) -> PqHeld {
+        let (secret, record) = (*self.secret.lock().unwrap(), *self.record.lock().unwrap());
+        match (secret, record) {
+            (None, None) => PqHeld::None,
+            (None, Some((g, _))) => PqHeld::Unconfirmed { record_generation: g },
+            (Some((mine, s)), Some((g, r))) if g > mine || (g == mine && s != r) => {
+                PqHeld::Unconfirmed { record_generation: g }
+            }
+            (Some((generation, secret)), _) => PqHeld::Secret(PqCarried { generation, secret: Zeroizing::new(secret) }),
+        }
+    }
+}
+
+impl PqAccount for TestPq {
+    fn account(&self) -> SeamFuture<'_, String> {
+        Box::pin(async { Ok(hex(&veydan_recovery::rk::npub_of(&NSEC).unwrap())) })
+    }
+    fn held(&self) -> SeamFuture<'_, PqHeld> {
+        Box::pin(async move { Ok(self.state()) })
+    }
+    fn look(&self) -> SeamFuture<'_, PqHeld> {
+        *self.looked.lock().unwrap() += 1;
+        self.held()
+    }
+    fn fresh(&self) -> SeamFuture<'_, Option<PqHeld>> {
+        *self.looked.lock().unwrap() += 1;
+        Box::pin(async move {
+            match *self.silent.lock().unwrap() {
+                true => Ok(None),
+                false => Ok(Some(self.state())),
+            }
+        })
+    }
+    fn hold_enabling(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        self.did.lock().unwrap().push("held");
+        Box::new(Held(self.did.clone()))
+    }
+    fn adopt(&self, pq: PqCarried) -> SeamFuture<'_, PqAdopted> {
+        self.did.lock().unwrap().push("secret");
+        Box::pin(async move {
+            let record = *self.record.lock().unwrap();
+            Ok(match record {
+                Some((g, _)) if g > pq.generation => PqAdopted::Refused(pq_code::STALE.into()),
+                Some((g, r)) if g == pq.generation && r != *pq.secret => PqAdopted::Refused(pq_code::CONFLICT.into()),
+                _ => {
+                    *self.secret.lock().unwrap() = Some((pq.generation, *pq.secret));
+                    PqAdopted::Installed
+                }
+            })
+        })
+    }
+    fn changes(&self) -> SeamFuture<'_, tokio::sync::mpsc::Receiver<()>> {
+        Box::pin(async { Ok(tokio::sync::mpsc::channel(1).1) })
+    }
+    fn escrow_noted<'a>(&'a self, generation: u32, withheld: Option<&'a str>) -> SeamFuture<'a, ()> {
+        self.noted.lock().unwrap().push((generation, withheld.map(str::to_string)));
+        Box::pin(async { Ok(()) })
+    }
+    // It gives no marks: answered as `settled`.
+    fn settled_as<'a>(&'a self, _mark: &'a str) -> SeamFuture<'a, bool> {
+        self.settled()
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Device {
@@ -406,8 +545,14 @@ impl Device {
             registry: Registry::new().finish(&PLAN).unwrap(),
             identity,
             vault_dir: vault_dir.to_owned(),
+            pq: None,
             _dir: dir,
         }
+    }
+
+    /// A device whose messenger keeps the post-quantum secret.
+    async fn with_pq(vault_dir: &std::path::Path, pq: &Arc<TestPq>) -> Self {
+        Self { pq: Some(pq.clone()), ..Self::new(vault_dir).await }
     }
 
     fn lock(&self) -> &Lock {
@@ -447,15 +592,31 @@ impl RestoreEnv for Device {
     }
     fn open_vault<'a>(
         &'a self,
-        _signer: Arc<dyn Signer>,
+        signer: Arc<dyn Signer>,
         sync: &'a SyncKeys,
-    ) -> BoxFuture<'a, Result<Engine, CloudError>> {
+        pq: Option<&'a PqCarried>,
+    ) -> BoxFuture<'a, Result<Taken, CloudError>> {
         Box::pin(async move {
-            // Veydan Cloud is the folder of the test; a storage of the
-            // user's own is found by what the escrow says of it, as the app
-            // does, and must hold this very vault.
+            // Veydan Cloud is the folder of the test, taken as the app takes
+            // it: `vault::take` with the signer and the secret that came
+            // (fourth review, D1 — a fake that skipped them hid a signer
+            // that could not derive). A storage of the user's own is found
+            // by what the escrow says of it and must hold this very vault.
+            let taken = |engine| Taken { engine, sync: sync.clone(), ancestors: Vec::new(), moves: 0 };
             let Storage::Folder { path } = &sync.storage else {
-                return Ok(self.engine(&Vmk(sync.vmk), &sync.vault_id, "device-b"));
+                let key = pq.map(|pq| veydan_shell::seams::VaultKey {
+                    generation: pq.generation,
+                    key: veydan_recovery::rk::vault_key(&pq.secret),
+                });
+                let carried = key.as_ref().map(|key| (signer.as_ref(), key));
+                let storage = Box::new(LocalDir::new(&self.vault_dir));
+                let took = veydan_cloud::vault::take(storage, &Vmk(sync.vmk), &sync.vault_id, "device-b", carried).await?;
+                return Ok(Taken {
+                    engine: took.engine,
+                    sync: SyncKeys::cloud(took.vault_id, took.vmk.0),
+                    ancestors: took.ancestors,
+                    moves: took.moves,
+                });
             };
             let engine = Engine::with_key(
                 Box::new(LocalDir::new(path)),
@@ -467,7 +628,7 @@ impl RestoreEnv for Device {
                 .verify_manifest()
                 .await
                 .map_err(|e| CloudError::new(escrow::words::VAULT_UNREACHABLE, e.to_string()))?;
-            Ok(engine)
+            Ok(taken(engine))
         })
     }
     fn adopt_vault_key<'a>(
@@ -490,11 +651,17 @@ impl RestoreEnv for Device {
     fn import_identity<'a>(&'a self, nsec: &'a [u8; 32]) -> BoxFuture<'a, Result<(), CloudError>> {
         Box::pin(async move {
             let hex: String = nsec.iter().map(|b| format!("{b:02x}")).collect();
+            if let Some(pq) = &self.pq {
+                pq.did.lock().unwrap().push("key");
+            }
             self.identity
                 .import_nsec(&hex)
                 .await
                 .map_err(|e| CloudError::new(code::CRYPTO, format!("{e:?}")))
         })
+    }
+    fn pq(&self) -> Option<Arc<dyn PqAccount>> {
+        self.pq.clone().map(|pq| pq as Arc<dyn PqAccount>)
     }
 }
 
@@ -572,7 +739,13 @@ async fn account(with_lock: bool) -> (Account, RecoveryKey, Escrow) {
     let (base, objects) = serve_vstore().await;
     let loopback = Arc::new(Loopback {
         base,
-        client: reqwest::Client::new(),
+        // No proxy and a deadline: the system proxy, which the features of
+        // the workspace turn on, could hold a loopback request forever.
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap(),
     });
     let identity: Arc<dyn Signer> = Arc::new(MemorySigner::new(Zeroizing::new(NSEC)).unwrap());
     let store = Arc::new(HttpEscrowStore::new(loopback, identity));
@@ -670,6 +843,7 @@ async fn the_order_of_the_contract_leaves_the_messenger_with_its_key() {
         &rk.words(),
         secret(),
         Vault::Join,
+        &escrow::ClassicalAnswers::default(),
         &progress,
     )
     .await
@@ -756,9 +930,16 @@ async fn a_row_the_words_do_not_open_gives_way_to_a_lock_set_up_anew() {
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    // The words came of the trusted people, one share in a NIP-44 wrap
+    // (cloud-recovery.md 8.7): written down with the words.
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers { indexes: vec![2], k: 2 }, &|_| {})
         .await
         .expect("the restore");
+    let address = escrow::address_of_key(&rk).unwrap();
+    assert_eq!(
+        escrow::classical_at(&boxed, &address).await.unwrap().as_deref(),
+        Some(escrow::WITHHELD_ANSWERS)
+    );
 
     assert_eq!(restored.lock, LockOutcome::Reinstalled);
     assert_eq!(restored.escrow_refreshed, None, "the command fills it");
@@ -807,7 +988,7 @@ async fn a_row_of_another_vault_id_than_the_escrow_gives_way_to_the_key_of_the_e
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
 
@@ -853,7 +1034,7 @@ async fn a_device_that_is_not_clean_is_refused_before_anything_is_touched() {
     b.identity.import_nsec(&hex).await.unwrap();
     let own = b.key_row().await.unwrap();
     let boxed = MemoryBox::default();
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -875,7 +1056,7 @@ async fn a_device_that_is_not_clean_is_refused_before_anything_is_touched() {
     )
     .await
     .unwrap();
-    let e = restore::restore(&c, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&c, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -890,15 +1071,75 @@ async fn a_device_that_is_not_clean_is_refused_before_anything_is_touched() {
     let d = Device::new(account.vault_dir.path()).await;
     d.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
     let own = d.key_row().await.unwrap();
-    let e = restore::restore(&d, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&d, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
     assert_eq!(e.code, escrow::words::NOT_CLEAN);
     assert_eq!(d.key_row().await.unwrap(), own);
     assert!(d.lock().unlock("1234").await.unwrap());
-    assert_eq!(gets(), 0, "vstore was never asked");
     d.core.db.close().await;
+
+    // No lock, and a secret kept under an earlier key of the vault, which
+    // waits for the PIN the device had (a row without a lock took the
+    // place of its own while it was closed): the lock of a restore would
+    // put the key of the account there and empty the boxes, the secret
+    // unread. Refused, the secret and the key that waits untouched.
+    let e = Device::new(account.vault_dir.path()).await;
+    e.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    e.lock().secret_box("messenger").put("group.key", b"never read since").await.unwrap();
+    let donor = Device::new(account.vault_dir.path()).await;
+    donor.lock().secret_box("x").put("k", b"v").await.unwrap();
+    let theirs = veydan_lock::key_id(&donor.core.db).await.unwrap().unwrap();
+    donor.core.db.close().await;
+    e.lock().lock();
+    e.lock().keep_replaced_key(Some(&theirs)).await.unwrap();
+    let mut conn = e.core.db.acquire().await.unwrap();
+    let donor_path = donor._dir.path().join(db::DB_FILE).display().to_string();
+    sqlx::query("ATTACH DATABASE ? AS donor").bind(donor_path).execute(&mut *conn).await.unwrap();
+    sqlx::query("DELETE FROM main.password_vault").execute(&mut *conn).await.unwrap();
+    sqlx::query("INSERT INTO main.password_vault SELECT * FROM donor.password_vault").execute(&mut *conn).await.unwrap();
+    sqlx::query("DETACH DATABASE donor").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    e.lock().open_default().await.unwrap();
+    assert!(!e.lock().enabled().await, "the device shows no lock");
+    assert_eq!(e.lock().closed_keys().await.unwrap(), 1);
+    let own = e.key_row().await.unwrap();
+    let refused = restore::restore(&e, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, escrow::words::NOT_CLEAN);
+    assert_eq!(e.key_row().await.unwrap(), own);
+    assert_eq!(e.lock().closed_keys().await.unwrap(), 1);
+    // The data file does not answer the question (review round 3, m5): the
+    // refusal is of the storage, to try again — not «not clean», which
+    // sends the person to a clean install. And a list of earlier keys that
+    // does not read is not a device to write over.
+    sqlx::query("ALTER TABLE lock_secrets RENAME TO lock_secrets_away").execute(&e.core.db).await.unwrap();
+    let busy = restore::restore(&e, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(busy.code, code::STORAGE);
+    assert!(!busy.message.contains("clean install"), "{}", busy.message);
+    sqlx::query("ALTER TABLE lock_secrets_away RENAME TO lock_secrets").execute(&e.core.db).await.unwrap();
+    let kept: String = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'vault_replaced_keys'").fetch_one(&e.core.db).await.unwrap();
+    sqlx::query("UPDATE app_settings SET value = '[{' WHERE key = 'vault_replaced_keys'").execute(&e.core.db).await.unwrap();
+    let unjudged = restore::restore(&e, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unjudged.code, escrow::words::NOT_CLEAN);
+    sqlx::query("UPDATE app_settings SET value = ? WHERE key = 'vault_replaced_keys'").bind(kept).execute(&e.core.db).await.unwrap();
+    assert_eq!(e.key_row().await.unwrap(), own);
+    assert_eq!(e.lock().open_replaced_keys("1234").await.unwrap(), 0);
+    assert_eq!(
+        e.lock().secret_box("messenger").get("group.key").await.unwrap().unwrap().as_slice(),
+        b"never read since"
+    );
+    assert_eq!(gets(), 0, "vstore was never asked");
+    e.core.db.close().await;
 }
 
 /// `lock: null` and no key row in the vault: the install goes on without a
@@ -910,7 +1151,7 @@ async fn an_account_without_a_lock_is_restored_without_one() {
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
 
@@ -928,13 +1169,13 @@ async fn words_that_are_not_a_key_or_know_no_escrow_change_nothing() {
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, "abandon abandon", secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, "abandon abandon", secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
     assert_eq!(e.code, escrow::words::BAD_WORDS);
     let other = RecoveryKey::generate().unwrap();
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, &other.words(), secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &other.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -951,6 +1192,86 @@ async fn words_that_are_not_a_key_or_know_no_escrow_change_nothing() {
         .filter(|(m, _)| m == "GET")
         .count();
     assert_eq!(gets, 1, "words that are no key ask the server nothing");
+    b.core.db.close().await;
+}
+
+/// N4 of the second re-review: words put together by trusted people for
+/// the request of one account that open an escrow of another account — a
+/// forger's, under a key he split himself — are refused right after the
+/// escrow is opened, before anything is written; the peek says the same.
+/// For the account asked for, the same words restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_escrow_of_another_account_than_the_request_is_refused() {
+    let (account, rk, escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let asked = [0x5a; 32];
+    assert_ne!(escrow.npub, asked);
+
+    let e = restore::peek_for(&b, account.store.as_ref(), &rk.words(), Some(&asked)).await.err().unwrap();
+    assert_eq!(e.code, escrow::words::OTHER_ACCOUNT);
+    let e = restore::restore_for(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), Some(&asked), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, escrow::words::OTHER_ACCOUNT);
+    assert!(b.key_row().await.is_none());
+    assert!(b.identity.get().is_none());
+    assert!(veydan_sync_host::config::load_binding(&b.core.db).await.is_none());
+
+    restore::peek_for(&b, account.store.as_ref(), &rk.words(), Some(&escrow.npub)).await.expect("peeked");
+    let woken = veydan_cloud::vault::signer_changes();
+    let restored = restore::restore_for(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), Some(&escrow.npub), &|_| {})
+        .await
+        .expect("restored");
+    assert_eq!(restored.npub, hex(&escrow.npub));
+    // The identity was put in place with no word of the messenger: the
+    // module wakes the look of the vault and the course of a re-creation
+    // itself (row 116 of §11 of internal/pq-plan.md).
+    assert!(veydan_cloud::vault::signer_changes() > woken, "the watchers of the vault are woken");
+    b.core.db.close().await;
+}
+
+/// Third review, 1 and 2: what a forger keeps under the words of a key he
+/// split himself — bytes that do not open, or an escrow sealed with other
+/// parameters of the key derivation than the production ones (up to 1 GiB
+/// times 16 within the ceilings) — is refused for a request's words before
+/// any derivation runs, with a word that says «not this key», and nothing is
+/// written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_forger_keeps_under_his_words_is_not_the_key() {
+    let (account, _rk, escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let asked = escrow.npub;
+
+    let forger = RecoveryKey::generate().unwrap();
+    let address = forger.escrow_auth().unwrap().escrow_address();
+    account.store.put(&address, &[0x01; 4096]).await.unwrap();
+    let e = restore::peek_for(&b, account.store.as_ref(), &forger.words(), Some(&asked)).await.err().unwrap();
+    assert_eq!(e.code, escrow::words::ESCROW_INVALID);
+    let e = restore::restore_for(&b, account.store.as_ref(), &boxed, &forger.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), Some(&asked), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, escrow::words::ESCROW_INVALID);
+
+    // Other parameters: refused by the header, before the derivation, even
+    // for the very account asked for.
+    let params = veydan_recovery::KdfParams { memory_kib: 8 * 1024, iterations: 1, parallelism: 1 };
+    let heavy = veydan_recovery::escrow::seal_with(&forger, &escrow, &params, [7; 16], [9; 24]).unwrap();
+    account.store.put(&address, &heavy).await.unwrap();
+    let e = restore::peek_for(&b, account.store.as_ref(), &forger.words(), Some(&asked)).await.err().unwrap();
+    assert_eq!(e.code, escrow::words::ESCROW_INVALID, "{}", e.message);
+    let e = restore::restore_for(&b, account.store.as_ref(), &boxed, &forger.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), Some(&asked), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, escrow::words::ESCROW_INVALID, "{}", e.message);
+    assert!(b.key_row().await.is_none());
+    assert!(b.identity.get().is_none());
+    // Typed words are not a request's: the same object opens as before.
+    restore::peek(&b, account.store.as_ref(), &forger.words()).await.expect("typed words open it");
     b.core.db.close().await;
 }
 
@@ -986,7 +1307,7 @@ async fn a_storage_of_the_user_is_set_up_as_the_escrow_names_it() {
     let b = Device::new(nothing.path()).await;
     let boxed = MemoryBox::default();
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
 
@@ -1018,7 +1339,7 @@ async fn a_storage_out_of_reach_is_said_and_the_restore_goes_on_without_it() {
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -1028,7 +1349,7 @@ async fn a_storage_out_of_reach_is_said_and_the_restore_goes_on_without_it() {
     assert!(veydan_sync_host::config::load_binding(&b.core.db).await.is_none());
     assert!(escrow::load_rk(&boxed).await.unwrap().is_none());
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Skip, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Skip, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore without the vault");
     assert_eq!(restored.lock, LockOutcome::Reinstalled);
@@ -1058,7 +1379,7 @@ async fn an_account_without_a_lock_restored_without_its_vault_has_no_lock() {
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
 
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Skip, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Skip, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore without the vault");
     assert_eq!(restored.lock, LockOutcome::NoLock);
@@ -1086,7 +1407,7 @@ async fn a_linked_device_enters_the_vault_with_the_secret_of_the_lock() {
     };
 
     for wrong in [Some("0000"), None] {
-        let e = restore::enter(&b, &nsec, &sync, wrong).await.err().unwrap();
+        let e = restore::enter(&b, &nsec, &sync, None, wrong).await.err().unwrap();
         assert_eq!(e.code, code::WRONG_PASSWORD, "{wrong:?}");
         assert!(b.identity.get().is_none());
     }
@@ -1095,7 +1416,7 @@ async fn a_linked_device_enters_the_vault_with_the_secret_of_the_lock() {
         account.vault_id
     );
 
-    restore::enter(&b, &nsec, &sync, Some(FORGOTTEN)).await.expect("the entry");
+    restore::enter(&b, &nsec, &sync, None, Some(FORGOTTEN)).await.expect("the entry");
     b.import_identity(&NSEC).await.expect("the identity");
     assert_eq!(b.identity.load_keys().await.expect("not SecretsLocked"), NSEC);
     assert_eq!(b.key_row().await.unwrap()["vault_id"], account.row_vault_id);
@@ -1106,7 +1427,7 @@ async fn a_linked_device_enters_the_vault_with_the_secret_of_the_lock() {
     // A device bound to another vault is not the place of this account.
     let mut other = sync.clone();
     other.vault_id = "another-vault".into();
-    let e = restore::enter(&b, &nsec, &other, Some(FORGOTTEN)).await.err().unwrap();
+    let e = restore::enter(&b, &nsec, &other, None, Some(FORGOTTEN)).await.err().unwrap();
     assert_eq!(e.code, escrow::words::NOT_CLEAN);
     b.core.db.close().await;
 }
@@ -1123,7 +1444,7 @@ async fn a_linked_device_that_cannot_reach_the_storage_is_left_clean() {
             path: "/no/such/folder/of/another/computer".into(),
         },
     };
-    let e = restore::enter(&b, &Zeroizing::new(NSEC), &sync, Some(FORGOTTEN))
+    let e = restore::enter(&b, &Zeroizing::new(NSEC), &sync, None, Some(FORGOTTEN))
         .await
         .err()
         .unwrap();
@@ -1163,7 +1484,7 @@ async fn the_look_says_whether_the_account_has_a_lock_and_writes_nothing() {
 async fn an_account_without_a_lock_needs_no_secret() {
     let (account, rk, _escrow) = account(false).await;
     let b = Device::new(account.vault_dir.path()).await;
-    let restored = restore::restore(&b, account.store.as_ref(), &MemoryBox::default(), &rk.words(), given("", false), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &MemoryBox::default(), &rk.words(), given("", false), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
     assert_eq!(restored.lock, LockOutcome::NoLock);
@@ -1178,7 +1499,7 @@ async fn an_account_without_a_lock_needs_no_secret() {
 async fn an_account_with_a_lock_and_no_secret_is_told_before_anything_is_written() {
     let (account, rk) = account_under_the_words_of_a().await;
     let b = Device::new(account.vault_dir.path()).await;
-    let e = restore::restore(&b, account.store.as_ref(), &MemoryBox::default(), &rk.words(), given("", false), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &MemoryBox::default(), &rk.words(), given("", false), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -1197,7 +1518,7 @@ async fn the_secret_remembered_opens_the_lock_and_a_wrong_one_is_tried_again() {
     let (account, rk) = account_under_the_words_of_a().await;
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given("not it", true), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given("not it", true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
@@ -1207,7 +1528,7 @@ async fn the_secret_remembered_opens_the_lock_and_a_wrong_one_is_tried_again() {
 
     // The look of the next try still sees the lock, and the device is not refused.
     assert!(restore::peek(&b, account.store.as_ref(), &rk.words()).await.expect("the look").lock);
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
     assert_eq!(restored.lock, LockOutcome::Opened);
@@ -1217,11 +1538,146 @@ async fn the_secret_remembered_opens_the_lock_and_a_wrong_one_is_tried_again() {
     assert!(b.lock().unlock(FORGOTTEN).await.unwrap(), "the old secret stays");
     assert!(veydan_core::settings::get(&b.core.db, restore::RESTORE_PENDING).await.is_none(), "the restore is done");
     // Done: a restore once more is refused, as on any device with an identity.
-    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &|_| {})
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
     assert_eq!(e.code, code::IDENTITY_EXISTS);
+    b.core.db.close().await;
+}
+
+/// Path G of the fork of words (2026-12-07): the account has its words —
+/// the escrow is under them — and the lock is under 12 words of its own.
+/// The person restores with the words of the account and the secret of
+/// the lock they remember. The row opened with the secret and kept the
+/// wrap of the other words: the words just typed did not open the lock of
+/// the account they restored. The wrap is put under the words typed, the
+/// row says that the account holds its recovery, the secret stays, and
+/// what the key of the lock encrypted still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_words_of_the_account_and_the_secret_remembered_put_the_lock_under_those_words() {
+    let (account, rk, _escrow) = account(true).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore");
+    assert_eq!(restored.lock, LockOutcome::Opened);
+    b.lock().recovery_check(&rk.words()).await.expect("the words typed open the lock");
+    assert_eq!(
+        b.lock().recovery_check(&account.words_of_a).await.unwrap_err(),
+        veydan_lock::Error::RecoveryInvalid,
+        "the words of the lock are retired"
+    );
+    assert!(b.lock().recovery_held().await.unwrap());
+    let row = b.key_row().await.unwrap();
+    assert_eq!(row["vault_id"], account.row_vault_id, "the same key");
+    assert_eq!((&row["recovery_version"], &row["recovery_holder"]), (&serde_json::json!(2), &serde_json::json!(1)));
+    let (key, _) = b.lock().require_open().unwrap();
+    assert_eq!(veydan_lock::decrypt_field(&key, "row-1", "password", &account.field_of_a).unwrap(), "hunter2");
+    b.lock().lock();
+    assert!(b.lock().unlock(FORGOTTEN).await.unwrap(), "the old secret stays");
+    b.core.db.close().await;
+}
+
+/// Review of pq/fork, round 2 (5): the words typed are checked to be the
+/// account's in force before the lock is put under them. Words a reissue
+/// retired restore the account while their escrow stands beside the one
+/// that replaced it; the lock is under the words in force, and the wrap
+/// under the retired ones took it from them — on every device the row
+/// reaches. Two escrows of the account: the wrap is left alone. So is it
+/// by a storage that does not tell what the account holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_words_and_the_secret_remembered_leave_the_lock_under_the_words_in_force() {
+    // The lock is under the words of A, and the account holds their
+    // escrow beside the one of `retired`.
+    let (two, retired, escrow) = account(true).await;
+    let in_force = RecoveryKey::from_words(&two.words_of_a).unwrap();
+    reseal(&two, &in_force, &escrow).await;
+    let b = Device::new(two.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let restored = restore::restore(&b, two.store.as_ref(), &boxed, &retired.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore");
+    assert_eq!(restored.lock, LockOutcome::Opened);
+    b.lock().recovery_check(&two.words_of_a).await.expect("the words in force open the lock as before");
+    assert_eq!(b.lock().recovery_check(&retired.words()).await.unwrap_err(), veydan_lock::Error::RecoveryInvalid);
+    assert!(b.lock().recovery_held().await.unwrap(), "the account has its words all the same");
+    b.core.db.close().await;
+
+    // One escrow, and a host that does not say so: a doubt, nothing put.
+    let (account, rk, _escrow) = account(true).await;
+    *account.objects.untold.lock().unwrap() = true;
+    let c = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    restore::restore(&c, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore");
+    c.lock().recovery_check(&account.words_of_a).await.expect("the wrap in place is left");
+    assert_eq!(c.lock().recovery_check(&rk.words()).await.unwrap_err(), veydan_lock::Error::RecoveryInvalid);
+    c.core.db.close().await;
+}
+
+/// The row the vault brings has no lock and a second wrap left from when
+/// one was set (turning the lock off keeps it). The words of the account
+/// restore it, and a lock set later opened with the words of before.
+/// The wrap goes when the words typed are the account's in force, the
+/// lock set later issues none of its own, and the old ones open nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_without_a_lock_drops_a_second_wrap_left_from_when_one_was_set() {
+    let (account, rk, _escrow) = account(false).await;
+    // Device A set a lock, turned it off, and its row went to the vault.
+    let a = Device::new(account.vault_dir.path()).await;
+    let before = a.lock().set(Some(FORGOTTEN.into()), None, None, None).await.unwrap().expect("the words of the lock");
+    a.lock().set(None, Some(FORGOTTEN.into()), None, None).await.unwrap();
+    let row = a.key_row().await.unwrap();
+    assert!(!row["recovery_wrapped_key"].is_null(), "turning the lock off keeps the second wrap");
+    a.engine(&account.vmk, &account.vault_id, "device-a")
+        .push(
+            &mut LocalState::default(),
+            vec![Op {
+                entity_type: "password_vault".into(),
+                entity_id: veydan_lock::ROW_ID.into(),
+                hlc: Hlc { wall_ms: 1_791_012_345_000, counter: 0, device_id: "device-a".into() },
+                deleted: false,
+                payload: row,
+            }],
+        )
+        .await
+        .unwrap();
+    a.core.db.close().await;
+
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore");
+    assert_eq!(restored.lock, LockOutcome::NoLock);
+    let row = b.key_row().await.unwrap();
+    assert!(row["recovery_wrapped_key"].is_null(), "the wrap of before went");
+    assert_eq!(row["recovery_holder"], serde_json::json!(1));
+    let own = b.lock().set(Some(NEW_PIN.into()), None, Some("pin".into()), None).await.unwrap();
+    assert_eq!(own, None, "no words of the lock beside those of the account");
+    assert!(b.lock().recovery_check(&before).await.is_err(), "the words of before open nothing");
+    b.core.db.close().await;
+}
+
+/// The same for an account without a lock: the words restored it, and a
+/// lock set on this device later issues no words of its own beside them
+/// (path C after a restore) — the row was told that the account holds
+/// its recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_set_after_a_restore_without_one_issues_no_words_of_its_own() {
+    let (account, rk, _escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore");
+    assert_eq!(restored.lock, LockOutcome::NoLock);
+    assert!(b.lock().recovery_held().await.unwrap(), "the account holds the recovery of a lock to come");
+    let own = b.lock().set(Some(NEW_PIN.into()), None, Some("pin".into()), None).await.unwrap();
+    assert_eq!(own, None, "no words of the lock beside those of the account");
     b.core.db.close().await;
 }
 
@@ -1231,11 +1687,11 @@ async fn after_a_wrong_old_secret_a_new_one_is_set() {
     let (account, rk) = account_under_the_words_of_a().await;
     let b = Device::new(account.vault_dir.path()).await;
     let boxed = MemoryBox::default();
-    restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given("not it", true), Vault::Join, &|_| {})
+    restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given("not it", true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .err()
         .unwrap();
-    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(NEW_PIN, false), Vault::Join, &|_| {})
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(NEW_PIN, false), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
         .await
         .expect("the restore");
     assert_eq!(restored.lock, LockOutcome::Kept);
@@ -1243,4 +1699,163 @@ async fn after_a_wrong_old_secret_a_new_one_is_set() {
     assert!(b.lock().unlock(NEW_PIN).await.unwrap());
     assert_eq!(b.identity.load_keys().await.unwrap(), NSEC);
     b.core.db.close().await;
+}
+
+// ── The post-quantum secret of the account (internal/pq-plan.md, 2д-2) ──────
+
+const PQS: [u8; 32] = [0x51; 32];
+const PQS_NEXT: [u8; 32] = [0x52; 32];
+
+/// Seals `escrow` under `rk` into vstore as version 2 with the secret.
+async fn reseal_with_secret(account: &Account, rk: &RecoveryKey, base: &Escrow, pq: (u32, [u8; 32])) {
+    let plain = escrow::Plain {
+        base: base.clone(),
+        pq: Some(veydan_recovery::PqSecret::new(pq.0, pq.1).unwrap()),
+        withheld: None,
+        sealed_off: false,
+        by_account: false,
+    };
+    let sealed = escrow::seal_plain(rk, &plain).await.unwrap();
+    account
+        .store
+        .put(&rk.escrow_auth().unwrap().escrow_address(), &sealed)
+        .await
+        .unwrap();
+}
+
+async fn restore_on(b: &Device, account: &Account, rk: &RecoveryKey, boxed: &MemoryBox) -> restore::Restored {
+    restore::restore(b, account.store.as_ref(), boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the restore")
+}
+
+/// An escrow of version 2 brings the secret of the account with the key:
+/// the messenger takes it after the identity is in, the device is a holder
+/// at once, and the box remembers that the writer of that escrow knew of
+/// no share of the words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_twelve_words_bring_the_secret_an_escrow_of_version_2_carries() {
+    let (account, rk, base) = account(false).await;
+    reseal_with_secret(&account, &rk, &base, (1, PQS)).await;
+    let address = rk.escrow_auth().unwrap().escrow_address();
+    let pq = TestPq::of_account(Some((1, PQS)));
+    let b = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let boxed = MemoryBox::default();
+
+    let restored = restore_on(&b, &account, &rk, &boxed).await;
+
+    assert_eq!(
+        (restored.pq_installed, restored.pq_refused.clone(), restored.unconfirmed),
+        (true, None, None)
+    );
+    assert_eq!(b.identity.load_keys().await.unwrap(), NSEC);
+    assert_eq!(*pq.secret.lock().unwrap(), Some((1, PQS)));
+    assert_eq!(*pq.noted.lock().unwrap(), vec![(1, None)]);
+    // From the key to the secret the messenger turns nothing on by
+    // itself: a session that starts with the key would make a second
+    // secret beside the one on its way.
+    assert_eq!(*pq.did.lock().unwrap(), vec!["held", "key", "secret", "let go"]);
+    let state = escrow::load_state(&boxed).await.unwrap().unwrap();
+    assert_eq!((state.pq_generation, state.pq_withheld), (1, None));
+    assert_eq!(escrow::shares_of(&boxed, &address).await.unwrap(), escrow::Shares::Never);
+    // A look at the escrow before the restore reads either version.
+    let c = Device::new(account.vault_dir.path()).await;
+    assert!(!restore::peek(&c, account.store.as_ref(), &rk.words()).await.expect("peek").lock);
+    // A product whose messenger keeps no secret restores the account alone.
+    let alone = restore_on(&c, &account, &rk, &MemoryBox::default()).await;
+    assert_eq!((alone.pq_installed, alone.pq_refused, alone.unconfirmed), (false, None, None));
+    assert_eq!(c.identity.load_keys().await.unwrap(), NSEC);
+    b.core.db.close().await;
+    c.core.db.close().await;
+}
+
+/// A restore that does not bring the secret the account has says so, and
+/// is not told as a success of the protection: an escrow of before a
+/// reset (its secret is refused), and an escrow without the secret — of
+/// version 1, as an account whose trusted people hold shares of the words
+/// has it — on an account with a record. The account itself is restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_that_leaves_the_device_to_be_confirmed_says_so() {
+    let (account, rk, base) = account(false).await;
+    let address = rk.escrow_auth().unwrap().escrow_address();
+
+    // The secret was made anew after the escrow was written.
+    reseal_with_secret(&account, &rk, &base, (1, PQS)).await;
+    let pq = TestPq::of_account(Some((2, PQS_NEXT)));
+    let b = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let restored = restore_on(&b, &account, &rk, &MemoryBox::default()).await;
+    assert!(!restored.pq_installed);
+    assert_eq!(restored.pq_refused.as_deref(), Some(pq_code::STALE));
+    assert_eq!(restored.unconfirmed, Some(2), "with the generation of the record");
+    assert_eq!(b.identity.load_keys().await.unwrap(), NSEC, "the account is restored");
+    assert_eq!(*pq.secret.lock().unwrap(), None);
+    assert_eq!(*pq.noted.lock().unwrap(), vec![(1, None)], "the words carry the secret of before");
+
+    // Another secret under the generation of the record.
+    let pq = TestPq::of_account(Some((1, PQS_NEXT)));
+    let c = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let restored = restore_on(&c, &account, &rk, &MemoryBox::default()).await;
+    assert_eq!(restored.pq_refused.as_deref(), Some(pq_code::CONFLICT));
+    assert_eq!(restored.unconfirmed, Some(1));
+
+    // Trusted people hold shares of the words: the escrow is version 1
+    // and says 2 of 3. The record of the account is asked for, the device
+    // ends to be confirmed, and the words are marked as shared.
+    let mut shared = base.clone();
+    shared.recovery = RecoveryParams { k: 2, n: 3, generation: 1 };
+    reseal(&account, &rk, &shared).await;
+    let pq = TestPq::of_account(Some((1, PQS)));
+    let d = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let boxed = MemoryBox::default();
+    let restored = restore_on(&d, &account, &rk, &boxed).await;
+    assert_eq!(
+        (restored.pq_installed, restored.pq_refused.clone(), restored.unconfirmed),
+        (false, None, Some(1))
+    );
+    assert_eq!(*pq.looked.lock().unwrap(), 1, "the relays were asked before the answer");
+    assert_eq!(*pq.noted.lock().unwrap(), vec![(0, None)]);
+    assert_eq!(escrow::shares_of(&boxed, &address).await.unwrap(), escrow::Shares::Issued);
+
+    // The form that keeps the secret out on purpose, version 2 with
+    // `pq: null`, with no trusted people named (they were turned off):
+    // the words are marked as shared all the same, and the device ends to
+    // be confirmed.
+    let sealed_off = escrow::seal_plain(&rk, &escrow::Plain::sealed_off(base.clone(), None)).await.unwrap();
+    account.store.put(&address, &sealed_off).await.unwrap();
+    let pq = TestPq::of_account(Some((1, PQS)));
+    let f = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let boxed = MemoryBox::default();
+    let restored = restore_on(&f, &account, &rk, &boxed).await;
+    assert_eq!(
+        (restored.pq_installed, restored.pq_refused.clone(), restored.unconfirmed),
+        (false, None, Some(1))
+    );
+    assert_eq!(f.identity.load_keys().await.unwrap(), NSEC);
+    assert_eq!(*pq.noted.lock().unwrap(), vec![(0, None)]);
+    assert_eq!(escrow::shares_of(&boxed, &address).await.unwrap(), escrow::Shares::Issued);
+    f.core.db.close().await;
+
+    // An escrow of version 1 of an account without a secret: nothing is
+    // missing, and of the shares nothing is known.
+    reseal(&account, &rk, &base).await;
+    let pq = TestPq::of_account(None);
+    let e = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let boxed = MemoryBox::default();
+    let restored = restore_on(&e, &account, &rk, &boxed).await;
+    assert_eq!(
+        (restored.pq_installed, restored.pq_refused.clone(), restored.unconfirmed, restored.unconfirmed_unknown),
+        (false, None, None, false)
+    );
+    assert_eq!(escrow::shares_of(&boxed, &address).await.unwrap(), escrow::Shares::Unknown);
+    // The relays silent: neither «to be confirmed» nor «no protection» is
+    // told (seventh review, S17).
+    let pq = TestPq::of_account(None);
+    *pq.silent.lock().unwrap() = true;
+    let g = Device::with_pq(account.vault_dir.path(), &pq).await;
+    let restored = restore_on(&g, &account, &rk, &MemoryBox::default()).await;
+    assert_eq!((restored.unconfirmed, restored.unconfirmed_unknown), (None, true));
+    g.core.db.close().await;
+    for device in [&b, &c, &d, &e] {
+        device.core.db.close().await;
+    }
 }

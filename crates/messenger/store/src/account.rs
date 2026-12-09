@@ -38,7 +38,7 @@ pub const KEPT_TABLES: [&str; 7] = [
 ];
 
 /// The tables of the account, emptied by `wipe`.
-pub const ACCOUNT_TABLES: [&str; 50] = [
+pub const ACCOUNT_TABLES: [&str; 53] = [
     "msg_events_raw",
     "msg_outbox",
     "msg_sync_cursors",
@@ -89,6 +89,9 @@ pub const ACCOUNT_TABLES: [&str; 50] = [
     "msg_groups_forgotten",
     "msg_drafts",
     "msg_search",
+    "msg_pq_keys",
+    "msg_pq_key_changes",
+    "msg_pq_pending",
 ];
 
 /// The areas of the settings of the account (`<area>.<name>`): what the
@@ -96,9 +99,9 @@ pub const ACCOUNT_TABLES: [&str; 50] = [
 /// devices agree on (privacy, the UI's, emoji). `groups.secrets_owed` is
 /// of them but stays: it names the keys of the groups still to be taken
 /// out of the secret store, those of the wiped groups among them.
-pub const ACCOUNT_SETTINGS: [&str; 16] = [
+pub const ACCOUNT_SETTINGS: [&str; 17] = [
     "avatar", "contacts", "dm", "emoji", "group", "groups", "group_call", "invite", "invites", "own_profile",
-    "presence", "privacy", "reactions", "relations", "session", "ui_prefs",
+    "pq", "presence", "privacy", "reactions", "relations", "session", "ui_prefs",
 ];
 
 /// Whose data the store holds: the identity recorded (`KEY_OWNER`), the

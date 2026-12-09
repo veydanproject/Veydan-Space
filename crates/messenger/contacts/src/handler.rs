@@ -62,7 +62,8 @@ impl Handler<MetaInbound> for MetaHandler {
             | MetaInbound::DmRelays { .. }
             | MetaInbound::Presence { .. }
             | MetaInbound::Focus { .. }
-            | MetaInbound::Relations { .. } => {
+            | MetaInbound::Relations { .. }
+            | MetaInbound::PqKey { .. } => {
                 Ok(vec![])
             }
         }

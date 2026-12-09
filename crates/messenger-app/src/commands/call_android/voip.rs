@@ -12,7 +12,7 @@
 //! does not, and stops handing it VoIP pushes. The push then comes here,
 //! and is opened by the same `messenger_notify::describe_as` the push
 //! handler of Android runs, in the app's own process and with the keys of
-//! the session that runs ([`MessengerRuntime::notify_bundle`]): the call
+//! the session that runs ([`MessengerRuntime::notify_bundle_now`]): the call
 //! it rings takes the placeholder's place on CallKit's screen
 //! (`voip_ring`, the name and the video), anything else ends the
 //! placeholder (`voip_end`). A press made on the placeholder comes as a
@@ -88,6 +88,10 @@ enum Verdict {
     Ring(messenger_notify::CallNotice),
     /// The call is over already.
     Over,
+    /// A wrap that waits for the secret of the account (`Plain::waits`):
+    /// whether it is a call nobody here knows; nothing rings, and the
+    /// person is told that something came.
+    Waits,
     /// No call to ring, and why (for the log).
     Failed(String),
 }
@@ -98,6 +102,7 @@ fn verdict(outcome: messenger_core::Result<Outcome>) -> Verdict {
         Ok(Outcome::Call(call)) => Verdict::Ring(call),
         Ok(Outcome::CallEnd(_)) => Verdict::Over,
         Ok(Outcome::Quiet { reason }) => Verdict::Failed(format!("quiet: {reason:?}")),
+        Ok(Outcome::Plain(plain)) if plain.waits => Verdict::Waits,
         Ok(Outcome::Show(_) | Outcome::Plain(_)) => Verdict::Failed("a message, no call".into()),
         Err(e) => Verdict::Failed(e.to_string()),
     }
@@ -187,7 +192,10 @@ async fn describe(
     if !push.call {
         return Ok(Outcome::Quiet { reason: messenger_notify::Reason::NotACall });
     }
-    let bundle = rt.notify_bundle().await?;
+    // No bundle is kept for this one: a store that fails is asked again
+    // within the time of the push, then the invitation is opened with what
+    // reads (`notify_bundle_now`), so a NIP-44 one still rings.
+    let bundle = rt.notify_bundle_now().await?;
     messenger_notify::describe_as(rt.config(), bundle.as_ref(), &push).await
 }
 
@@ -256,6 +264,10 @@ async fn answer(app: &tauri::AppHandle, push: tauri_plugin_veydan_call::VoipPush
             eprintln!("messenger call: a VoIP push ({trace}) of a call over already; ended");
             call.voip_end(&push.push_id, VoipEnd::RemoteEnded).await
         }
+        Verdict::Waits => {
+            eprintln!("messenger call: a VoIP push ({trace}) in a wrap that waits for the secret of the account; ended, told as something that came");
+            call.voip_end(&push.push_id, VoipEnd::Waits).await
+        }
         Verdict::Failed(why) => {
             eprintln!("messenger call: a VoIP push ({trace}) rings no call ({why}); ended");
             call.voip_end(&push.push_id, VoipEnd::Failed).await
@@ -293,6 +305,12 @@ mod tests {
         }
         let broken = verdict(Err(messenger_core::MessengerError::Invalid("push v1".into())));
         assert!(matches!(broken, Verdict::Failed(ref why) if why.contains("push v1")), "{broken:?}");
+        // A wrap that waits for the secret of the account: no ring, but the
+        // person is told that something came; any other «something came»
+        // ends the placeholder alone.
+        let plain = |waits| Outcome::Plain(messenger_notify::Plain { kind: messenger_notify::ChatKind::Dm, chat: None, title: None, count: 1, waits });
+        assert_eq!(verdict(Ok(plain(true))), Verdict::Waits);
+        assert!(matches!(verdict(Ok(plain(false))), Verdict::Failed(_)));
     }
 
     /// The opening of a push runs in a task of its own (`answer`, spawned

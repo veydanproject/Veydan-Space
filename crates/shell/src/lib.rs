@@ -32,12 +32,14 @@ mod phone_log;
 mod module;
 mod navigation;
 mod plan;
+pub mod required;
 mod router;
 pub mod seams;
 mod services;
 mod source;
 mod start;
 mod switches;
+mod sync_card;
 mod update;
 #[cfg(desktop)]
 mod tray;
@@ -48,7 +50,7 @@ pub mod workdir;
 
 pub use app::{command_table, run, schemas, sync_registry, window_table};
 pub use lock::{
-    LockSetResult, EVENT_LOCKED, EVENT_UNLOCKED, EVENT_VAULT_CHANGED, TIMEOUT_KEY as LOCK_TIMEOUT_KEY,
+    unlocked, LockSetResult, EVENT_LOCKED, EVENT_UNLOCKED, EVENT_VAULT_CHANGED, TIMEOUT_KEY as LOCK_TIMEOUT_KEY,
 };
 pub use commands::labels::{resolve as resolve_labels, LabelName, LabelRef};
 #[cfg(desktop)]

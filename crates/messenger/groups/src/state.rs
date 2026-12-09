@@ -8,7 +8,7 @@
 //! anything but the state and the operation, so two devices that apply
 //! the same operations in the same order hold the same state.
 
-use crate::op::{GroupKind, KeyId, Op, OpBody, PostMode, Premod, Schedule, OP_VERSION};
+use crate::op::{GroupKind, KeyId, Op, OpBody, PostMode, Premod, Schedule, MAX_PAGES, OP_VERSION};
 use crate::schedule::{self, Status};
 use crate::roles::{permits, Action, Role};
 use messenger_core::PubKey;
@@ -82,6 +82,12 @@ pub struct GroupState {
     pub keys: Vec<KeyId>,
     /// Someone who knows the current key is no longer a member.
     pub key_stale: bool,
+    /// The operation that brought the current key says every envelope of
+    /// it is a hybrid one (`Op::hybrid`): the key left its author's device
+    /// under no classical seal. What the journal knows of the mark
+    /// «группа защищена»; never in a public group, whose key is the link.
+    #[serde(default)]
+    pub key_hybrid: bool,
     /// The call node pinned to the group (`address:port#id`), empty for
     /// none: its group calls go through it (class `group`).
     #[serde(default)]
@@ -204,6 +210,46 @@ fn check_text(name: Option<&str>, about: Option<&str>, picture: Option<&str>) ->
     Ok(())
 }
 
+/// Is this 64 lowercase hex digits: an event id, a public key.
+fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The list of pages an operation names (`Op::pages`), by itself: only
+/// beside a key, under the version that has pages, bounded, every id an
+/// event id, the pages in the order of their first recipients with no two
+/// starting at the same one. What the pages hold is not the journal's
+/// matter: the same operation is valid or not on every device, whichever
+/// of its pages a device has seen.
+fn check_pages(op: &Op) -> Result<(), Rejection> {
+    // The word about hybrid envelopes (`Op::hybrid`): under the version
+    // that has it, and only of a key the operation brings.
+    if op.hybrid {
+        if op.v < op.needed_version() {
+            return Err(invalid("version"));
+        }
+        if op.key.is_none() {
+            return Err(invalid("hybrid"));
+        }
+    }
+    if op.pages.is_empty() {
+        return Ok(());
+    }
+    if op.v < op.needed_version() {
+        return Err(invalid("version"));
+    }
+    if op.key.is_none() || op.pages.len() > MAX_PAGES {
+        return Err(invalid("pages"));
+    }
+    if !op.pages.iter().all(|p| hex64(&p.id) && hex64(p.from.as_hex())) {
+        return Err(invalid("pages"));
+    }
+    if !op.pages.windows(2).all(|w| w[0].from.as_hex() < w[1].from.as_hex()) {
+        return Err(invalid("pages"));
+    }
+    Ok(())
+}
+
 impl GroupState {
     /// The state right after `Create`.
     pub fn genesis(op: &Op) -> Result<Self, Rejection> {
@@ -213,13 +259,17 @@ impl GroupState {
         if op.v < op.body.version() {
             return Err(invalid("version"));
         }
+        check_pages(op)?;
         let OpBody::Create { kind, name, about, picture, history_for_new } = &op.body else {
             return Err(Rejection::NotCreated);
         };
+        if op.hybrid && *kind == GroupKind::Public {
+            return Err(invalid("hybrid"));
+        }
         if !op.parents.is_empty() {
             return Err(invalid("create has parents"));
         }
-        if op.group_id.len() != 64 || !op.group_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        if !hex64(&op.group_id) {
             return Err(invalid("group id"));
         }
         check_text(Some(name), Some(about), Some(picture))?;
@@ -246,6 +296,7 @@ impl GroupState {
             replaced_key: None,
             keys: vec![key],
             key_stale: false,
+            key_hybrid: op.hybrid,
             call_node: String::new(),
             call_node_key: String::new(),
             post_mode: PostMode::All,
@@ -356,9 +407,19 @@ impl GroupState {
         }
     }
 
+    /// The key an operation brings becomes the current one. Whether it is
+    /// hybrid is the word of the operation that first announced it: one
+    /// that names a key the journal already knows is read as not hybrid,
+    /// whatever it says (`Op::hybrid`). Honest code makes a fresh key for
+    /// every operation that brings one; a key announced again could only
+    /// come from a build that lies about it — a key that once went out in
+    /// classical envelopes, announced anew «hybrid», would otherwise show
+    /// every device the mark for a key that is not protected. Read, not
+    /// refused: the operation is valid on every device that took it.
     fn take_key(&mut self, op: &Op) {
         if let Some(k) = &op.key {
-            if !self.keys.contains(k) {
+            let fresh = !self.keys.contains(k);
+            if fresh {
                 self.keys.push(k.clone());
             }
             if let Some(before) = self.current_key.replace(k.clone()) {
@@ -367,6 +428,7 @@ impl GroupState {
                 }
             }
             self.key_stale = false;
+            self.key_hybrid = op.hybrid && fresh;
         }
     }
 
@@ -381,6 +443,12 @@ impl GroupState {
         // every device at the same reading, so it has to hold what it says.
         if op.v < op.body.version() {
             return Err(invalid("version"));
+        }
+        check_pages(op)?;
+        // The key of a public group is its link, which is handed around
+        // in the open: nothing about it is ever hybrid.
+        if op.hybrid && self.kind == GroupKind::Public {
+            return Err(invalid("hybrid"));
         }
         if op.group_id != self.group_id {
             return Err(Rejection::WrongGroup);
@@ -703,7 +771,7 @@ pub(crate) mod tests {
         other.group_id = "ff".repeat(32);
         assert_eq!(s.apply(&other), Err(Rejection::WrongGroup));
         let mut future = op(&o, OpBody::RotateKey).with_key(key(9));
-        future.v = 3;
+        future.v = OP_VERSION + 1;
         assert_eq!(s.apply(&future), Err(Rejection::UnsupportedVersion));
         let mut zero = op(&o, OpBody::RotateKey).with_key(key(9));
         zero.v = 0;
@@ -981,5 +1049,84 @@ pub(crate) mod tests {
         s.apply(&op(&a, OpBody::Admit { who: y.clone() })).unwrap();
         assert!(s.subject_to_premod(&y));
         assert!(!s.subject_to_premod(&pk("f")), "an outsider is nobody's to hold");
+    }
+
+    #[test]
+    fn the_list_of_pages_of_an_operation_is_checked_by_the_journal() {
+        use crate::op::PageRef;
+        let o = pk("0");
+        let s = team(GroupKind::Private, true);
+        let page = |id: &str, from: &str| PageRef { id: id.repeat(64), from: pk(from) };
+        let rotate = |pages: Vec<PageRef>| op(&o, OpBody::RotateKey).with_key(key(40)).with_pages(pages);
+        let invalid = |op: &Op, what: &str| assert_eq!(s.clone().apply(op), Err(Rejection::Invalid { what: what.into() }), "{op:?}");
+        // As it should be: the key is taken, as of any operation with one.
+        let good = rotate(vec![page("1", "0"), page("2", "b")]);
+        assert_eq!(good.v, 3);
+        let mut after = s.clone();
+        after.apply(&good).unwrap();
+        assert_eq!(after.current_key, Some(key(40)));
+        // The label has to say what the operation holds.
+        let mut low = good.clone();
+        low.v = 2;
+        invalid(&low, "version");
+        // Pages are the envelopes of a key: none without it.
+        let mut keyless = op(&o, OpBody::SetRole { who: pk("c"), role: Role::Moderator }).with_pages(vec![page("1", "0")]);
+        invalid(&keyless, "pages");
+        keyless.pages.clear();
+        keyless.v = 3;
+        s.clone().apply(&keyless).unwrap();
+        // Ids and first recipients are 64 lowercase hex digits.
+        for bad in ["1".repeat(63), "1".repeat(65), "A".repeat(64), "g".repeat(64), String::new()] {
+            invalid(&rotate(vec![PageRef { id: bad.clone(), from: pk("0") }]), "pages");
+            let from: PubKey = serde_json::from_value(serde_json::Value::String(bad)).unwrap();
+            invalid(&rotate(vec![PageRef { id: "1".repeat(64), from }]), "pages");
+        }
+        // In the order of the first recipients, no two the same.
+        invalid(&rotate(vec![page("1", "b"), page("2", "0")]), "pages");
+        invalid(&rotate(vec![page("1", "b"), page("2", "b")]), "pages");
+        // Bounded.
+        let many = |n: usize| (0..n).map(|i| PageRef { id: "1".repeat(64), from: PubKey::parse(&format!("{i:064x}")).unwrap() }).collect::<Vec<_>>();
+        s.clone().apply(&rotate(many(MAX_PAGES))).unwrap();
+        invalid(&rotate(many(MAX_PAGES + 1)), "pages");
+        // A create with pages: the same rules.
+        let create = create(GroupKind::Private, &o, true);
+        GroupState::genesis(&create.clone().with_pages(vec![page("1", "0")])).unwrap();
+        assert_eq!(GroupState::genesis(&create.with_pages(vec![page("1", "b"), page("2", "0")])).err(), Some(Rejection::Invalid { what: "pages".into() }));
+    }
+
+    #[test]
+    fn the_word_about_hybrid_envelopes_follows_the_key_it_is_said_of() {
+        let (o, a, u) = (pk("0"), pk("a"), pk("c"));
+        let mut s = team(GroupKind::Private, true);
+        assert!(!s.key_hybrid, "a key nobody said it of");
+        let invalid = |s: &GroupState, op: &Op, what: &str| assert_eq!(s.clone().apply(op), Err(Rejection::Invalid { what: what.into() }), "{op:?}");
+        // Said of the key the operation brings: the state knows it of the
+        // current key from then on.
+        let hybrid = op(&o, OpBody::RotateKey).with_key(key(40)).with_hybrid(true);
+        assert_eq!(hybrid.v, 4);
+        s.apply(&hybrid).unwrap();
+        assert!(s.key_hybrid && s.current_key == Some(key(40)));
+        // What brings no key leaves it; the next key without the word ends it.
+        s.apply(&op(&a, OpBody::SetMuted { who: u.clone(), muted: true, until: None })).unwrap();
+        assert!(s.key_hybrid);
+        s.apply(&op(&a, OpBody::Remove { who: u.clone() }).with_key(key(41))).unwrap();
+        assert!(!s.key_hybrid && s.current_key == Some(key(41)));
+        // The label has to say what the operation holds, and the word is
+        // of a key: none without one.
+        let mut low = op(&o, OpBody::RotateKey).with_key(key(42)).with_hybrid(true);
+        low.v = 3;
+        invalid(&s, &low, "version");
+        invalid(&s, &op(&o, OpBody::SetRole { who: a.clone(), role: Role::Moderator }).with_hybrid(true), "hybrid");
+        // A create says it of its own key.
+        let made = GroupState::genesis(&create(GroupKind::Private, &o, true).with_hybrid(true)).unwrap();
+        assert!(made.key_hybrid);
+        // Never in a public group: its key is the link.
+        assert_eq!(GroupState::genesis(&create(GroupKind::Public, &o, true).with_hybrid(true)).err(), Some(Rejection::Invalid { what: "hybrid".into() }));
+        let town = team(GroupKind::Public, true);
+        invalid(&town, &op(&o, OpBody::RotateLink { link_epoch: 1 }).with_key(key(43)).with_hybrid(true), "hybrid");
+        // A state kept by a build of before reads as not hybrid.
+        let mut json = serde_json::to_value(&s).unwrap();
+        json.as_object_mut().unwrap().remove("key_hybrid");
+        assert!(!serde_json::from_value::<GroupState>(json).unwrap().key_hybrid);
     }
 }

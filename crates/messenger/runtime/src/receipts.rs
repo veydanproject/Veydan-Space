@@ -11,7 +11,6 @@
 use crate::MessengerRuntime;
 use messenger_core::traits::SystemClock;
 use messenger_core::{Clock, Envelope, MessengerError, Outbound, Result};
-use messenger_dm::wrap::wrap_note;
 use messenger_dm::{DmPeer, DmService};
 use messenger_groups::GroupService;
 use messenger_ingress::Outbox;
@@ -122,7 +121,7 @@ async fn note_to(dm: &DmService, outbox: &Outbox, keys: &Keys, peer: &DmPeer, no
 /// The note to the peer of the chat, by the way of the chat: the inbox of
 /// the home chat, the server of a private one.
 async fn to_peer(dm: &DmService, keys: &Keys, peer: &DmPeer, note: &Envelope, now: i64) -> Result<Outbound> {
-    let w = wrap_note(keys, peer, &note.encode(), now, false, Some(now + RECEIPT_EXPIRATION_SECS))?;
+    let w = dm.wrap_note(keys, peer, &note.encode(), now, false, Some(now + RECEIPT_EXPIRATION_SECS)).await?;
     dm.route_to_peer(peer, w.to_peer).await
 }
 
@@ -183,6 +182,7 @@ pub(crate) mod tests {
             reply_to: None,
             rumor_kind: 14,
             srv: None,
+            hybrid: false,
         };
         let ctx = Context { my_pubkey: me, session_started_at: Timestamp(now - 10), clock: Arc::new(SystemClock) };
         rt.dm().apply_inbound(msg, &ctx).await.unwrap();
@@ -222,6 +222,46 @@ pub(crate) mod tests {
         rt.flush_receipts().await.unwrap();
         assert_eq!(notes_for(&rt, &peer, now).await, said, "nothing is owed twice");
         rt.shutdown().await;
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: the same on two devices of
+    /// the app ([`crate::testing::log_in_protected`]) over a local relay.
+    /// The device holds the key of the peer (a receipt takes the key from
+    /// what is held and asks nobody: one built before the key is held
+    /// goes under NIP-44, internal/messenger-wire.md §0, «Что не под
+    /// правилом»). The message of the peer comes in the hybrid form; the
+    /// chat read here leaves its notes in hybrid wraps that open with the
+    /// secret of the peer's account, and the peer's message shows read.
+    #[tokio::test]
+    async fn a_chat_read_on_the_device_of_the_app_leaves_as_hybrid_notes() {
+        use crate::pqkeys::tests::{families::protected_on, friends, until, wraps_on};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let (_a, rt, me) = protected_on(&[&url]).await;
+        let (_p, peer, peer_pk) = protected_on(&[&url]).await;
+        friends(&rt, &peer_pk).await;
+        friends(&peer, &me).await;
+        assert!(rt.pq_seal_key(&peer_pk, true).await.unwrap().is_some(), "the key of the peer is held");
+        let sent = peer.dm_send_text(me.as_hex(), "hi", None).await.unwrap();
+        assert_eq!(sent.seal.as_deref(), Some("hybrid"));
+        until("the message is here", || async { rt.dm().message(&sent.id).await.unwrap().is_some() }).await;
+
+        rt.chat_mark_read(&messenger_store::chats::dm_chat_id(peer_pk.as_hex(), None)).await.unwrap();
+        until("the peer sees its message read", || async { peer.dm().message(&sent.id).await.unwrap().is_some_and(|m| m.read_at.is_some()) }).await;
+        let keys = peer.session_keys().await.unwrap();
+        let kem = peer.identity().pq().await.unwrap().unwrap().secret.kem();
+        let mut said = Vec::new();
+        for wrap in wraps_on(&url, &peer_pk).await {
+            assert!(messenger_giftwrap::is_hybrid(&wrap.content), "nothing to the peer under NIP-44");
+            let opened = messenger_giftwrap::open(&keys, Some(&kem), &wrap).expect("opens with the secret of the peer");
+            if opened.rumor.kind.as_u16() == messenger_core::envelope::KIND_PEER_NOTE_RUMOR {
+                said.push(Envelope::parse(&opened.rumor.content).unwrap());
+            }
+        }
+        assert!(said.contains(&Envelope::receipt_delivered(std::slice::from_ref(&sent.id))), "{said:?}");
+        assert!(said.iter().any(|e| e.t == messenger_core::envelope::T_RECEIPT_READ), "{said:?}");
+        rt.shutdown().await;
+        peer.shutdown().await;
     }
 
     #[tokio::test]

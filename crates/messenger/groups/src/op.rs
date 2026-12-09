@@ -23,7 +23,24 @@ use sha2::{Digest, Sha256};
 ///
 /// 2: a mute with an end (`SetMuted::until`), `SetTrusted`, and the
 /// posting rules of `EditSettings` (`post_mode`, `post_schedule`, `premod`).
-pub const OP_VERSION: u32 = 2;
+///
+/// 3: an operation whose key envelopes travel in pages (`Op::pages`,
+/// `crate::pages`).
+///
+/// 4: an operation whose author says that every envelope of the key it
+/// brings is a hybrid one (`Op::hybrid`, the mark «группа защищена»).
+pub const OP_VERSION: u32 = 4;
+
+/// The version of an operation that names pages.
+pub const PAGES_VERSION: u32 = 3;
+
+/// The version of an operation that says its envelopes are all hybrid.
+pub const HYBRID_VERSION: u32 = 4;
+
+/// How many pages one operation may name. A bound for the reader: the
+/// list has to fit the event of the operation anyway, which holds about
+/// six hundred.
+pub const MAX_PAGES: usize = 1024;
 
 /// Who may post: everyone, or moderators and above only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +205,23 @@ pub struct JoinProof {
     pub mac: String,
 }
 
+/// One page of key envelopes an operation names (`crate::pages`): the
+/// event that carries it, and the first of the recipients inside.
+///
+/// The id is that of the event on the relay, the hash of everything in
+/// it, so the signature of the operation covers the page byte for byte
+/// and nobody else can put another in its place. `from` lets a recipient
+/// find the one page that holds their envelope: pages follow the order of
+/// the recipients' keys, and theirs is the last that starts at or before
+/// their own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRef {
+    /// Event id, 64 lowercase hex.
+    pub id: String,
+    /// The first recipient of the page.
+    pub from: PubKey,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Op {
     pub v: u32,
@@ -203,6 +237,21 @@ pub struct Op {
     /// `Join` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<JoinProof>,
+    /// The pages that carry the envelopes of `key`, when they do not ride
+    /// in the event of the operation itself. Not written when empty: an
+    /// operation without pages is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageRef>,
+    /// The word of the author that every envelope of `key` this operation
+    /// hands out is a hybrid one (`wire::ENVELOPE_HYBRID`): the key has
+    /// left the author's device under no classical seal. Signed with the
+    /// rest, so nobody else can say it or take it back; a member cannot
+    /// see the envelopes of the others and takes the author's word for
+    /// them, checking it against the one envelope they can see, their own
+    /// (`GroupService::pq_state`). Not written when false: an operation
+    /// that does not say it is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hybrid: bool,
     #[serde(flatten)]
     pub body: OpBody,
 }
@@ -211,7 +260,46 @@ impl Op {
     pub fn new(group_id: &str, author: &PubKey, mut parents: Vec<OpId>, created_at: i64, body: OpBody) -> Self {
         parents.sort();
         parents.dedup();
-        Self { v: body.version(), group_id: group_id.to_string(), author: author.clone(), parents, created_at, key: None, proof: None, body }
+        Self { v: body.version(), group_id: group_id.to_string(), author: author.clone(), parents, created_at, key: None, proof: None, pages: Vec::new(), hybrid: false, body }
+    }
+
+    /// Say that every envelope of the key is a hybrid one, or take it
+    /// back. The operation becomes one of the version that has the word;
+    /// without it, it stays what it was.
+    pub fn with_hybrid(mut self, hybrid: bool) -> Self {
+        self.hybrid = hybrid;
+        self.v = self.needed_version();
+        self
+    }
+
+    /// Name the pages of the envelopes. The operation becomes one of the
+    /// version that has them; with none it stays what it was.
+    pub fn with_pages(mut self, pages: Vec<PageRef>) -> Self {
+        self.pages = pages;
+        self.v = self.needed_version();
+        self
+    }
+
+    /// The oldest format version that holds this operation: that of its
+    /// body, the one with pages when it names any, and the one with the
+    /// word about hybrid envelopes when it says it.
+    pub fn needed_version(&self) -> u32 {
+        let mut v = self.body.version();
+        if !self.pages.is_empty() {
+            v = v.max(PAGES_VERSION);
+        }
+        if self.hybrid {
+            v = v.max(HYBRID_VERSION);
+        }
+        v
+    }
+
+    /// The page that holds the envelope of `who`, by the list alone: the
+    /// last that starts at or before their key. `None` when the operation
+    /// names no pages or the first of them starts past `who`.
+    pub fn page_of(&self, who: &PubKey) -> Option<(usize, &PageRef)> {
+        let after = self.pages.partition_point(|p| p.from.as_hex() <= who.as_hex());
+        after.checked_sub(1).map(|i| (i, &self.pages[i]))
     }
 
     pub fn with_proof(mut self, proof: JoinProof) -> Self {
@@ -279,6 +367,84 @@ pub(crate) mod tests {
         assert_ne!(base.id(), other.id());
         assert_ne!(base.id(), base.clone().with_key(KeyId("x".into())).id());
         assert_ne!(base.id(), Op::new("g2", &pk("a"), vec![], 1, OpBody::Join).id());
+    }
+
+    #[test]
+    fn an_operation_with_pages_is_version_three_and_its_canonical_form_is_this() {
+        let pages = vec![PageRef { id: "1".repeat(64), from: pk("b") }, PageRef { id: "2".repeat(64), from: pk("d") }];
+        let op = Op::new("g1", &pk("a"), vec![OpId("11".into())], 1_700_000_000, OpBody::RotateKey).with_key(KeyId("k".into())).with_pages(pages.clone());
+        assert_eq!(op.v, 3);
+        assert_eq!(
+            op.canonical(),
+            format!(
+                r#"{{"v":3,"group_id":"g1","author":"{}","parents":["11"],"created_at":1700000000,"key":"k","pages":[{{"id":"{}","from":"{}"}},{{"id":"{}","from":"{}"}}],"op":"rotate_key"}}"#,
+                "a".repeat(64),
+                "1".repeat(64),
+                "b".repeat(64),
+                "2".repeat(64),
+                "d".repeat(64)
+            )
+        );
+        let back: Op = serde_json::from_str(&op.canonical()).unwrap();
+        assert_eq!(back, op);
+        // Without pages it is the operation it always was.
+        let plain = Op::new("g1", &pk("a"), vec![OpId("11".into())], 1_700_000_000, OpBody::RotateKey).with_key(KeyId("k".into()));
+        assert_eq!(plain.clone().with_pages(vec![]), plain);
+        assert_eq!(plain.v, 1);
+        assert!(!plain.canonical().contains("pages"));
+        // Any change of the list is another operation.
+        let mut other = pages.clone();
+        other.swap(0, 1);
+        assert_ne!(op.id(), plain.clone().with_pages(other).id());
+        let mut other = pages.clone();
+        other[1].id = "3".repeat(64);
+        assert_ne!(op.id(), plain.clone().with_pages(other).id());
+        assert_ne!(op.id(), plain.clone().with_pages(pages[..1].to_vec()).id());
+        // A body of version 2 with pages is version 3 as well.
+        let timed = Op::new("g1", &pk("a"), vec![], 1, OpBody::SetMuted { who: pk("b"), muted: true, until: Some(9) }).with_pages(pages);
+        assert_eq!(timed.v, 3);
+    }
+
+    #[test]
+    fn an_operation_that_says_its_envelopes_are_hybrid_is_version_four_and_its_canonical_form_is_this() {
+        let plain = Op::new("g1", &pk("a"), vec![OpId("11".into())], 1_700_000_000, OpBody::RotateKey).with_key(KeyId("k".into()));
+        let op = plain.clone().with_hybrid(true);
+        assert_eq!(op.v, 4);
+        assert_eq!(
+            op.canonical(),
+            format!(r#"{{"v":4,"group_id":"g1","author":"{}","parents":["11"],"created_at":1700000000,"key":"k","hybrid":true,"op":"rotate_key"}}"#, "a".repeat(64))
+        );
+        let back: Op = serde_json::from_str(&op.canonical()).unwrap();
+        assert_eq!(back, op);
+        assert_ne!(op.id(), plain.id(), "the word is part of the operation");
+        // Without the word it is the operation it always was.
+        assert_eq!(op.clone().with_hybrid(false), plain);
+        assert_eq!(plain.v, 1);
+        assert!(!plain.canonical().contains("hybrid"));
+        // With pages it stands after them, and the version is the newer.
+        let pages = vec![PageRef { id: "1".repeat(64), from: pk("b") }];
+        let paged = plain.clone().with_hybrid(true).with_pages(pages.clone());
+        assert_eq!(paged.v, 4);
+        assert!(paged.canonical().contains(r#""from":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],"hybrid":true,"op":"rotate_key"}"#), "{}", paged.canonical());
+        assert_eq!(plain.clone().with_pages(pages).v, 3, "pages alone stay version three");
+        // The word written as false is not the canonical form.
+        let spelled: Op = serde_json::from_str(&plain.canonical().replace(r#""op":"#, r#""hybrid":false,"op":"#)).unwrap();
+        assert_eq!(spelled, plain);
+        assert_ne!(spelled.canonical(), plain.canonical().replace(r#""op":"#, r#""hybrid":false,"op":"#));
+    }
+
+    #[test]
+    fn a_recipient_finds_their_page_by_the_list() {
+        let pages = vec![PageRef { id: "1".repeat(64), from: pk("3") }, PageRef { id: "2".repeat(64), from: pk("7") }, PageRef { id: "3".repeat(64), from: pk("b") }];
+        let op = Op::new("g1", &pk("a"), vec![], 1, OpBody::RotateKey).with_pages(pages);
+        assert_eq!(op.page_of(&pk("1")), None, "before the first page");
+        assert_eq!(op.page_of(&pk("3")).unwrap().0, 0);
+        assert_eq!(op.page_of(&pk("5")).unwrap().0, 0);
+        assert_eq!(op.page_of(&pk("7")).unwrap().0, 1);
+        assert_eq!(op.page_of(&pk("a")).unwrap().0, 1);
+        assert_eq!(op.page_of(&pk("b")).unwrap().0, 2);
+        assert_eq!(op.page_of(&pk("f")).unwrap().0, 2);
+        assert_eq!(Op::new("g1", &pk("a"), vec![], 1, OpBody::RotateKey).page_of(&pk("5")), None);
     }
 
     /// What version 1 wrote, version 2 writes the same: a mute without an

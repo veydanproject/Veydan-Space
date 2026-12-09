@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { ask } from '$lib/core/ui/confirm.svelte';
+  import { registerBusy, typedRecently } from '$lib/core/ui/busy';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { goto, replaceState } from '$app/navigation';
@@ -1103,6 +1104,10 @@
     else if (queue.unsaved || queue.busy) void save();
     urls.release();
   });
+
+  // Unsaved changes, or typed in lately: the update the network asks for does
+  // not take the screen from them (core/ui/busy). A note only open does not hold it.
+  $effect(() => registerBusy('editor', () => queue.unsaved || queue.busy || typedRecently()));
 </script>
 
 <!-- A tag or folder chip: a tap opens the labels sheet; only its × removes it. -->

@@ -20,6 +20,8 @@
   import { ask } from '$lib/core/ui/confirm.svelte';
   import { toast } from '$lib/core/ui/toast.svelte';
   import { storageOf } from '$lib/core/sync/storage';
+  import DeviceList from '$lib/core/sync/DeviceList.svelte';
+  import { CUT_OFF_HREF, deviceCount } from '$lib/core/sync/devices';
   import { CLOUD_BACKEND, asksForProfileFiles, filesLimit, fullestPool, loadCloud, usageTone, type CloudView } from '$lib/core/sync/cloud';
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -367,6 +369,7 @@
       {#if confirmLeave}
         <Notice tone="danger">
           {$t('settings_sync_leave_confirm')}
+          <span class="late">{$t('settings_sync_leave_late')}</span>
           {#snippet action()}
             <button type="button" class="btn btn-ghost btn-sm" onclick={() => (confirmLeave = false)}>{$t('common_cancel')}</button>
             <button type="button" class="btn btn-danger-soft btn-sm" disabled={busy} onclick={leave}>{$t('settings_sync_leave')}</button>
@@ -393,21 +396,13 @@
       <div class="facts">
         <div class="fact"><span class="fact-key">{$t('settings_sync_vault_id')}</span><span class="fact-value mono">{status.vault_id?.slice(0, 12)}…</span></div>
         <div class="fact"><span class="fact-key">{$t('settings_sync_device_id')}</span><span class="fact-value mono">{status.device_id}</span></div>
-        <div class="fact"><span class="fact-key">{$t('settings_sync_peers')}</span><span class="fact-value">{status.peers}</span></div>
         <button type="button" class="fact device-toggle" aria-expanded={devicesOpen} onclick={() => (devicesOpen = !devicesOpen)}>
           <span class="fact-key">{$t('settings_sync_storage_devices')}</span>
-          <span class="fact-value">{status.storage_devices.length}</span>
+          <span class="fact-value">{deviceCount(status.storage_devices)}</span>
           <Icon name={devicesOpen ? 'chevron-down' : 'chevron-right'} size={18} />
         </button>
         {#if devicesOpen}
-          <div class="devices">
-            {#each status.storage_devices as d (d.id)}
-              <div class="device">
-                <span class="device-name">{d.name || $t('settings_sync_device_unnamed')}{d.own ? ` · ${$t('settings_sync_device_id')}` : ''}</span>
-                <span class="mono device-id">{d.id}</span>
-              </div>
-            {/each}
-          </div>
+          <DeviceList devices={status.storage_devices} onstatus={(s) => (status = s)} cutOffHref={CUT_OFF_HREF} />
         {/if}
         <div class="fact"><span class="fact-key">{$t('settings_sync_last_applied')}</span><span class="fact-value">{status.last_applied ?? 0}</span></div>
         <div class="fact"><span class="fact-key">{$t('settings_sync_last_run')}</span><span class="fact-value">{status.last_run ? formatDateTime(status.last_run, $locale) : $t('settings_backup_never')}</span></div>
@@ -724,6 +719,7 @@
   .acts { display: flex; gap: var(--sp-2); }
   .acts .btn { display: inline-flex; align-items: center; gap: var(--sp-2); }
   .leave { color: var(--danger-text); }
+  .late { display: block; margin-top: var(--sp-2); }
   .progress-wrap { display: flex; flex-direction: column; gap: 0.3rem; }
   .progress-bar { height: 6px; background: var(--surface-3); border-radius: var(--radius-pill); overflow: hidden; }
   .progress-fill { height: 100%; background: var(--accent); border-radius: var(--radius-pill); transition: width 0.2s ease; }

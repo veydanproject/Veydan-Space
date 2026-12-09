@@ -17,7 +17,7 @@
 //! The module knows nothing about notes or UI: the domain decides when to use
 //! it and keeps file name, mime and ownership in its own payload.
 
-mod crypto;
+pub(crate) mod crypto;
 mod gc;
 pub mod manifest;
 mod source;

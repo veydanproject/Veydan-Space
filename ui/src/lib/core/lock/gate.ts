@@ -45,3 +45,72 @@ export function afterStatusRead(ok: boolean, wasReady: boolean): { ready: boolea
   if (ok) return { ready: true, failed: false };
   return { ready: wasReady, failed: !wasReady };
 }
+
+/**
+ * Whether the lock form offers the reset of the vault under the notice of a
+ * mismatch: only where a module gives one, the lock does not open the key
+ * of the vault, and the reset would delete nothing unread. While the secret
+ * boxes hold values nothing reads now (`secrets_unread`: the key of the
+ * messenger, the post-quantum secret of the account), the reset would be
+ * their end, the backend refuses it, and the form shows the notice alone.
+ */
+export function offersVaultReset(s: {
+  hasReset: boolean;
+  vault: string;
+  secretsUnread: boolean;
+  /** `LockStatus.reset_carries`: the reset would carry what this session reads to the new key, so it loses nothing unread. */
+  resetCarries?: boolean;
+  /** `LockStatus.unsupported`: a newer app wrote the vault, the reset is refused whatever else is true. */
+  unsupported?: boolean;
+}): boolean {
+  if (!s.hasReset || s.vault !== 'mismatch' || s.unsupported) return false;
+  return !s.secretsUnread || s.resetCarries === true;
+}
+
+/**
+ * Whether the settings of the lock offer a new recovery key of the lock's own: not while the 12 words of
+ * Veydan Cloud hold the recovery (`recovery_held`, one set of words per account) — the command would be
+ * refused with `recovery_held` — and not on a lock whose key already is those words (the Cloud reissues them).
+ */
+export function offersOwnRecoveryKey(s: { recoveryHeld: boolean; version: number | null }): boolean {
+  return !s.recoveryHeld && s.version !== 2;
+}
+
+/**
+ * Whether the key card is the one of words held by the Cloud: the lock was set or recovered and made no key
+ * (`recovery_key: null`) because the recovery is held. A change of the secret of a lock that has its key made
+ * none either, and shows no card.
+ */
+export function showsHeldCard(s: { recoveryHeld: boolean; madeKey: string | null; wasEnabled: boolean }): boolean {
+  return s.recoveryHeld && s.madeKey === null && !s.wasEnabled;
+}
+
+/**
+ * Whether «Забыл пароль» offers the way of another module beside the 12
+ * words (the trusted people of the cloud): only where a module gives one
+ * and the lock's second wrap is the 12 words — the trusted people hold
+ * shares of that key, and an older code of 24 characters is not one.
+ */
+export function offersOtherWay(s: { hasWay: boolean; hasRecovery: boolean; version: number | null }): boolean {
+  return s.hasWay && s.hasRecovery && s.version === 2;
+}
+
+/**
+ * Whether the locked screen opens the way of another module again: a
+ * request of it runs on this device (the person went to phone the trusted
+ * people and came back, or the lock engaged while they waited), the lock
+ * is closed and nothing else of the recovery is on the screen.
+ */
+export function reopensOtherWay(s: { locked: boolean; recovering: boolean; offered: boolean; running: boolean }): boolean {
+  return s.locked && !s.recovering && s.offered && s.running;
+}
+
+/**
+ * Where the arrow of the header goes inside the way of another module: back
+ * to the 12 words while no request of it runs (its first form, a request
+ * that expired), to the locked screen while one runs — the request lives on,
+ * and «Забыл пароль» opens it again (`reopensOtherWay`).
+ */
+export function backOfOtherWay(running: boolean): 'words' | 'lock' {
+  return running ? 'lock' : 'words';
+}

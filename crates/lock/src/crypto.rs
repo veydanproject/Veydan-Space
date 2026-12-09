@@ -94,15 +94,28 @@ fn random_array<const N: usize>() -> [u8; N] {
     out
 }
 
+impl KdfParams {
+    /// Whether this build derives a key with these parameters: nonzero and
+    /// within its maxima. A row with others is not this build's to judge.
+    pub fn supported(&self) -> bool {
+        (1..=KDF_MAX_MEMORY_KIB).contains(&self.memory_kib)
+            && (1..=KDF_MAX_ITERATIONS).contains(&self.iterations)
+            && (1..=KDF_MAX_PARALLELISM).contains(&self.parallelism)
+    }
+}
+
+/// Whether key-derivation parameters as a row stores them exceed what this
+/// build derives with: a newer app may have chosen them. A zero or a
+/// negative number is no choice of any app: that is damage.
+pub fn kdf_over_maxima(memory: i64, iterations: i64, parallelism: i64) -> bool {
+    memory > i64::from(KDF_MAX_MEMORY_KIB)
+        || iterations > i64::from(KDF_MAX_ITERATIONS)
+        || parallelism > i64::from(KDF_MAX_PARALLELISM)
+}
+
 /// Argon2id -> 32-byte KEK. Rejects parameters that could exhaust memory.
 pub fn derive_kek(password: &str, params: &KdfParams) -> Result<SecretKey, CryptoError> {
-    if params.memory_kib == 0
-        || params.memory_kib > KDF_MAX_MEMORY_KIB
-        || params.iterations == 0
-        || params.iterations > KDF_MAX_ITERATIONS
-        || params.parallelism == 0
-        || params.parallelism > KDF_MAX_PARALLELISM
-    {
+    if !params.supported() {
         return Err(CryptoError::Kdf);
     }
     let argon_params = Params::new(
@@ -176,6 +189,33 @@ pub fn unwrap_key(stored: &str, kek: &SecretKey, vault_id: &str) -> Result<Secre
     let pt = decrypt(kek, &aad, stored)?;
     let bytes: [u8; 32] = pt.try_into().map_err(|_| CryptoError::Decrypt)?;
     Ok(SecretKey(Zeroizing::new(bytes)))
+}
+
+/// Whether `stored` has the shape [`wrap_key`] gives: the envelope of a
+/// nonce, a key of 32 bytes and a tag. It says nothing of what opens it.
+pub fn is_wrapped_key(stored: &str) -> bool {
+    decode_envelope(stored).is_ok_and(|raw| raw.len() == 24 + 32 + 16)
+}
+
+/// Whether `salt_b64` is a salt as [`random_salt`] makes it.
+pub fn is_salt(salt_b64: &str) -> bool {
+    B64.decode(salt_b64).is_ok_and(|salt| salt.len() == 16)
+}
+
+/// Whether `stored` carries the mark of an envelope later than this
+/// build's (`v2:` and on): a value a newer app wrote. It does not decrypt
+/// here, and that says nothing of the key it is under: it is never taken
+/// for a value no key reads.
+pub fn later_envelope(stored: &str) -> bool {
+    let Some((tag, _)) = stored.split_once(':') else {
+        return false;
+    };
+    let Some(version) = tag.strip_prefix('v') else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit())
+        && !stored.starts_with(FIELD_PREFIX)
 }
 
 fn decode_envelope(stored: &str) -> Result<Vec<u8>, CryptoError> {

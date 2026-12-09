@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "此设备上的频道密钥也会被删除。如果此设备是你某个频道的守钥人，请在频道页面恢复守钥人：读者会获得新密钥。",
     "chan_module": "频道",
     "chan_title": "频道",
     "chan_nav": "频道",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "另一台设备已丢失 — 在此恢复",
     "chan_keeper_emergency_cta": "恢复",
     "chan_keeper_emergency_confirm": "在没有另一台设备的情况下在此恢复守钥人？所有读者都会获得新密钥，丢失的设备将无法再分发密钥。仅在那台设备丢失或损坏时这样做。",
+    "chan_keeper_lost": "此设备上的守钥人密钥已丢失：新读者需等待，密钥也不再更换。请在此恢复守钥人。",
+    "chan_keeper_lost_confirm": "在此设备上恢复守钥人？所有读者都会获得新密钥；被移除或被封禁的人不会回来。",
     "chan_member_transfer": "转让频道",
     "chan_transfer_confirm": "将频道转让给{name}？对方接受后将成为所有者，你成为管理员；对方的设备成为守钥人，读者会在一周内换用对方的密钥。",
     "chan_transfer_cta": "转让",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "拒绝：{name}",
     "chan_level_req_refuse_hint": "读者会收到拒绝通知和你的理由，其等级保持不变。",
     "chan_level_req_reason": "理由（选填）",
-    "chan_err_not_found": "该文件在存储中已不可用。"
+    "chan_err_not_found": "该文件在存储中已不可用。",
+    "chan_err_pq_peer_key_unknown": "未发送：无法确认对方是否有保护密钥。你的文字已保留。连接恢复后请重试。",
+    "chan_err_pq_own_key_unknown": "暂时无法发送：你的应用无法向网络确认你自己的保护密钥。文字已保留，请稍后再试。",
+    "chan_err_pq_needs_confirm": "此设备尚未确认。请从另一台设备、用密钥备份或用 12 个单词来确认。",
+    "chan_err_pq_relays_unreachable": "网络没有响应。请检查网络连接后重试。",
+    "chan_err_pq_unreadable": "无法读取此设备上保存的保护密钥。请重新确认此设备。",
+    "chan_err_pq_off": "此账号没有保护密钥，因此没有可重新生成或转交的内容。"
   },
   "mobile": {}
 }

@@ -4,10 +4,13 @@
 
 //! The messenger's network lent to another module of the app that speaks
 //! it as the same person: the channels of communities
-//! (internal/communities-stage1.md §6). Three seams: the relays as
+//! (internal/communities-stage1.md §6). The seams: the relays as
 //! `messenger_core::Transport`, the shape both sides know, the identity at
-//! work (`NetworkSession`), and what the user chose of the borrower's rows
-//! of the list of chats (`ChatPrefs`). The borrower sends through the pool of the
+//! work (`NetworkSession`), what the user chose of the borrower's rows
+//! of the list of chats (`ChatPrefs`), and the post-quantum keys the
+//! borrower seals its gift wraps to and opens them with
+//! (`messenger_giftwrap::PqKeyring`, task 6 of internal/pq-plan.md): the
+//! messenger's cache and ratchet, never a second copy. The borrower sends through the pool of the
 //! runtime that runs now; the events of its own subscriptions reach it by
 //! the routes it registers with messenger-transport, never through here.
 
@@ -15,6 +18,7 @@ use crate::MessengerState;
 use async_trait::async_trait;
 use messenger_core::traits::RelayStatusSnapshot;
 use messenger_core::{Ack, MessengerError, Outbound, RawEvent, Transport};
+use messenger_runtime::giftwrap::{Held, KeyFuture, PqKeyring, SealError};
 use std::sync::{Arc, Mutex, Weak};
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
@@ -32,8 +36,10 @@ pub(crate) fn offer(app: &AppHandle) {
     seams::provide(app, session);
     let prefs: Arc<dyn ChatPrefs> = lend.clone();
     seams::provide(app, prefs);
-    let keys: Arc<dyn MediaKeys> = lend;
+    let keys: Arc<dyn MediaKeys> = lend.clone();
     seams::provide(app, keys);
+    let pq: Arc<dyn PqKeyring> = lend;
+    seams::provide(app, pq);
 }
 
 /// Nothing: the type of an empty `Weak` before the first pool is seen.
@@ -151,5 +157,27 @@ impl MediaKeys for NetLend {
                 .filter_map(|r| r.access_key.filter(|k| !k.trim().is_empty()).map(|k| (r.url, Zeroizing::new(k))))
                 .collect())
         })
+    }
+}
+
+/// The keys of the runtime that runs now: a wrap sealed while the
+/// messenger does not run is an error, never a NIP-44 wrap (decision D4).
+impl PqKeyring for NetLend {
+    fn seal_key<'a>(&'a self, whom: &'a nostr::key::PublicKey, wait: bool) -> KeyFuture<'a> {
+        Box::pin(async move {
+            let rt = self.runtime().ok_or_else(|| SealError::Failed(STOPPED.into()))?;
+            rt.pq_keyring().seal_key(whom, wait).await
+        })
+    }
+
+    fn seal_key_by_word<'a>(&'a self, whom: &'a nostr::key::PublicKey) -> KeyFuture<'a> {
+        Box::pin(async move {
+            let rt = self.runtime().ok_or_else(|| SealError::Failed(STOPPED.into()))?;
+            rt.pq_keyring().seal_key_by_word(whom).await
+        })
+    }
+
+    fn held(&self) -> Option<Arc<Held>> {
+        self.runtime()?.pq_held()
     }
 }

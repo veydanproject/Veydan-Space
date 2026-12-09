@@ -52,9 +52,11 @@ pub const UI_EVENT_PRESENCE_KEYS_CHANGED: &str = "presence.keys_changed";
 pub const UI_EVENT_DM_TYPING: &str = "dm.typing";
 
 /// A service note of the module `cloud` came (internal/messenger-wire.md §3,
-/// "Восстановление доступа"): `{"t", "fields", "from"}` — a `recovery.*`
-/// note from an approved contact (`from` the sealer) or from my other
-/// devices (`from` my own key). The module reads it through the seam
+/// "Восстановление доступа"): `{"t", "fields", "from", "hybrid"}` — a
+/// `recovery.*` note from an approved contact (`from` the sealer) or from
+/// my other devices (`from` my own key); `hybrid`: its gift wrap was the
+/// hybrid one (`DmInbound::hybrid`, false for one read again from the
+/// archive). The module reads it through the seam
 /// `PeerNotes::incoming`; nothing is shown.
 pub const UI_EVENT_CLOUD_NOTE: &str = "cloud.note";
 
@@ -62,11 +64,16 @@ pub const UI_EVENT_CLOUD_NOTE: &str = "cloud.note";
 pub const T_RECOVERY_PREFIX: &str = "recovery.";
 
 /// The event [`UI_EVENT_CLOUD_NOTE`] of a note of type `t` with `fields`
-/// sealed by `from`.
-pub fn cloud_note_event(t: &str, fields: &serde_json::Map<String, serde_json::Value>, from: &PubKey) -> Effect {
+/// sealed by `from`, come in a hybrid wrap or not.
+pub fn cloud_note_event(
+    t: &str,
+    fields: &serde_json::Map<String, serde_json::Value>,
+    from: &PubKey,
+    hybrid: bool,
+) -> Effect {
     Effect::Emit(UiEvent {
         name: UI_EVENT_CLOUD_NOTE.into(),
-        payload: serde_json::json!({ "t": t, "fields": fields, "from": from.as_hex() }),
+        payload: serde_json::json!({ "t": t, "fields": fields, "from": from.as_hex(), "hybrid": hybrid }),
     })
 }
 
@@ -209,7 +216,7 @@ impl DmService {
                 if !self.recovery_notes_allowed(&peer.key).await? {
                     return Ok(vec![]);
                 }
-                Ok(vec![cloud_note_event(t, &envelope.fields, &peer.key)])
+                Ok(vec![cloud_note_event(t, &envelope.fields, &peer.key, msg.hybrid)])
             }
             _ => Ok(vec![]),
         }

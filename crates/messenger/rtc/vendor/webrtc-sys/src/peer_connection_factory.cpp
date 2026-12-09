@@ -16,7 +16,9 @@
 
 #include "livekit/peer_connection_factory.h"
 
+#include <cstdlib>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -86,6 +88,39 @@ class EnableWarpFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
+// Veydan (PATCH.md, section 5): the post-quantum hybrid group
+// X25519MLKEM768 offered first in the DTLS handshake of every connection.
+// `WebRTC-EnableDtlsPqc/Enabled/` makes libwebrtc's
+// CryptoOptions::EphemeralKeyExchangeCipherGroups::Update() put
+// kX25519_MLKEM768 (0x11ec) at the head of the groups of every
+// PeerConnection of this factory, with X25519's share beside it. The group
+// exists only in (D)TLS 1.3, which M150 already offers by default
+// (PeerConnectionFactory::Options::ssl_max_version = DTLS_13): a peer
+// without the trial agrees on X25519 in the same round trip, a DTLS 1.2
+// peer (the SFU of a call node) on a classical group as before. The cost is
+// the larger first flight of the handshake (about 2.3 KB and two datagrams
+// more). On by default; VEYDAN_WEBRTC_DTLS_PQC=0 in the environment when a
+// factory is made leaves it off for that factory, to diagnose a network
+// that drops the larger flight without a rebuild.
+class EnableDtlsPqcFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  std::string Lookup(absl::string_view key) const override {
+    if (key == "WebRTC-EnableDtlsPqc") {
+      return "Enabled";
+    }
+    return "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<EnableDtlsPqcFieldTrials>();
+  }
+};
+
+bool DtlsPqcTurnedOff() {
+  const char* v = std::getenv("VEYDAN_WEBRTC_DTLS_PQC");
+  return v != nullptr && std::string_view(v) == "0";
+}
+
 // An Environment accepts a single FieldTrialsView, so to enable several
 // independent trial groups (e.g. zero-playout-delay AND WARP) we combine their
 // views into one: Lookup delegates to each sub-view and returns the first
@@ -129,6 +164,12 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
   }
   if (enable_warp) {
     views.push_back(std::make_unique<EnableWarpFieldTrials>());
+  }
+  if (DtlsPqcTurnedOff()) {
+    RTC_LOG(LS_WARNING) << "Veydan: DTLS without X25519MLKEM768 "
+                           "(VEYDAN_WEBRTC_DTLS_PQC=0)";
+  } else {
+    views.push_back(std::make_unique<EnableDtlsPqcFieldTrials>());
   }
 
   if (views.empty()) {

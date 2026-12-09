@@ -20,18 +20,24 @@ nostr.workspace = true
 nostr-sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver.workspace = true
 async-trait.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 rustls.workspace = true
+# The key exchange of every handshake: the hybrid post-quantum one first.
+client-tls.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 # The websocket of a relay over a stream that came from a bridge (ws.rs).
 # The same versions nostr-sdk brings.
 async-wsocket.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
+# The direct way: the stream as nostr-sdk's own transport connects it.
+tokio-happy-eyeballs.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+client-tls = { workspace = true, features = ["testing"] }
 messenger-testkit = { path = "../testkit", default-features = false }
 messenger-vlink = { workspace = true, features = ["testing"] }
 nostr-sdk = { workspace = true, features = ["local-relay"] }

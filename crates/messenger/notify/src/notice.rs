@@ -57,6 +57,16 @@ pub struct Plain {
     /// The group's name, when the push named a group this phone knows.
     pub title: Option<String>,
     pub count: u32,
+    /// A hybrid wrap that no key of the bundle opens, on a device without
+    /// the post-quantum secret of its account or one to be confirmed
+    /// (`KeyBundle::sealed_waits`): nobody here knows what is inside, a
+    /// call or a message. The phone tells it as something that came even
+    /// when the push is marked as a call, where any other «something
+    /// came» is dropped: a ring is not possible, and without a word the
+    /// person would never learn that somebody called. Absent in what an
+    /// older core said.
+    #[serde(default)]
+    pub waits: bool,
 }
 
 /// Why nothing is shown.
@@ -69,7 +79,9 @@ pub enum Reason {
     /// bans, or of a group it closes (the manifest's `banned_keys` and
     /// `banned_groups`).
     Blocked,
-    /// An edit, a deletion, a signal: nothing to read.
+    /// An edit, a deletion, a signal: nothing to read. So is a wrap this
+    /// device cannot open whose outside says it ends a ringing
+    /// (`["call", "0"]`): a call that ended is no «something came».
     NotAMessage,
     /// A group I am not in, or a chat that would not take the message:
     /// a stranger's second word before an answer, their file, card or

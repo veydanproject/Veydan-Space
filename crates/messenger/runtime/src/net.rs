@@ -1079,6 +1079,25 @@ fn bridge_of(text: &str) -> std::result::Result<BridgeRef, &'static str> {
     reference.parse().map_err(|_| INVALID)
 }
 
+/// The signed manifest of the project through the bridges the last run
+/// wrote down in the store of `config`, without the runtime: the shell asks
+/// it so under the screen of a block of an update when the project's places
+/// and GitHub are out of reach (internal/platform-spec.md 14.8). The store
+/// is read and closed; `None` when no bridge is written down.
+pub async fn manifest_bridge(
+    config: &messenger_core::MessengerConfig,
+    urls: &[String],
+) -> Result<Option<messenger_transport::ManifestBridge>> {
+    let store = Store::open_read_only(config).await?;
+    let saved = messenger_notify::net::saved(&store).await;
+    store.close().await;
+    let bridges = saved?.bridges;
+    if bridges.is_empty() {
+        return Ok(None);
+    }
+    messenger_transport::ManifestBridge::over(bridges, urls).await.map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

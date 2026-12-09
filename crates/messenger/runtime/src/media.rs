@@ -1070,8 +1070,9 @@ impl MessengerRuntime {
     /// nor mine (`known_servers`): it is not fetched by itself, and the
     /// bubble says why. False for a message without one.
     pub async fn media_foreign_server(&self, message_id: &str) -> Result<bool> {
-        let Some(m) = self.dm.message(message_id).await? else { return Ok(false) };
-        let Some(fields) = m.media else { return Ok(false) };
+        // The fields alone: the rest of the view (a kilobyte) is not held
+        // across the look at the servers.
+        let Some(fields) = self.dm.message(message_id).await?.and_then(|m| m.media) else { return Ok(false) };
         match MediaDescriptor::from_fields(&fields) {
             Ok(d) => Ok(!self.known_servers(&d).await?),
             Err(_) => Ok(false),
@@ -1796,6 +1797,44 @@ mod tests {
 
     fn transfer_of(m: &MessageView) -> String {
         m.media.as_ref().and_then(|f| f["transfer_id"].as_str()).unwrap().to_string()
+    }
+
+    /// Row 138 of §11 of internal/pq-plan.md, round 2: a file whose
+    /// message could not be sealed for want of the word of the relays is
+    /// refused before anything is uploaded — no row, no transfer, nothing
+    /// on the server. Before the change the upload ran first and the
+    /// refusal came with the message, the blob left behind.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_sealed_is_refused_before_its_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        // A device with the secret of its account, and no relay to say
+        // anything of the peer.
+        let nsec = messenger_identity::keys::nsec(&Keys::generate());
+        rt.identity().import_nsec(&nsec).await.unwrap();
+        rt.identity().pq_install([9u8; 32], 1).await.unwrap();
+        assert!(rt.refresh_signer().await.unwrap());
+        let peer = Keys::generate().public_key().to_hex();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, vec![7u8; 4096]).unwrap();
+
+        let refused = rt.dm_send_file(&peer, &file, None, None, false).await;
+        assert!(matches!(&refused, Err(MessengerError::Invalid(code)) if code == messenger_dm::PEER_KEY_UNKNOWN), "{refused:?}");
+        assert!(rt.media.active_transfers().await.unwrap().is_empty(), "no upload was started");
+        assert!(backend.is_empty(), "nothing reached the server");
+        assert_eq!(messenger_store::messages::count_all(rt.store()).await.unwrap(), 0, "no row of it");
+
+        // The relays said that the peer has no record: the file goes.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        messenger_store::settings::set(rt.store(), &format!("{}{peer}", crate::pqkeys::KEY_NONE), &now.to_string()).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &file, None, None, false).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        assert!(!backend.is_empty());
+        rt.shutdown().await;
     }
 
     /// A video goes with the frame the UI took, written anew as a small

@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { FormMark, registerBusy, typedRecently } from '$lib/core/ui/busy';
   import { t } from '$lib/core/i18n';
   import { api } from '$lib/pass/api';
   import { readQr } from '$lib/pass/qr';
@@ -62,6 +63,8 @@
   let labelNames = $state<string[]>([]);
   let extraBindings = $state<string[]>([]);
   let seeded = false;
+  /** What the form holds, against what it was opened with. */
+  const opened = new FormMark(() => ({ name, issuer, secret, algorithm, digits, period, labelNames, extraBindings }));
 
   $effect.pre(() => {
     if (seeded) return;
@@ -71,6 +74,7 @@
     labelNames = userLabels(source);
     extraBindings = entry ? systemTags(entry.tags) : [];
     seeded = true;
+    opened.mark();
   });
 
   const lockedBindings = $derived(entry ? [] : initialTags.filter(isSystemTag));
@@ -321,6 +325,10 @@
       saving = false;
     }
   }
+
+  // Changed since it was opened, or typed in lately: the update the network asks for does not take
+  // the screen from it (core/ui/busy) — the form does not save on its own.
+  $effect(() => registerBusy('editor', () => opened.dirty() || typedRecently()));
 </script>
 
 {#if frame === 'drawer'}

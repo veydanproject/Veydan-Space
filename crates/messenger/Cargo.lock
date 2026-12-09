@@ -202,6 +202,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
 
 [[package]]
+name = "bindgen"
+version = "0.73.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash",
+ "shlex",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bip39"
 version = "2.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -378,6 +397,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
+name = "cexpr"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
+dependencies = [
+ "nom",
+]
+
+[[package]]
 name = "cfg-if"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -453,6 +481,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "clang-sys"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
+dependencies = [
+ "glob",
+ "libc",
+ "libloading",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -477,6 +516,13 @@ name = "clap_lex"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
+
+[[package]]
+name = "client-tls"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+]
 
 [[package]]
 name = "cmake"
@@ -621,6 +667,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-models"
+version = "0.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee3344d349528f449816cfa85e558c439bdca5a6d8a738cfb21e69f0b2b1952f"
+dependencies = [
+ "hax-lib 0.3.7",
+ "pastey",
+ "rand 0.10.3",
+]
+
+[[package]]
 name = "core-video-sys"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -656,6 +713,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crabgrind"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3f4bc9b199b6cfdf87ef7960ac7be99306a1ad4d6c442b1c3701cddb22ea47d"
+dependencies = [
+ "bindgen",
+ "cc",
+ "pkg-config",
+ "rustversion",
 ]
 
 [[package]]
@@ -1342,6 +1411,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "hax-lib"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01a33cb227f97ee5c419064c31d7c55a7d895f28d8019ccdadc311cc036500c4"
+dependencies = [
+ "hax-lib-macros 0.3.7",
+ "num-bigint",
+ "num-traits",
+]
+
+[[package]]
+name = "hax-lib"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb3bfcfc915e894c331662e4ac76706b777a5956535ea24535f4df30da04b1bf"
+dependencies = [
+ "hax-lib-macros 0.4.2",
+ "num-bigint",
+ "num-traits",
+]
+
+[[package]]
+name = "hax-lib-macros"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28da835a5f153e9f3d0cc1f42ee605a1cfa9093c93348193793d60a1b0908b51"
+dependencies = [
+ "hax-lib-macros-types 0.3.7",
+ "proc-macro-error2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "hax-lib-macros"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9010990fcba1d1494047fa433a433be0a5df23653a9784c739f7bba270272e"
+dependencies = [
+ "hax-lib-macros-types 0.4.2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "hax-lib-macros-types"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed327e9a28d6ee018a4a9ba842d4ee27e378c8a591d2beb6f42f32b24a02fcb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "hax-lib-macros-types"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e053e3a5aeb92df47b07323180c5088edc488ca49883a234f6c73255c54cc520"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "heapless"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1816,6 +1958,81 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libcrux-intrinsics"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e52c8c9f6647d6a288272a4384d1c0163a81df32d248e9be84ac65dee8246b"
+dependencies = [
+ "core-models",
+ "hax-lib 0.4.2",
+]
+
+[[package]]
+name = "libcrux-ml-kem"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
+dependencies = [
+ "hax-lib 0.4.2",
+ "libcrux-intrinsics",
+ "libcrux-platform",
+ "libcrux-secrets",
+ "libcrux-sha3",
+ "libcrux-traits",
+]
+
+[[package]]
+name = "libcrux-platform"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bf8bee8c35d34867a3762d6ee7b74e8523a882855c3cfce30484e9554342206"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "libcrux-secrets"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38ae376c1514520cad255b2b199f9163c1825822df7d42efb9c835b0332af546"
+dependencies = [
+ "crabgrind",
+ "hax-lib 0.4.2",
+]
+
+[[package]]
+name = "libcrux-sha3"
+version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
+dependencies = [
+ "hax-lib 0.4.2",
+ "libcrux-intrinsics",
+ "libcrux-platform",
+ "libcrux-traits",
+]
+
+[[package]]
+name = "libcrux-traits"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14512aa663bde41efb5ec4a709f768530441ec25b7159d3bb8fe4145081c6b3d"
+dependencies = [
+ "libcrux-secrets",
+ "rand 0.10.3",
+]
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if 1.0.5",
+ "windows-link",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2024,10 +2241,12 @@ name = "messenger-dm"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "hex",
  "hmac",
  "messenger-contacts",
  "messenger-core",
+ "messenger-giftwrap",
  "messenger-links",
  "messenger-richtext",
  "messenger-store",
@@ -2038,6 +2257,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "ts-rs",
+ "veydan-pq",
 ]
 
 [[package]]
@@ -2060,6 +2280,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "messenger-giftwrap"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "nostr",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
+ "veydan-pq",
+]
+
+[[package]]
 name = "messenger-groups"
 version = "0.1.0"
 dependencies = [
@@ -2072,6 +2305,7 @@ dependencies = [
  "messenger-contacts",
  "messenger-core",
  "messenger-dm",
+ "messenger-giftwrap",
  "messenger-links",
  "messenger-richtext",
  "messenger-store",
@@ -2080,6 +2314,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tokio",
+ "veydan-pq",
  "zeroize",
 ]
 
@@ -2088,6 +2323,7 @@ name = "messenger-http"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "client-tls",
  "getrandom 0.3.4",
  "hex",
  "http",
@@ -2107,12 +2343,18 @@ dependencies = [
 name = "messenger-identity"
 version = "0.1.0"
 dependencies = [
+ "bech32",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
  "messenger-core",
  "messenger-store",
  "messenger-testkit",
  "nostr",
+ "scrypt",
  "serde",
  "tokio",
+ "unicode-normalization",
+ "veydan-pq",
  "zeroize",
 ]
 
@@ -2123,6 +2365,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "messenger-core",
+ "messenger-giftwrap",
  "messenger-identity",
  "messenger-store",
  "messenger-testkit",
@@ -2131,6 +2374,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "veydan-pq",
 ]
 
 [[package]]
@@ -2185,6 +2429,7 @@ dependencies = [
  "messenger-core",
  "messenger-dm",
  "messenger-evidence",
+ "messenger-giftwrap",
  "messenger-groups",
  "messenger-ingress",
  "messenger-media",
@@ -2200,6 +2445,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "veydan-pq",
  "zeroize",
 ]
 
@@ -2211,6 +2457,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
  "hex",
+ "hkdf",
  "hmac",
  "messenger-core",
  "messenger-evidence",
@@ -2220,6 +2467,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2288,6 +2536,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "webrtc-sys",
 ]
 
 [[package]]
@@ -2306,6 +2555,7 @@ dependencies = [
  "messenger-core",
  "messenger-dm",
  "messenger-evidence",
+ "messenger-giftwrap",
  "messenger-groups",
  "messenger-http",
  "messenger-identity",
@@ -2332,6 +2582,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ts-rs",
+ "veydan-pq",
  "wiremock",
 ]
 
@@ -2381,6 +2632,7 @@ dependencies = [
  "messenger-calls",
  "messenger-core",
  "messenger-dm",
+ "messenger-giftwrap",
  "messenger-groups",
  "messenger-notify",
  "messenger-rtc",
@@ -2400,6 +2652,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "async-wsocket",
+ "client-tls",
  "futures-util",
  "messenger-core",
  "messenger-http",
@@ -2409,9 +2662,11 @@ dependencies = [
  "nostr-sdk",
  "reqwest 0.13.1",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-happy-eyeballs",
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
@@ -2449,6 +2704,12 @@ dependencies = [
  "log",
  "objc",
 ]
+
+[[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -2573,10 +2834,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "nostr"
-version = "0.45.5"
+name = "nom"
+version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38ca5c25a6df8d4d78fdf39b42792438f6ce22b4809ccbfdb27582ed9ca45407"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
+]
+
+[[package]]
+name = "nostr"
+version = "0.45.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61e233a6b2d9fefae074aaf44b9affa77945047a58f0c56c003030015d2f5bf5"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -2632,9 +2903,9 @@ dependencies = [
 
 [[package]]
 name = "nostr-sdk"
-version = "0.45.6"
+version = "0.45.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6241efa2469244b0c40ad9b32172d07e363a537cb822d3d5ba8c3a78e2829746"
+checksum = "ffe41c8d0f3eb4f29cca139aa7901ac9ca0453bcb994d4f9613f0f774ce867c6"
 dependencies = [
  "async-utility",
  "async-wsocket",
@@ -2652,6 +2923,25 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "universal-time",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -2752,6 +3042,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pbkdf2"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2845,6 +3141,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "proc-macro-error-attr2"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96de42df36bb9bba5542fe9f1a054b8cc87e172759a1868aa05c1f3acc89dfc5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
+name = "proc-macro-error2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
+dependencies = [
+ "proc-macro-error-attr2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3088,8 +3416,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "registry-proto"
-version = "0.1.2"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
+version = "0.1.3"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.3#1e0119635647bb954ca7672de55efee4e65a7e0a"
 dependencies = [
  "ring",
  "rustls",
@@ -3461,9 +3789,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4241,6 +4569,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
+name = "uuid"
+version = "1.23.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf80a72845275afea99e7f2b434723d3bc7e38470fcd1c7ed39a599c73319a53"
+dependencies = [
+ "getrandom 0.4.3",
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4254,13 +4593,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veydan-denied"
-version = "0.1.2"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
+version = "0.1.3"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.3#1e0119635647bb954ca7672de55efee4e65a7e0a"
 
 [[package]]
 name = "veydan-node"
-version = "0.1.2"
-source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.2#dae0e78a15d7f828032df6fe57fc8c6287c823fa"
+version = "0.1.3"
+source = "git+https://github.com/veydanproject/Veydan-Common?tag=v0.1.3#1e0119635647bb954ca7672de55efee4e65a7e0a"
 dependencies = [
  "bytes",
  "h2",
@@ -4275,9 +4614,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "veydan-pq"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20 0.9.1",
+ "getrandom 0.3.4",
+ "hkdf",
+ "hmac",
+ "libcrux-ml-kem",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "vlink-client"
-version = "0.4.2"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
+version = "0.4.3"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.3#c983f7270899eb204d230cd8c4b4075b425a1890"
 dependencies = [
  "bytes",
  "h2",
@@ -4291,8 +4648,8 @@ dependencies = [
 
 [[package]]
 name = "vlink-proto"
-version = "0.4.2"
-source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.2#1701aaef733b461598e8c2158084e4b818277500"
+version = "0.4.3"
+source = "git+https://github.com/veydanproject/Veydan-Link?tag=v0.4.3#c983f7270899eb204d230cd8c4b4075b425a1890"
 dependencies = [
  "bytes",
  "h2",

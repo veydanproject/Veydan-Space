@@ -31,6 +31,7 @@
   import { answersRequests } from '../groups/permissions';
   import ServerLabel from '../servers/ServerLabel.svelte';
   import ArchiveBanner from '../archive/ArchiveBanner.svelte';
+  import PqStrip from '../pq/PqStrip.svelte';
   import { chatSections, type SectionRow } from '../seams/sections.svelte';
 
   interface Props {
@@ -370,6 +371,7 @@
   {@render top?.()}
   <!-- The older months of the archive are coming back (a restore on a new device). -->
   <ArchiveBanner />
+  <PqStrip />
   {#if requests > 0}
     <!-- No unread badge: a request must not call anyone back to the app. -->
     <button class="chat list-row requests" onclick={openRequests}>

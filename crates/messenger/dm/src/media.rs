@@ -40,7 +40,9 @@ fn placeholder_id() -> String {
 
 impl DmService {
     /// A row for a file that is about to be uploaded. Fails with the
-    /// relationship reason when media may not be sent to this peer now.
+    /// relationship reason when media may not be sent to this peer now,
+    /// and with the refusal of the seal when its message could not go
+    /// (`DmService::seal_for_message`): before the upload, not after it.
     pub async fn media_placeholder(
         &self,
         keys: &Keys,
@@ -53,6 +55,11 @@ impl DmService {
         let me = keys.public_key().to_hex();
         let chat = chats::ensure_dm(&self.store, peer.key.as_hex(), peer.server()).await?;
         self.gate_outbound(&chat.id, &peer, &me, false).await?;
+        // The rule of the seal before anything is uploaded: a file whose
+        // message would be refused for want of the word of the relays
+        // (`pq_peer_key_unknown`, `pq_own_key_unknown`) is refused here,
+        // with no row and no blob on a server.
+        self.seal_for_message(keys, &peer).await?;
         let id = placeholder_id();
         let created_at = {
             let now = self.clock.now().secs();

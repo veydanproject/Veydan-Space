@@ -21,7 +21,7 @@ export function mediaErrorKey(code: string): MediaErrorKey {
 export function mediaErrorText(e: unknown, translate: (key: MediaErrorKey) => string): string {
   if (!e) return '';
   const code = mediaErrorCode(e);
-  return code ? translate(mediaErrorKey(code)) : typeof e === 'string' ? e : messengerError(e);
+  return code ? translate(mediaErrorKey(code)) : messengerError(e);
 }
 
 /**

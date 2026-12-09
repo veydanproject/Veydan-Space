@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms of the licence (its section 7): NOTICE.md
 
-//! Whose profiles and inbox relays this device follows (`SUB_PROFILES`,
-//! `SUB_DM_RELAYS`), and the loop that keeps that list up to date while a
+//! Whose profiles, inbox relays and post-quantum keys this device follows
+//! (`SUB_PROFILES`, `SUB_DM_RELAYS`, `SUB_PQ_KEYS`), and the loop that keeps that list up to date while a
 //! session runs.
 //!
 //! The runtime subscribes at a start and after what it does itself (a
@@ -54,10 +54,16 @@ pub struct MetaFollow {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many times the subscriptions were sent (for the tests).
     sent: Arc<AtomicU64>,
+    /// How many filters of key records were sent last, by server (`None`:
+    /// the home set), so that a shorter list closes the rest.
+    pq_chunks: Arc<std::sync::Mutex<BTreeMap<Option<String>, usize>>>,
+    /// Whom those filters name, for whoever asks whether the relays
+    /// answered them (`PqKeys::answered`).
+    pq_followed: crate::pqkeys::Followed,
 }
 
 impl MetaFollow {
-    pub(crate) fn new(contacts: ContactService, dm: DmService, relays: Arc<RelayService>) -> Self {
+    pub(crate) fn new(contacts: ContactService, dm: DmService, relays: Arc<RelayService>, pq_followed: crate::pqkeys::Followed) -> Self {
         Self {
             contacts,
             dm,
@@ -65,6 +71,8 @@ impl MetaFollow {
             followed: Arc::default(),
             turn: Arc::default(),
             sent: Arc::default(),
+            pq_chunks: Arc::default(),
+            pq_followed,
         }
     }
 
@@ -148,10 +156,15 @@ impl MetaFollow {
             scope: Scope::Own,
         })
         .await?;
+        // Their post-quantum keys (kind 10390, `crate::pqkeys`), mine among them.
+        self.subscribe_pq_keys(&pool, &peers, None).await?;
         for (server, peers) in &private {
             let scope = crate::scopes::of_server(Some(server));
             // A server whose relay is not connected now gets the REQ when
             // it is (nostr-sdk keeps it); one that fails keeps the others.
+            if let Err(e) = self.subscribe_pq_keys(&pool, peers, Some(server)).await {
+                eprintln!("messenger: the keys of a private server's chats not asked: {e}");
+            }
             for (base, filter) in [(filters::SUB_PROFILES, filters::profiles(peers)), (filters::SUB_DM_RELAYS, filters::dm_relays(peers))] {
                 let id = SubId(crate::scopes::sub_id(base, Some(server)));
                 if let Err(e) = pool.send(Outbound::Subscribe { id, filter, scope: scope.clone() }).await {
@@ -164,10 +177,38 @@ impl MetaFollow {
             for base in [filters::SUB_PROFILES, filters::SUB_DM_RELAYS] {
                 let _ = pool.send(Outbound::Unsubscribe { id: SubId(crate::scopes::sub_id(base, Some(gone))) }).await;
             }
+            self.pq_followed.clear(Some(gone));
+            let chunks = self.pq_chunks.lock().unwrap().remove(&Some(gone.clone())).unwrap_or(0);
+            for n in 0..chunks {
+                let _ = pool.send(Outbound::Unsubscribe { id: SubId(crate::scopes::sub_id(&filters::pq_keys_sub(n), Some(gone))) }).await;
+            }
         }
         *self.followed.lock().unwrap() = set;
         self.sent.fetch_add(1, Ordering::SeqCst);
         Ok(true)
+    }
+
+    /// The key records of `peers` on `server` (`None`: the home set), by
+    /// filters of their own (`kinds [10390]`, never merged into those of
+    /// the profiles) of `PQ_KEYS_AUTHORS_MAX` authors each, every one its
+    /// own subscription; those of a longer list sent before are closed.
+    pub(crate) async fn subscribe_pq_keys(&self, pool: &messenger_transport::RelayPool, peers: &[PubKey], server: Option<&str>) -> Result<()> {
+        let scope = crate::scopes::of_server(server);
+        let chunks: Vec<&[PubKey]> = peers.chunks(filters::PQ_KEYS_AUTHORS_MAX).collect();
+        // Nobody is named while the filters change: an answer to the list
+        // of before says nothing of somebody new in this one. Each filter
+        // names its authors once it was sent.
+        self.pq_followed.clear(server);
+        for (n, authors) in chunks.iter().enumerate() {
+            let id = SubId(crate::scopes::sub_id(&filters::pq_keys_sub(n), server));
+            pool.send(Outbound::Subscribe { id: id.clone(), filter: filters::pq_keys(authors), scope: scope.clone() }).await?;
+            self.pq_followed.name(authors, server, &id.0);
+        }
+        let before = self.pq_chunks.lock().unwrap().insert(server.map(str::to_string), chunks.len()).unwrap_or(0);
+        for n in chunks.len()..before {
+            let _ = pool.send(Outbound::Unsubscribe { id: SubId(crate::scopes::sub_id(&filters::pq_keys_sub(n), server)) }).await;
+        }
+        Ok(())
     }
 
     fn follows(&self, key: &str) -> bool {
@@ -217,6 +258,11 @@ impl MetaFollow {
     #[cfg(test)]
     pub(crate) fn sent(&self) -> u64 {
         self.sent.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pq_chunks(&self, server: Option<&str>) -> usize {
+        self.pq_chunks.lock().unwrap().get(&server.map(str::to_string)).copied().unwrap_or(0)
     }
 
     #[cfg(test)]

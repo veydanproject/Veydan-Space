@@ -40,6 +40,18 @@ pub const CT_BOT_CARD: &str = "bot_card";
 /// writes (`system`, `bot_card`): nobody else makes a line or a card.
 pub const CT_FOREIGN: &str = "unknown";
 
+/// How the gift wrap of a personal message was sealed, as the row keeps
+/// it (`seal`, migration 054; internal/messenger-wire.md §0, «Вид обёртки
+/// у сообщения»). Not known: a row from before the column, a message read
+/// again from the archive, mine made on another device whose copy to me
+/// was hybrid, a message of a group.
+pub const SEAL_UNKNOWN: &str = "";
+/// Incoming: the wrap that brought it was the hybrid one. Mine, made here:
+/// both copies were.
+pub const SEAL_HYBRID: &str = "hybrid";
+/// A wrap of it was a NIP-44 one.
+pub const SEAL_CLASSICAL: &str = "classical";
+
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct MessageRow {
     pub id: String,
@@ -71,6 +83,10 @@ pub struct MessageRow {
     pub fmt: String,
     /// A Markdown `text` without its marks; `None` for plain text.
     pub plain: Option<String>,
+    /// How its gift wrap was sealed: [`SEAL_UNKNOWN`], [`SEAL_HYBRID`],
+    /// [`SEAL_CLASSICAL`] (054). Always unknown in a group.
+    #[sqlx(default)]
+    pub seal: String,
 }
 
 /// What a handler or the sender knows when inserting.
@@ -93,7 +109,7 @@ pub struct NewMessage {
     pub media_json: Option<String>,
 }
 
-pub const COLS: &str = "id, chat_id, wire_id, direction, status, content_type, text, envelope_json, sender_pubkey, reply_to_id, target_id, created_at, received_at, edited_at, deleted_at, is_hidden, outbox_local_id, failure_reason, media_json, mod_state, review, fmt, plain";
+pub const COLS: &str = "id, chat_id, wire_id, direction, status, content_type, text, envelope_json, sender_pubkey, reply_to_id, target_id, created_at, received_at, edited_at, deleted_at, is_hidden, outbox_local_id, failure_reason, media_json, mod_state, review, fmt, plain, seal";
 
 pub const MOD_SHOWN: &str = "";
 pub const MOD_HIDDEN: &str = "hidden";
@@ -125,13 +141,21 @@ pub const SHOWN: &str = "m.is_hidden = 0 AND (m.mod_state = '' OR (m.review = 'r
 pub const SHOWN_TO_MEMBER: &str = "m.is_hidden = 0 AND (m.mod_state = '' OR (m.review = 'rejected' AND m.direction = 'out')) AND NOT (m.chat_id LIKE 'group:%' AND (EXISTS (SELECT 1 FROM msg_dm_relations r WHERE r.peer_pubkey = m.sender_pubkey AND r.server_id = '' AND r.blocked = 1) OR EXISTS (SELECT 1 FROM msg_banned_keys b WHERE b.pubkey = m.sender_pubkey))) AND (m.review <> 'pending' OR m.direction = 'out')";
 
 /// Insert; `false` when a row with this id already exists (a duplicate copy).
+/// How its wrap was sealed is not known ([`SEAL_UNKNOWN`]).
 pub async fn insert(store: &Store, m: &NewMessage) -> Result<bool> {
+    insert_sealed(store, m, SEAL_UNKNOWN).await
+}
+
+/// [`insert`] of a personal message whose wrap was sealed as `seal` says,
+/// in the same write: a row is never there without what is known of its
+/// wrap.
+pub async fn insert_sealed(store: &Store, m: &NewMessage, seal: &str) -> Result<bool> {
     let fmt = format_of(&m.envelope_json);
     let plain = plain_of(m.text.as_deref(), fmt);
     let mut tx = store.pool().begin().await.map_err(storage)?;
     let res = sqlx::query(
-        "INSERT OR IGNORE INTO msg_messages (id, chat_id, wire_id, direction, status, content_type, text, envelope_json, sender_pubkey, reply_to_id, target_id, created_at, received_at, edited_at, deleted_at, is_hidden, outbox_local_id, failure_reason, media_json, mod_state, review, fmt, plain)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, '', 'ok', ?, ?)",
+        "INSERT OR IGNORE INTO msg_messages (id, chat_id, wire_id, direction, status, content_type, text, envelope_json, sender_pubkey, reply_to_id, target_id, created_at, received_at, edited_at, deleted_at, is_hidden, outbox_local_id, failure_reason, media_json, mod_state, review, fmt, plain, seal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, '', 'ok', ?, ?, ?)",
     )
     .bind(&m.id)
     .bind(&m.chat_id)
@@ -151,6 +175,7 @@ pub async fn insert(store: &Store, m: &NewMessage) -> Result<bool> {
     .bind(&m.media_json)
     .bind(fmt.name())
     .bind(plain)
+    .bind(seal)
     .execute(&mut *tx)
     .await
     .map_err(storage)?;
@@ -160,6 +185,49 @@ pub async fn insert(store: &Store, m: &NewMessage) -> Result<bool> {
     }
     tx.commit().await.map_err(storage)?;
     Ok(inserted)
+}
+
+/// What another wrap of the message `id` tells of it (a second copy, an
+/// edit of it): one that came under NIP-44 makes the row
+/// [`SEAL_CLASSICAL`], for its words travelled that way; a hybrid one
+/// names a row of which nothing was known, and leaves any other as it is.
+/// Nothing makes a classical row anything else. Whether the row changed.
+pub async fn note_seal(store: &Store, id: &str, seal: &str) -> Result<bool> {
+    if seal != SEAL_HYBRID && seal != SEAL_CLASSICAL {
+        return Ok(false);
+    }
+    let res = sqlx::query("UPDATE msg_messages SET seal = ?1 WHERE id = ?2 AND seal <> ?1 AND (seal = '' OR ?1 = 'classical')")
+        .bind(seal)
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// How the newest message `peer` wrote to me in a direct chat since
+/// later than `since` came, of those whose wrap is known ([`SEAL_HYBRID`] or
+/// [`SEAL_CLASSICAL`]); `None`: nothing of theirs is known that way. A
+/// message is anything with words of theirs, shown or not: a text, a
+/// file, a card, an edit (not a signal of the relationship, not a taking
+/// back, not a line of the app). Newest, and «since», by the time the
+/// message names (what came before both keys were here is history, in
+/// whatever order a relay brings it; so is a message of the very second
+/// `since`: the clocks count seconds, and it may have been written
+/// before), then by when it came. For the mark
+/// of the chat (`DmService::peer_classical`).
+pub async fn last_incoming_seal(store: &Store, peer: &str, since: i64) -> Result<Option<String>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT seal FROM msg_messages
+         WHERE direction = 'in' AND seal <> '' AND sender_pubkey = ? AND created_at > ?
+           AND substr(chat_id, 1, 3) = 'dm:' AND content_type NOT IN ('control', 'delete', 'system')
+         ORDER BY created_at DESC, received_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(peer)
+    .bind(since)
+    .fetch_optional(store.pool())
+    .await
+    .map_err(storage)
 }
 
 pub async fn get(store: &Store, id: &str) -> Result<Option<MessageRow>> {
@@ -634,6 +702,32 @@ pub async fn set_text(store: &Store, id: &str, text: &str, fmt: TextFormat, edit
     tx.commit().await.map_err(storage)
 }
 
+/// An edit and the buttons under it, in one write: the text and how it is
+/// written as [`set_text`] leaves them, and the keyboard as
+/// [`set_keyboard`] does (`None` takes the buttons and my press away; a
+/// row that is no text keeps its `media_json`). One statement in one
+/// transaction: applied as two writes, a reader between them saw the new
+/// text above the buttons, and the press, of the old one.
+pub async fn set_text_and_keyboard(store: &Store, id: &str, text: &str, fmt: TextFormat, edited_at: i64, state_json: Option<&str>) -> Result<()> {
+    let mut tx = store.pool().begin().await.map_err(storage)?;
+    sqlx::query(
+        "UPDATE msg_messages SET text = ?, fmt = ?, plain = ?, edited_at = ?,
+                media_json = CASE WHEN content_type = 'text' THEN ? ELSE media_json END
+         WHERE id = ?",
+    )
+    .bind(text)
+    .bind(fmt.name())
+    .bind(plain_of(Some(text), fmt))
+    .bind(edited_at)
+    .bind(state_json)
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage)?;
+    crate::search::index_in(&mut tx, id).await?;
+    tx.commit().await.map_err(storage)
+}
+
 /// Tombstone: content is dropped, the row stays so the order is stable;
 /// its words leave the index.
 pub async fn mark_deleted(store: &Store, id: &str, deleted_at: i64) -> Result<()> {
@@ -841,6 +935,136 @@ mod tests {
             outbox_local_id: None,
             media_json: None,
         }
+    }
+
+    /// The row keeps how its wrap was sealed from the write that makes it;
+    /// another wrap of the same message can only tell more: a NIP-44 one
+    /// makes it classical for good, a hybrid one names a row of which
+    /// nothing was known.
+    #[tokio::test]
+    async fn a_row_keeps_how_its_wrap_was_sealed_and_only_a_classical_wrap_overrides() {
+        let s = Store::open_in_memory().await.unwrap();
+        assert!(insert(&s, &text("old", "dm:p", DIR_IN, 1)).await.unwrap());
+        assert!(insert_sealed(&s, &text("h", "dm:p", DIR_IN, 2), SEAL_HYBRID).await.unwrap());
+        assert!(insert_sealed(&s, &text("c", "dm:p", DIR_IN, 3), SEAL_CLASSICAL).await.unwrap());
+        let seal = |id: &'static str| {
+            let s = s.clone();
+            async move { get(&s, id).await.unwrap().unwrap().seal }
+        };
+        assert_eq!((seal("old").await.as_str(), seal("h").await.as_str(), seal("c").await.as_str()), (SEAL_UNKNOWN, SEAL_HYBRID, SEAL_CLASSICAL));
+        // A copy that is already there changes nothing by its insert.
+        assert!(!insert_sealed(&s, &text("h", "dm:p", DIR_IN, 2), SEAL_CLASSICAL).await.unwrap());
+        assert_eq!(seal("h").await, SEAL_HYBRID);
+
+        assert!(note_seal(&s, "old", SEAL_HYBRID).await.unwrap(), "a hybrid wrap names a row nothing was known of");
+        assert!(!note_seal(&s, "old", SEAL_HYBRID).await.unwrap());
+        assert!(!note_seal(&s, "c", SEAL_HYBRID).await.unwrap(), "a classical row stays one");
+        assert_eq!(seal("c").await, SEAL_CLASSICAL);
+        assert!(note_seal(&s, "h", SEAL_CLASSICAL).await.unwrap(), "its words travelled under NIP-44 too");
+        assert_eq!(seal("h").await, SEAL_CLASSICAL);
+        assert!(!note_seal(&s, "h", SEAL_UNKNOWN).await.unwrap() && !note_seal(&s, "h", "other").await.unwrap());
+        assert_eq!(seal("h").await, SEAL_CLASSICAL);
+        assert!(!note_seal(&s, "nobody", SEAL_CLASSICAL).await.unwrap());
+    }
+
+    /// The mark of a chat asks how the newest message of the person came:
+    /// by the time the message names, of the rows whose wrap is known, in
+    /// the direct chats alone, an edit among them, a signal or a taking
+    /// back not.
+    #[tokio::test]
+    async fn the_newest_incoming_message_of_a_person_tells_how_it_came() {
+        let s = Store::open_in_memory().await.unwrap();
+        let of = |id: &str, chat: &str, dir: &str, at: i64, sender: &str, ct: &str| {
+            let mut m = text(id, chat, dir, at);
+            m.sender_pubkey = sender.into();
+            m.content_type = ct.into();
+            m.is_hidden = matches!(ct, CT_EDIT | CT_DELETE | CT_CONTROL);
+            m
+        };
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap(), None);
+        insert(&s, &of("1", "dm:p", DIR_IN, 10, "p", CT_TEXT)).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap(), None, "a row from before the column says nothing");
+        insert_sealed(&s, &of("2", "dm:p", DIR_IN, 20, "p", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_HYBRID));
+        insert_sealed(&s, &of("3", "dm:p", DIR_IN, 30, "p", CT_MEDIA), SEAL_CLASSICAL).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_CLASSICAL));
+        // An older one that comes later (a catch-up) does not speak for now.
+        insert_sealed(&s, &of("4", "dm:p", DIR_IN, 25, "p", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_CLASSICAL));
+        // Not theirs to me, not a direct chat, not words, not known: none of these is the newest.
+        insert_sealed(&s, &of("5", "dm:p", DIR_OUT, 40, "me", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        insert_sealed(&s, &of("6", "group:g", DIR_IN, 41, "p", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        insert_sealed(&s, &of("7", "dm:q", DIR_IN, 42, "q", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        insert_sealed(&s, &of("8", "dm:p", DIR_IN, 43, "p", CT_CONTROL), SEAL_HYBRID).await.unwrap();
+        insert_sealed(&s, &of("9", "dm:p", DIR_IN, 44, "p", CT_DELETE), SEAL_HYBRID).await.unwrap();
+        insert(&s, &of("10", "dm:p", DIR_IN, 45, "p", CT_TEXT)).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_CLASSICAL));
+        // The private chat with the same person is theirs too, and so is an edit.
+        insert_sealed(&s, &of("11", "dm:p@srv", DIR_IN, 50, "p", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_HYBRID));
+        insert_sealed(&s, &of("12", "dm:p", DIR_IN, 60, "p", CT_EDIT), SEAL_CLASSICAL).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 0).await.unwrap().as_deref(), Some(SEAL_CLASSICAL));
+        assert_eq!(last_incoming_seal(&s, "q", 0).await.unwrap().as_deref(), Some(SEAL_HYBRID));
+        // Since a moment: what the message names, not when it came. The
+        // edit at 60 is the newest after 59; of the very second 60 (a key
+        // that came in the second a message names) nothing is said.
+        assert_eq!(last_incoming_seal(&s, "p", 59).await.unwrap().as_deref(), Some(SEAL_CLASSICAL));
+        assert_eq!(last_incoming_seal(&s, "p", 60).await.unwrap(), None);
+        insert_sealed(&s, &of("13", "dm:p", DIR_IN, 55, "p", CT_TEXT), SEAL_HYBRID).await.unwrap();
+        assert_eq!(last_incoming_seal(&s, "p", 60).await.unwrap(), None, "dated before, whenever it came");
+    }
+
+    /// An edit with its buttons is one write: the text, its time and the
+    /// keyboard change together (a keyboard replaces, none takes away), a
+    /// row that is no text keeps its `media_json`, and somebody who reads
+    /// while edits are applied never finds the text of one edit above the
+    /// buttons of another.
+    #[tokio::test]
+    async fn an_edit_and_its_buttons_are_one_write() {
+        let s = Store::open_in_memory().await.unwrap();
+        let mut m = text("t", "c", DIR_IN, 10);
+        m.media_json = Some("kb-0".into());
+        insert(&s, &m).await.unwrap();
+        let mut file = text("f", "c", DIR_IN, 11);
+        file.content_type = CT_MEDIA.into();
+        file.media_json = Some("the file".into());
+        insert(&s, &file).await.unwrap();
+
+        set_text_and_keyboard(&s, "t", "one", TextFormat::Plain, 20, Some("kb-1")).await.unwrap();
+        let row = get(&s, "t").await.unwrap().unwrap();
+        assert_eq!((row.text.as_deref(), row.edited_at, row.media_json.as_deref()), (Some("one"), Some(20), Some("kb-1")));
+        set_text_and_keyboard(&s, "t", "two", TextFormat::Plain, 21, None).await.unwrap();
+        let row = get(&s, "t").await.unwrap().unwrap();
+        assert_eq!((row.text.as_deref(), row.media_json.as_deref()), (Some("two"), None), "none takes the buttons away");
+        set_text_and_keyboard(&s, "f", "a caption", TextFormat::Plain, 22, None).await.unwrap();
+        let row = get(&s, "f").await.unwrap().unwrap();
+        assert_eq!((row.text.as_deref(), row.media_json.as_deref()), (Some("a caption"), Some("the file")), "a file keeps what it is");
+
+        // A reader beside 200 edits: the text `n` is never above `kb-m`, m != n.
+        let reader = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let mut seen = 0u32;
+                loop {
+                    let row = get(&s, "t").await.unwrap().unwrap();
+                    let (text, kb) = (row.text.unwrap_or_default(), row.media_json.unwrap_or_default());
+                    if text == "done" {
+                        return seen;
+                    }
+                    if let Some(n) = text.strip_prefix("edit-") {
+                        assert_eq!(kb, format!("kb-{n}"), "the text of one edit above the buttons of another");
+                        seen += 1;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for n in 0..200 {
+            set_text_and_keyboard(&s, "t", &format!("edit-{n}"), TextFormat::Plain, 100 + n, Some(&format!("kb-{n}"))).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        set_text_and_keyboard(&s, "t", "done", TextFormat::Plain, 999, None).await.unwrap();
+        reader.await.unwrap();
     }
 
     /// A report's run: the two parties' messages off the wire, newest ones,

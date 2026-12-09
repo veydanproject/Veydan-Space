@@ -15,6 +15,7 @@ import DesktopNotices from '../push/DesktopNotices.svelte';
 import CallOverlay from '../calls/CallOverlay.svelte';
 import IncomingLink from '../incoming/IncomingLink.svelte';
 import ArchiveGate from '../archive/ArchiveGate.svelte';
+import PqRequired from '../pq/PqRequired.svelte';
 import ServerAcceptDialog from '../servers/ServerAcceptDialog.svelte';
 import ServerInfoDialog from '../servers/ServerInfoDialog.svelte';
 import PrivateInviteDialog from '../servers/PrivateInviteDialog.svelte';
@@ -43,6 +44,8 @@ export const module: ModuleDef = {
     { id: 'incoming-link', component: IncomingLink, place: 'window' },
     // The first screen after a restore or a linking, while the newest months of the archive come back.
     { id: 'archive-gate', component: ArchiveGate, place: 'window' },
+    // After the update to post-quantum protection: the one screen every account deals with (pq/PqRequired.svelte).
+    { id: 'pq-required', component: PqRequired, place: 'window' },
     // The questions of a server, one each for the window: a chat asks them, and so do the core's Settings,
     // where the messenger's page is not mounted (ROO-1075).
     { id: 'server-accept', component: ServerAcceptDialog, place: 'window' },

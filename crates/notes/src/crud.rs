@@ -20,11 +20,16 @@ use veydan_core::{AppError, CmdResult};
 
 // ── Tauri commands ────────────────────────────────────────────────────────────
 
+/// Refused while the lock of the app is closed (`veydan_shell::unlocked`):
+/// the screen of an update the network asks for lists the notes for their
+/// export without the lock's gate in front of it.
 #[tauri::command]
-pub async fn note_list(
+pub async fn note_list<R: tauri::Runtime>(
     filter: NoteFilter,
     core: tauri::State<'_, Core>,
+    app: tauri::AppHandle<R>,
 ) -> CmdResult<Vec<NoteListItem>> {
+    veydan_shell::unlocked(&app).await?;
     let rows =
         sqlx::query_as::<_, NoteRow>("SELECT * FROM notes ORDER BY pinned DESC, updated_at DESC")
             .fetch_all(&core.db)

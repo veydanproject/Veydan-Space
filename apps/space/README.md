@@ -161,7 +161,10 @@ groups, channels, photos, files, voice and video messages, and voice and
 video calls, one to one or in a group, with screen sharing from a computer.
 No phone number — your identity is a key only you hold. Add the server of
 your team and talk with its people in private chats and groups that live
-on that server alone. Also available on its own as
+on that server alone. With people whose app has it, direct messages with
+their files, and the keys of private groups, are also sealed with
+post-quantum encryption ([how it works](crates/pq/SCHEME.md)). Also
+available on its own as
 [Veydan Chat](https://github.com/veydanproject/Veydan-Chat).
 
 ### Sync, lock and the rest
@@ -221,7 +224,21 @@ each protection does.
 
 - **Sync storage only ever sees ciphertext.** Everything is encrypted on the
   device (XChaCha20-Poly1305, key from your passphrase via Argon2id) before
-  it reaches your folder, bucket, WebDAV share or Veydan Cloud.
+  it reaches your folder, bucket, WebDAV share or Veydan Cloud. On Veydan
+  Cloud that passphrase is made from the key of your account and, once a
+  copy of your post-quantum key exists off the device, from that key too;
+  to protect what the vault held before, make it anew when the app offers.
+- **Post-quantum protection in chat and calls.** From version 5.3.0 direct
+  messages with their files, and the keys of private groups, are also
+  sealed with ML-KEM-768 (the NIST standard FIPS 203), and a call between
+  two people with updated apps uses a post-quantum key exchange. Earlier
+  messages, people on other Nostr apps or older versions, your public key
+  and signatures stay classical, and public groups and channels are not
+  covered; a chat without the protection shows no mark. Each new device of
+  yours is confirmed once. [How it works](crates/pq/SCHEME.md).
+- **The app's own connections to servers**, TLS and SSH (not those of
+  browser profiles), offer a post-quantum key exchange (X25519 with
+  ML-KEM-768), used when the server supports it.
 - **Passwords are encrypted at rest** and decrypted only while the vault is
   open.
 - **The rest of the local database is not encrypted at rest** — SSH

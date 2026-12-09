@@ -169,6 +169,10 @@ impl DmService {
     /// when this device wrote its chat (`dm_relations::request_rows`): the
     /// peer's clock alone decides neither who runs out nor who is the oldest.
     pub async fn sweep_requests(&self, now: i64) -> Result<Vec<Effect>> {
+        self.in_turn(self.sweep_requests_in_turn(now)).await
+    }
+
+    async fn sweep_requests_in_turn(&self, now: i64) -> Result<Vec<Effect>> {
         let mut effects = Vec::new();
         let keep_days = self.keep_days().await?;
         if keep_days > 0 {

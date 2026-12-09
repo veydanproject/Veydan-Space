@@ -1,0 +1,296 @@
+// SPDX-FileCopyrightText: 2026 Veydan Project
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
+
+// The post-quantum protection as the screens see it (internal/pq-plan.md, task 2е): the state of
+// this device (`messenger_pq_status`), the marks of the chats and of the groups, and the events
+// `pq.state`, `pq.pending`, `pq.opened`, `pq.peer_word`, `pq.peer_seal`, `pq.key_changed`, `pq.copies`, `group.pq`. Nothing is
+// sent by itself on a word of the relays: `peerWords` only tells a screen that its refused send
+// may be tried again.
+
+import { get } from 'svelte/store';
+import { t } from '$lib/core/i18n';
+import { toast } from '$lib/core/ui/toast.svelte';
+import { messengerApi, type MessengerUiEvent, type PqKeyChange, type PqMark, type PqStatus } from '../api';
+import { applyCopies, doneKey, isStatus, parseDone, requiredScreen, sameChange, type PqDone } from './logic';
+
+type Payload = Record<string, unknown>;
+
+class PqStore {
+  status = $state<PqStatus | null>(null);
+  /** Whether the account has Veydan Cloud: its twelve words are the copy then, the backup line otherwise. */
+  cloud = $state(false);
+  /** The account the screen of D30 is dealt with for. */
+  private account = '';
+  private doneFlag = $state<PqDone | null>(null);
+  /** The first read of the status failed (or was no status): the next `pq.state` reads it whole again. */
+  private statusFailed = false;
+  /** Marks of the chats by the hex key of the peer; of the groups by id. */
+  chatMarks = $state<Record<string, PqMark>>({});
+  groupMarks = $state<Record<string, PqMark>>({});
+  /** `applies` of a group, as `group.pq` told it (a private group I am in). */
+  groupApplies = $state<Record<string, boolean>>({});
+  /** The words of the relays that came: per peer, how many times (a screen watches the number). */
+  peerWords = $state<Record<string, number>>({});
+  /** Keys of the marks asked and in flight or done; a failed ask is told here and tried once more on the next open. */
+  private asked = new Set<string>();
+  private failures = new Map<string, number>();
+
+  /** «Not now» on the screen of a device to be confirmed: the strip above the chats stays, until the app starts again. */
+  private postponed = $state(false);
+
+  /**
+   * «Later» on the screen of a wait: what it waited for then (`enabling`). The screen stays down while the status says
+   * the same; another word (or none, or the protection on) brings it back by itself.
+   */
+  postponedWait = $state<string | null>(null);
+
+  /** The changes of the key of a person, oldest first, by their hex key: read when their chat opens, added by `pq.key_changed`. */
+  keyChanges = $state<Record<string, PqKeyChange[]>>({});
+
+  private addChange(peer: string, c: PqKeyChange) {
+    const have = this.keyChanges[peer] ?? [];
+    if (have.some((x) => sameChange(x, c))) return;
+    this.keyChanges = { ...this.keyChanges, [peer]: [...have, c].sort((a, b) => a.at - b.at) };
+  }
+
+  /** Reads the changes of the key of a person (a chat with them opened). A failed read shows nothing and breaks nothing. */
+  async loadKeyChanges(peer: string) {
+    try {
+      const list = await messengerApi.pq.keyChanges(peer);
+      if (!Array.isArray(list)) return;
+      for (const c of list) {
+        if (c && Number.isFinite(c.at)) this.addChange(peer, { from_gen: Number(c.from_gen) || 0, to_gen: Number(c.to_gen) || 0, at: Number(c.at) });
+      }
+    } catch { /* no lines: the chat reads as before */ }
+  }
+
+  screen = $derived.by(() => {
+    const enabling = this.status?.enabling;
+    const waiting = enabling && enabling !== this.postponedWait ? enabling : null;
+    const screen = requiredScreen(this.status, this.doneFlag, { origin: this.status?.origin, enabling: waiting });
+    return screen === 'confirm' && this.postponed ? null : screen;
+  });
+
+  /** Put the waiting off: the strip above the chats says that the protection comes by itself. */
+  postponeWait() {
+    this.postponedWait = this.status?.enabling ?? null;
+  }
+
+  /** Takes a status in; a wait that is over (or never was) forgets that it was put off. */
+  private take(status: PqStatus | null) {
+    this.status = status;
+    if (!status?.enabling) this.postponedWait = null;
+  }
+
+  /** Put the confirming off: this device reads nothing new that is protected, and the strip says so. */
+  postpone() {
+    this.postponed = true;
+  }
+
+  /** The strip asks for the screen again. */
+  reconfirm() {
+    this.postponed = false;
+  }
+
+  /** Reads the status and, for the screen of D30, whether the account has Cloud. */
+  async load(account?: string) {
+    if (account !== undefined && account !== this.account) {
+      this.account = account;
+      this.doneFlag = readFlag(account);
+    }
+    const [status, cloud] = await Promise.all([
+      messengerApi.pq.status().catch(() => null),
+      messengerApi.pq.hasCloud().catch(() => false),
+    ]);
+    this.statusFailed = !isStatus(status);
+    this.take(isStatus(status) ? status : null);
+    this.cloud = cloud;
+    if (this.statusFailed) this.retryStatusOnce();
+  }
+
+  /**
+   * A status that failed at the start is read once more, on the next focus of the window or after a minute,
+   * whichever comes first (no loop: a second failure waits for `pq.state`, which reads it whole again).
+   */
+  private retried = false;
+  private retryStatusOnce() {
+    if (this.retried) return;
+    this.retried = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const go = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (typeof removeEventListener === 'function') removeEventListener('focus', go);
+      if (this.statusFailed) this.load().catch(() => {});
+    };
+    timer = setTimeout(go, 60_000);
+    if (typeof addEventListener === 'function') addEventListener('focus', go, { once: true });
+  }
+
+  /** Only the status, again (a copy was made, a device was confirmed). */
+  async reload() {
+    const status = await messengerApi.pq.status();
+    this.statusFailed = !isStatus(status);
+    this.take(isStatus(status) ? status : this.status);
+  }
+
+  /** The person dealt with the screen of D30: it does not come back. */
+  finish() {
+    this.doneFlag = { generation: this.status?.generation ?? 0 };
+    writeFlag(this.account, this.doneFlag);
+  }
+
+  /** The mark of the chat with a peer; asked once, told again by the events that change it, tried again once after a failure. */
+  chatMark(peer: string | null | undefined): PqMark | null {
+    if (!peer) return null;
+    if (this.shouldAsk(peer)) void this.loadChatMark(peer);
+    return this.chatMarks[peer] ?? null;
+  }
+
+  async loadChatMark(peer: string) {
+    this.asked.add(peer);
+    try {
+      this.chatMarks = { ...this.chatMarks, [peer]: await messengerApi.pq.chatMark(peer) };
+      this.failures.delete(peer);
+    } catch {
+      this.failed(peer); /* no mark: none is drawn */
+    }
+  }
+
+  groupMark(id: string): PqMark | null {
+    if (this.shouldAsk(`g:${id}`)) void this.loadGroupMark(id);
+    return this.groupMarks[id] ?? null;
+  }
+
+  async loadGroupMark(id: string) {
+    const key = `g:${id}`;
+    this.asked.add(key);
+    try {
+      this.groupMarks = { ...this.groupMarks, [id]: await messengerApi.pq.groupMark(id) };
+      this.failures.delete(key);
+    } catch {
+      this.failed(key);
+    }
+  }
+
+  /** Never asked, or asked and failed once: the next open asks again (and then no more until an event says so). */
+  private shouldAsk(key: string): boolean {
+    if (!this.asked.has(key)) return true;
+    return this.failures.get(key) === 1 && !this.retrying.has(key) ? (this.retrying.add(key), true) : false;
+  }
+  private retrying = new Set<string>();
+  private failed(key: string) {
+    this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
+  }
+
+  /** What changed under every mark: the ones known are read again, the others are read when they are first asked. */
+  private refreshMarks() {
+    this.failures.clear();
+    this.retrying.clear();
+    for (const peer of Object.keys(this.chatMarks)) void this.loadChatMark(peer);
+    for (const id of Object.keys(this.groupMarks)) void this.loadGroupMark(id);
+    // A mark that failed to load is asked afresh at its next open.
+    for (const key of [...this.asked]) {
+      const known = key.startsWith('g:') ? key.slice(2) in this.groupMarks : key in this.chatMarks;
+      if (!known) this.asked.delete(key);
+    }
+  }
+
+  handleEvent(ev: MessengerUiEvent) {
+    const p = (ev.payload ?? {}) as Payload;
+    switch (ev.name) {
+      case 'pq.state':
+        // A copy of the account brought the key that stands in place of the one here: told once, quietly; nothing is to be done.
+        if (p.switched === true) toast.info(get(t)('msg_pq_switched'));
+        // While `off` (and, once the key is made, `unpublished`) the event carries what the turning on, or the telling of the key,
+        // waits for: shown at once, then the status is read whole.
+        if (this.status && (p.state === 'off' || p.state === 'unpublished') && 'enabling' in p) {
+          this.take({
+            ...this.status,
+            state: p.state,
+            enabling: typeof p.enabling === 'string' ? p.enabling : null,
+            enabling_relays: Array.isArray(p.enabling_relays) ? p.enabling_relays.map(String) : undefined,
+          });
+        }
+        // The shape is the status without the copies: read it whole (and again from the start, if the first read failed).
+        if (this.statusFailed) this.load().catch(() => {});
+        else this.reload().catch(() => {});
+        // The marks follow the state: what was asked before may read otherwise now.
+        this.refreshMarks();
+        break;
+      case 'pq.copies':
+        // A copy was made or forgotten: the marks are put in without a full reading.
+        if (this.status) this.take(applyCopies(this.status, p));
+        break;
+      case 'pq.pending':
+        if (this.status) this.status = { ...this.status, pending: Number(p.count) || 0 };
+        break;
+      case 'pq.opened': {
+        const n = Number(p.count) || 0;
+        if (n > 0) toast.info(get(t)('msg_pq_opened', { n: String(n) }));
+        this.reload().catch(() => {});
+        break;
+      }
+      case 'pq.peer_word':
+        if (typeof p.peer === 'string') {
+          this.peerWords = { ...this.peerWords, [p.peer]: (this.peerWords[p.peer] ?? 0) + 1 };
+          this.failures.delete(p.peer);
+          void this.loadChatMark(p.peer);
+        }
+        break;
+      case 'pq.key_changed':
+        // The key of the peer was replaced by a greater generation: what the mark of its chat says may have changed.
+        // `from_gen == to_gen` is another key under the same generation: the line says it all the same.
+        if (typeof p.pubkey === 'string') {
+          this.addChange(p.pubkey, { from_gen: Number(p.from_gen) || 0, to_gen: Number(p.to_gen) || 0, at: Number(p.at) || Math.floor(Date.now() / 1000) });
+          if (p.pubkey in this.chatMarks) void this.loadChatMark(p.pubkey);
+        }
+        break;
+      case 'pq.peer_seal':
+        if (typeof p.peer === 'string') this.loadChatMark(p.peer);
+        break;
+      case 'group.pq': {
+        const id = String(p.group_id ?? '');
+        if (!id) break;
+        this.groupApplies = { ...this.groupApplies, [id]: p.applies === true };
+        this.loadGroupMark(id);
+        break;
+      }
+    }
+  }
+
+  reset() {
+    this.status = null;
+    this.cloud = false;
+    this.account = '';
+    this.doneFlag = null;
+    this.statusFailed = false;
+    this.retried = false;
+    this.postponed = false;
+    this.postponedWait = null;
+    this.keyChanges = {};
+    this.chatMarks = {};
+    this.groupMarks = {};
+    this.groupApplies = {};
+    this.peerWords = {};
+    this.asked.clear();
+    this.failures.clear();
+    this.retrying.clear();
+  }
+}
+
+function readFlag(account: string): PqDone | null {
+  try {
+    return account ? parseDone(localStorage.getItem(doneKey(account))) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeFlag(account: string, done: PqDone) {
+  try {
+    if (account) localStorage.setItem(doneKey(account), JSON.stringify(done));
+  } catch { /* no storage: the screen is dealt with for this page only */ }
+}
+
+export const pqStore = new PqStore();

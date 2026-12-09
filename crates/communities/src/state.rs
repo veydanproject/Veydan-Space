@@ -37,6 +37,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex};
 use veydan_core::{AppError, CmdResult};
 use veydan_lock::Lock;
+use communities_core::notes::PqKeyring;
 use veydan_shell::seams::{self, NetworkSession};
 use zeroize::Zeroizing;
 
@@ -161,6 +162,16 @@ pub(crate) fn code_of(text: &str) -> &'static str {
         }
     }
     match what {
+        // The refusal of a note the relays have said nothing for yet
+        // (`communities_core::notes::is_no_word`): the code of the
+        // messenger as it is. The page of the channels does not know it
+        // yet: it reads a code of the module by `channel_…:` alone
+        // (`channelErrorCode` of ui/src/lib/communities/api.ts,
+        // `channelRefusal` of errors.ts), so this refusal is shown by
+        // the common line of an error, its text after it, until the page
+        // is given a line for it (task 2е of internal/pq-plan.md).
+        communities_core::notes::PEER_KEY_UNKNOWN => communities_core::notes::PEER_KEY_UNKNOWN,
+        communities_core::notes::OWN_KEY_UNKNOWN => communities_core::notes::OWN_KEY_UNKNOWN,
         "unknown channel" => "channel_unknown",
         "unknown message" => "channel_unknown_message",
         "not permitted" => "channel_not_permitted",
@@ -201,11 +212,17 @@ struct BoxSecrets {
 }
 
 impl BoxSecrets {
-    fn locked(e: veydan_lock::Error) -> MessengerError {
-        match e {
-            veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => MessengerError::SecretsLocked,
-            veydan_lock::Error::Db(m) => MessengerError::Storage(m),
-            other => MessengerError::Crypto(other.to_string()),
+    /// A failure of the box in the words of `SecretStore`, as the
+    /// messenger's own store has it (`messenger-app`, `commands::lock_box`):
+    /// what an error says of the value is the lock's word
+    /// (`SecretBox::read`, `BoxFailure::of`). `Crypto` only for a value no key of this
+    /// device opens; a value under a replaced key that is still closed,
+    /// like any failure of the store, is `Storage`.
+    fn error(f: veydan_lock::BoxFailure) -> MessengerError {
+        match f {
+            veydan_lock::BoxFailure::Locked => MessengerError::SecretsLocked,
+            veydan_lock::BoxFailure::Undecryptable => MessengerError::Crypto(veydan_lock::Error::DecryptFailed.to_string()),
+            veydan_lock::BoxFailure::Store(m) => MessengerError::Storage(m),
         }
     }
 
@@ -217,15 +234,15 @@ impl BoxSecrets {
 #[async_trait::async_trait]
 impl SecretStore for BoxSecrets {
     async fn get(&self, key: &str) -> messenger_core::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.lock()?.secret_box(SECRET_BOX).get(key).await.map_err(Self::locked)
+        self.lock()?.secret_box(SECRET_BOX).read(key).await.map_err(Self::error)
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> messenger_core::Result<()> {
-        self.lock()?.secret_box(SECRET_BOX).put(key, value).await.map_err(Self::locked)
+        self.lock()?.secret_box(SECRET_BOX).put(key, value).await.map_err(|e| Self::error(veydan_lock::BoxFailure::of(e)))
     }
 
     async fn delete(&self, key: &str) -> messenger_core::Result<()> {
-        self.lock()?.secret_box(SECRET_BOX).delete(key).await.map_err(Self::locked)
+        self.lock()?.secret_box(SECRET_BOX).delete(key).await.map_err(|e| Self::error(veydan_lock::BoxFailure::of(e)))
     }
 
     async fn is_unlocked(&self) -> bool {
@@ -1571,9 +1588,11 @@ impl Driver {
     }
 
     /// The keepers kept here, their keys and whether an epoch waits among
-    /// them, to the rule of the service (`background`).
+    /// them, to the rule of the service (`background`). A keeper whose
+    /// secrets are gone is not among them (`kept_running`): it acts no more,
+    /// and its switch is not shown.
     async fn background_check(&self, again: bool) {
-        let kept = self.service.kept().await.unwrap_or_default();
+        let kept = self.service.kept_running().await.unwrap_or_default();
         let mut keepers = HashSet::new();
         let mut epoch = false;
         for cid in &kept {
@@ -1732,6 +1751,47 @@ fn slow(started: std::time::Instant, what: &str, verb: &str) {
     }
 }
 
+/// How often the keys of this device are looked at for the notes that
+/// wait for them: the secret comes by a command of the messenger, which
+/// tells this module nothing; a look is a read of memory.
+const SEALED_LOOK: Duration = Duration::from_secs(15);
+
+/// The notes kept for the post-quantum secret (`db::sealed`), handed to the
+/// loop again as wraps of a catch-up each time the keys of this device are
+/// other than those they were handed for: the loop opens them, takes what
+/// opens and keeps the rest with the mark of these keys.
+async fn sealed_again(service: ChannelService, events: mpsc::UnboundedSender<RawEvent>) {
+    let mut handed: Option<String> = None;
+    let mut every = tokio::time::interval(SEALED_LOOK);
+    loop {
+        every.tick().await;
+        let tag = service.pq_tag();
+        if tag.is_none() || tag == handed {
+            continue;
+        }
+        let due = match service.sealed_due().await {
+            Ok(due) => due,
+            Err(e) => {
+                crate::log::clog!("the notes that wait for the post-quantum secret were not read: {e}");
+                continue;
+            }
+        };
+        handed = tag;
+        if !due.is_empty() {
+            crate::log::clog!("{} note(s) that waited for the post-quantum secret are opened again", due.len());
+        }
+        let Some(url) = RelayUrl::parse("wss://pq-pending.invalid") else { return };
+        for json in due {
+            let (Some(id), Some(pubkey)) = (messenger_core::EventId::parse(json["id"].as_str().unwrap_or_default()), messenger_core::PubKey::parse(json["pubkey"].as_str().unwrap_or_default())) else { continue };
+            let created_at = messenger_core::Timestamp(json["created_at"].as_i64().unwrap_or(0));
+            let raw = RawEvent { id, kind: communities_core::notes::KIND_WRAP, pubkey, created_at, json, source: EventSource::Sync { url: url.clone() } };
+            if events.send(raw).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// The way from a keeper's key to its channel and owner, for the wake of
 /// the owner's phone (`wake`): over the channels known here, by their
 /// journals; none for my own channel and with no identity at work.
@@ -1750,7 +1810,7 @@ fn resolver(service: ChannelService) -> Resolve {
                 if state.owner.as_hex() == me {
                     return None;
                 }
-                return Some(Target { community_id: row.id, owner: state.owner.clone(), from });
+                return Some(Target { community_id: row.id, owner: state.owner.clone(), from, pq: service.pq() });
             }
             None
         })
@@ -1801,6 +1861,8 @@ struct Running {
     waking: Arc<WakingNet>,
     /// The rule of a phone's service read again now and then.
     recheck: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// The notes that wait for the post-quantum secret, handed again.
+    sealed: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl Running {
@@ -1808,6 +1870,7 @@ impl Running {
     /// database; the keepers held in memory go with the service.
     async fn close(self) {
         self.task.abort();
+        self.sealed.abort();
         if let Some(recheck) = &self.recheck {
             recheck.abort();
         }
@@ -1908,6 +1971,12 @@ impl Shared {
     async fn open(&self, keys: &Keys) -> CmdResult<Running> {
         let net = seams::seam::<dyn Transport, _, _>(&self.app)
             .ok_or_else(|| AppError::Other(format!("{STOPPED}: the messenger is not in the product")))?;
+        // The post-quantum keys of the messenger every note is sealed to
+        // and opened with (internal/pq-plan.md, task 6): without them a
+        // note to a person whose key the messenger holds would go under
+        // NIP-44, so the module does not run without them.
+        let pq = seams::seam::<dyn PqKeyring, _, _>(&self.app)
+            .ok_or_else(|| AppError::Other(format!("{STOPPED}: the messenger lends no post-quantum keys")))?;
         let path = db_path(&self.dir, keys);
         let db = Db::open(&path).await.map_err(map_err)?;
         forget_other_identities(&self.dir, &path);
@@ -1916,6 +1985,7 @@ impl Shared {
         // The notes to a keeper go with the wake of its owner's phone.
         let waking = WakingNet::new(net.clone());
         let service = ChannelService::new(db, secrets, waking.clone(), blobs, Arc::new(SystemClock));
+        service.set_pq(Some(pq));
         // The way of a join, on the terminal the owner reads.
         service.set_say(Some(Arc::new(|line: &str| crate::log::clog!("{line}"))));
         waking.set_resolve(Some(resolver(service.clone())));
@@ -1966,8 +2036,15 @@ impl Shared {
             let (Some(id), Some(url)) = (messenger_core::EventId::parse(json["id"].as_str().unwrap_or_default()), RelayUrl::parse("wss://settle.invalid")) else { return false };
             settle_tx.send(RawEvent { id, kind: 0, pubkey: me.clone(), created_at: messenger_core::Timestamp(0), json, source: EventSource::Sync { url } }).is_ok()
         })));
+        let sealed_tx = pool_tx.clone();
         route_channels(Some(ChannelRoutes { relays: Arc::new(move |id| routes.of(id)), events: pool_tx }));
         let task = tauri::async_runtime::spawn(driver.clone().run(events, signals));
+        // The notes that wait for the post-quantum secret of the account go
+        // down the stream again, as wraps of a catch-up, whenever the keys
+        // of this device change (the secret came, was made anew, an earlier
+        // one went), and once at the start.
+        let sealed_service = driver.service.clone();
+        let sealed = tauri::async_runtime::spawn(async move { sealed_again(sealed_service, sealed_tx).await });
         // The keepers' turn beside the loop, from the start (what a run
         // before left pending: an epoch, a snapshot, the garbage).
         let turner = driver.clone();
@@ -2001,7 +2078,7 @@ impl Shared {
                 }
             })
         });
-        Ok(Running { pubkey: keys.public_key().to_hex(), driver, task, waking, recheck })
+        Ok(Running { pubkey: keys.public_key().to_hex(), driver, task, waking, recheck, sealed })
     }
 }
 
@@ -2370,8 +2447,8 @@ mod tests {
         };
         let envelope = |id: &str| communities_core::wire::note_envelope(communities_core::wire::T_INVITE, &invite(id)).unwrap();
         let from = Keys::generate();
-        let to_me = communities_core::notes::wrap_note(&from, &PubKey::parse(&me).unwrap(), &envelope("a"), now).unwrap();
-        let mine = communities_core::notes::wrap_own(&keys, &envelope("b"), now).unwrap();
+        let to_me = communities_core::notes::wrap_note(&from, &PubKey::parse(&me).unwrap(), None, &envelope("a"), now).unwrap();
+        let mine = communities_core::notes::wrap_own(&keys, None, &envelope("b"), now).unwrap();
         for wrap in [to_me, mine] {
             let outcome = service.on_event(&keys, &wrap.json, true).await;
             assert!(outcome.is_ok(), "{outcome:?}");

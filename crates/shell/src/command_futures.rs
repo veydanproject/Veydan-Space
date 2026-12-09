@@ -61,8 +61,17 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("lock_touch", r1(crate::lock::lock_touch)));
     v.push(("vault_replaced_keys", r1(crate::lock::vault_replaced_keys)));
     v.push(("vault_replaced_keys_open", r2(crate::lock::vault_replaced_keys_open)));
+    v.push((
+        "vault_replaced_keys_give_up",
+        r4(crate::lock::vault_replaced_keys_give_up),
+    ));
     v.push(("update_check", r3(crate::update::update_check)));
     v.push(("update_open", r2(crate::update::update_open)));
+    v.push(("update_required", r1(crate::required::update_required)));
+    v.push(("update_required_open", r1(crate::required::update_required_open)));
+    v.push(("update_required_check", r1(crate::required::update_required_check)));
+    v.push(("update_required_shown", r2(crate::required::update_required_shown)));
+    v.push(("update_required_busy", r4(crate::required::update_required_busy)));
     v.push(("labels_resolve", r2(crate::commands::labels::labels_resolve)));
     v.push(("tray_settings_get", r1(crate::commands::settings::tray_settings_get)));
     v.push(("tray_settings_set", r4(crate::commands::settings::tray_settings_set)));

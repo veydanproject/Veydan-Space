@@ -985,6 +985,23 @@ pub(crate) const MIGRATION_040: &str = r#"
 ALTER TABLE cm_known_files ADD COLUMN mine INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// `041_sealed_wraps`: the notes of the channels (wraps marked
+/// `["channel", "1"]` outside) sealed in the hybrid post-quantum form to my
+/// account that this device could not open: it holds no secret of the
+/// account, or not the one they were sealed to (internal/pq-plan.md, task
+/// 6). Kept as they came, tried again once the keys of the device change
+/// (`tried`: the tag of the keys that failed, `''` for none);
+/// `db::sealed` bounds them.
+pub(crate) const MIGRATION_041: &str = r#"
+CREATE TABLE cm_sealed_wraps (
+    wrap_id  TEXT PRIMARY KEY,
+    json     TEXT NOT NULL,
+    heard_at INTEGER NOT NULL,
+    tried    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX cm_sealed_wraps_heard ON cm_sealed_wraps (heard_at);
+"#;
+
 /// The migrations of the database, oldest first.
 pub(crate) fn migrations() -> Migrator {
     Migrator::with_migrations(vec![
@@ -1027,5 +1044,6 @@ pub(crate) fn migrations() -> Migrator {
         Migration::new(38, Cow::Borrowed("level_asks"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_038), false),
         Migration::new(39, Cow::Borrowed("sync_hold"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_039), false),
         Migration::new(40, Cow::Borrowed("known_mine"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_040), false),
+        Migration::new(41, Cow::Borrowed("sealed_wraps"), MigrationType::Simple, sqlx::SqlSafeStr::into_sql_str(MIGRATION_041), false),
     ])
 }

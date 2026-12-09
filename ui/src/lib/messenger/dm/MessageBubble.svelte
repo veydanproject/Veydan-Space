@@ -7,6 +7,7 @@
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import { clock } from '../shared/time';
+  import { classicalInProtected } from '../pq/logic';
   import MessageContent from '../content/MessageContent.svelte';
   import ContactCardMessage from '../content/ContactCardMessage.svelte';
   import BotCardMessage from '../content/BotCardMessage.svelte';
@@ -49,8 +50,10 @@
     selected?: boolean;
     /** What the search of the conversation asked: the words it found are marked. */
     mark?: string;
+    /** The chat carries the mark of the protection (pq/PqMark.svelte): a message sealed without the layer is marked quietly. */
+    pqMarked?: boolean;
   }
-  let { message: m, first, last = true, peerTitle, showAuthor = false, author, highlighted = false, onmenu, onreplyclick, onretry, media, onreacterror, onreply, actions, selected = false, mark = '' }: Props = $props();
+  let { message: m, first, last = true, peerTitle, showAuthor = false, author, highlighted = false, onmenu, onreplyclick, onretry, media, onreacterror, onreply, actions, selected = false, mark = '', pqMarked = false }: Props = $props();
 
   // The backend's own words go to the log; the Retry button says it in the UI's language.
   $effect(() => {
@@ -142,6 +145,8 @@
       {#if m.review === 'rejected' && !m.deleted}<span class="pending rejected"><Icon name="x" size={12} />{$t('msg_mod_log_reject')}</span>{/if}
       {#if m.edited_at && !m.deleted}<span>{$t('msg_message_edited')}</span>{/if}
       <span>{clock(m.created_at)}</span>
+      <!-- Sealed without the layer in a chat that is marked: the one quiet sign. Hybrid and unknown carry none. -->
+      {#if classicalInProtected(m.seal, pqMarked) && !m.deleted}<span class="seal" title={$t('msg_pq_seal_classical')} aria-label={$t('msg_pq_seal_classical')} role="img"><Icon name="lock-open" size={12} /></span>{/if}
       {#if out && !m.deleted}
         <span class="status {shown}" title={statusTitle}>{#key statusIcon}<Icon name={statusIcon} size={14} />{/key}</span>
       {/if}
@@ -232,6 +237,7 @@
     height: calc(var(--fs-body) * var(--lh-body)); align-items: flex-end; padding-bottom: var(--sp-1);
   }
   .line.out .meta { color: var(--bubble-out-meta); }
+  .seal { display: inline-flex; color: var(--text-3); opacity: 0.8; }
   .status { display: inline-flex; }
   .pending {
     display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: var(--radius-pill);

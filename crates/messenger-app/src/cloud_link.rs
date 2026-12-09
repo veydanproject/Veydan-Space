@@ -9,9 +9,13 @@
 //! and the deletions at the end. The relays are the runtime's
 //! (`messenger_runtime::tempkey`); this file speaks the words of the seams.
 //!
-//! [`LinkWire`] serves `PeerNotes::send_to_key`, `listen_as` and the note
-//! `device.link.done` of `send_own` (through `ServiceNotes`), and is the
-//! seam [`DeviceLink`] itself. The outer keys of the wraps it sent are kept
+//! [`LinkWire`] serves `PeerNotes::send_to_key`, `send_to_key_sealed`,
+//! `listen_as` and `send_own` (`device.link.done`, `recovery.cancel`;
+//! through `ServiceNotes`), and is the seam [`DeviceLink`] itself. The one-time
+//! post-quantum key of a link (decision D16 of internal/pq-plan.md) is
+//! the runtime's to derive from the seed T carries; the post-quantum
+//! secret of the account that comes with a link is taken by
+//! `crate::pq_account::adopt`. The outer keys of the wraps it sent are kept
 //! in memory until [`DeviceLink::withdraw`]: a restart of the app forgets
 //! them, and the `expiration` of the wrap is then the only cleaning.
 
@@ -22,14 +26,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use messenger_core::envelope::{Envelope, KIND_LINK_CODE, T_DEVICE_LINK, T_DEVICE_LINK_DONE};
 use messenger_core::{EventId, MessengerError, PubKey};
 use messenger_runtime::tempkey::{self, OWN_SERVERS};
+use messenger_runtime::tempkey::{LinkOffer as WireOffer, LinkPurpose as WirePurpose};
 use messenger_runtime::MessengerRuntime;
 use nostr::prelude::{Keys, SecretKey};
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
 use veydan_lock::Lock;
 use veydan_shell::seams::{
-    code, CloudError, DeviceLink, LinkCodeFound, Note, SeamFuture, TempKey, LINK_TTL_SECS,
-    TO_KEY_TYPES,
+    code, CloudError, DeviceLink, LinkCodeFound, LinkOffer, LinkPurpose, Note, PqCarried, PqRoad,
+    SeamFuture, TakenOver, TempKey, LINK_TTL_SECS, TO_KEY_TYPES,
 };
 use zeroize::Zeroizing;
 
@@ -57,22 +62,81 @@ fn bad_request(message: impl Into<String>) -> CloudError {
 }
 
 /// What the runtime said, in the words of the seams: a relay out of reach
-/// is `no_relay`, the user's own servers `no_host`.
+/// is `no_relay`, the user's own servers `no_host`; the rest as
+/// [`seam_error`] says.
 pub fn from_runtime(e: MessengerError) -> CloudError {
+    seam_error(e, code::NO_RELAY)
+}
+
+/// An error of the messenger in the words of the seams, `transport` the
+/// code of its network failing (`no_relay` for the relays of a link,
+/// `transport` elsewhere). Whatever else the messenger says is a failure
+/// of this device — its data file, the box of its secrets, the keys it
+/// keeps there (a box whose key was replaced, a stored secret that is not
+/// the identity's) — and is `storage`; an argument it refused is
+/// `bad_request`. Never `crypto`: the module `cloud` reads that as
+/// something broken in what it was given (a signature, the log of another
+/// device that does not open: `SyncError::Crypto`, the pause `log_broken`
+/// of the course), and a key of this device that did not load is not that
+/// (row 151 of internal/pq-plan.md).
+pub fn seam_error(e: MessengerError, transport: &'static str) -> CloudError {
     match e {
-        MessengerError::Transport(m) => CloudError::new(code::NO_RELAY, m),
+        MessengerError::Transport(m) => CloudError::new(transport, m),
         MessengerError::Invalid(m) if m == OWN_SERVERS => {
             CloudError::new(code::NO_HOST, "the servers in use are the user's own")
         }
+        MessengerError::Invalid(m) => CloudError::new(code::BAD_REQUEST, m),
         MessengerError::NotLoggedIn => {
             CloudError::new(code::NO_IDENTITY, "no identity on this device")
         }
         MessengerError::SecretsLocked => CloudError::new(code::LOCKED, "the lock is closed"),
-        other => CloudError::new(code::CRYPTO, other.to_string()),
+        other @ (MessengerError::Storage(_)
+        | MessengerError::Io(_)
+        | MessengerError::SecretMissing(_)
+        | MessengerError::Crypto(_)
+        | MessengerError::Other(_)) => CloudError::new(code::STORAGE, other.to_string()),
     }
 }
 
-/// What the lock said to a secret, in the words of the seams.
+/// The note `recovery.cancel` to my own devices (messenger-wire.md §3).
+pub const T_RECOVERY_CANCEL: &str = "recovery.cancel";
+
+/// What a note to my own devices must carry: `device.link.done` the key
+/// T of its link (`t_pub`), `recovery.cancel` the id of its request
+/// (`request_id`, a word of at most 128 characters); any other type does
+/// not go to my devices.
+pub fn check_own_fields(note: &Note) -> Result<(), CloudError> {
+    let field = |name: &str| {
+        note.fields
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+    };
+    match note.t.as_str() {
+        T_DEVICE_LINK_DONE => pubkey(field("t_pub")).map(drop),
+        T_RECOVERY_CANCEL => {
+            let id = field("request_id");
+            let word = !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if word {
+                Ok(())
+            } else {
+                Err(bad_request("a cancel names its request"))
+            }
+        }
+        t => Err(bad_request(format!(
+            "{t:?} is not a note to my own devices"
+        ))),
+    }
+}
+
+/// What the lock said to a secret, in the words of the seams: its
+/// database or another failure of the device is `storage`, a value that
+/// does not decrypt `crypto` (row 151 of internal/pq-plan.md: `crypto`
+/// is never a failure of the device).
 fn from_lock(e: veydan_lock::Error) -> CloudError {
     match e {
         veydan_lock::Error::Other(m) if m == LOCK_WRONG_PASSWORD => {
@@ -80,6 +144,9 @@ fn from_lock(e: veydan_lock::Error) -> CloudError {
         }
         veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => {
             CloudError::new(code::LOCKED, "the lock is closed")
+        }
+        veydan_lock::Error::Db(m) | veydan_lock::Error::Other(m) => {
+            CloudError::new(code::STORAGE, m)
         }
         other => CloudError::new(code::CRYPTO, other.to_string()),
     }
@@ -133,6 +200,30 @@ pub fn note_of(envelope: Envelope, from: &PubKey) -> Option<Note> {
     let mut note = Note::new(envelope.t, envelope.fields);
     note.from = Some(from.as_hex().to_string());
     Some(note)
+}
+
+/// The purpose of a link in the words of the runtime.
+fn wire_purpose(purpose: LinkPurpose) -> WirePurpose {
+    match purpose {
+        LinkPurpose::Account => WirePurpose::Account,
+        LinkPurpose::Confirm => WirePurpose::Confirm,
+    }
+}
+
+/// What a code event offers, in the words of the seams.
+fn offer_of(offer: WireOffer) -> LinkOffer {
+    match offer {
+        WireOffer::Old => LinkOffer::Old,
+        WireOffer::Key { kem, purpose, mac } => LinkOffer::Key {
+            kem: kem.to_base64(),
+            purpose: match purpose {
+                WirePurpose::Account => LinkPurpose::Account,
+                WirePurpose::Confirm => LinkPurpose::Confirm,
+            },
+            mac,
+        },
+        WireOffer::Unreadable => LinkOffer::Unreadable,
+    }
 }
 
 /// A wrap sent to a key T and the key that signed its outside.
@@ -217,6 +308,37 @@ impl LinkWire {
         }
     }
 
+    /// The key event of an answer to a recovery request, signed by `t`,
+    /// naming its one-time key (internal/cloud-recovery.md 8.7). A T
+    /// without one is `bad_request`: nothing is published.
+    pub async fn offer_answer_key(&self, t: &TempKey, created_at: u64, expires_at: u64) -> Result<(), CloudError> {
+        let seed = t
+            .kem_seed()
+            .ok_or_else(|| bad_request("the key of the answers is offered only with a one-time key"))?;
+        let keys = keys_of(t.secret_bytes())?;
+        let created_at = i64::try_from(created_at).map_err(|_| bad_request("the time is out of range"))?;
+        let expires_at = i64::try_from(expires_at).map_err(|_| bad_request("the expiration is out of range"))?;
+        self.runtime()?
+            .publish_answer_key(&keys, seed, created_at, expires_at)
+            .await
+            .map_err(from_runtime)?;
+        Ok(())
+    }
+
+    /// What the relays of the project hold of the key event of an answer of
+    /// `t_pub`, after a real answer of theirs.
+    pub async fn answer_key(&self, t_pub: &str) -> Result<veydan_shell::seams::AnswerKey, CloudError> {
+        use messenger_runtime::tempkey::AnswerOffer;
+        use veydan_shell::seams::AnswerKey;
+        let t = pubkey(t_pub)?;
+        Ok(match self.runtime()?.find_answer_key(&t).await.map_err(from_runtime)? {
+            AnswerOffer::Key(kem) => AnswerKey::Key(kem.to_base64()),
+            AnswerOffer::Old => AnswerKey::Old,
+            AnswerOffer::Expired => AnswerKey::Expired,
+            AnswerOffer::Unreadable => AnswerKey::Unreadable,
+        })
+    }
+
     /// A note to the key `to`, checked by `ServiceNotes` already: wrapped by
     /// the runtime, its outer key kept for [`DeviceLink::withdraw`].
     pub async fn send_to_key(&self, note: &Note, to: &str) -> Result<(), CloudError> {
@@ -237,23 +359,40 @@ impl LinkWire {
         Ok(())
     }
 
-    /// A note to my own devices: `device.link.done` alone goes this way.
+    /// [`Self::send_to_key`] in a hybrid wrap, sealed to `to` and to the
+    /// one-time key `kem` its holder showed; kept for the withdrawal as
+    /// the other is. A key that does not read sends nothing.
+    pub async fn send_to_key_sealed(&self, note: &Note, to: &str, kem: &str) -> Result<(), CloudError> {
+        let to_key = pubkey(to)?;
+        let expiration = expiration_of(note, now())?;
+        let rt = self.runtime()?;
+        let kept = rt
+            .send_note_to_key_sealed(&to_key, kem, &envelope_of(note), expiration as i64)
+            .await
+            .map_err(|e| match e {
+                MessengerError::Invalid(m) if m != OWN_SERVERS => bad_request(m),
+                other => from_runtime(other),
+            })?;
+        guard(&self.sent)
+            .entry(to.to_string())
+            .or_default()
+            .push(SentWrap {
+                id: kept.wrap.id,
+                wrapper: kept.wrapper,
+            });
+        Ok(())
+    }
+
+    /// A note to my own devices (messenger-wire.md §3): `device.link.done`
+    /// with the `t_pub` of the link, `recovery.cancel` with the
+    /// `request_id` of the request cancelled (cloud-recovery.md 8.5, step
+    /// 4). Sealed to the key of my account as every note to myself, on the
+    /// relays of the project, with the real time (`send_own_note_now`):
+    /// the other devices hear it on their subscription and the module
+    /// `cloud` takes their alert down (`cancel::on_cancel_note`). Any
+    /// other type is `bad_request`.
     pub async fn send_own(&self, note: &Note) -> Result<(), CloudError> {
-        if note.t != T_DEVICE_LINK_DONE {
-            return Err(CloudError::new(
-                code::NOT_SUPPORTED,
-                format!(
-                    "the messenger does not send {:?} to its own devices in this version",
-                    note.t
-                ),
-            ));
-        }
-        let t_pub = note
-            .fields
-            .get("t_pub")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        pubkey(t_pub)?;
+        check_own_fields(note)?;
         let rt = self.runtime()?;
         rt.send_own_note_now(&envelope_of(note))
             .await
@@ -262,13 +401,16 @@ impl LinkWire {
     }
 
     /// The notes of [`TO_KEY_TYPES`] that come to T, the signer of each
-    /// seal in `from`. T goes into the runtime's listener and is wiped
-    /// with it when the receiver is dropped.
+    /// seal in `from` and the form of its wrap in `hybrid`. T goes into
+    /// the runtime's listener, with the one-time post-quantum key of its
+    /// seed when it carries one, and is wiped with it when the receiver is
+    /// dropped.
     pub async fn listen_as(&self, t: TempKey) -> Result<mpsc::Receiver<Note>, CloudError> {
         let rt = self.runtime()?;
         let keys = keys_of(t.secret_bytes())?;
+        let heard = rt.listen_as_key(keys, t.kem_seed()).await.map_err(from_runtime);
         drop(t);
-        let mut heard = rt.listen_as_key(keys).await.map_err(from_runtime)?;
+        let mut heard = heard?;
         let (tx, rx) = mpsc::channel(NOTES_QUEUE);
         tauri::async_runtime::spawn(async move {
             loop {
@@ -276,10 +418,11 @@ impl LinkWire {
                     _ = tx.closed() => break,
                     next = heard.recv() => next,
                 };
-                let Some(key_note) = next else { break };
-                let Some(note) = note_of(key_note.envelope, &key_note.from) else {
+                let Some(heard) = next else { break };
+                let Some(mut note) = note_of(heard.note.envelope, &heard.note.from) else {
                     continue;
                 };
+                note.hybrid = heard.hybrid;
                 if tx.send(note).await.is_err() {
                     break;
                 }
@@ -313,8 +456,9 @@ impl DeviceLink for LinkWire {
     fn take_over<'a>(
         &'a self,
         nsec: Zeroizing<[u8; 32]>,
+        pq: Option<PqCarried>,
         password: Option<&'a str>,
-    ) -> SeamFuture<'a, String> {
+    ) -> SeamFuture<'a, TakenOver> {
         Box::pin(async move {
             let keys = keys_of(&nsec)?;
             drop(nsec);
@@ -322,7 +466,14 @@ impl DeviceLink for LinkWire {
             let rt = self.runtime()?;
             if let Some(identity) = rt.identity().get().await.map_err(from_runtime)? {
                 return if identity.pubkey.as_hex() == me {
-                    Ok(me)
+                    // The same account, taken over once already (a second
+                    // try after a failure): the secret is taken all the same.
+                    let pq = match pq {
+                        Some(pq) => Some(crate::pq_account::adopt(&rt, pq, Some(PqRoad::Link)).await?),
+                        None => None,
+                    };
+                    let (unconfirmed, unconfirmed_unknown) = crate::pq_account::unconfirmed(&rt, pq.is_some()).await;
+                    Ok(TakenOver { pubkey: me, pq, unconfirmed, unconfirmed_unknown })
                 } else {
                     Err(CloudError::new(
                         code::IDENTITY_EXISTS,
@@ -338,10 +489,32 @@ impl DeviceLink for LinkWire {
                 lock.unlock(secret).await.map_err(from_lock)?;
             }
             let secret = Zeroizing::new(keys.secret_key().to_secret_hex());
+            // From the key to the secret that came with it nothing turns
+            // the protection on by itself, whoever starts a session.
+            let _enabling_held = rt.pq_auto_hold();
             rt.identity()
                 .import_nsec(&secret)
                 .await
                 .map_err(from_runtime)?;
+            // The secret of the account before the first session of this
+            // device: checked against the record of the account on the
+            // relays of the project, which the link itself just used. A
+            // failure to take it (not a refusal: the store, the lock) does
+            // not undo the account, which is in place; it is told as a
+            // refusal so that the page says «confirm this device».
+            let pq = match pq {
+                Some(pq) => Some(match crate::pq_account::adopt(&rt, pq, Some(PqRoad::Link)).await {
+                    Ok(adopted) => adopted,
+                    Err(e) => {
+                        eprintln!("cloud link: the post-quantum secret was not taken: {e}");
+                        veydan_shell::seams::PqAdopted::Refused(e.code)
+                    }
+                }),
+                None => None,
+            };
+            // And whether the device is left to be confirmed, said with
+            // the take-over and not found out later.
+            let (unconfirmed, unconfirmed_unknown) = crate::pq_account::unconfirmed(&rt, pq.is_some()).await;
             rt.refresh_signer().await.map_err(from_runtime)?;
             // The link came over the relays of the project (the new device
             // listened by the manifest in use), so a device that has not
@@ -354,8 +527,12 @@ impl DeviceLink for LinkWire {
                     eprintln!("cloud link: the servers of the project were not applied: {e}");
                 }
             }
-            Ok(me)
+            Ok(TakenOver { pubkey: me, pq, unconfirmed, unconfirmed_unknown })
         })
+    }
+
+    fn one_time_key(&self, t: &TempKey) -> Option<String> {
+        t.kem_seed().map(messenger_runtime::tempkey::one_time_kem_public)
     }
 
     fn publish_code<'a>(
@@ -363,29 +540,59 @@ impl DeviceLink for LinkWire {
         t: &'a TempKey,
         d: &'a str,
         expires_at: u64,
+        purpose: LinkPurpose,
+        mac: Option<&'a [u8; 32]>,
     ) -> SeamFuture<'a, String> {
         Box::pin(async move {
             let keys = keys_of(t.secret_bytes())?;
             let rt = self.runtime()?;
+            // A key never goes on the relays without the proof that binds
+            // it to T under the code.
+            let offer = match (t.kem_seed(), mac) {
+                (Some(seed), Some(mac)) => Some((seed, wire_purpose(purpose), mac)),
+                (Some(_), None) => {
+                    return Err(CloudError::new(code::CRYPTO, "the one-time key of a link is published only with its proof"))
+                }
+                (None, _) => None,
+            };
             let id = rt
-                .publish_link_code(&keys, d, expires_at as i64)
+                .publish_link_code(&keys, d, expires_at as i64, offer)
                 .await
                 .map_err(from_runtime)?;
             Ok(id.as_hex().to_string())
         })
     }
 
-    fn find_code<'a>(&'a self, d: &'a str) -> SeamFuture<'a, Option<LinkCodeFound>> {
+    fn find_code<'a>(
+        &'a self,
+        d: &'a str,
+        t_pub: Option<&'a str>,
+    ) -> SeamFuture<'a, Option<LinkCodeFound>> {
         Box::pin(async move {
+            let t = t_pub.map(pubkey).transpose()?;
             let found = self
                 .runtime()?
-                .find_link_code(d)
+                .find_link_code(d, t.as_ref())
                 .await
                 .map_err(from_runtime)?;
             Ok(found.map(|f| LinkCodeFound {
                 t_pub: f.pubkey.as_hex().to_string(),
                 expires_at: f.expiration,
+                offer: offer_of(f.offer),
             }))
+        })
+    }
+
+    fn send_done<'a>(&'a self, t_pub: &'a str, sealed: bool) -> SeamFuture<'a, ()> {
+        Box::pin(async move {
+            pubkey(t_pub)?;
+            let rt = self.runtime()?;
+            let envelope = Envelope::new(T_DEVICE_LINK_DONE).with("t_pub", t_pub);
+            let sent = match sealed {
+                true => rt.send_own_note_now(&envelope).await,
+                false => rt.send_own_note_classic(&envelope).await,
+            };
+            sent.map(|_| ()).map_err(from_runtime)
         })
     }
 
@@ -515,14 +722,18 @@ mod tests {
             from_lock(veydan_lock::Error::VaultLocked).code,
             code::LOCKED
         );
-        // A failure of the storage is not a wrong secret.
+        // A failure of the storage is not a wrong secret, and not crypto.
         let disk = from_lock(veydan_lock::Error::Other("disk".into()));
         assert_eq!(
             (disk.code.as_str(), disk.message.as_str()),
-            (code::CRYPTO, "disk")
+            (code::STORAGE, "disk")
         );
         assert_eq!(
             from_lock(veydan_lock::Error::Db("busy".into())).code,
+            code::STORAGE
+        );
+        assert_eq!(
+            from_lock(veydan_lock::Error::DecryptFailed).code,
             code::CRYPTO
         );
         assert_eq!(
@@ -530,6 +741,64 @@ mod tests {
             Some(code::BAD_REQUEST)
         );
         assert!(keys_of(&[0u8; 32]).is_err(), "zero is not a key");
+    }
+
+    /// Row 151 of internal/pq-plan.md: no error of the messenger is
+    /// `crypto`, which the sync of the module `cloud` takes for a broken
+    /// log of another device (`SyncError::Crypto`, the pause
+    /// `log_broken`). A box whose key was replaced, a secret missing from
+    /// it, a stored key that is not the identity's are failures of this
+    /// device: `storage`.
+    #[test]
+    fn no_error_of_the_messenger_is_crypto() {
+        let all = || {
+            vec![
+                MessengerError::Storage("the key of the box was replaced".into()),
+                MessengerError::Io("disk".into()),
+                MessengerError::SecretMissing("identity.nsec".into()),
+                MessengerError::Crypto("stored secret does not match identity".into()),
+                MessengerError::Other("anything".into()),
+                MessengerError::Transport("no relay connected".into()),
+                MessengerError::Invalid("pq: the generation is at its end".into()),
+                MessengerError::Invalid(OWN_SERVERS.into()),
+                MessengerError::NotLoggedIn,
+                MessengerError::SecretsLocked,
+            ]
+        };
+        for transport in [code::NO_RELAY, code::TRANSPORT] {
+            let codes: Vec<String> = all()
+                .into_iter()
+                .map(|e| seam_error(e, transport).code)
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    code::STORAGE,
+                    code::STORAGE,
+                    code::STORAGE,
+                    code::STORAGE,
+                    code::STORAGE,
+                    transport,
+                    code::BAD_REQUEST,
+                    code::NO_HOST,
+                    code::NO_IDENTITY,
+                    code::LOCKED,
+                ]
+            );
+        }
+        for e in all() {
+            assert_ne!(from_runtime(e).code, code::CRYPTO);
+        }
+        let replaced = from_runtime(MessengerError::Storage(
+            "the key of the box was replaced".into(),
+        ));
+        assert_eq!(
+            (replaced.code.as_str(), replaced.message.as_str()),
+            (
+                code::STORAGE,
+                "storage error: the key of the box was replaced"
+            )
+        );
     }
 
     #[tokio::test]
@@ -553,12 +822,36 @@ mod tests {
             wire.withdraw(&t).await.is_ok(),
             "nothing was sent: nothing to delete"
         );
+        // A cancel goes to the runtime, which is not there; one that names
+        // no request, or a type that is not a note to my devices, goes
+        // nowhere.
+        let mut fields = Map::new();
+        fields.insert("request_id".into(), json!("9c0f-req_1"));
         let cancel = wire
-            .send_own(&Note::new("recovery.cancel", Map::new()))
+            .send_own(&Note::new(T_RECOVERY_CANCEL, fields))
             .await
             .err()
             .map(|e| e.code);
-        assert_eq!(cancel.as_deref(), Some(code::NOT_SUPPORTED));
+        assert_eq!(cancel.as_deref(), Some(code::MESSENGER_STOPPED));
+        for fields in [
+            Map::new(),
+            json!({ "request_id": "" }).as_object().cloned().unwrap(),
+            json!({ "request_id": "a b" }).as_object().cloned().unwrap(),
+            json!({ "request_id": 7 }).as_object().cloned().unwrap(),
+        ] {
+            let bad = wire
+                .send_own(&Note::new(T_RECOVERY_CANCEL, fields))
+                .await
+                .err()
+                .map(|e| e.code);
+            assert_eq!(bad.as_deref(), Some(code::BAD_REQUEST));
+        }
+        let other = wire
+            .send_own(&Note::new("recovery.share", Map::new()))
+            .await
+            .err()
+            .map(|e| e.code);
+        assert_eq!(other.as_deref(), Some(code::BAD_REQUEST));
         let mut done = Map::new();
         done.insert("t_pub".into(), json!("nope"));
         let bad = wire
@@ -572,36 +865,20 @@ mod tests {
         assert!(wire.hand_over(None).await.is_err());
     }
 
-    /// The box `messenger` of a lock as the store of a runtime, without the app.
+    /// The box `messenger` of a lock as the store of a runtime, without the
+    /// app: the very mapping of the app's store (`commands::lock_box`).
     struct LockBox(Arc<Lock>);
-
-    fn boxed(e: veydan_lock::Error) -> MessengerError {
-        match e {
-            veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => {
-                MessengerError::SecretsLocked
-            }
-            other => MessengerError::Crypto(other.to_string()),
-        }
-    }
 
     #[async_trait::async_trait]
     impl messenger_core::SecretStore for LockBox {
         async fn get(&self, key: &str) -> messenger_core::Result<Option<Zeroizing<Vec<u8>>>> {
-            self.0.secret_box("messenger").get(key).await.map_err(boxed)
+            crate::commands::lock_box::get(self.0.secret_box("messenger"), key).await
         }
         async fn put(&self, key: &str, value: &[u8]) -> messenger_core::Result<()> {
-            self.0
-                .secret_box("messenger")
-                .put(key, value)
-                .await
-                .map_err(boxed)
+            crate::commands::lock_box::put(self.0.secret_box("messenger"), key, value).await
         }
         async fn delete(&self, key: &str) -> messenger_core::Result<()> {
-            self.0
-                .secret_box("messenger")
-                .delete(key)
-                .await
-                .map_err(boxed)
+            crate::commands::lock_box::delete(self.0.secret_box("messenger"), key).await
         }
         async fn is_unlocked(&self) -> bool {
             self.0.secret_box("messenger").is_unlocked()
@@ -662,30 +939,228 @@ mod tests {
         let (lock_b, rt_b) = device(dir_b.path(), "2468").await;
         lock_b.lock();
         let b = LinkWire::with_parts(rt_b.clone(), lock_b.clone());
-        let closed = b.take_over(nsec.clone(), None).await.err().map(|e| e.code);
+        let closed = b.take_over(nsec.clone(), None, None).await.err().map(|e| e.code);
         assert_eq!(closed.as_deref(), Some(code::LOCKED));
         let wrong = b
-            .take_over(nsec.clone(), Some("0000"))
+            .take_over(nsec.clone(), None, Some("0000"))
             .await
             .err()
             .map(|e| e.code);
         assert_eq!(wrong.as_deref(), Some(code::WRONG_PASSWORD));
         assert!(rt_b.identity().get().await.expect("get").is_none());
         let npub = b
-            .take_over(nsec.clone(), Some("2468"))
+            .take_over(nsec.clone(), None, Some("2468"))
             .await
             .expect("take over");
+        assert_eq!(npub.pq, None, "no secret came, none was taken");
+        let npub = npub.pubkey;
         assert_eq!(npub, me.public_key().to_hex());
         let held = rt_b.identity().get().await.expect("get").expect("identity");
         assert_eq!(held.pubkey.as_hex(), npub);
         // The same key again changes nothing; another one is refused.
-        assert_eq!(b.take_over(nsec, None).await.expect("same"), npub);
+        assert_eq!(b.take_over(nsec, None, None).await.expect("same").pubkey, npub);
         let other = b
-            .take_over(Zeroizing::new([0x42; 32]), None)
+            .take_over(Zeroizing::new([0x42; 32]), None, None)
             .await
             .err()
             .map(|e| e.code);
         assert_eq!(other.as_deref(), Some(code::IDENTITY_EXISTS));
+        rt_a.shutdown().await;
+        rt_b.shutdown().await;
+    }
+
+    /// Whether `event` matches the NIP-01 `filter`: ids, authors, kinds,
+    /// tags, since, until (a limit cuts nothing here).
+    fn matches(filter: &serde_json::Value, event: &serde_json::Value) -> bool {
+        let Some(filter) = filter.as_object() else {
+            return false;
+        };
+        let listed = |want: &serde_json::Value, v: &serde_json::Value| {
+            want.as_array().is_some_and(|l| l.contains(v))
+        };
+        filter.iter().all(|(key, want)| match key.as_str() {
+            "ids" => listed(want, &event["id"]),
+            "authors" => listed(want, &event["pubkey"]),
+            "kinds" => listed(want, &event["kind"]),
+            "since" => event["created_at"].as_i64() >= want.as_i64(),
+            "until" => event["created_at"].as_i64() <= want.as_i64(),
+            key => match key.strip_prefix('#') {
+                Some(name) => event["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t[0] == name && listed(want, &t[1])),
+                None => true,
+            },
+        })
+    }
+
+    /// A relay of NIP-01 on a local socket, enough for two devices to
+    /// talk: it keeps every event and answers `OK`, gives a `REQ` what it
+    /// holds that matches, `EOSE`, then each new event that matches;
+    /// negentropy it refuses, so a catch-up falls back to the `REQ`.
+    async fn note_relay() -> String {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::Value;
+        use tokio_tungstenite::tungstenite::Message;
+        type Sub = (usize, String, Vec<Value>, mpsc::UnboundedSender<String>);
+        #[derive(Default)]
+        struct Held {
+            events: Vec<Value>,
+            subs: Vec<Sub>,
+        }
+        let held = Arc::new(Mutex::new(Held::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "ws://127.0.0.1:{}",
+            listener.local_addr().expect("addr").port()
+        );
+        tokio::spawn(async move {
+            let mut conns = 0;
+            while let Ok((stream, _)) = listener.accept().await {
+                conns += 1;
+                let (conn, held) = (conns, held.clone());
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut sink, mut frames) = ws.split();
+                    let (tx, mut out) = mpsc::unbounded_channel::<String>();
+                    tokio::spawn(async move {
+                        while let Some(text) = out.recv().await {
+                            if sink.send(Message::text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    while let Some(Ok(frame)) = frames.next().await {
+                        let Ok(Value::Array(m)) =
+                            serde_json::from_str(frame.to_text().unwrap_or_default())
+                        else {
+                            continue;
+                        };
+                        let mut held = held.lock().unwrap();
+                        match (m.first().and_then(Value::as_str), m.get(1)) {
+                            (Some("EVENT"), Some(event)) => {
+                                for (_, sub, filters, to) in &held.subs {
+                                    if filters.iter().any(|f| matches(f, event)) {
+                                        let _ = to.send(json!(["EVENT", sub, event]).to_string());
+                                    }
+                                }
+                                held.events.push(event.clone());
+                                let _ = tx.send(json!(["OK", event["id"], true, ""]).to_string());
+                            }
+                            (Some("REQ"), Some(Value::String(sub))) => {
+                                let filters = m[2..].to_vec();
+                                for event in held
+                                    .events
+                                    .iter()
+                                    .filter(|e| filters.iter().any(|f| matches(f, e)))
+                                {
+                                    let _ = tx.send(json!(["EVENT", sub, event]).to_string());
+                                }
+                                let _ = tx.send(json!(["EOSE", sub]).to_string());
+                                held.subs.retain(|(c, s, ..)| (*c, s) != (conn, sub));
+                                held.subs.push((conn, sub.clone(), filters, tx.clone()));
+                            }
+                            (Some("CLOSE"), Some(Value::String(sub))) => {
+                                held.subs.retain(|(c, s, ..)| (*c, s) != (conn, sub));
+                            }
+                            (Some("NEG-OPEN"), Some(sub)) => {
+                                let _ = tx.send(
+                                    json!(["NEG-ERR", sub, "error: no negentropy"]).to_string(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    held.lock().unwrap().subs.retain(|(c, ..)| *c != conn);
+                });
+            }
+        });
+        url
+    }
+
+    /// The servers of the project for `rt`, by a manifest that names the
+    /// relay at `url` alone, signed by a project key of the test (as the
+    /// runtime's own tests choose them, `servers::use_veydan_on`).
+    async fn on_the_project_relay(rt: &MessengerRuntime, url: &str) {
+        struct Serves(String);
+        #[async_trait::async_trait]
+        impl messenger_runtime::ManifestFetcher for Serves {
+            async fn fetch(&self, _: &str) -> messenger_core::Result<String> {
+                Ok(self.0.clone())
+            }
+        }
+        let project = Keys::generate();
+        let (mut m, _) = rt.relays().current_manifest().await.expect("manifest");
+        m.serial += 1;
+        let mut relay = m.relays[0].clone();
+        relay.id = "test-0".into();
+        relay.url = url.into();
+        relay.regions = vec!["*".into()];
+        relay.auth = None;
+        m.relays = vec![relay];
+        let body = m.sign(&project).expect("signed");
+        rt.set_manifest_remote(messenger_runtime::ManifestRemote {
+            fetcher: Arc::new(Serves(body)),
+            urls: vec!["https://example.test/m.json".into()],
+            pinned: project.public_key().to_hex(),
+        });
+        rt.servers_use_veydan().await.expect("servers");
+    }
+
+    /// `recovery.cancel` between two devices of one account on real
+    /// runtimes and a relay (row 153 of internal/pq-plan.md): A sends it
+    /// through the seam, the messenger of B hands it to the module as
+    /// `cloud.note` with the id of the request, from the account itself.
+    /// It runs where the messenger's test binaries run (the PR Gate).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_from_one_device_reaches_the_other_as_a_cloud_note() {
+        use tokio::sync::broadcast::error::RecvError;
+        let url = note_relay().await;
+        let (dir_a, dir_b) = (
+            tempfile::tempdir().expect("dir"),
+            tempfile::tempdir().expect("dir"),
+        );
+        let (lock_a, rt_a) = device(dir_a.path(), "1357").await;
+        let (_lock_b, rt_b) = device(dir_b.path(), "2468").await;
+        on_the_project_relay(&rt_a, &url).await;
+        on_the_project_relay(&rt_b, &url).await;
+        rt_a.identity()
+            .create("backup words")
+            .await
+            .expect("identity");
+        let me = rt_a.identity().load_keys().await.expect("keys");
+        let secret = Zeroizing::new(me.secret_key().to_secret_hex());
+        rt_b.identity().import_nsec(&secret).await.expect("import");
+        let mut events = rt_b.ui_events();
+        rt_b.refresh_signer().await.expect("session");
+
+        let a = LinkWire::with_parts(rt_a.clone(), lock_a.clone());
+        let mut fields = Map::new();
+        fields.insert("request_id".into(), json!("req-7f3a"));
+        a.send_own(&Note::new(T_RECOVERY_CANCEL, fields))
+            .await
+            .expect("sent");
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match events.recv().await {
+                    Ok(e) if e.name == messenger_runtime::cloudnotes::UI_EVENT_CLOUD_NOTE => {
+                        return e.payload
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => panic!("the events of B ended"),
+                }
+            }
+        })
+        .await
+        .expect("B heard no cancel");
+        assert_eq!(heard["t"], T_RECOVERY_CANCEL);
+        assert_eq!(heard["fields"]["request_id"], "req-7f3a");
+        assert_eq!(heard["from"], me.public_key().to_hex());
         rt_a.shutdown().await;
         rt_b.shutdown().await;
     }

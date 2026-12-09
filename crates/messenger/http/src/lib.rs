@@ -9,8 +9,11 @@
 //! - **Roots** are the bundled Mozilla set. The platform verifier needs a
 //!   JNI context on Android that a library cannot count on, and a bundled
 //!   set behaves the same on every system.
-//! - **Crypto provider** is `ring`, named explicitly, so a host that
-//!   installed another default (or none) changes nothing here.
+//! - **Crypto provider** is `ring` with the hybrid post-quantum key
+//!   exchange of aws-lc-rs first (`client_tls::ring_provider`: ring's
+//!   suites and signatures, the groups X25519MLKEM768, X25519, P-256,
+//!   P-384), named explicitly, so a host that installed another default
+//!   (or none) changes nothing here.
 //!
 //! The way a request takes is decided per host, at the moment it connects:
 //! a server of the project goes through a bridge while bridges are in use
@@ -52,12 +55,14 @@ const MAX_REDIRECTS: usize = 10;
 /// How many times a request is made again because its way changed.
 const MAX_RESTARTS: usize = 3;
 
-/// TLS as the messenger speaks it to a server: bundled roots, `ring`.
+/// TLS as the messenger speaks it to a server: bundled roots, `ring` with
+/// the hybrid post-quantum key exchange first (an X25519 share beside it,
+/// so a server without ML-KEM answers in the same round trip).
 /// No ALPN is set; whoever uses the config for a protocol names it.
 pub fn tls_config() -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(client_tls::ring_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| MessengerError::Crypto(e.to_string()))?
@@ -213,6 +218,53 @@ mod tests {
         assert!(c.is_ok(), "{:?}", c.err());
         let p = public_builder(Duration::from_secs(1), Duration::from_secs(2), 3).and_then(|b| b.build().map_err(|e| MessengerError::Transport(e.to_string())));
         assert!(p.is_ok(), "{:?}", p.err());
+    }
+
+    /// The ClientHello of the messenger with its own roots: the groups
+    /// are the hybrid first, the signatures and the suites those ring
+    /// alone gave; the server agrees on the hybrid (the client then stops
+    /// at the certificate of the test server, which no root signs).
+    #[test]
+    fn the_tls_of_the_messenger_offers_the_hybrid_first_and_lists_what_ring_did() {
+        use client_tls::testing::{handshake, hybrid_server};
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let ring_alone = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (client, server) = handshake(tls_config().unwrap(), hybrid_server());
+        let (_, before) = handshake(ring_alone, hybrid_server());
+        assert!(client.outcome.is_err(), "no root signs the test server");
+        assert_eq!(server.side.group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(client.group, Some(rustls::NamedGroup::X25519MLKEM768));
+        let (hello, before) = (server.hello.unwrap(), before.hello.unwrap());
+        assert_eq!(hello.groups, client_tls::GROUPS);
+        assert_eq!(hello.signature_schemes, before.signature_schemes);
+        assert_eq!(hello.cipher_suites, before.cipher_suites);
+    }
+
+    #[test]
+    fn the_tls_of_the_messenger_agrees_on_x25519_with_a_classical_server_in_one_round_trip() {
+        use client_tls::testing::{classical_server, handshake, hybrid_server, trusting};
+        let (client, server) = handshake(trusting(tls_config().unwrap()), classical_server());
+        assert_eq!(client.outcome, Ok(()));
+        assert_eq!(server.side.group, Some(rustls::NamedGroup::X25519));
+        assert!(!client.retried && !server.side.retried, "no HelloRetryRequest");
+        let (client, _) = handshake(trusting(tls_config().unwrap()), hybrid_server());
+        assert_eq!((client.outcome, client.group), (Ok(()), Some(rustls::NamedGroup::X25519MLKEM768)));
+    }
+
+    /// A request of a client of [`builder`] goes out with that TLS.
+    #[tokio::test]
+    async fn a_request_of_the_messenger_offers_the_hybrid_first() {
+        let (addr, server) = client_tls::testing::serve(client_tls::testing::hybrid_server());
+        let c = builder_on(Net::new(), Duration::from_secs(5), Duration::from_secs(10)).unwrap().build().unwrap();
+        assert!(c.get(format!("https://{addr}/")).send().await.is_err(), "no root signs the test server");
+        let server = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
+        assert_eq!(server.side.group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(server.hello.unwrap().groups, client_tls::GROUPS);
     }
 
     #[tokio::test]

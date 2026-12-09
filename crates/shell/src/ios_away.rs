@@ -115,6 +115,7 @@ pub(crate) fn setup() {
 fn left() {
     eprintln!("ios: the app left the screen");
     veydan_sync_host::edits::app_moved(false);
+    crate::required::app_moved(false);
     sqlite_gate::background();
 }
 
@@ -124,4 +125,5 @@ fn came_back() {
     eprintln!("ios: the app is back on the screen");
     sqlite_gate::foreground();
     veydan_sync_host::edits::app_moved(true);
+    crate::required::app_moved(true);
 }

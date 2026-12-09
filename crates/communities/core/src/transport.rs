@@ -308,7 +308,16 @@ impl ChannelService {
     /// connection signed in as that key (the trial of 1.6, problem 5).
     async fn inboxes(&self, keys: &Keys, community_id: &str) -> Result<Vec<String>> {
         let mut out = vec![Self::me(keys)?.as_hex().to_string()];
-        if let Some(k) = self.keeper_pubkey(community_id).await? {
+        // A keeper that does not load costs this channel its keeper's own
+        // inbox until it does, never the subscriptions of every channel.
+        let keeper = match self.keeper_pubkey(community_id).await {
+            Ok(k) => k,
+            Err(e) => {
+                self.keeper_trouble(community_id, &e);
+                None
+            }
+        };
+        if let Some(k) = keeper {
             let named = self.log(community_id).await?.and_then(|l| l.state().keeper().map(|r| r.inbox().clone()));
             if named.as_ref() == Some(&k) {
                 out.push(k.as_hex().to_string());

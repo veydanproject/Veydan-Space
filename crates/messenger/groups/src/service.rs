@@ -10,7 +10,7 @@
 
 use crate::keys::{GroupKey, GroupLink, LinkSecret};
 use crate::log::{KeyStatus, OpLog};
-use crate::op::{GroupKind, KeyId, Op, OpBody, PostMode, Premod, Schedule};
+use crate::op::{GroupKind, KeyId, Op, OpBody, OpId, PostMode, Premod, Schedule};
 use crate::roles::Role;
 use crate::state::{Closed, GroupState, Rejection};
 use crate::wire::{self, SecretEnvelope};
@@ -18,11 +18,12 @@ use messenger_contacts::ContactCard;
 use messenger_core::traits::{Notice, UiEvent};
 use messenger_core::{Clock, Envelope, Keyboard, MessengerError, Outbound, PubKey, RelayUrl, Result, Scope, SecretStore, TextFormat};
 use messenger_dm::pushtags;
-use messenger_dm::wrap::{wrap_as, Wake};
+use messenger_dm::wrap::{wrap_as_to, Wake};
+use messenger_dm::{Ask, SealTo};
 use messenger_dm::{DmPeer, DmService, MessageView};
 use messenger_store::groups::{self as repo, GroupRow};
 use messenger_store::messages::{self as msgs, NewMessage};
-use messenger_store::{chats, servers, Store};
+use messenger_store::{chats, servers, settings, Store};
 use nostr::key::Keys;
 use nostr::prelude::Event;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,7 @@ pub const MEMBERSHIP_REQUESTED: &str = "requested";
 pub const MEMBERSHIP_REJECTED: &str = "rejected";
 /// The link I came by was replaced before I got in.
 pub const MEMBERSHIP_STALE: &str = "stale_link";
+
 pub const MEMBERSHIP_LEFT: &str = "left";
 pub const MEMBERSHIP_REMOVED: &str = "removed";
 pub const MEMBERSHIP_BANNED: &str = "banned";
@@ -61,15 +63,56 @@ pub const MEMBERSHIP_DISBANDED: &str = "disbanded";
 /// The word of a refusal to act on a group the network closes
 /// ([`GroupService::is_group_banned`]).
 pub const ERR_GROUP_BANNED: &str = "group_banned";
+/// A put-off admission into a protected group could not ask the relays for
+/// the key of the invited (none connected): tried again later.
+pub const ERR_KEY_NOT_ASKED: &str = "group_pq_key_not_asked";
 
 /// The word of a refusal to join a group on a server this device does not
 /// have (a link whose relay is no server of mine), as the runtime says it
 /// of a peer address.
 pub const ERR_SERVER_UNKNOWN: &str = servers::ERR_SERVER_UNKNOWN;
 
-/// Members a private group can have: every key goes to each of them
-/// inside one event, and an event has a size limit.
+/// Members a private group can have. The limit of the product: it was
+/// what one event of the relay held when every envelope of a key rode
+/// beside its operation, and no longer follows from that (`crate::pages`:
+/// past one event the envelopes go in pages); it can be raised without a
+/// change of the wire.
 pub const MAX_PRIVATE_MEMBERS: usize = 300;
+/// The refusal of a note that would carry a key the journal calls hybrid
+/// in a NIP-44 wrap (`GroupService::dm_keys`).
+pub const KEY_WRAP_CLASSICAL: &str = "group_key_wrap_classical";
+/// What the builder of a wrap answers to a note that does not fit one
+/// event, in either form of the wrap (`messenger_dm::wrap`, from
+/// `messenger_giftwrap::SealError::TooLong`: a rumor over
+/// `messenger_giftwrap::MAX_RUMOR_BYTES`).
+pub const WRAP_TOO_LONG: &str = "message is too long";
+/// The refusal of an admission whose welcome would not fit its wrap where
+/// it cannot go without the journal (`GroupService::welcome_fits`): the
+/// manager's approval of a request, the admission of an invited person who
+/// accepted. Its own word, not the builder's `WRAP_TOO_LONG`, which is
+/// what the composer hears of a long message.
+pub const WELCOME_TOO_LONG: &str = "group_welcome_too_long";
+
+/// Whether the envelopes of a key go to nobody but its author.
+fn sealed_to_me_alone(envelopes: &[SecretEnvelope], me: &PubKey) -> bool {
+    envelopes.iter().all(|e| &e.to == me)
+}
+
+/// Pages of key envelopes one group asks for at a time
+/// (`GroupService::pages_wanted`).
+pub const MAX_PAGE_WANTS: usize = 8;
+
+/// A page of key envelopes this device needs: the event to ask the relay
+/// for, the operation that names it and its place in that list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageWant {
+    /// The id of the event of the page.
+    pub id: String,
+    /// The key its envelope brings.
+    pub key: KeyId,
+    pub op: OpId,
+    pub index: usize,
+}
 
 /// What an action or an arrival leads to.
 #[derive(Debug, Default)]
@@ -89,6 +132,34 @@ pub struct Outcome {
     /// parent of an operation that waits for it): the runtime asks the
     /// relay for the journal again (`GroupService::journal_missing`).
     pub gaps: Vec<String>,
+    /// Groups a key of which this device is to take from a page of
+    /// envelopes it has not got: the runtime asks the relay for the page
+    /// by its id (`GroupService::pages_wanted`).
+    pub pages: Vec<String>,
+    /// Groups a key of which is missing on this device (its envelope
+    /// never came or does not open): once the pages have had their time
+    /// the runtime comes back to ask the members for it
+    /// (`GroupService::request_keys`).
+    pub keys: Vec<String>,
+    /// Somebody came into a group or went out of it: the runtime follows
+    /// the profiles and the key records of the members as they now are.
+    pub members: bool,
+    /// Accepted invitations of a protected group taken under the gate of
+    /// the ingress while this device held no post-quantum key of the
+    /// invited: the runtime lets them in out of the gate, after a look for
+    /// the key (`GroupService::admit_accepted`).
+    pub admit: Vec<(String, PubKey)>,
+    /// Groups a key of which waits here for the word of the relays about
+    /// somebody it is to go to — no envelope for them in its operation,
+    /// no answer to their request, no delivery (`crate::pq`,
+    /// `GroupService::serve_owed`): the runtime comes back to the care of
+    /// the key (`GroupService::maintain`) on a timer that grows, and at
+    /// once when the word came.
+    pub waits: Vec<String>,
+    /// Keys owed that a note of `publish` hands over: once the notes are
+    /// queued the host says so (`GroupService::owed_handed`), and only
+    /// then are they owed no more.
+    pub handed: Vec<crate::pq::Handed>,
 }
 
 impl Outcome {
@@ -108,6 +179,28 @@ impl Outcome {
                 self.gaps.push(g);
             }
         }
+        for g in other.pages {
+            if !self.pages.contains(&g) {
+                self.pages.push(g);
+            }
+        }
+        for g in other.keys {
+            if !self.keys.contains(&g) {
+                self.keys.push(g);
+            }
+        }
+        self.members |= other.members;
+        for a in other.admit {
+            if !self.admit.contains(&a) {
+                self.admit.push(a);
+            }
+        }
+        for g in other.waits {
+            if !self.waits.contains(&g) {
+                self.waits.push(g);
+            }
+        }
+        self.handed.append(&mut other.handed);
     }
 }
 
@@ -287,10 +380,35 @@ pub struct GroupService {
     /// The journal (its length, the version of its state) the marks of
     /// moderation of each group were last read against (`marks_follow_log`).
     pub(crate) marks_seen: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+    /// The pages of key envelopes that hold something for me, by group,
+    /// with the journal they were read from (its length, the version of
+    /// its state, its current key, whose device this is): the journal is
+    /// replayed for them once per change of it (`paged_keys`).
+    paged: Arc<std::sync::Mutex<HashMap<String, Paged>>>,
+    /// Pages that came and were of no use (not what the operation named,
+    /// no envelope for me, an envelope that does not open or holds
+    /// another key): the id is the author's word for good, another copy
+    /// would be the same bytes, so they are not asked for again while the
+    /// process lives.
+    pub(crate) dead_pages: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Where the post-quantum keys come from (`crate::pq::GroupPq`);
+    /// without one nothing is ever hybrid.
+    pub(crate) pq: Arc<std::sync::Mutex<Option<Arc<dyn crate::pq::GroupPq>>>>,
+    /// What the post-quantum care keeps while the process lives.
+    pub(crate) pq_mem: Arc<std::sync::Mutex<crate::pq::PqMem>>,
+    /// One change of a list of keys owed at a time (`change_owed`).
+    pub(crate) owed_lock: Arc<Mutex<()>>,
     signer: Arc<std::sync::Mutex<Option<Keys>>>,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     call_sink: Arc<std::sync::Mutex<Option<Arc<dyn GroupCallSink>>>>,
 }
+
+/// The journal a list of pages was read from: its length, the version of
+/// its state, its current key, and whose device this is.
+type PagedMark = (usize, u64, Option<KeyId>, PubKey);
+/// The pages that hold a key for me in one group, and the journal they
+/// were read from.
+type Paged = (PagedMark, Vec<PageWant>);
 
 /// The log of a group as this device keeps it, or none. An operation
 /// stored here that this build cannot read (`keep_op_ahead`) is passed
@@ -459,6 +577,11 @@ impl GroupService {
             logs: Arc::default(),
             lined: Arc::default(),
             marks_seen: Arc::default(),
+            paged: Arc::default(),
+            dead_pages: Arc::default(),
+            pq: Arc::default(),
+            pq_mem: Arc::default(),
+            owed_lock: Arc::default(),
             signer: Arc::default(),
             locks: Arc::default(),
             call_sink: Arc::default(),
@@ -813,6 +936,16 @@ impl GroupService {
         Ok(repo::ops(&self.store, group_id).await?.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
     }
 
+    /// One operation of the journal as it was signed, by its id.
+    pub(crate) async fn signed_op(&self, group_id: &str, id: &OpId) -> Result<Option<Event>> {
+        for signed in self.signed_ops(group_id).await? {
+            if wire::verify_op(&signed, group_id).is_ok_and(|op| &op.id() == id) {
+                return Ok(serde_json::from_value(signed).ok());
+            }
+        }
+        Ok(None)
+    }
+
     /// Bring the cached row in line with the log.
     pub(crate) async fn refresh_row(&self, group_id: &str, me: &PubKey, membership: Option<&str>) -> Result<Option<GroupRow>> {
         let Some(mut row) = repo::get(&self.store, group_id).await? else { return Ok(None) };
@@ -876,7 +1009,16 @@ impl GroupService {
         }
     }
 
+    /// The group of `row` as the page shows it. Boxed: a view reads the
+    /// log, the requests, the link and the counts of a group (near 3 KB of
+    /// future), and the list, a group and the faces the groups vouch for
+    /// await it on the way to a command of the app on the bridge thread of
+    /// Android (`command_futures` of the app).
     async fn view_of(&self, row: GroupRow, me: &PubKey) -> Result<GroupView> {
+        Box::pin(self.view_built(row, me)).await
+    }
+
+    async fn view_built(&self, row: GroupRow, me: &PubKey) -> Result<GroupView> {
         let log = self.log(&row.id).await?;
         let state: Option<&GroupState> = log.as_ref().map(|l| l.state());
         let joined = row.membership == MEMBERSHIP_JOINED;
@@ -1201,7 +1343,25 @@ impl GroupService {
             return Ok(vec![]);
         }
         let peer = DmPeer::on(to.clone(), server);
-        let w = wrap_as(keys, &peer, &content, self.now(), None, wake)?;
+        // Sealed by the service of the direct messages, as every wrap of
+        // the app is: a copy whose receiver has a post-quantum key on
+        // this device is the hybrid wrap, and nothing makes it a NIP-44
+        // one (`DmService::wrap_as`, internal/messenger-wire.md §0).
+        let w = if self_copy || to == &me_of(keys) {
+            self.dm.wrap_as(keys, &peer, &content, self.now(), None, wake).await?
+        } else {
+            // Only the copy of the receiver leaves. The builder makes my
+            // own all the same, and through the service it would be
+            // sealed to the key of my account and, on a device that
+            // cannot open such a wrap, named among the wraps that wait
+            // for the secret (`pq_pending::put_mine`) — a wrap no relay
+            // will ever bring. So the service is asked for the key of
+            // the receiver alone, and the copy that is dropped below is
+            // built with none and named nowhere. (Its size is no reason
+            // any more: both forms hold the same.)
+            let seal = self.dm.seal_to(keys, &peer, Ask::Held).await?;
+            wrap_as_to(keys, &peer, &content, self.now(), None, wake, &SealTo { peer: seal.peer, me: None })?
+        };
         let mut out = vec![self.dm.route_to_peer(&peer, w.to_peer).await?];
         if self_copy {
             if let Some(event) = w.to_self {
@@ -1209,6 +1369,62 @@ impl GroupService {
             }
         }
         Ok(out)
+    }
+
+    /// The rule «silence is not no record» for a note of a group that a
+    /// person's action sends to `to` — an invitation, the welcome of an
+    /// admission (a request to be let in asks the same of every manager
+    /// it goes to, `open_link`): under NIP-44 only on the word of the
+    /// relays about `to`
+    /// and about my own account (`DmService::seal_for_note`; the refusals
+    /// `pq_peer_key_unknown`, `pq_own_key_unknown`). Asked before anything
+    /// of the action is kept; the note itself is then built from what is
+    /// held (`dm_on`). Under the gate of the ingress nothing waits and
+    /// nothing is refused.
+    async fn word_for(&self, keys: &Keys, group_id: &str, to: &PubKey) -> Result<()> {
+        let server = self.server_of(group_id).await?;
+        self.dm.seal_for_note(keys, &DmPeer::on(to.clone(), server.as_deref())).await.map(|_| ())
+    }
+
+    /// A note that hands over keys of the group — a welcome, `group.keys`,
+    /// the answer to a request: `dm` to `to` alone. When one of `handed`
+    /// is a key the journal calls hybrid, the note leaves in a hybrid
+    /// wrap or not at all: this device holds a post-quantum key of `to`
+    /// (`DmService::seal_to`, the very answer the wrap is sealed by), or
+    /// the note is refused (`KEY_WRAP_CLASSICAL`). `keys_for` leaves such
+    /// a key out for a receiver without one, so the refusal guards that
+    /// rule and is no path of its own: a key that left its author under
+    /// hybrid seals alone never leaves this device under a classical one.
+    ///
+    /// And no key of a group, whatever the journal calls it, leaves in a
+    /// wrap sealed by «no key held» alone ([`Self::key_note_word`], round
+    /// 8 of row 138): the note is refused when this device has neither a
+    /// key of `to` nor the word of the relays that they have no record.
+    /// Every note with keys is built here, so this is the one place the
+    /// rule is kept; a caller that can wait asks first and waits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dm_keys(
+        &self,
+        keys: &Keys,
+        group_id: &str,
+        log: &OpLog,
+        to: &PubKey,
+        handed: &[GroupKey],
+        content: String,
+        wake: Wake,
+    ) -> Result<Vec<Outbound>> {
+        let server = self.server_of(group_id).await?;
+        if !handed.is_empty() {
+            self.key_note_word(group_id, to, &me_of(keys)).await?;
+        }
+        let announced = log.announced_keys();
+        if handed.iter().any(|k| announced.get(&k.id()).copied().unwrap_or(false)) {
+            let peer = DmPeer::on(to.clone(), server.as_deref());
+            if self.dm.seal_to(keys, &peer, Ask::Held).await?.peer.is_none() {
+                return Err(MessengerError::Invalid(KEY_WRAP_CLASSICAL.into()));
+            }
+        }
+        self.dm_on(keys, server.as_deref(), to, content, false, wake).await
     }
 
     /// The private server group `group_id` lives on; `None` for the home
@@ -1298,6 +1514,13 @@ impl GroupService {
         // as it comes (a relay serves them newest first, the chain among
         // them, and holds what waits for a key).
         let mut older: Vec<GroupKey> = self.all_keys(group_id).await?.into_iter().filter(|k| k.id() != key.id()).collect();
+        // A key the journal calls hybrid is chained only under a current
+        // key that is hybrid too: under one that went out in classical
+        // envelopes it would be open to whoever opens those.
+        if !s.key_hybrid {
+            let announced = log.announced_keys();
+            older.retain(|k| !announced.get(&k.id()).copied().unwrap_or(false));
+        }
         if !older.is_empty() {
             let skip = older.len().saturating_sub(wire::MAX_CHAIN_KEYS);
             older.drain(..skip);
@@ -1488,7 +1711,27 @@ impl GroupService {
         }
         let mut secret: Option<Vec<u8>> = None;
         let mut new_key: Option<GroupKey> = None;
-        if before.requires_key(&op.body) {
+        // A protected key is not handed to a newcomer who has no
+        // post-quantum key: in a group that shows its history the
+        // admission would leave them to the welcome, a classical seal for
+        // them, so it brings a new key instead, whose envelopes are mixed
+        // and whose operation says nothing of hybrid — the mark goes off
+        // for everybody by the journal (`crate::pq`). Their envelope of
+        // that key is the classical one only on the word of the relays
+        // that they have no record (`envelopes_for`); an admission a
+        // person makes has that word before it comes here (`word_for`).
+        let unprotects = match &op.body {
+            OpBody::Admit { who } => {
+                before.kind == GroupKind::Private
+                    && before.key_hybrid
+                    && !before.requires_key(&op.body)
+                    && before.role_of(&me).is_some_and(Role::is_manager)
+                    && !before.is_member(who)
+                    && self.pq_word(group_id, who, &me).await? != crate::pq::Word::Key
+            }
+            _ => false,
+        };
+        if before.requires_key(&op.body) || unprotects {
             if !before.role_of(&me).is_some_and(Role::is_manager) {
                 return Err(rejection(Rejection::NotPermitted));
             }
@@ -1517,19 +1760,50 @@ impl GroupService {
         }
 
         let mut envelopes: Vec<SecretEnvelope> = Vec::new();
-        if let Some(bytes) = &secret {
-            for holder in after.key_holders() {
-                envelopes.push(wire::envelope_for(keys, &holder, bytes)?);
+        // The holders the key is not sealed to in this operation: the
+        // relays have not said whether they have a key record.
+        let mut waiting: Vec<PubKey> = Vec::new();
+        if let (Some(bytes), Some(announced)) = (&secret, &op.key) {
+            let context = wire::EnvelopeContext { group_id: group_id.to_string(), key: announced.clone(), author: me.clone() };
+            let (sealed, all_hybrid, unknown) = self.envelopes_for(keys, &context, &after.key_holders(), bytes, after.kind == GroupKind::Private).await?;
+            envelopes = sealed;
+            waiting = unknown;
+            // The key goes to nobody but its author (a group of one, my
+            // own envelope for my other devices): the operation says
+            // nothing, and is the one a build of before reads — the mark
+            // starts with the second holder (`crate::pq`).
+            let alone = sealed_to_me_alone(&envelopes, &me);
+            if all_hybrid && !alone {
+                // Every holder got a hybrid envelope: the operation says
+                // so, and is then another operation than the one checked
+                // above (`Op::hybrid`, its version): checked again.
+                op = op.with_hybrid(true);
+                log.check(&op).map_err(rejection)?;
             }
         }
-        let signed = wire::sign_op(keys, &op)?;
-        let sealed = wire::seal_op_all(group_id, &sealing, &signed, envelopes, keys)?;
+        // One event while the envelopes fit it, as ever; pages past that,
+        // named in the operation, which is then another operation than
+        // the one checked above (`Op::pages`, its version): checked again.
+        let sealed = crate::pages::seal_operation(keys, group_id, &sealing, op, envelopes)?;
+        if sealed.pages > 0 {
+            log.check(&sealed.op).map_err(rejection)?;
+        }
+        let crate::pages::Sealed { op, signed, events: sealed, .. } = sealed;
         if let Some(k) = &new_key {
             self.keep_key(group_id, k).await?;
         }
         self.keep_op(&op, &serde_json::to_value(&signed)?).await?;
 
+        // The pages go first and the operation after them: all of it is
+        // queued as one (`Outbox::enqueue_all`).
         let mut outcome = Outcome { publish: Self::scoped_all(group_id, sealed), ..Default::default() };
+        // The key is owed to the holders it was not sealed to: handed
+        // over in a gift wrap when the word about them came
+        // (`serve_owed`), and the host comes back for that.
+        if let (Some(key), false) = (&op.key, waiting.is_empty()) {
+            self.owe_keys(group_id, std::slice::from_ref(key), &waiting).await?;
+            outcome.waits.push(group_id.to_string());
+        }
         if let (OpBody::RotateLink { .. }, Some(new)) = (&op.body, &new_key) {
             // Whoever comes by the new link reads the group from its start.
             let mut older: Vec<GroupKey> = self.all_keys(group_id).await?.into_iter().filter(|k| k.id() != new.id()).collect();
@@ -1557,23 +1831,269 @@ impl GroupService {
         outcome.events.push(Self::updated(group_id));
         outcome.resubscribe = matches!(op.body, OpBody::Leave | OpBody::Disband | OpBody::Join);
         if changes_members(&op.body) {
+            outcome.members = true;
             if let Some(sink) = self.call_sink() {
                 sink.on_members_changed(group_id).await;
             }
         }
+        // The mark of the group may have moved with my operation.
+        self.pq_follow(group_id, &me, false, &mut outcome).await?;
         Ok((op, outcome))
     }
 
+    /// The secret of an operation of mine (a new key, a new link) sealed
+    /// for those who are to hold it: the envelopes, whether every holder
+    /// got a hybrid one, and the holders who got none.
+    ///
+    /// With `hybrid` (a private group), by what this device knows of each
+    /// holder (`crate::pq::Word`):
+    ///
+    /// - a post-quantum key of theirs is held: the hybrid envelope
+    ///   (`wire::hybrid_envelope_for`, under `context`) — never the
+    ///   classical one, whatever a relay says of their record now, and a
+    ///   hybrid seal that fails is the failure of the operation, never a
+    ///   classical envelope in its place;
+    /// - the relays said they have no key record, a whole answer within
+    ///   its hour (`GroupPq::no_record`): the classical one
+    ///   (`wire::envelope_for`, NIP-44 from me);
+    /// - neither: **no envelope**. Silence is not «no record» (row 138 of
+    ///   §11 of internal/pq-plan.md, round 7): a relay that is connected
+    ///   and says nothing of a member read as «no key», and the key went
+    ///   to them under NIP-44. The word is wanted from now on
+    ///   (`GroupPq::word_wanted`), the caller keeps the key as owed to
+    ///   them (`owe_keys`), and it is handed over in a gift wrap when the
+    ///   word came (`serve_owed`). The operation itself is never held
+    ///   back: a key that follows a removal leaves with whatever is known.
+    ///
+    /// The keys this device does not hold are asked of the relays of the
+    /// group once before (`GroupPq::ensure`: bounded, and once in a while
+    /// for each; behind the caller under the gate of the ingress), and a
+    /// whole answer to that look is the word about each of them it found
+    /// nothing of. An operation that left somebody without an envelope
+    /// says nothing of hybrid: the key is not protected for the journal,
+    /// so it may go to them classically later, when the word is «none».
+    ///
+    /// Without `hybrid` (a public group, whose key is its link, handed
+    /// around in the open) and without a source of keys every envelope is
+    /// the classical one.
+    ///
+    /// Whatever comes out of here is cut into pages or not by its size
+    /// alone (`crate::pages::seal_operation`), and read by its first byte
+    /// (`wire::open_envelope_of`).
+    pub(crate) async fn envelopes_for(
+        &self,
+        keys: &Keys,
+        context: &wire::EnvelopeContext,
+        holders: &[PubKey],
+        secret: &[u8],
+        hybrid: bool,
+    ) -> Result<(Vec<SecretEnvelope>, bool, Vec<PubKey>)> {
+        let Some(pq) = self.pq().filter(|_| hybrid) else {
+            let sealed: Result<Vec<SecretEnvelope>> = holders.iter().map(|holder| wire::envelope_for(keys, holder, secret)).collect();
+            return Ok((sealed?, false, Vec::new()));
+        };
+        let me = me_of(keys);
+        let mut kems = Vec::with_capacity(holders.len());
+        let mut unknown: Vec<PubKey> = Vec::new();
+        for holder in holders {
+            let kem = pq.key_of(holder, &me).await?;
+            if kem.is_none() {
+                unknown.push(holder.clone());
+            }
+            kems.push(kem);
+        }
+        let server = if unknown.is_empty() { None } else { self.server_of(&context.group_id).await? };
+        if !unknown.is_empty() {
+            // Behind the caller under the gate of the ingress: the holders
+            // whose key is not held go by the word there is now.
+            self.pq_ensure(&pq, &unknown, server.as_deref(), &me).await;
+            for (holder, kem) in holders.iter().zip(kems.iter_mut()) {
+                if kem.is_none() {
+                    *kem = pq.key_of(holder, &me).await?;
+                }
+            }
+        }
+        let mut all = !holders.is_empty();
+        let mut out = Vec::with_capacity(holders.len());
+        let mut waiting: Vec<PubKey> = Vec::new();
+        for (holder, kem) in holders.iter().zip(&kems) {
+            match kem {
+                Some(kem) => out.push(wire::hybrid_envelope_for(holder, kem, context, secret)?),
+                None => {
+                    all = false;
+                    if pq.no_record(holder, server.as_deref(), &me).await? {
+                        out.push(wire::envelope_for(keys, holder, secret)?);
+                    } else {
+                        pq.word_wanted(holder, server.as_deref(), &me);
+                        waiting.push(holder.clone());
+                    }
+                }
+            }
+        }
+        Ok((out, all, waiting))
+    }
+
+    /// The pages of key envelopes this device needs now, at most
+    /// `MAX_PAGE_WANTS`: read from the journal, kept nowhere.
+    ///
+    /// A page is needed when the journal here holds, applied, an
+    /// operation that names pages and announced a key I was to get (I was
+    /// a member right after it); that key is not on this device; and the
+    /// key is needed — it is the one the journal calls current, or events
+    /// of the group wait for it. So: one page per change of key that I
+    /// follow by myself; none for a key that a welcome, a delivery or the
+    /// archive brought; none of an operation the journal refused or that
+    /// still waits for a parent; none when I am out of the group.
+    pub(crate) async fn page_wants(&self, group_id: &str, me: &PubKey) -> Result<Vec<PageWant>> {
+        let paged = self.paged_keys(group_id, me).await?;
+        if paged.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(row) = repo::get(&self.store, group_id).await? else { return Ok(Vec::new()) };
+        if !matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING | MEMBERSHIP_STALE) {
+            return Ok(Vec::new());
+        }
+        let mut needed: HashSet<String> = repo::pending_buckets(&self.store, group_id).await?.into_iter().collect();
+        if let Some(current) = self.logs.lock().await.get(group_id).and_then(|l| l.state().current_key.clone()) {
+            needed.insert(current.0);
+        }
+        // A page whose envelope for me lies here until the secret of the
+        // account opens it (`keep_envelope`) has been read: another copy
+        // would be the same bytes.
+        let kept = self.kept_ops(group_id).await?;
+        let mut out: Vec<PageWant> = Vec::new();
+        for want in paged {
+            if out.len() >= MAX_PAGE_WANTS {
+                break;
+            }
+            if !needed.contains(&want.key.0)
+                || out.iter().any(|w| w.id == want.id)
+                || kept.contains(&want.op.0)
+                || self.dead_pages.lock().unwrap().contains(&want.id)
+            {
+                continue;
+            }
+            if self.key(group_id, &want.key).await?.is_some() {
+                continue;
+            }
+            out.push(want);
+        }
+        Ok(out)
+    }
+
+    /// The pages that hold a key for me by the journal of the group
+    /// (`OpLog::pages_of`), whether I have the key or not. The journal is
+    /// replayed for it once per change of it.
+    async fn paged_keys(&self, group_id: &str, me: &PubKey) -> Result<Vec<PageWant>> {
+        let mut logs = self.logs.lock().await;
+        if !logs.contains_key(group_id) {
+            let Some(log) = load_log(&self.store, group_id).await? else { return Ok(Vec::new()) };
+            logs.insert(group_id.to_string(), log);
+        }
+        let Some(log) = logs.get(group_id) else { return Ok(Vec::new()) };
+        let mark: PagedMark = (log.len(), log.state().version, log.state().current_key.clone(), me.clone());
+        if let Some((seen, pages)) = self.paged.lock().unwrap().get(group_id) {
+            if *seen == mark {
+                return Ok(pages.clone());
+            }
+        }
+        let pages: Vec<PageWant> = log
+            .pages_of(me)
+            .into_iter()
+            .filter_map(|(op, index)| Some(PageWant { id: op.pages.get(index)?.id.clone(), key: op.key.clone()?, op: op.id(), index }))
+            .collect();
+        self.paged.lock().unwrap().insert(group_id.to_string(), (mark, pages.clone()));
+        Ok(pages)
+    }
+
+    /// The ids of the events of the pages this device needs now
+    /// (`page_wants`), for the runtime to ask the group's relay for. Empty
+    /// without a session.
+    pub async fn pages_wanted(&self, group_id: &str) -> Result<Vec<String>> {
+        let Some(keys) = self.signer() else { return Ok(Vec::new()) };
+        if self.is_group_banned(group_id).await? {
+            return Ok(Vec::new());
+        }
+        Ok(self.page_wants(group_id, &me_of(&keys)).await?.into_iter().map(|w| w.id).collect())
+    }
+
+    /// The group is told to the runtime when it needs a page.
+    pub(crate) async fn note_pages(&self, group_id: &str, me: &PubKey, out: &mut Outcome) -> Result<()> {
+        if !out.pages.iter().any(|g| g == group_id) && !self.page_wants(group_id, me).await?.is_empty() {
+            out.pages.push(group_id.to_string());
+        }
+        Ok(())
+    }
+
     /// The welcome for someone who was just admitted.
+    ///
+    /// It goes in a gift wrap (`dm_keys`), which is one event and holds
+    /// what one event holds, the same in both of its forms
+    /// (`messenger_giftwrap::MAX_RUMOR_BYTES`, internal/messenger-wire.md
+    /// §0, «Размер»): a welcome with the journal of some 64 operations is
+    /// the last that fits, and the builder of the wrap is the one that
+    /// says so (`WRAP_TOO_LONG`) — nothing here counts bytes. A welcome
+    /// that does not fit goes without the journal instead
+    /// (`journal_on_relay`) where its reader can take the journal from
+    /// the relay ([`Self::reads_the_relay`]); where they cannot, the
+    /// refusal stands.
+    ///
+    /// A welcome hands over the keys of the group, the link of a public
+    /// one and the journal: it leaves by the word about `to` alone
+    /// ([`Self::key_note_word`]), whatever it carries of these.
     pub(crate) async fn welcome(&self, keys: &Keys, group_id: &str, to: &PubKey) -> Result<Vec<Outbound>> {
-        let body = self.welcome_body(group_id, wire::WELCOME_CARRIES_JOURNAL).await?;
-        self.dm(keys, group_id, to, wire::dm_envelope(wire::T_WELCOME, &body)?, false, Wake::Peer).await
+        let me = me_of(keys);
+        self.key_note_word(group_id, to, &me).await?;
+        let body = self.welcome_body(group_id, wire::WELCOME_CARRIES_JOURNAL, to, &me).await?;
+        let log = self.need_log(group_id).await?;
+        let handed = wire::decode_keys(&body.keys);
+        let sent = self.dm_keys(keys, group_id, &log, to, &handed, wire::dm_envelope(wire::T_WELCOME, &body)?, Wake::Peer).await;
+        match sent {
+            Err(MessengerError::Invalid(why)) if why == WRAP_TOO_LONG && !body.journal_on_relay && self.reads_the_relay(group_id, &log, to, &me).await? => {
+                let body = self.welcome_body(group_id, false, to, &me).await?;
+                let handed = wire::decode_keys(&body.keys);
+                self.dm_keys(keys, group_id, &log, to, &handed, wire::dm_envelope(wire::T_WELCOME, &body)?, Wake::Peer).await
+            }
+            sent => sent,
+        }
+    }
+
+    /// Whether `to` can read the journal of the group from the relay with
+    /// what a welcome without it brings — the words of the journal there
+    /// are sealed with the key of their day:
+    ///
+    /// - I can: my devices have the keys from the archive.
+    /// - Anybody in a public group: its link gives the keys.
+    /// - A newcomer of a private group that shows its history, when every
+    ///   key goes to them. Not when some are kept back (`keys_for`: the
+    ///   keys the journal calls hybrid, from somebody without a
+    ///   post-quantum key): what was written under those is closed to
+    ///   them, the operation that admits them included.
+    /// - Nobody else in a private group that closes its history: a
+    ///   newcomer gets the current key alone, and the journal before them
+    ///   is theirs from the welcome only.
+    async fn reads_the_relay(&self, group_id: &str, log: &OpLog, to: &PubKey, me: &PubKey) -> Result<bool> {
+        let s = log.state();
+        if to == me || s.kind == GroupKind::Public {
+            return Ok(true);
+        }
+        if !s.history_for_new {
+            return Ok(false);
+        }
+        let held = self.all_keys(group_id).await?;
+        let all = held.len();
+        Ok(self.keys_for(group_id, log, held, to, me).await?.len() == all)
     }
 
     /// What a welcome says: the keys, the link of a public group, and the
     /// journal — or, without `carries_journal`, the word that the journal
     /// is on the relay (`KIND_GROUP_JOURNAL`) and the epoch of the link.
-    pub(crate) async fn welcome_body(&self, group_id: &str, carries_journal: bool) -> Result<wire::Welcome> {
+    ///
+    /// The keys are those `to` may be handed in a gift wrap
+    /// (`keys_for`): one the journal calls hybrid stays out of the
+    /// welcome of somebody whose post-quantum key this device does not
+    /// hold.
+    pub(crate) async fn welcome_body(&self, group_id: &str, carries_journal: bool, to: &PubKey, me: &PubKey) -> Result<wire::Welcome> {
         // A welcome hands over the journal and the keys: nobody is brought
         // into a group the network closes.
         self.refuse_banned(group_id).await?;
@@ -1589,6 +2109,7 @@ impl GroupService {
                 None => vec![],
             }
         };
+        let held = self.keys_for(group_id, &log, held, to, me).await?;
         Ok(wire::Welcome {
             group_id: group_id.to_string(),
             relay: row.relay_url,
@@ -1602,6 +2123,20 @@ impl GroupService {
             link_epoch: (!carries_journal).then_some(s.link_epoch),
             creator,
         })
+    }
+
+    /// Of `held`, the keys that may go to `to` in a gift wrap (a welcome,
+    /// a delivery of keys): all of them when this device holds a
+    /// post-quantum key of `to` (the wrap to them is the hybrid one,
+    /// `dm_keys`); otherwise those the journal does not call hybrid — a
+    /// key that left its author under hybrid seals alone is not sealed
+    /// classically here. The relays are asked once for a key not held.
+    pub(crate) async fn keys_for(&self, group_id: &str, log: &OpLog, held: Vec<GroupKey>, to: &PubKey, me: &PubKey) -> Result<Vec<GroupKey>> {
+        let announced = log.announced_keys();
+        if !held.iter().any(|k| announced.get(&k.id()).copied().unwrap_or(false)) || !self.pq_lacks(group_id, to, me).await? {
+            return Ok(held);
+        }
+        Ok(held.into_iter().filter(|k| !announced.get(&k.id()).copied().unwrap_or(false)).collect())
     }
 
     /// A group of mine whose journal is to come from the relay
@@ -1677,8 +2212,31 @@ impl GroupService {
     /// later — a new device of mine reads the newest window of my inbox
     /// only, so the snapshot of my relations names this welcome by its id
     /// and the new device fetches it by that id. The snapshot owes it.
-    pub(crate) async fn welcome_myself(&self, keys: &Keys, group_id: &str) -> Result<Vec<Outbound>> {
-        let out = self.welcome(keys, group_id, &me_of(keys)).await?;
+    ///
+    /// It carries the keys of the group, so it goes by the word about my
+    /// own account, as every note with keys does (`welcome`,
+    /// [`Self::key_note_word`]): hybrid to the key of the account when
+    /// one is known here, under NIP-44 when the home relays said in this
+    /// session that the account has no record. While they have said
+    /// nothing it is not made: nothing is published, no welcome is
+    /// named, the group is marked (`welcome_waits_key`) and told to the
+    /// host (`Outcome::waits`), and the care of the key sends the welcome
+    /// when the word came (`maintain`) — or the start of a later session
+    /// does ([`Self::welcomes_owed`]). Before round 8 of row 138 it left
+    /// under NIP-44 at once, with the key the creation had just withheld
+    /// from its own envelope.
+    pub(crate) async fn welcome_myself(&self, keys: &Keys, group_id: &str, outcome: &mut Outcome) -> Result<()> {
+        let mark = crate::pq::welcome_waits_key(group_id);
+        let out = match self.welcome(keys, group_id, &me_of(keys)).await {
+            Err(MessengerError::Invalid(code)) if code == messenger_dm::OWN_KEY_UNKNOWN => {
+                settings::set(&self.store, &mark, "1").await?;
+                if !outcome.waits.iter().any(|g| g == group_id) {
+                    outcome.waits.push(group_id.to_string());
+                }
+                return Ok(());
+            }
+            out => out?,
+        };
         let id = out.iter().find_map(|o| match o {
             Outbound::PublishToInbox { event, .. } | Outbound::PublishScoped { event, .. } | Outbound::PublishOwn { event } => Some(event.id.as_hex().to_string()),
             _ => None,
@@ -1687,22 +2245,25 @@ impl GroupService {
             repo::set_self_welcome(&self.store, group_id, &id).await?;
             self.dm.mark_relations_owed().await?;
         }
-        Ok(out)
+        settings::delete(&self.store, &mark).await?;
+        outcome.publish.extend(out);
+        Ok(())
     }
 
     /// The groups I am in that no welcome to myself names yet (joined by
-    /// an invitation or a request, or before this build kept the id): one
-    /// welcome each, once. One that cannot be made (a group the network
-    /// closes, a journal too big for one message) is left out alone.
-    pub async fn welcomes_owed(&self, keys: &Keys) -> Result<Vec<Outbound>> {
-        let mut out = Vec::new();
+    /// an invitation or a request, or before this build kept the id, or
+    /// one that waited for the word about my own account): one welcome
+    /// each, once. One that cannot be made (a group the network closes,
+    /// a journal too big for one message) is left out alone; one the
+    /// word is not there for waits (`welcome_myself`: `Outcome::waits`).
+    pub async fn welcomes_owed(&self, keys: &Keys) -> Result<Outcome> {
+        let mut out = Outcome::default();
         for g in repo::list(&self.store).await? {
             if g.membership != MEMBERSHIP_JOINED || repo::self_welcome(&self.store, &g.id).await?.is_some() {
                 continue;
             }
-            match self.welcome_myself(keys, &g.id).await {
-                Ok(o) => out.extend(o),
-                Err(e) => eprintln!("messenger groups: no welcome to myself for {}: {e}", &g.id[..8.min(g.id.len())]),
+            if let Err(e) = self.welcome_myself(keys, &g.id, &mut out).await {
+                eprintln!("messenger groups: no welcome to myself for {}: {e}", &g.id[..8.min(g.id.len())]);
             }
         }
         Ok(out)
@@ -1764,18 +2325,41 @@ impl GroupService {
                 self.keep_key(&group_id, &key).await?;
             }
         }
-        let signed = wire::sign_op(keys, &op)?;
         // My own envelope: my other devices learn the key from the log.
+        // A hybrid one when my account has a post-quantum key, and the
+        // operation says nothing of it: a key that went to nobody but
+        // its author makes no protected group, and the journal starts
+        // with an operation a build of before reads (`crate::pq`, the
+        // mark starts with the second holder).
+        let mut owes = false;
         let envelopes = match kind {
-            GroupKind::Private => vec![wire::envelope_for(keys, &me, key.as_bytes())?],
+            GroupKind::Private => {
+                let context = wire::EnvelopeContext { group_id: group_id.clone(), key: key.id(), author: me.clone() };
+                let (sealed, _, waiting) = self.envelopes_for(keys, &context, std::slice::from_ref(&me), key.as_bytes(), true).await?;
+                // Nothing is known of my own account yet: my other
+                // devices get the key when its home relays have said
+                // (`serve_owed`), and the welcome to myself, which
+                // carries the same key, waits for the same word below
+                // (`welcome_myself`).
+                if !waiting.is_empty() {
+                    self.owe_keys(&group_id, &[key.id()], &waiting).await?;
+                    owes = true;
+                }
+                sealed
+            }
             GroupKind::Public => vec![],
         };
+        let signed = wire::sign_op(keys, &op)?;
         let sealed = wire::seal_op_all(&group_id, &key, &signed, envelopes, keys)?;
         self.keep_op(&op, &serde_json::to_value(&signed)?).await?;
 
         let mut outcome = Outcome { publish: Self::scoped_all(&group_id, sealed), resubscribe: true, ..Default::default() };
-        // The welcome to myself is how my other devices get the group.
-        outcome.publish.extend(self.welcome_myself(keys, &group_id).await?);
+        if owes {
+            outcome.waits.push(group_id.clone());
+        }
+        // The welcome to myself is how my other devices get the group:
+        // by the word about my own account, or later.
+        self.welcome_myself(keys, &group_id, &mut outcome).await?;
         if let Some(ev) = self.system_line(&group_id, &op).await? {
             outcome.events.push(ev);
         }
@@ -1797,11 +2381,210 @@ impl GroupService {
         Ok(self.operate(keys, group_id, body).await?.1)
     }
 
-    /// Admit someone and send them the welcome.
+    /// An accepted invitation put off out of the gate of the ingress
+    /// (`Outcome::admit`): the welcome when somebody was faster, the
+    /// admission otherwise. Out of the gate the key of the invited is
+    /// looked for at once (`pq_lacks`), so a protected key goes on
+    /// unless they truly have none.
+    pub async fn admit_accepted(&self, keys: &Keys, group_id: &str, who: &PubKey) -> Result<Outcome> {
+        let mark = Self::put_off_mark(group_id, who);
+        let Some(log) = self.log(group_id).await? else {
+            settings::delete(&self.store, &mark).await?;
+            return Ok(Outcome::default());
+        };
+        if log.state().is_member(who) {
+            // Somebody was faster. Whether their welcome reached the
+            // invited is not known here, and this one is the only second
+            // try there is: it is sent, by the word of the relays about
+            // the invited as every note with keys is (`welcome`,
+            // `key_note_word`). Without the word it waits as an
+            // admission does — the mark stays, the task comes back on
+            // its timer, and the word is wanted meanwhile. Before round
+            // 8 of row 138 it left under NIP-44 at once.
+            return match self.welcome(keys, group_id, who).await {
+                Ok(publish) => Ok(Outcome { publish, ..Default::default() }),
+                Err(MessengerError::Invalid(code)) if code == messenger_dm::PEER_KEY_UNKNOWN || code == messenger_dm::OWN_KEY_UNKNOWN => {
+                    Err(MessengerError::Transport(ERR_KEY_NOT_ASKED.into()))
+                }
+                Err(_) => Ok(Outcome::default()),
+            };
+        }
+        // The invitation is looked at again (the second review of task 5б,
+        // F): still accepted and within its term, and its invited not let
+        // in and removed, nor banned, since.
+        if self.honoured(group_id, &log, who).await? {
+            settings::delete(&self.store, &mark).await?;
+            return Ok(Outcome::default());
+        }
+        // One look now, whatever was asked an hour ago (the second review
+        // of task 5б, G): the admission below takes what it finds.
+        let me = me_of(keys);
+        let s = log.state();
+        if let Some(pq) = self.pq().filter(|_| s.kind == GroupKind::Private && s.key_hybrid) {
+            if pq.key_of(who, &me).await?.is_none() {
+                let server = self.server_of(group_id).await?;
+                // Nothing asked (no relay yet): «no key» is no answer, and
+                // letting in now would bring a new key in mixed envelopes
+                // for somebody who may have one. The mark stays; the task
+                // asks again on its timer, and the sweep after the next
+                // catch-up too (the second re-review of the branch, 1; the
+                // fourth, F2).
+                if !pq.ensure_now(std::slice::from_ref(who), server.as_deref(), &me).await {
+                    return Err(MessengerError::Transport(ERR_KEY_NOT_ASKED.into()));
+                }
+            }
+        }
+        // The welcome carries keys of the group: by the word of the
+        // relays. Without it the admission waits as it does for a key not
+        // asked: the mark stays and the task asks again on its timer.
+        match self.word_for(keys, group_id, who).await {
+            Err(MessengerError::Invalid(code)) if code == messenger_dm::PEER_KEY_UNKNOWN || code == messenger_dm::OWN_KEY_UNKNOWN => {
+                return Err(MessengerError::Transport(ERR_KEY_NOT_ASKED.into()));
+            }
+            word => word?,
+        }
+        // Let in: the mark is taken off by the caller once what is to go
+        // out was handed on (`put_off_done`).
+        self.admit(keys, group_id, who).await
+    }
+
+    /// The admission of a put-off acceptance went out
+    /// ([`Self::admit_accepted`] and its outcome applied): its mark taken
+    /// off (the second re-review of the branch, 6).
+    pub async fn put_off_done(&self, group_id: &str, who: &PubKey) -> Result<()> {
+        settings::delete(&self.store, &Self::put_off_mark(group_id, who)).await
+    }
+
+    /// The mark of an acceptance of `who` to `group_id` whose admission
+    /// was put off out of the gate of the ingress (`Outcome::admit`): set
+    /// before the acceptance is kept, taken off once it is honoured. The
+    /// sweep of a session looks only at the marked (the review of the
+    /// branch, F8).
+    pub fn put_off_mark(group_id: &str, who: &PubKey) -> String {
+        repo::admit_put_off_key(group_id, who.as_hex())
+    }
+
+    /// The accepted invitations of private groups whose admission was put
+    /// off out of the gate of the ingress ([`Self::put_off_mark`]) and is
+    /// still to be honoured here: the invited is not in, was not let in
+    /// since the invitation and is banned neither by the group nor by the
+    /// network, the invitation is within its term, and I manage the group.
+    /// What such an admission lost with the process leaves: the runtime
+    /// lets them in at the start of a session (`admit_accepted`; the second
+    /// review of task 5б, E). Only the marked: an acceptance taken and
+    /// refused at once under the gate is not tried again (the review of
+    /// the branch, F8). A mark whose invitation ran out or was honoured is
+    /// taken off, and so is one whose invitation is no longer kept (the
+    /// third re-review of the branch, 9).
+    pub async fn accepted_waiting(&self, keys: &Keys) -> Result<Vec<(String, PubKey)>> {
+        let me = me_of(keys);
+        let now = self.now();
+        repo::forget_put_off_orphans(&self.store).await?;
+        let mut out = Vec::new();
+        for r in repo::invites(&self.store, "out", &["accepted"]).await? {
+            let Some(who) = PubKey::parse(&r.peer) else { continue };
+            if out.iter().any(|(g, p)| g == &r.group_id && p == &who) {
+                continue;
+            }
+            let mark = Self::put_off_mark(&r.group_id, &who);
+            if settings::get(&self.store, &mark).await?.is_none() {
+                continue;
+            }
+            if r.expires_at <= now {
+                if self.accepted_invite(&r.group_id, &who).await?.is_none() {
+                    settings::delete(&self.store, &mark).await?;
+                }
+                continue;
+            }
+            let joined = repo::get(&self.store, &r.group_id).await?.is_some_and(|g| g.membership == MEMBERSHIP_JOINED);
+            let Some(log) = self.log(&r.group_id).await?.filter(|_| joined) else { continue };
+            let s = log.state();
+            if !s.role_of(&me).is_some_and(Role::is_manager) {
+                continue;
+            }
+            if self.honoured(&r.group_id, &log, &who).await? {
+                settings::delete(&self.store, &mark).await?;
+                continue;
+            }
+            out.push((r.group_id.clone(), who));
+        }
+        Ok(out)
+    }
+
+    /// The accepted invitation of `who` to `group_id` within its term, the
+    /// latest.
+    async fn accepted_invite(&self, group_id: &str, who: &PubKey) -> Result<Option<repo::InviteRow>> {
+        let now = self.now();
+        Ok(repo::invites(&self.store, "out", &["accepted"])
+            .await?
+            .into_iter()
+            .filter(|r| r.group_id == group_id && r.peer == who.as_hex() && r.expires_at > now)
+            .max_by_key(|r| r.created_at))
+    }
+
+    /// Whether the accepted invitation of `who` is no longer to be
+    /// honoured by an admission: they are in, are banned by the group or
+    /// the network, or were let in (or joined) after the invitation was
+    /// made, whether they are still there or not.
+    async fn honoured(&self, group_id: &str, log: &OpLog, who: &PubKey) -> Result<bool> {
+        let s = log.state();
+        if s.is_member(who) || s.is_banned(who) || self.dm.is_banned(who).await? {
+            return Ok(true);
+        }
+        let Some(invite) = self.accepted_invite(group_id, who).await? else { return Ok(true) };
+        Ok(log.ordered().any(|op| {
+            op.created_at >= invite.created_at
+                && match &op.body {
+                    OpBody::Admit { who: w } => w == who,
+                    OpBody::Join => &op.author == who,
+                    _ => false,
+                }
+        }))
+    }
+
+    /// Admit someone and send them the welcome. The welcome goes by
+    /// the word of the relays about them (`welcome`), so the admission
+    /// is refused before its operation is made when that word is not
+    /// there (`pq_peer_key_unknown`): none is left in the journal with
+    /// its welcome impossible. Who can wait asks first (`word_for` in the
+    /// commands, `admit_accepted` out of the gate), and under the gate
+    /// such an acceptance is put off (`admits_out_of_the_gate`).
     pub(crate) async fn admit(&self, keys: &Keys, group_id: &str, who: &PubKey) -> Result<Outcome> {
+        self.key_note_word(group_id, who, &me_of(keys)).await?;
+        self.welcome_fits(keys, group_id, who).await?;
         let (_, mut outcome) = self.operate(keys, group_id, OpBody::Admit { who: who.clone() }).await?;
         outcome.publish.extend(self.welcome(keys, group_id, who).await?);
         Ok(outcome)
+    }
+
+    /// Before somebody is admitted: whether their welcome will fit its
+    /// wrap. It can fail only where a welcome too long for one event
+    /// cannot go without the journal ([`Self::reads_the_relay`]: a
+    /// private group that closes its history, or one that keeps keys
+    /// back from the newcomer): there the admission is refused before
+    /// its operation is made (`WRAP_TOO_LONG`), so that none is left in
+    /// the journal of this device alone, its welcome impossible. The
+    /// same for both forms of the wrap, and judged by the builder of the
+    /// wrap itself: the welcome of now with two operations more, the
+    /// admission and what it may bring with it, is built and thrown away.
+    /// The refusal is [`WELCOME_TOO_LONG`]; any other failure of the
+    /// building is told as it came.
+    async fn welcome_fits(&self, keys: &Keys, group_id: &str, who: &PubKey) -> Result<()> {
+        let me = me_of(keys);
+        let Some(log) = self.log(group_id).await? else { return Ok(()) };
+        if log.state().is_member(who) || self.reads_the_relay(group_id, &log, who, &me).await? {
+            return Ok(());
+        }
+        let mut body = self.welcome_body(group_id, wire::WELCOME_CARRIES_JOURNAL, who, &me).await?;
+        if let Some(last) = body.ops.last().cloned() {
+            body.ops.extend([last.clone(), last]);
+        }
+        let handed = wire::decode_keys(&body.keys);
+        match self.dm_keys(keys, group_id, &log, who, &handed, wire::dm_envelope(wire::T_WELCOME, &body)?, Wake::Peer).await {
+            Ok(_) => Ok(()),
+            Err(MessengerError::Invalid(why)) if why == WRAP_TOO_LONG => Err(MessengerError::Invalid(WELCOME_TOO_LONG.into())),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn invite(&self, keys: &Keys, group_id: &str, who: &PubKey) -> Result<(InviteView, Outcome)> {
@@ -1823,6 +2606,11 @@ impl GroupService {
         if self.dm.is_banned(who).await? {
             return Err(MessengerError::Invalid("peer_banned".into()));
         }
+        // The invitation tells the name, the picture and the relay of the
+        // group: it goes under NIP-44 only on the word of the relays, as a
+        // message does, and is refused before it is kept when that word
+        // is not there (`DmService::seal_for_note`).
+        self.word_for(keys, group_id, who).await?;
         let now = self.now();
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|e| MessengerError::Crypto(e.to_string()))?;
@@ -1951,9 +2739,19 @@ impl GroupService {
                 outcome.merge(self.try_join(keys, &link.group_id).await?);
             }
             _ => {
-                repo::upsert(&self.store, &row).await?;
                 let mut ask: Vec<PubKey> = vec![link.owner.clone()];
                 ask.extend(link.managers.iter().filter(|m| *m != &link.owner).cloned());
+                // The request tells who asks to be let into which group
+                // and carries the words typed with it: under NIP-44 only
+                // on the word of the relays about each of those asked, as
+                // an invitation (`word_for`). Asked before the group and
+                // the request are kept, by the server of the link (the
+                // group has no row here yet).
+                let server = self.server_of_relay(link.relay.as_str()).await?;
+                for manager in &ask {
+                    self.dm.seal_for_note(keys, &DmPeer::on(manager.clone(), server.as_deref())).await?;
+                }
+                repo::upsert(&self.store, &row).await?;
                 let body = wire::JoinRequest { group_id: link.group_id.clone(), note: note.chars().take(300).collect(), created_at: self.now() };
                 repo::put_request(
                     &self.store,
@@ -2018,8 +2816,8 @@ impl GroupService {
         let mut outcome = self.operate(keys, group_id, OpBody::Join).await?.1;
         // The link was opened here, not on my other devices: the welcome to
         // myself brings them the group, as it does at its creation (on the
-        // group's server, `dm`).
-        outcome.publish.extend(self.welcome_myself(keys, group_id).await?);
+        // group's server, `dm`), by the word about my own account.
+        self.welcome_myself(keys, group_id, &mut outcome).await?;
         Ok(outcome)
     }
 
@@ -2046,6 +2844,9 @@ impl GroupService {
             .await?
             .filter(|r| r.status == "pending")
             .ok_or_else(|| MessengerError::Invalid("group_request_unknown".into()))?;
+        // The welcome carries keys of the group: by the word of the
+        // relays, judged before the admission is made.
+        self.word_for(keys, group_id, requester).await?;
         let outcome = self.admit(keys, group_id, requester).await?;
         repo::put_request(&self.store, &repo::RequestRow { status: "approved".into(), ..req }).await?;
         Ok(outcome)
@@ -2123,6 +2924,7 @@ impl GroupService {
         repo::delete(&self.store, group_id).await?;
         self.forget_raw(group_id).await?;
         self.forget_log(group_id).await;
+        self.forget_pq(group_id).await;
         Ok(Outcome { events: vec![Self::updated(group_id)], resubscribe: true, ..Default::default() })
     }
 
@@ -2141,6 +2943,7 @@ impl GroupService {
         repo::forget_copy(&self.store, group_id).await?;
         self.forget_raw(group_id).await?;
         self.forget_log(group_id).await;
+        self.forget_pq(group_id).await;
         Ok(())
     }
 
@@ -2182,6 +2985,8 @@ impl GroupService {
                 self.forget_log(&group_id).await;
                 self.lined.lock().await.remove(&group_id);
                 self.marks_seen.lock().await.remove(&group_id);
+                self.paged.lock().unwrap().remove(&group_id);
+                self.forget_pq(&group_id).await;
             }
         }
         Ok(())
@@ -2216,6 +3021,18 @@ impl GroupService {
             self.drain(keys, group_id, &ctx, &mut outcome).await?;
             self.settle(keys, group_id, true, &ctx, &mut outcome).await?;
         }
+        // An envelope kept until the secret of the account opens it: the
+        // secret may have come since.
+        if matches!(row.membership.as_str(), MEMBERSHIP_JOINED | MEMBERSHIP_JOINING) {
+            let ctx = messenger_core::Context { my_pubkey: me.clone(), session_started_at: self.clock.now(), clock: self.clock.clone() };
+            self.retry_kept(keys, group_id, &ctx, &mut outcome).await?;
+        }
+        // A key of the group this device is to take from a page of
+        // envelopes it has not got: asked for again, the runtime having
+        // forgotten its asking with the session before. One that is
+        // missing whatever the pages: the members are asked in time.
+        self.note_pages(group_id, &me, &mut outcome).await?;
+        self.note_keys(group_id, &me, &mut outcome).await?;
         let Some(row) = repo::get(&self.store, group_id).await? else { return Ok(outcome) };
         if row.membership == MEMBERSHIP_JOINING {
             if !self.log(group_id).await?.is_some_and(|l| l.state().is_banned(&me)) {
@@ -2230,11 +3047,48 @@ impl GroupService {
             return Ok(outcome);
         }
         let Some(log) = self.log(group_id).await? else { return Ok(outcome) };
+        // The mark of the group as this device sees it, told when it
+        // changed. The hint it may leave for the care of the key is
+        // spent here.
+        self.pq_follow(group_id, &me, false, &mut outcome).await?;
+        outcome.maintain.retain(|g| g != group_id);
+        // A member whose copy of the key sat in a sync vault the nsec
+        // alone opens asks the managers for a new one.
+        self.tell_exposed(keys, group_id, &log, &me, &mut outcome).await?;
+        // The keys this device owes to holders it knew nothing of when
+        // it sealed them, or when they asked: handed over to those the
+        // word of the relays has come about.
+        self.serve_owed(keys, group_id, &log, &mut outcome).await?;
+        // The welcome to myself that waited for the word about my own
+        // account: sent when the word is there, unless one came from
+        // another device of mine meanwhile.
+        if self.welcome_waits(group_id).await? {
+            let mark = crate::pq::welcome_waits_key(group_id);
+            if repo::self_welcome(&self.store, group_id).await?.is_some() {
+                settings::delete(&self.store, &mark).await?;
+            } else if let Err(e) = self.welcome_myself(keys, group_id, &mut outcome).await {
+                // One that cannot be made is left to the start of a
+                // later session, as before (`welcomes_owed`).
+                outcome.notes.push(format!("group: no welcome to myself: {e}"));
+                settings::delete(&self.store, &mark).await?;
+            }
+        }
         if !log.state().role_of(&me).is_some_and(Role::is_manager) {
             return Ok(outcome);
         }
         match log.key_status().clone() {
-            KeyStatus::Good => Ok(outcome),
+            KeyStatus::Good => {
+                // Every holder has a post-quantum key and the current key
+                // of the group is not protected: a new one, sealed to
+                // each of them in a hybrid envelope (`upgrade_due`). The
+                // members whose key this device has not heard of are
+                // looked for first, once in a while.
+                self.look_for_missing(group_id, &me).await?;
+                if self.upgrade_due(group_id, &log, &me).await? {
+                    outcome.merge(self.operate(keys, group_id, OpBody::RotateKey).await?.1);
+                }
+                Ok(outcome)
+            }
             KeyStatus::Rotate => {
                 outcome.merge(self.operate(keys, group_id, OpBody::RotateKey).await?.1);
                 Ok(outcome)
@@ -2248,14 +3102,77 @@ impl GroupService {
                         None => vec![],
                     }
                 };
-                let body = wire::KeyDelivery { group_id: group_id.to_string(), keys: wire::encode_keys(&held) };
-                let content = wire::dm_envelope(wire::T_KEYS, &body)?;
+                // Nothing to hand over while this device waits for the
+                // key itself (its page of envelopes is on its way).
+                if held.is_empty() {
+                    return Ok(outcome);
+                }
+                // The delivery is a gift wrap: the hybrid one for whoever
+                // has a post-quantum key here, a classical seal for
+                // whoever the relays said has no key record. A protected
+                // key does not go under that: when one of those who lack
+                // the current key has no record, the group gets a new key
+                // in their stead, in mixed envelopes, and the mark goes
+                // off for everybody. Somebody of whom nothing is known —
+                // a relay that says nothing — gets nothing now and brings
+                // no new key: silence is not «no record». The word is
+                // wanted, and the host comes back here when it came
+                // (`Outcome::waits`); the journal goes on saying the key
+                // is theirs to get.
+                let mut classical: Vec<PubKey> = Vec::new();
+                let mut ready: Vec<PubKey> = Vec::new();
+                for who in &list {
+                    match self.pq_word(group_id, who, &me).await? {
+                        crate::pq::Word::Key => ready.push(who.clone()),
+                        crate::pq::Word::NoRecord if log.state().key_hybrid => classical.push(who.clone()),
+                        crate::pq::Word::NoRecord => ready.push(who.clone()),
+                        crate::pq::Word::Unknown => {
+                            if !outcome.waits.iter().any(|g| g == group_id) {
+                                outcome.waits.push(group_id.to_string());
+                            }
+                        }
+                    }
+                }
+                let list: Vec<PubKey> = list.into_iter().filter(|who| ready.contains(who) || classical.contains(who)).collect();
+                if !classical.is_empty() {
+                    let (op, rotated) = self.operate(keys, group_id, OpBody::RotateKey).await?;
+                    outcome.merge(rotated);
+                    // Those who came beside the protected key do not hold
+                    // it, and the operation above is sealed with it, as
+                    // every operation is with the key of before: they
+                    // could not read that the key changed. So they get
+                    // the new key in a wrap — it is no protected one —
+                    // and the operation once more, sealed with the key it
+                    // brings, which only they need.
+                    let (Some(new_id), Some(log)) = (&op.key, self.log(group_id).await?) else { return Ok(outcome) };
+                    let Some(new) = self.key(group_id, new_id).await? else { return Ok(outcome) };
+                    if let Some(event) = self.signed_op(group_id, &op.id()).await? {
+                        outcome.publish.push(Self::scoped(group_id, wire::seal_op(group_id, &new, &event, vec![], keys)?));
+                    }
+                    let held = if log.state().history_for_new { self.all_keys(group_id).await? } else { vec![new] };
+                    for who in list {
+                        outcome.publish.extend(self.deliver_keys(keys, group_id, &log, held.clone(), &who).await?);
+                    }
+                    return Ok(outcome);
+                }
                 for who in list {
-                    outcome.publish.extend(self.dm(keys, group_id, &who, content.clone(), false, Wake::Nobody).await?);
+                    outcome.publish.extend(self.deliver_keys(keys, group_id, &log, held.clone(), &who).await?);
                 }
                 Ok(outcome)
             }
         }
+    }
+
+    /// `group.keys` for `who`: of `held`, the keys that may go to them
+    /// (`keys_for`), in the wrap they may go in (`dm_keys`). Nothing when
+    /// none may.
+    async fn deliver_keys(&self, keys: &Keys, group_id: &str, log: &OpLog, held: Vec<GroupKey>, who: &PubKey) -> Result<Vec<Outbound>> {
+        let theirs = self.keys_for(group_id, log, held, who, &me_of(keys)).await?;
+        if theirs.is_empty() {
+            return Ok(vec![]);
+        }
+        let body = wire::KeyDelivery { group_id: group_id.to_string(), keys: wire::encode_keys(&theirs) };
+        self.dm_keys(keys, group_id, log, who, &theirs, wire::dm_envelope(wire::T_KEYS, &body)?, Wake::Nobody).await
     }
 
     /// Does someone who is no longer a member know the current key? Then
@@ -2557,8 +3474,8 @@ impl GroupService {
         let group_id = Self::group_of(&row.chat_id)?.to_string();
         let edit = Envelope::edit(message_id, text).with_format(format).with_kb(kb.as_ref());
         let (hidden, out) = self.prepare_message(keys, &group_id, edit, msgs::CT_EDIT, None, None, None).await?;
-        msgs::set_text(&self.store, message_id, text, format, hidden.created_at).await?;
-        self.dm.edit_keyboard(message_id, kb).await?;
+        // The text and its buttons in one write (`DmService::apply_edit`).
+        self.dm.apply_edit(message_id, text, format, hidden.created_at, kb).await?;
         // A new version: an approval of the old one no longer holds.
         let log = self.need_log(&group_id).await?;
         self.after_edit(&group_id, &log, &row, hidden.created_at).await?;

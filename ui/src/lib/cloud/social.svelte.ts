@@ -9,6 +9,8 @@
 // stay in Rust (`cloud_trustees_*`, `cloud_help_*`, `cloud_recover_*`,
 // `cloud_recovery_*`).
 
+import { toast } from '$lib/core/ui/toast.svelte';
+import type { TranslationKey } from '$lib/core/i18n';
 import {
   asCloudError,
   ALERTS_EVENT,
@@ -21,12 +23,16 @@ import {
   type CloudContact,
   type CloudError,
   type CloudHelpView,
+  type CloudLockSecret,
   type CloudRecovered,
+  type CloudRequestPhase,
   type CloudRequestView,
   type CloudRestoreSecret,
+  type CloudStaleReason,
   type CloudTrustee,
   type CloudTrusteeHealth,
   type CloudTrustees,
+  type CloudUnlocked,
 } from '$lib/cloud/api';
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -54,6 +60,7 @@ export type SocialErrorKey =
   | 'cloud_social_err_rk_not_issued'
   | 'cloud_social_err_not_set_up'
   | 'cloud_social_err_shares_not_acked'
+  | 'cloud_w_recovery_reissue_first'
   | 'cloud_help_err_bad_npub'
   | 'cloud_help_err_no_share'
   | 'cloud_help_err_no_request'
@@ -65,6 +72,8 @@ export type SocialErrorKey =
   | 'cloud_recover_err_frozen'
   | 'cloud_recover_err_not_collected'
   | 'cloud_recover_err_expired'
+  | 'cloud_recover_err_not_this_account'
+  | 'cloud_recover_err_not_this_lock'
   | 'cloud_err_rate_limited'
   | 'cloud_err_no_host'
   | 'cloud_err_locked'
@@ -78,6 +87,7 @@ const ERROR_KEYS: Record<string, SocialErrorKey> = {
   rk_not_issued: 'cloud_social_err_rk_not_issued',
   not_set_up: 'cloud_social_err_not_set_up',
   shares_not_acked: 'cloud_social_err_shares_not_acked',
+  recovery_reissue_first: 'cloud_w_recovery_reissue_first',
   bad_npub: 'cloud_help_err_bad_npub',
   no_share: 'cloud_help_err_no_share',
   no_request: 'cloud_help_err_no_request',
@@ -89,6 +99,8 @@ const ERROR_KEYS: Record<string, SocialErrorKey> = {
   frozen: 'cloud_recover_err_frozen',
   not_collected: 'cloud_recover_err_not_collected',
   request_expired: 'cloud_recover_err_expired',
+  not_this_account: 'cloud_recover_err_not_this_account',
+  not_this_lock: 'cloud_recover_err_not_this_lock',
   rate_limited: 'cloud_err_rate_limited',
   no_host: 'cloud_err_no_host',
   locked: 'cloud_err_locked',
@@ -129,6 +141,7 @@ export class TrusteesStore {
   async load(): Promise<void> {
     try {
       [this.status, this.approved] = await Promise.all([socialApi.trustees(), socialApi.approved()]);
+      if (!this.status.stale) forgetStaleTold();
       this.error = null;
     } catch (e) {
       this.error = asCloudError(e);
@@ -197,7 +210,10 @@ export class TrusteesStore {
   async listen(): Promise<() => void> {
     if (!isTauri) return () => {};
     const { listen } = await import('@tauri-apps/api/event');
-    this.unlisten.push(await listen<CloudTrustees>(TRUSTEES_EVENT, (e) => (this.status = e.payload)));
+    this.unlisten.push(await listen<CloudTrustees>(TRUSTEES_EVENT, (e) => {
+      this.status = e.payload;
+      if (!e.payload.stale) forgetStaleTold();
+    }));
     return () => {
       for (const stop of this.unlisten.splice(0)) stop();
     };
@@ -208,7 +224,69 @@ export class TrusteesStore {
 export function trusteesLine(status: CloudTrustees | null, words: { of: (k: number, n: number) => string; alive: (alive: number, n: number) => string }): string {
   if (!status?.configured) return '';
   const line = words.of(status.k, status.n);
-  return status.alive > 0 ? `${line} · ${words.alive(status.alive, status.n)}` : line;
+  return status.alive > 0 && !status.stale ? `${line} · ${words.alive(status.alive, status.n)}` : line;
+}
+
+/**
+ * «The shares are sent» only when no share is owed (round 8 of the review,
+ * 11), and never of a stale set (round 9, 2a).
+ */
+export function sharesSent(status: CloudTrustees): boolean {
+  return status.configured && !status.stale && status.people.every((p) => !p.owed);
+}
+
+/**
+ * Whether the screen says how the shares of the set went («доставлено n/n»,
+ * «живы»): not for a stale set — another device of the owner dealt above
+ * it, or its config is gone, and nothing of it is sent from here (round 9
+ * of the review, 2a).
+ */
+export function showsDelivery(status: CloudTrustees): boolean {
+  return !status.stale;
+}
+
+/** The mark of a trusted person on the screen; none for a stale set (round 9 of the review, 2a). */
+export function trusteeMark(status: CloudTrustees, p: CloudTrustee): { tone: 'bad' | 'ok' | 'neutral'; key: ReturnType<typeof healthKey> } | null {
+  if (!showsDelivery(status)) return null;
+  const bad = p.health === 'not_delivered' || p.health === 'unconfirmed';
+  return { tone: bad ? 'bad' : p.health === 'alive' ? 'ok' : 'neutral', key: healthKey(p.health) };
+}
+
+/** The sentence of why a set of trusted people is stale; a set with no reason told (an older backend) reads as replaced. */
+export function staleKey(reason: CloudStaleReason | null | undefined): TranslationKey {
+  switch (reason) {
+    case 'turned_off':
+      return 'cloud_trustees_stale_turned_off';
+    case 'turned_off_here':
+      return 'cloud_trustees_stale_turned_off_here';
+    default:
+      return 'cloud_trustees_stale_superseded';
+  }
+}
+
+/**
+ * What the screen of the trusted people says of a stale set: the sentence of its reason, and the way on — «turn off» again when
+ * turning off here did not finish, otherwise setting the people up again (or nothing, if it is fine). `null` for a set that is not stale.
+ */
+export function staleNotice(status: CloudTrustees): { key: TranslationKey; hint: boolean; action: 'disable' | 'setup' } | null {
+  if (!status.configured || !status.stale) return null;
+  const here = status.stale_reason === 'turned_off_here';
+  return { key: staleKey(status.stale_reason), hint: !here, action: here ? 'disable' : 'setup' };
+}
+
+/** The reason last told in a toast: the same reissue answers twice (the words, then their confirmation), and says it once. */
+let told: CloudStaleReason | null = null;
+
+/** The set stands again (or never went stale): the next stale answer is told anew. */
+export function forgetStaleTold(): void {
+  told = null;
+}
+
+/** A reissue or a confirmation went stale on the trusted people: said once, quietly, with the sentence of the reason. */
+export function noteStale(reason: CloudStaleReason | null | undefined, tr: (key: TranslationKey) => string): void {
+  if (!reason || reason === told) return;
+  told = reason;
+  toast.info(tr(staleKey(reason)));
 }
 
 export function trusteeOf(status: CloudTrustees, pubkey: string): CloudTrustee | undefined {
@@ -284,14 +362,21 @@ export class HelpStore {
 
 // ── «Через доверенных людей» ─────────────────────────────────────────────
 
+/** At most so many looks one after the other (each a call of at most eight keys). */
+const LOOKS_AT_ONCE = 8;
+
 export class RecoverStore {
   view = $state<CloudRequestView>(IDLE_REQUEST);
   error = $state<CloudError | null>(null);
   busy = $state(false);
   recovered = $state<CloudRecovered | null>(null);
 
-  /** The key of the account: the proof, the request, the code. */
-  async start(npub: string): Promise<void> {
+  /**
+   * The key of the account: the proof, the request, the code. `forLock`:
+   * from the locked screen of this device, which checks the key against its
+   * account first (`not_this_account`).
+   */
+  async start(npub: string, forLock = false): Promise<void> {
     this.error = null;
     this.recovered = null;
     if (!npub.trim()) {
@@ -299,20 +384,59 @@ export class RecoverStore {
       return;
     }
     this.busy = true;
-    this.view = { ...IDLE_REQUEST, phase: 'preparing', npub };
+    this.view = { ...IDLE_REQUEST, phase: 'preparing', npub, for_lock: forLock };
     try {
-      this.view = await socialApi.recoverStart(npub);
+      this.view = await socialApi.recoverStart(npub, forLock);
     } catch (e) {
       this.error = asCloudError(e);
-      this.view = { ...IDLE_REQUEST, phase: 'failed', npub, error: this.error };
+      this.view = { ...IDLE_REQUEST, phase: 'failed', npub, error: this.error, for_lock: forLock };
     } finally {
       this.busy = false;
     }
   }
 
-  /** One look at the request while it waits or prepares. */
+  /**
+   * The request of this device as it stands, to open the screen on it: a
+   * request for the lock when `forLock`, otherwise any; another one shows
+   * as none (a start forgets it).
+   */
+  async load(forLock: boolean): Promise<void> {
+    try {
+      const view = await socialApi.recoverPoll();
+      this.view = !forLock || view.for_lock ? view : IDLE_REQUEST;
+    } catch (e) {
+      this.error = asCloudError(e);
+    }
+  }
+
+  /**
+   * The key is together on a request for the lock: the lock of this device
+   * opens under the new secret and the words come back once; null on a
+   * refusal, which leaves the key together for another try.
+   */
+  async unlock(secret: CloudLockSecret): Promise<CloudUnlocked | null> {
+    this.error = null;
+    this.busy = true;
+    try {
+      const unlocked = await socialApi.recoverUnlock(secret);
+      this.view = IDLE_REQUEST;
+      return unlocked;
+    } catch (e) {
+      this.error = asCloudError(e);
+      // The request may have run out meanwhile: the screen follows it.
+      await this.load(true);
+      return null;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /**
+   * One look at the request while it prepares, waits, or holds a key: a key
+   * found not to be the account's sends it back to waiting.
+   */
   async poll(): Promise<void> {
-    if (!['waiting', 'preparing'].includes(this.view.phase)) return;
+    if (!['waiting', 'preparing', 'collected'].includes(this.view.phase)) return;
     try {
       this.view = await socialApi.recoverPoll();
     } catch (e) {
@@ -320,14 +444,43 @@ export class RecoverStore {
     }
   }
 
-  /** The key is together: whether the account has a lock, before anything is written; `null` when the copy was not read. */
+  /**
+   * The key is together: whether the account has a lock, before anything is
+   * written; `null` when the copy was not read. The request is looked at
+   * after it either way: the look may have dropped keys that were not the
+   * account's.
+   */
   async peek(): Promise<boolean | null> {
+    // The error of the last look is not this one's.
+    this.error = null;
     try {
       return (await socialApi.recoverPeek()).lock;
     } catch (e) {
-      this.error = asCloudError(e);
+      const error = asCloudError(e);
+      // No look was made (the keys together are not the owner's set, or
+      // enough were looked at): the secret is asked, nothing went wrong.
+      if (error.code !== 'not_collected') this.error = error;
       return null;
+    } finally {
+      await this.follow();
     }
+  }
+
+  /**
+   * The key is together: the copy is read, and read again while a look that
+   * found nothing dropped keys and another key is together (`tried` moved);
+   * a look that drops nothing is not repeated. With the `tried` the answer
+   * belongs to: the screen looks again when it moves later.
+   */
+  async look(): Promise<{ lock: boolean | null; tried: number }> {
+    for (let i = 0; i < LOOKS_AT_ONCE; i++) {
+      const before = this.view.tried;
+      const lock = await this.peek();
+      if (lock !== null || this.view.phase !== 'collected' || this.view.tried === before) {
+        return { lock, tried: this.view.tried };
+      }
+    }
+    return { lock: null, tried: this.view.tried };
   }
 
   /**
@@ -343,9 +496,20 @@ export class RecoverStore {
       return true;
     } catch (e) {
       this.error = asCloudError(e);
+      // A key found not to be the account's went: the screen follows.
+      await this.follow();
       return false;
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** The request as it stands now, the error of the step kept. */
+  private async follow(): Promise<void> {
+    try {
+      this.view = await socialApi.recoverPoll();
+    } catch {
+      // The next poll tries again.
     }
   }
 
@@ -358,6 +522,25 @@ export class RecoverStore {
     this.view = IDLE_REQUEST;
     this.error = null;
   }
+}
+
+/** The phases of a request for the lock that the locked screen opens on again. */
+const LOCK_RUNNING: CloudRequestPhase[] = ['preparing', 'waiting', 'collected'];
+
+/** Whether `view` is a request for the lock of this device that still runs. */
+export function runsForLock(view: CloudRequestView): boolean {
+  return view.for_lock && LOCK_RUNNING.includes(view.phase);
+}
+
+/** `LockRecoverWay.running`: a request for the lock runs on this device. */
+export async function lockRequestRunning(): Promise<boolean> {
+  return runsForLock(await socialApi.recoverPoll());
+}
+
+/** `LockRecoverWay.forget`: the lock opened another way, a request for it is let go. */
+export async function forgetLockRequest(): Promise<void> {
+  const view = await socialApi.recoverPoll();
+  if (view.for_lock && view.phase !== 'idle') await socialApi.recoverCancel();
 }
 
 // ── The alerts of the owner's live device ────────────────────────────────

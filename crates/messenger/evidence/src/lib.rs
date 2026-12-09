@@ -29,7 +29,7 @@ pub mod nip44;
 mod verify;
 mod wire;
 
-pub use build::{dm_proof, group_proof};
+pub use build::{dm_proof, dm_proof_of_seal, group_proof};
 pub use verify::{
     verify, Message, Outcome, Verified, DM_KINDS, KIND_GIFT_WRAP, KIND_GROUP_MESSAGE, KIND_SEAL,
     MAX_COMMENT_CHARS, MAX_CONTENT_BYTES, MAX_GROUP_ADMINS, MAX_GROUP_ID_CHARS,

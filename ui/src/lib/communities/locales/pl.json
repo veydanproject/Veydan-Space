@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "Klucze kanałów na tym urządzeniu również zostaną usunięte. Jeśli to urządzenie jest opiekunem jednego z Twoich kanałów, przywróć opiekuna na stronie kanału: jego czytelnicy dostaną nowe klucze.",
     "chan_module": "Kanały",
     "chan_title": "Kanał",
     "chan_nav": "Kanały",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "Drugie urządzenie zginęło — przywróć tutaj",
     "chan_keeper_emergency_cta": "Przywróć",
     "chan_keeper_emergency_confirm": "Przywrócić tutaj opiekuna bez drugiego urządzenia? Każdy czytelnik dostanie nowe klucze, a zgubione urządzenie nie będzie już mogło ich rozdawać. Rób to tylko, jeśli tamto urządzenie zginęło lub jest zepsute.",
+    "chan_keeper_lost": "Klucze opiekuna na tym urządzeniu zostały utracone: nowi czytelnicy czekają, a klucze się nie zmieniają. Przywróć opiekuna tutaj.",
+    "chan_keeper_lost_confirm": "Przywrócić opiekuna na tym urządzeniu? Każdy czytelnik dostanie nowe klucze; usunięci i zablokowani nie wrócą.",
     "chan_member_transfer": "Przekaż kanał",
     "chan_transfer_confirm": "Przekazać kanał? Właścicielem zostanie {name}, gdy przyjmie, a Ty administratorem; jego urządzenie zostanie opiekunem, a czytelnicy w ciągu tygodnia przejdą na jego klucze.",
     "chan_transfer_cta": "Przekaż",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "Odrzuć: {name}",
     "chan_level_req_refuse_hint": "Czytelnik dostanie odmowę z twoim powodem. Jego poziomy się nie zmienią.",
     "chan_level_req_reason": "Powód (nieobowiązkowy)",
-    "chan_err_not_found": "Plik nie jest już dostępny w magazynie."
+    "chan_err_not_found": "Plik nie jest już dostępny w magazynie.",
+    "chan_err_pq_peer_key_unknown": "Nie wysłano: nie udało się sprawdzić, czy ta osoba ma klucz ochrony. Tekst został zachowany. Spróbuj ponownie, gdy wróci połączenie.",
+    "chan_err_pq_own_key_unknown": "Jeszcze nie wysłano: aplikacja nie zdołała potwierdzić w sieci Twojego własnego klucza ochrony. Tekst został zachowany, spróbuj za chwilę.",
+    "chan_err_pq_needs_confirm": "To urządzenie nie jest jeszcze potwierdzone. Potwierdź je z innego urządzenia, kopią zapasową klucza albo 12 słowami.",
+    "chan_err_pq_relays_unreachable": "Sieć nie odpowiada. Sprawdź połączenie i spróbuj ponownie.",
+    "chan_err_pq_unreadable": "Klucza ochrony zapisanego na tym urządzeniu nie da się odczytać. Potwierdź to urządzenie ponownie.",
+    "chan_err_pq_off": "To konto nie ma klucza ochrony, więc nie ma czego tworzyć od nowa ani przekazywać."
   },
   "mobile": {}
 }

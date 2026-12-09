@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "Kunci kanal di perangkat ini juga akan dihapus. Jika perangkat ini adalah penjaga salah satu kanal Anda, pulihkan penjaga di halaman kanal: pembacanya akan mendapat kunci baru.",
     "chan_module": "Kanal",
     "chan_title": "Kanal",
     "chan_nav": "Kanal",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "Perangkat lain hilang — pulihkan di sini",
     "chan_keeper_emergency_cta": "Pulihkan",
     "chan_keeper_emergency_confirm": "Pulihkan penjaga di sini tanpa perangkat Anda yang lain? Setiap pembaca mendapat kunci baru, dan perangkat yang hilang tidak bisa lagi membagikannya. Lakukan hanya jika perangkat itu hilang atau rusak.",
+    "chan_keeper_lost": "Kunci penjaga di perangkat ini hilang: pembaca baru menunggu dan kunci tidak diganti. Pulihkan penjaga di sini.",
+    "chan_keeper_lost_confirm": "Pulihkan penjaga di perangkat ini? Setiap pembaca mendapat kunci baru; yang dikeluarkan atau diblokir tetap di luar.",
     "chan_member_transfer": "Serahkan kanal",
     "chan_transfer_confirm": "Serahkan kanal ke {name}? Setelah dia menerima, dia menjadi pemilik dan Anda admin; perangkatnya menjadi penjaga, dan pembaca beralih ke kuncinya dalam seminggu.",
     "chan_transfer_cta": "Serahkan",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "Tolak: {name}",
     "chan_level_req_refuse_hint": "Pembaca menerima penolakan beserta alasan Anda. Levelnya tidak berubah.",
     "chan_level_req_reason": "Alasan (opsional)",
-    "chan_err_not_found": "File sudah tidak tersedia di penyimpanan."
+    "chan_err_not_found": "File sudah tidak tersedia di penyimpanan.",
+    "chan_err_pq_peer_key_unknown": "Tidak terkirim: tidak bisa diperiksa apakah orang ini punya kunci perlindungan. Teks Anda tetap tersimpan. Coba lagi saat koneksi kembali.",
+    "chan_err_pq_own_key_unknown": "Belum terkirim: aplikasi Anda tidak bisa memastikan kunci perlindungan Anda sendiri ke jaringan. Teks Anda disimpan; coba lagi sebentar lagi.",
+    "chan_err_pq_needs_confirm": "Perangkat ini belum dikonfirmasi. Konfirmasi dari perangkat lain, dengan cadangan kunci, atau dengan 12 kata.",
+    "chan_err_pq_relays_unreachable": "Tidak ada jawaban dari jaringan. Periksa koneksi Anda dan coba lagi.",
+    "chan_err_pq_unreadable": "Kunci perlindungan yang tersimpan di perangkat ini tidak bisa dibaca. Konfirmasikan perangkat ini lagi.",
+    "chan_err_pq_off": "Akun ini tidak punya kunci perlindungan, jadi tidak ada yang perlu dibuat ulang atau diteruskan."
   },
   "mobile": {}
 }

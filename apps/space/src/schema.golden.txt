@@ -1,7 +1,8 @@
 pragma application_id = 1447385412
 module browser = 1
+module cloud = 3
 module core = 2
-module lock = 3
+module lock = 5
 module messenger = 1
 module notes = 1
 module pass = 1
@@ -16,8 +17,11 @@ index idx_ssh_conn_pr: CREATE INDEX idx_ssh_conn_pr ON ssh_connection_profiles(p
 index idx_ssh_conn_ws: CREATE INDEX idx_ssh_conn_ws ON ssh_connection_workspaces(workspace_id)
 index labels_kind: CREATE INDEX labels_kind ON labels (kind)
 index sqlite_autoindex_app_settings_1: 
+index sqlite_autoindex_cloud_vault_move_logs_1: 
+index sqlite_autoindex_cloud_vault_move_names_1: 
 index sqlite_autoindex_labels_1: 
 index sqlite_autoindex_lock_secrets_1: 
+index sqlite_autoindex_lock_state_1: 
 index sqlite_autoindex_messenger_archive_secrets_1: 
 index sqlite_autoindex_messenger_archive_segments_1: 
 index sqlite_autoindex_note_folder_links_1: 
@@ -54,6 +58,36 @@ table app_settings
   column key TEXT notnull=1 default=- pk=1
   column value TEXT notnull=1 default=- pk=0
   index sqlite_autoindex_app_settings_1 (key) unique=1 origin=pk
+table cloud_vault_move
+  column id INTEGER notnull=1 default=- pk=1
+  column stage TEXT notnull=1 default=- pk=0
+  column from_id TEXT notnull=1 default=- pk=0
+  column from_root TEXT notnull=1 default='' pk=0
+  column catalogue TEXT notnull=1 default=- pk=0
+  column to_id TEXT notnull=1 default=- pk=0
+  column manifest TEXT notnull=1 default=- pk=0
+  column generation INTEGER notnull=1 default=- pk=0
+  column ancestors TEXT notnull=1 default='[]' pk=0
+  column moves INTEGER notnull=1 default=0 pk=0
+  column started_at INTEGER notnull=1 default=- pk=0
+  column switched_at INTEGER notnull=1 default=0 pk=0
+  column delete_at INTEGER notnull=1 default=0 pk=0
+  column tail_at INTEGER notnull=1 default=0 pk=0
+  column done INTEGER notnull=1 default=0 pk=0
+  column total INTEGER notnull=1 default=0 pk=0
+  column paused TEXT notnull=1 default='' pk=0
+  column root_before BLOB notnull=1 default=x'' pk=0
+  column npub TEXT notnull=1 default='' pk=0
+table cloud_vault_move_logs
+  column device TEXT notnull=1 default=- pk=1
+  column carried INTEGER notnull=1 default=0 pk=0
+  column left INTEGER notnull=1 default=0 pk=0
+  index sqlite_autoindex_cloud_vault_move_logs_1 (device) unique=1 origin=pk
+table cloud_vault_move_names
+  column old TEXT notnull=1 default=- pk=1
+  column kind TEXT notnull=1 default=- pk=0
+  column new TEXT notnull=1 default=- pk=0
+  index sqlite_autoindex_cloud_vault_move_names_1 (old) unique=1 origin=pk
 table labels
   column key TEXT notnull=1 default=- pk=1
   column kind TEXT notnull=1 default='' pk=0
@@ -69,6 +103,10 @@ table lock_secrets
   column key TEXT notnull=1 default=- pk=2
   column value TEXT notnull=1 default=- pk=0
   index sqlite_autoindex_lock_secrets_1 (box, key) unique=1 origin=pk
+table lock_state
+  column key TEXT notnull=1 default=- pk=1
+  column value INTEGER notnull=1 default=- pk=0
+  index sqlite_autoindex_lock_state_1 (key) unique=1 origin=pk
 table messenger_archive_secrets
   column name TEXT notnull=1 default=- pk=1
   column head_hlc TEXT notnull=1 default='' pk=0
@@ -213,6 +251,7 @@ table password_vault
   column lock_kind TEXT notnull=0 default=- pk=0
   column lock_hint TEXT notnull=0 default=- pk=0
   column recovery_version INTEGER notnull=1 default=1 pk=0
+  column recovery_holder INTEGER notnull=1 default=0 pk=0
   index sqlite_autoindex_password_vault_1 (id) unique=1 origin=pk
 table passwords
   column id TEXT notnull=1 default=- pk=1

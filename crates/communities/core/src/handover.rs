@@ -89,10 +89,18 @@ pub struct DumpMaster {
 
 impl ChannelService {
     /// Whether a keeper kept here belongs to a series the journal has gone
-    /// past.
+    /// past. Not when this very device takes the current series (its keeper
+    /// lost its secrets, `keeper_lost`): it hands nothing over to itself,
+    /// and its rows go when the new keeper is written (`write_emergency`),
+    /// while the key it holds now is the new series' own.
     pub(crate) async fn superseded(&self, community_id: &str, log: &OpLog) -> Result<bool> {
         let Some(row) = db::keeper::keeper(&self.env.db, community_id).await? else { return Ok(false) };
-        Ok(log.state().keeper().is_some_and(|k| k.pubkey.as_hex() != row.keeper_pubkey))
+        let Some(current) = log.state().keeper() else { return Ok(false) };
+        if current.pubkey.as_hex() == row.keeper_pubkey {
+            return Ok(false);
+        }
+        let taking = db::handover::take(&self.env.db, community_id).await?.is_some_and(|t| t.keeper_pubkey == current.pubkey.as_hex() && t.serial == i64::from(current.serial));
+        Ok(!taking)
     }
 
     /// The take this device waits for (none: not taking the keeper).
@@ -151,6 +159,10 @@ impl ChannelService {
     /// `keeper_take`; `force`: the owner's word that the current keeper
     /// series never published an epoch (a keeper lost before its first
     /// turn), so that none heard is no reason to wait.
+    ///
+    /// On the device whose keeper lost its secrets (`keeper_lost`) the take
+    /// is an emergency whatever was asked: the keeper before is this device,
+    /// and nothing of it can be handed over.
     pub async fn keeper_take_with(&self, keys: &Keys, community_id: &str, emergency: bool, force: bool) -> Result<Outcome> {
         let me = Self::me(keys)?;
         let log = self.log(community_id).await?.ok_or_else(|| invalid("unknown channel"))?;
@@ -159,6 +171,10 @@ impl ChannelService {
             return Err(invalid("not permitted"));
         }
         let take = db::handover::take(&self.env.db, community_id).await?;
+        // The store looked at again now, never by a loss found up to a
+        // minute ago: a root back since (my other device, a restore) makes
+        // the keeper run, and no emergency is forced on it.
+        self.forget_lost(community_id);
         if self.keeper(community_id).await?.is_some() {
             // An emergency that failed after its keeper was written and
             // before its row went: the keeper is here, the row says nothing more.
@@ -168,6 +184,7 @@ impl ChannelService {
             }
             return Err(invalid("this device keeps the channel"));
         }
+        let emergency = emergency || self.keeper_lost(community_id).await?;
         let held_root = secrets::root(self.env.secrets.as_ref(), community_id).await?.is_some();
         if let Some(take) = take {
             let current = state.keeper().is_some_and(|k| k.pubkey.as_hex() == take.keeper_pubkey && i64::from(k.serial) == take.serial);
@@ -238,7 +255,8 @@ impl ChannelService {
     }
 
     /// The readers of the new generation of an emergency: those of the
-    /// newest snapshot (`NO_READERS` when it cannot be had or opened), less
+    /// newest snapshot (`NO_READERS` when it cannot be had or opened) and
+    /// those this device's own keeper let in after it (its rows), less
     /// whom the journal put out after it. The snapshot may be older than a
     /// removal or a ban (a small channel's comes some seconds after a
     /// change, and the keeper may be lost in between: an e2e of 2026-10-30,
@@ -251,6 +269,19 @@ impl ChannelService {
         let state = log.state();
         let member = self.member(keys);
         let mut readers = member.all_readers(log).await?.ok_or_else(|| invalid(NO_READERS))?;
+        // The readers the keeper let in after that snapshot, when its rows
+        // are here (the keeper recovered is this device's own, its secrets
+        // gone): they read on as the others; one put out after the snapshot
+        // stays out as the others do.
+        let named: std::collections::HashSet<[u8; 32]> = readers.iter().map(|r| r.pubkey).collect();
+        for (key, since) in db::keeper::readers_since(&self.env.db, &state.community_id).await? {
+            let Some(pubkey) = hex::decode(&key).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
+            if named.contains(&pubkey) {
+                continue;
+            }
+            let levels = state.staff.get(&key).map_or(0, |s| s.levels) | crate::keeper::LEVELS_STAGE1;
+            readers.push(crate::snapshot::Entry { pubkey, flags: crate::snapshot::FLAG_READER, levels, since: u32::try_from(since.max(0)).unwrap_or(u32::MAX) });
+        }
         let snapshot = member.latest_snapshot(&state.community_id).await?;
         let out = crate::member::readers::PutOut::of(log, snapshot.as_ref());
         readers.retain(|r| out.keeps(state, &hex::encode(r.pubkey), i64::from(r.since)));
@@ -273,16 +304,32 @@ impl ChannelService {
         let serial = u32::try_from(take.serial).map_err(|_| invalid("keeper"))?;
         let from_epoch = u32::try_from(take.from_epoch).map_err(|_| invalid("keeper"))?;
         let now = self.now();
-        let written = db::keeper::keeper(&self.env.db, &cid).await?.is_some_and(|r| r.keeper_pubkey == take.keeper_pubkey);
+        // The root of the series goes into the store before any row derived
+        // from it: rows written and their root lost in between (the lock
+        // closed, the app killed) would be rows of a root nobody holds, and
+        // a device that still holds the root before would load them with
+        // that one — a generation the lost device derives. Its operation is
+        // out, so the series is committed: a run that stopped after the root
+        // takes it up again; rows are written only when the root held is of
+        // this series.
+        let ours = secrets::root_serial(self.env.secrets.as_ref(), &cid).await? == serial;
+        let held = if ours { secrets::root(self.env.secrets.as_ref(), &cid).await? } else { None };
+        let written = held.is_some() && db::keeper::keeper(&self.env.db, &cid).await?.is_some_and(|r| r.keeper_pubkey == take.keeper_pubkey);
         if !written {
             let mut gens = BTreeMap::new();
             for scope_id in state.scopes.keys() {
                 gens.insert(scope_id.clone(), db::keys::newest_gen(&self.env.db, &cid, scope_id).await?);
             }
-            let root = RootSecret::generate();
+            let root = match held {
+                Some(root) => root,
+                None => {
+                    let root = RootSecret::generate();
+                    secrets::put_root_of(self.env.secrets.as_ref(), &cid, &root, serial).await?;
+                    root
+                }
+            };
             let recovery = crate::keeper::Recovery { root: &root, readers: &readers, gens: &gens, from_epoch };
             Keeper::write_emergency(&self.env, state, &kk, &recovery, now).await?;
-            secrets::put_root_of(self.env.secrets.as_ref(), &cid, &root, serial).await?;
         }
         db::handover::drop_take(&self.env.db, &cid).await?;
         let k = self.install_keeper(&cid, log).await?;
@@ -306,6 +353,7 @@ impl ChannelService {
         let k = Arc::new(Mutex::new(k));
         self.keepers.lock().await.insert(community_id.to_string(), k.clone());
         self.remember_keeper(community_id, pk.as_hex());
+        self.forget_lost(community_id);
         Ok(k)
     }
 
@@ -389,7 +437,12 @@ impl ChannelService {
 
     /// The keeper kept here, of a series the journal has gone past: its
     /// state to the inbox of the newest series, then gone from here.
-    /// `false` when there was nothing to hand over.
+    /// `false` when there was nothing to hand over. One whose key is gone
+    /// hands nothing over — the note is signed by that key — and is let go
+    /// at once: the next keeper starts an emergency generation once its
+    /// wait is long (wire §15). One with its key and without the root fails
+    /// as before and is tried again at the next turn: the masters of the
+    /// state come from the root, and it may come back (`own.channel_keys`).
     pub async fn hand_over(&self, community_id: &str) -> Result<bool> {
         let Some(log) = self.log(community_id).await? else { return Ok(false) };
         if !self.superseded(community_id, &log).await? {
@@ -401,8 +454,23 @@ impl ChannelService {
         let held = self.keepers.lock().await.remove(community_id);
         let k = match held {
             Some(k) => k,
-            None => Arc::new(Mutex::new(Keeper::load(self.env.clone(), state, self.now()).await?)),
+            None => match Keeper::load(self.env.clone(), state, self.now()).await {
+                Ok(k) => Arc::new(Mutex::new(k)),
+                Err(MessengerError::SecretMissing(name)) if name == secrets::keeper_name(community_id) => {
+                    tracing::warn!(community = %community_id, serial = next.serial, "the keeper of a past series lost its key: nothing handed over, its rows let go");
+                    self.let_keeper_go(community_id, state).await?;
+                    return Ok(true);
+                }
+                Err(e) => return Err(e),
+            },
         };
+        // The note of the handover carries the key of the state: it goes
+        // hybrid, or under NIP-44 on the word of the relays that the next
+        // inbox has no key record, never because they were silent
+        // (`notes::note_by_word`). Asked before the state is put on any
+        // host: without the word nothing leaves, and the next turn asks
+        // again.
+        notes::word_for(&self.env.pq(), next.inbox()).await?;
         let k = k.lock().await;
         let kkeys = k.keys().clone();
         let masters = k
@@ -430,14 +498,24 @@ impl ChannelService {
         }
         let body = KeeperHandover { community_id: community_id.to_string(), serial: next.serial, sha256: sha, hosts, key: B64.encode(key) };
         let content = wire::note_envelope(wire::T_KEEPER_HANDOVER, &body)?;
-        let event = notes::wrap_note(&kkeys, next.inbox(), &content, self.now())?;
+        // The state of the keeper and its key: sealed to the post-quantum
+        // key of the next inbox (the owner's account) when the messenger
+        // holds one, asked of the relays first (task 6 of the plan), and
+        // under NIP-44 only on their word that it has none.
+        let event = notes::note_by_word(&self.env.pq(), &kkeys, next.inbox(), &content, self.now()).await?;
         let hint_relays = state.relays.iter().filter_map(|r| RelayUrl::parse(r)).collect();
         let ack = self.env.net.send(Outbound::PublishToInbox { recipient: next.inbox().clone(), event, hint_relays }).await?;
         if ack.accepted_by.is_empty() {
             return Err(MessengerError::Transport("err.not_delivered: the handover note".into()));
         }
-        // Gone from here: the rows, the keeper's key; the root stays only
-        // with its owner (a former owner's is no longer the channel's).
+        self.let_keeper_go(community_id, state).await?;
+        tracing::info!(community = %community_id, serial = next.serial, "the keeper was handed over to the next series");
+        Ok(true)
+    }
+
+    /// Gone from here: the rows, the keeper's key; the root stays only with
+    /// its owner (a former owner's is no longer the channel's).
+    async fn let_keeper_go(&self, community_id: &str, state: &crate::state::ChannelState) -> Result<()> {
         db::keeper::delete_keeper(&self.env.db, community_id).await?;
         secrets::forget_keeper_keys(self.env.secrets.as_ref(), community_id).await?;
         let me: Option<PubKey> = self.signer().and_then(|s| PubKey::parse(&s.public_key().to_hex()));
@@ -450,8 +528,8 @@ impl ChannelService {
         if let Ok(mut m) = self.keeper_pks.lock() {
             m.remove(community_id);
         }
-        tracing::info!(community = %community_id, serial = next.serial, "the keeper was handed over to the next series");
-        Ok(true)
+        self.forget_lost(community_id);
+        Ok(())
     }
 }
 

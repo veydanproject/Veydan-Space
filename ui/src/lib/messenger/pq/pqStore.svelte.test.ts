@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: 2026 Veydan Project
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms of the licence (its section 7): NOTICE.md
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readable } from 'svelte/store';
+import type { PqMark, PqStatus } from '../api';
+
+const status = vi.fn<() => Promise<PqStatus>>();
+const chatMark = vi.fn<(peer: string) => Promise<PqMark>>();
+const groupMark = vi.fn<(id: string) => Promise<PqMark>>();
+const hasCloud = vi.fn<() => Promise<boolean>>();
+const keyChanges = vi.fn<(peer: string) => Promise<{ from_gen: number; to_gen: number; at: number }[]>>();
+const info = vi.fn();
+vi.mock('../api', () => ({
+  messengerApi: { pq: { status: () => status(), chatMark: (p: string) => chatMark(p), groupMark: (g: string) => groupMark(g), hasCloud: () => hasCloud(), keyChanges: (p: string) => keyChanges(p) } },
+}));
+vi.mock('$lib/core/ui/toast.svelte', () => ({ toast: { info: (m: string) => info(m) } }));
+vi.mock('$lib/core/i18n', () => ({ t: readable((key: string, p?: Record<string, string>) => `${key}:${p?.n ?? ''}`) }));
+
+const ready: PqStatus = {
+  state: 'ready', holds_secret: true, generation: 2, record_generation: 2, unreadable: false,
+  backup_generation: null, backup_predates: false, escrow_generation: null, escrow_predates: false,
+  escrow_withheld: null, pending: 0, opened_earlier: 0,
+};
+const PEER = 'a'.repeat(64);
+
+function memoryStorage() {
+  const kept = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (k: string) => kept.get(k) ?? null,
+    setItem: (k: string, v: string) => void kept.set(k, v),
+  });
+}
+
+async function fresh() {
+  vi.resetModules();
+  return (await import('./pqStore.svelte')).pqStore;
+}
+
+describe('pqStore', () => {
+  beforeEach(() => {
+    memoryStorage();
+    for (const m of [status, chatMark, groupMark, hasCloud, info, keyChanges]) m.mockReset();
+    keyChanges.mockResolvedValue([]);
+    status.mockResolvedValue(ready);
+    hasCloud.mockResolvedValue(false);
+    chatMark.mockResolvedValue({ protected: true, shown: true });
+    groupMark.mockResolvedValue({ protected: true, shown: true });
+  });
+
+  it('shows the mandatory screen from the status, and never again once finished, also after a restart', async () => {
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('copy');
+    status.mockResolvedValue({ ...ready, backup_generation: 2 });
+    await store.reload();
+    store.finish();
+    expect(store.screen).toBeNull();
+    // The app starts again: the same account is still done.
+    const again = await fresh();
+    await again.load('me');
+    expect(again.screen).toBeNull();
+    // Another account has its own screen.
+    await again.load('someone-else');
+    expect(again.screen).toBe('copy');
+  });
+
+  it('puts the confirming off for the strip, and the strip asks for it again', async () => {
+    status.mockResolvedValue({ ...ready, state: 'needs_confirm', holds_secret: false });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('confirm');
+    store.postpone();
+    expect(store.screen).toBeNull();
+    store.reconfirm();
+    expect(store.screen).toBe('confirm');
+  });
+
+  it('counts the words of the relays that came, per peer, so a refused send can be offered again', async () => {
+    const store = await fresh();
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: PEER, key: true } });
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: PEER, key: false, server: 's1' } });
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: 'b'.repeat(64), key: true } });
+    expect(store.peerWords[PEER]).toBe(2);
+    expect(store.peerWords['b'.repeat(64)]).toBe(1);
+  });
+
+  it('counts a word for one peer only for that peer: another chat does not see it', async () => {
+    const store = await fresh();
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: 'b'.repeat(64), key: true } });
+    expect(store.peerWords[PEER] ?? 0).toBe(0);
+  });
+
+  it('reads the mark of the chat again when the seal of the peer changed', async () => {
+    const store = await fresh();
+    expect(store.chatMark(PEER)).toBeNull();
+    await vi.waitFor(() => expect(store.chatMark(PEER)).toEqual({ protected: true, shown: true }));
+    expect(chatMark).toHaveBeenCalledTimes(1);
+    chatMark.mockResolvedValue({ protected: false, shown: false, peer_classical: true });
+    store.handleEvent({ name: 'pq.peer_seal', payload: { peer: PEER, classical: true } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.peer_classical).toBe(true));
+    expect(chatMark).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps `applies` of a group from `group.pq` and reads its mark again', async () => {
+    const store = await fresh();
+    store.handleEvent({ name: 'group.pq', payload: { group_id: 'g1', applies: false, protected: false, missing: [], waits_for_secret: false } });
+    expect(store.groupApplies.g1).toBe(false);
+    await vi.waitFor(() => expect(groupMark).toHaveBeenCalledWith('g1'));
+  });
+
+  it('says how many messages opened, once, and reads the status again', async () => {
+    const store = await fresh();
+    store.handleEvent({ name: 'pq.opened', payload: { count: 12 } });
+    expect(info).toHaveBeenCalledWith('msg_pq_opened:12');
+    store.handleEvent({ name: 'pq.opened', payload: { count: 0 } });
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the count that waits', async () => {
+    const store = await fresh();
+    await store.load('me');
+    store.handleEvent({ name: 'pq.pending', payload: { count: 4 } });
+    expect(store.status?.pending).toBe(4);
+  });
+
+  it('stores the generation it was done for: a new generation brings the screen back', async () => {
+    const store = await fresh();
+    status.mockResolvedValue({ ...ready, backup_generation: 2 });
+    await store.load('me');
+    store.finish();
+    expect(JSON.parse(localStorage.getItem('veydan.pq.required.me') ?? 'null')).toEqual({ generation: 2 });
+    expect(store.screen).toBeNull();
+    status.mockResolvedValue({ ...ready, generation: 3, record_generation: 3, backup_generation: 2, backup_predates: true });
+    await store.reload();
+    expect(store.screen).toBe('copy');
+  });
+
+  it('shows no screen when the status fails or is no status, and reads it whole again at the next `pq.state`', async () => {
+    status.mockRejectedValueOnce(new Error('messenger_stopped'));
+    const store = await fresh();
+    await store.load('me');
+    expect(store.status).toBeNull();
+    expect(store.screen).toBeNull();
+    // A preview answers `[]` for a command it does not know.
+    status.mockResolvedValueOnce([] as unknown as PqStatus);
+    await store.load('me');
+    expect(store.screen).toBeNull();
+    status.mockResolvedValue(ready);
+    hasCloud.mockResolvedValue(true);
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready' } });
+    await vi.waitFor(() => expect(store.screen).toBe('copy'));
+    expect(store.cloud).toBe(true);
+  });
+
+  it('reads the marks it knows again on `pq.state`, and the mark of a peer on its word or its key change', async () => {
+    const store = await fresh();
+    store.chatMark(PEER);
+    await vi.waitFor(() => expect(store.chatMark(PEER)).not.toBeNull());
+    expect(chatMark).toHaveBeenCalledTimes(1);
+    chatMark.mockResolvedValue({ protected: false, shown: false });
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready' } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.shown).toBe(false));
+    expect(chatMark).toHaveBeenCalledTimes(2);
+    chatMark.mockResolvedValue({ protected: true, shown: true });
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: PEER, key: true } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.shown).toBe(true));
+    expect(chatMark).toHaveBeenCalledTimes(3);
+    chatMark.mockResolvedValue({ protected: false, shown: false });
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: PEER, from_gen: 1, to_gen: 2, at: 1 } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.shown).toBe(false));
+    expect(chatMark).toHaveBeenCalledTimes(4);
+    // The key of a person with no chat open is not asked for.
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: 'c'.repeat(64), from_gen: 1, to_gen: 2, at: 1 } });
+    expect(chatMark).toHaveBeenCalledTimes(4);
+  });
+
+  it('asks again once, at the next open of the chat, for a mark that failed', async () => {
+    const store = await fresh();
+    chatMark.mockRejectedValueOnce(new Error('busy')).mockResolvedValue({ protected: true, shown: true });
+    expect(store.chatMark(PEER)).toBeNull();
+    await vi.waitFor(() => expect(chatMark).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    // The next open.
+    store.chatMark(PEER);
+    await vi.waitFor(() => expect(store.chatMark(PEER)).toEqual({ protected: true, shown: true }));
+    expect(chatMark).toHaveBeenCalledTimes(2);
+    // And a mark that failed twice is left alone until an event says something changed.
+    chatMark.mockReset();
+    chatMark.mockRejectedValue(new Error('busy'));
+    const other = 'd'.repeat(64);
+    store.chatMark(other);
+    await vi.waitFor(() => expect(chatMark).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    store.chatMark(other);
+    await vi.waitFor(() => expect(chatMark).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    store.chatMark(other);
+    store.chatMark(other);
+    expect(chatMark).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads a failed status once more after a minute or at the next focus, and no more', async () => {
+    vi.useFakeTimers();
+    const focus: Array<() => void> = [];
+    vi.stubGlobal('addEventListener', (_: string, f: () => void) => focus.push(f));
+    vi.stubGlobal('removeEventListener', () => {});
+    try {
+      status.mockRejectedValue(new Error('messenger_stopped'));
+      const store = await fresh();
+      await store.load('me');
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(store.screen).toBeNull();
+      status.mockResolvedValue(ready);
+      // Not before the minute.
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(status).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(store.screen).toBe('copy');
+      // A second failure does not loop: it waits for `pq.state`.
+      const again = await fresh();
+      status.mockRejectedValue(new Error('x'));
+      await again.load('me');
+      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(status.mock.calls.length).toBe(4);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retries a failed status at the next focus of the window', async () => {
+    vi.useFakeTimers();
+    const focus: Array<() => void> = [];
+    vi.stubGlobal('addEventListener', (_: string, f: () => void) => focus.push(f));
+    vi.stubGlobal('removeEventListener', () => {});
+    try {
+      status.mockRejectedValueOnce(new Error('x')).mockResolvedValue(ready);
+      const store = await fresh();
+      await store.load('me');
+      expect(store.screen).toBeNull();
+      focus[0]?.();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.waitFor(() => expect(store.screen).toBe('copy'));
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows the wait while the status says the protection is being turned on', async () => {
+    status.mockResolvedValue({ ...ready, state: 'off', holds_secret: false, generation: null, enabling: 'relays_unreachable' });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('wait');
+    status.mockResolvedValue({ ...ready, origin: 'created' });
+    await store.reload();
+    expect(store.screen).toBe('copy');
+    status.mockResolvedValue({ ...ready, origin: 'link' });
+    await store.reload();
+    expect(store.screen).toBeNull();
+  });
+
+  const off: PqStatus = { ...ready, state: 'off', holds_secret: false, generation: null };
+
+  it('lets the person put a wait off, keeps the strip, and brings the screen back when the wait changes', async () => {
+    status.mockResolvedValue({ ...off, enabling: 'relays_unreachable' });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('wait');
+    store.postponeWait();
+    expect(store.screen).toBeNull();
+    expect(store.postponedWait).toBe('relays_unreachable');
+    // Another word of the wait (the servers answered, but only some): the screen is back by itself.
+    store.handleEvent({ name: 'pq.state', payload: { state: 'off', enabling: 'relay_silent', enabling_relays: ['wss://a.example/'] } } as never);
+    expect(store.screen).toBe('wait');
+    expect(store.status?.enabling_relays).toEqual(['wss://a.example/']);
+    store.postponeWait();
+    expect(store.screen).toBeNull();
+    // The wait is over: nothing is remembered, and a new one is shown again.
+    store.handleEvent({ name: 'pq.state', payload: { state: 'off', enabling: null } } as never);
+    expect(store.screen).toBeNull();
+    expect(store.postponedWait).toBeNull();
+    store.handleEvent({ name: 'pq.state', payload: { state: 'off', enabling: 'relay_silent' } } as never);
+    expect(store.screen).toBe('wait');
+  });
+
+  it('shows nothing for off with enabling null', async () => {
+    status.mockResolvedValue({ ...off, enabling: null });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBeNull();
+  });
+
+  it('puts the copies of pq.copies in without reading the status again, and asks for the copy screen when both are forgotten', async () => {
+    status.mockResolvedValue({ ...ready, escrow_generation: 1, escrow_predates: true });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('copy');
+    const reads = status.mock.calls.length;
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: 2 } } as never);
+    expect(store.status?.escrow_generation).toBe(2);
+    expect(store.status?.escrow_predates).toBe(false);
+    expect(status.mock.calls.length).toBe(reads);
+    store.finish();
+    expect(store.screen).toBeNull();
+    // The device took another secret by itself: both copies forgotten, the state stays `ready`.
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: null } } as never);
+    expect(store.status?.state).toBe('ready');
+    expect(store.screen).toBe('copy');
+  });
+
+  it('reads the changes of a key from the command, oldest first, and adds one for each event once', async () => {
+    const store = await fresh();
+    await store.load('me');
+    keyChanges.mockResolvedValue([{ from_gen: 1, to_gen: 2, at: 10 }, { from_gen: 3, to_gen: 3, at: 20 }]);
+    await store.loadKeyChanges(PEER);
+    expect(keyChanges).toHaveBeenCalledWith(PEER);
+    expect(store.keyChanges[PEER]).toEqual([{ from_gen: 1, to_gen: 2, at: 10 }, { from_gen: 3, to_gen: 3, at: 20 }]);
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: PEER, from_gen: 4, to_gen: 4, at: 30 } } as never);
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: PEER, from_gen: 4, to_gen: 4, at: 30 } } as never);
+    expect(store.keyChanges[PEER]).toHaveLength(3);
+    expect(store.keyChanges[PEER][2]).toEqual({ from_gen: 4, to_gen: 4, at: 30 });
+    // Read again (the chat opened once more): the same changes are not doubled.
+    await store.loadKeyChanges(PEER);
+    expect(store.keyChanges[PEER]).toHaveLength(3);
+    store.reset();
+    expect(store.keyChanges[PEER]).toBeUndefined();
+  });
+
+  it('a failed read of the changes shows nothing and throws nothing', async () => {
+    const store = await fresh();
+    keyChanges.mockRejectedValue(new Error('busy'));
+    await expect(store.loadKeyChanges(PEER)).resolves.toBeUndefined();
+    expect(store.keyChanges[PEER]).toBeUndefined();
+    keyChanges.mockResolvedValue('nonsense' as never);
+    await expect(store.loadKeyChanges(PEER)).resolves.toBeUndefined();
+    expect(store.keyChanges[PEER]).toBeUndefined();
+  });
+
+  it('tells a switched secret once per event, quietly, and reads the status again; not for a state without it', async () => {
+    const store = await fresh();
+    await store.load('me');
+    const reads = status.mock.calls.length;
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready' } } as never);
+    expect(info).not.toHaveBeenCalled();
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready', switched: false } } as never);
+    expect(info).not.toHaveBeenCalled();
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready', switched: true } } as never);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith('msg_pq_switched:');
+    await vi.waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(reads + 1));
+    store.handleEvent({ name: 'pq.state', payload: { state: 'unpublished', switched: true } } as never);
+    expect(info).toHaveBeenCalledTimes(2);
+  });
+
+  it('takes what an unpublished device waits for from pq.state, at once; null clears it; no wait screen for it', async () => {
+    const store = await fresh();
+    status.mockResolvedValue({ ...ready, state: 'unpublished', backup_generation: 2 });
+    await store.load('me');
+    store.finish();
+    store.handleEvent({ name: 'pq.state', payload: { state: 'unpublished', enabling: 'relay_silent', enabling_relays: ['a.example'] } } as never);
+    expect(store.status?.state).toBe('unpublished');
+    expect(store.status?.enabling).toBe('relay_silent');
+    expect(store.status?.enabling_relays).toEqual(['a.example']);
+    expect(store.screen).toBeNull();
+    store.handleEvent({ name: 'pq.state', payload: { state: 'unpublished', enabling: null } } as never);
+    expect(store.status?.enabling).toBeNull();
+    expect(store.screen).toBeNull();
+  });
+});

@@ -76,8 +76,8 @@ pub use engine::{AudioMode, Engine};
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub use screen::{ScreenCapture, SCREEN_FPS};
 pub use session::{
-    Candidate, CandidateKind, ConnectionState, IcePolicy, IceServer, IceState, Path, RoomConfig, Session, SessionConfig,
-    SessionEvent, Stats, TrackKind, TrackStats, VideoEncoding, VideoLayer,
+    Candidate, CandidateKind, ConnectionState, Dtls, IcePolicy, IceServer, IceState, Path, RoomConfig, Session, SessionConfig,
+    SessionEvent, Stats, TrackKind, TrackStats, VideoEncoding, VideoLayer, DTLS_12, DTLS_13, X25519, X25519_MLKEM768,
 };
 pub use video::{has_test_square, test_pattern, to_i420, PixelFormat, PushedFrame, VideoFrame, VideoOutput, VideoSource};
 

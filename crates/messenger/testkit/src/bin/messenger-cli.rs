@@ -77,7 +77,9 @@
 //! messenger-cli [--data-dir DIR] gcall-wait <group:ID> [the flags of call]     (join every call of the group, until Ctrl-C)
 //! messenger-cli [--data-dir DIR] group-node <group:ID> <address:port#id|none> [--key K]   (pin a call node to the group)
 //! messenger-cli manifest-keygen <secret-file>
-//! messenger-cli manifest-sign --key-file <secret-file> <doc.json> <signed.json>
+//! messenger-cli manifest-sign --key-file <secret-file> [--released space=X.Y.Z,chat=X.Y.Z] <doc.json> <signed.json>
+//!   (--released: the last released version of every product `updates` names; refused without it, and when a
+//!    `below` is above it: a block below a version nobody can have locks everybody out)
 //! ```
 //!
 //! A call lives in the process that holds it: `call` and `call-answer`
@@ -111,7 +113,7 @@ use std::time::Duration;
 fn usage() -> ! {
     eprintln!(
         "usage: messenger-cli [--data-dir DIR] <keygen [--password PW] | import <nsec|ncryptsec> <secret> [--password PW] \
-         | whoami | relays | relay-add <url> [--key K] | send <to> <text…> | tail | notify-tail | sync [secs] | chats | history <peer> | read <peer> [secs] | search <peer|group:id> <query…> [--before TIME:ID] [--limit N] | search-chats <query…> [--limit N] | search-index | privacy [on|off|presence-on|presence-off] | presence [secs] | presence-on | presence-rotate | shared <peer|group:id> [visual|files|links|voice] | edit <id> <text…> | delete <id> | react <id> <emoji> | emoji-top [n] | phone [<number>|none [--share]] | contact-phone <peer> | card-send <peer|group:id> [me|<key>] [--phone] [--server <id>] | cards <peer|group:id> [secs] | card-accept <id> | relation <peer> | request <peer> [--invite SECRET] [--text TEXT] | accept|decline|block|unblock|remove <peer> | blocked | requests [--before N] [--limit N] | request-accept|request-decline|request-block <peer> | dm-settings [--from anyone|contacts] [--keep-days N] | group-queue <group:id> [--author <key>] [--text T] [--each] [--before N] [--limit N] | group-log <group:id> [--before N] [--limit N] | group-hide|group-unhide <group:id> <id>… | group-hide-author <group:id> <key> [--from N] [--to N] | group-mod-approve <group:id> <id> <version> | group-mod-reject <group:id> <id> | group-spam <group:id> <key> [<id>] | group-mod-mute <group:id> <key> [--until N] | group-mod-unmute <group:id> <key> | group-trust <group:id> <key> on|off | group-mod-settings <group:id> [--post-mode all|managers] [--premod off|newcomers|all] [--schedule TZ:DAYS:HH:MM-HH:MM|none] | group-inherit <group:id> <key> | group-picture <group:id> <file|none> | group-link <group:id> | invite-create link|code|qr [--max-uses N] [--ttl SECS] [--for <key>] [--label L] | invite-list | invite-revoke <id> | push-on <token> [--server URL] | push-status | push-test | push-off | push-tickets | push-ticket-rm <8 hex> | push-unseal <data.json> | profile-set <name> | wrap <to|group:ID|stranger:ID> <text…> [--send] [--raw <envelope json>] [--at SECS] | notify-describe <event.json> [--type dm|group] [--group ID] | servers [veydan|own|refresh] | server-add <wss-url|card> [--key K] [--media URL] [--node REF] [--name N] [--push veydan|off] [--push-url URL] [--access open|team|channel] [--invite CODE] | server-join <id> <code> | server-access <id> | link <uri> | link-open <uri> [note…] | contact-link [<key>] [--server <id>] | open-private <key> <server id> [--invite SECRET] | server-rm <id> | net [off|on|auto|check|add <bridge>|remove <id>] | nodes [refresh] [--probe] | node-add <link|ref> [--key K] | node-rm <id> | trust [any|project_and_own|own_only] | send-file <to> <path> [caption…] [--batch ID] [--original] [--pause-after N] [--cancel-after N] | download <msg> [--pause-after N] [--cancel-after N] | transfers | resume <transfer> [--pause-after N] [--cancel-after N] | pause|cancel <transfer> | call <peer> [--video] [--relay-only] [--node <ref>[,…]] [--audio-in tone[:HZ]|<wav>] [--audio-out <wav>] [--secs N] | call-answer [--wait N] [--secs N] [the flags of call] | call-wait [the flags of call] | gcall <group:id> [the flags of call] | gcall-join <group:id> [--wait N] [the flags of call] | gcall-wait <group:id> [the flags of call] | group-node <group:id> <ref|none> [--key K] | manifest-keygen <file> | manifest-sign --key-file F <doc.json> <signed.json>>"
+         | whoami | relays | relay-add <url> [--key K] | send <to> <text…> | tail | notify-tail | sync [secs] | chats | history <peer> | read <peer> [secs] | search <peer|group:id> <query…> [--before TIME:ID] [--limit N] | search-chats <query…> [--limit N] | search-index | privacy [on|off|presence-on|presence-off] | presence [secs] | presence-on | presence-rotate | shared <peer|group:id> [visual|files|links|voice] | edit <id> <text…> | delete <id> | react <id> <emoji> | emoji-top [n] | phone [<number>|none [--share]] | contact-phone <peer> | card-send <peer|group:id> [me|<key>] [--phone] [--server <id>] | cards <peer|group:id> [secs] | card-accept <id> | relation <peer> | request <peer> [--invite SECRET] [--text TEXT] | accept|decline|block|unblock|remove <peer> | blocked | requests [--before N] [--limit N] | request-accept|request-decline|request-block <peer> | dm-settings [--from anyone|contacts] [--keep-days N] | group-queue <group:id> [--author <key>] [--text T] [--each] [--before N] [--limit N] | group-log <group:id> [--before N] [--limit N] | group-hide|group-unhide <group:id> <id>… | group-hide-author <group:id> <key> [--from N] [--to N] | group-mod-approve <group:id> <id> <version> | group-mod-reject <group:id> <id> | group-spam <group:id> <key> [<id>] | group-mod-mute <group:id> <key> [--until N] | group-mod-unmute <group:id> <key> | group-trust <group:id> <key> on|off | group-mod-settings <group:id> [--post-mode all|managers] [--premod off|newcomers|all] [--schedule TZ:DAYS:HH:MM-HH:MM|none] | group-inherit <group:id> <key> | group-picture <group:id> <file|none> | group-link <group:id> | invite-create link|code|qr [--max-uses N] [--ttl SECS] [--for <key>] [--label L] | invite-list | invite-revoke <id> | push-on <token> [--server URL] | push-status | push-test | push-off | push-tickets | push-ticket-rm <8 hex> | push-unseal <data.json> | profile-set <name> | wrap <to|group:ID|stranger:ID> <text…> [--send] [--raw <envelope json>] [--at SECS] | notify-describe <event.json> [--type dm|group] [--group ID] | servers [veydan|own|refresh] | server-add <wss-url|card> [--key K] [--media URL] [--node REF] [--name N] [--push veydan|off] [--push-url URL] [--access open|team|channel] [--invite CODE] | server-join <id> <code> | server-access <id> | link <uri> | link-open <uri> [note…] | contact-link [<key>] [--server <id>] | open-private <key> <server id> [--invite SECRET] | server-rm <id> | net [off|on|auto|check|add <bridge>|remove <id>] | nodes [refresh] [--probe] | node-add <link|ref> [--key K] | node-rm <id> | trust [any|project_and_own|own_only] | send-file <to> <path> [caption…] [--batch ID] [--original] [--pause-after N] [--cancel-after N] | download <msg> [--pause-after N] [--cancel-after N] | transfers | resume <transfer> [--pause-after N] [--cancel-after N] | pause|cancel <transfer> | call <peer> [--video] [--relay-only] [--node <ref>[,…]] [--audio-in tone[:HZ]|<wav>] [--audio-out <wav>] [--secs N] | call-answer [--wait N] [--secs N] [the flags of call] | call-wait [the flags of call] | gcall <group:id> [the flags of call] | gcall-join <group:id> [--wait N] [the flags of call] | gcall-wait <group:id> [the flags of call] | group-node <group:id> <ref|none> [--key K] | manifest-keygen <file> | manifest-sign --key-file F [--released space=X.Y.Z,…] <doc.json> <signed.json>>"
     );
     std::process::exit(2)
 }
@@ -144,8 +146,9 @@ async fn main() {
     match cmd.as_str() {
         "manifest-keygen" => return manifest_keygen(args.first().unwrap_or_else(|| usage())),
         "manifest-sign" => {
+            let released = take_flag(&mut args, "--released");
             let (Some(key), [input, output]) = (key_file, args.as_slice()) else { usage() };
-            return manifest_sign(&key, input, output);
+            return manifest_sign(&key, released.as_deref(), input, output);
         }
         _ => {}
     }
@@ -1892,7 +1895,10 @@ fn manifest_keygen(out: &str) {
 }
 
 /// Sign the bare manifest document `input` into the event form at `output`.
-fn manifest_sign(key_file: &str, input: &str, output: &str) {
+/// A manifest that asks for updates is signed only with `released` (the
+/// last released version of each product it names), and only when no
+/// `below` is above it.
+fn manifest_sign(key_file: &str, released: Option<&str>, input: &str, output: &str) {
     let secret = std::fs::read_to_string(key_file).unwrap_or_else(|e| {
         eprintln!("error: {key_file}: {e}");
         std::process::exit(1)
@@ -1906,6 +1912,17 @@ fn manifest_sign(key_file: &str, input: &str, output: &str) {
         std::process::exit(1)
     });
     let manifest = messenger_runtime::Manifest::parse_content(&doc).unwrap_or_else(die);
+    if let Some(updates) = manifest.updates.as_ref().filter(|u| u.as_array().is_some_and(|a| !a.is_empty())) {
+        let released = messenger_runtime::parse_released(released.unwrap_or("")).unwrap_or_else(|e| {
+            eprintln!("error: --released: {e}");
+            std::process::exit(1)
+        });
+        let problems = messenger_runtime::check_released(updates, &released);
+        if !problems.is_empty() {
+            eprintln!("error: the manifest asks for an update nobody can take:\n  {}", problems.join("\n  "));
+            std::process::exit(1);
+        }
+    }
     let signed = manifest.sign(&keys).unwrap_or_else(die);
     std::fs::write(output, signed + "\n").unwrap_or_else(|e| {
         eprintln!("error: {output}: {e}");

@@ -26,6 +26,7 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
       if (passwordStore.loaded) await passwordStore.refresh();
     },
   },
-  // The lock's last resort: the passwords go, the lock gets a new key (section 8).
-  vaultReset: (secret) => api.passwords.vaultReset(secret),
+  // The lock's last resort: the passwords no key at hand reads go, on every device, and the lock gets a new key
+  // (section 8). `recoveryUnused`: the person's word that the recovery key of the vault is not to be had.
+  vaultReset: (secret, recoveryUnused) => api.passwords.vaultReset(secret, recoveryUnused),
 };

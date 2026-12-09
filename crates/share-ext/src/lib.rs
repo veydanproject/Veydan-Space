@@ -34,6 +34,11 @@ pub const OK: i32 = 0;
 pub const LOCKED: i32 = 1;
 pub const NO_IDENTITY: i32 = 2;
 pub const ERROR: i32 = 3;
+/// The lock tries no secret for now, after wrong ones in a row
+/// (`veydan_lock::Error::Wait`): `veydan_share_error` is the number of
+/// seconds left, in digits. The secret given was not looked at, right or
+/// wrong.
+pub const WAIT: i32 = 4;
 
 /// The stages of a send (`veydan_share.h`).
 pub const STAGE_PREPARING: i32 = 1;
@@ -70,24 +75,30 @@ fn fail(e: impl std::fmt::Display) -> i32 {
 /// The messenger's key, read from the lock's secret box as the app reads it.
 struct LockSecrets(Arc<Lock>);
 
-fn locked(e: veydan_lock::Error) -> messenger_core::MessengerError {
-    match e {
-        veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => messenger_core::MessengerError::SecretsLocked,
-        veydan_lock::Error::Db(m) => messenger_core::MessengerError::Storage(m),
-        other => messenger_core::MessengerError::Crypto(other.to_string()),
+/// A failure of the box in the words of `SecretStore`, as the app's own
+/// store has it (`messenger-app`, `commands::lock_box`): what an error says
+/// of the value is the lock's word (`SecretBox::read`, `BoxFailure::of`). `Crypto` only
+/// for a value no key of this device opens; a value under a replaced key
+/// that is still closed, like any failure of the store, is `Storage`.
+fn box_error(f: veydan_lock::BoxFailure) -> messenger_core::MessengerError {
+    use messenger_core::MessengerError;
+    match f {
+        veydan_lock::BoxFailure::Locked => MessengerError::SecretsLocked,
+        veydan_lock::BoxFailure::Undecryptable => MessengerError::Crypto(veydan_lock::Error::DecryptFailed.to_string()),
+        veydan_lock::BoxFailure::Store(m) => MessengerError::Storage(m),
     }
 }
 
 #[async_trait::async_trait]
 impl SecretStore for LockSecrets {
     async fn get(&self, key: &str) -> messenger_core::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.0.secret_box(SECRET_BOX).get(key).await.map_err(locked)
+        self.0.secret_box(SECRET_BOX).read(key).await.map_err(box_error)
     }
     async fn put(&self, key: &str, value: &[u8]) -> messenger_core::Result<()> {
-        self.0.secret_box(SECRET_BOX).put(key, value).await.map_err(locked)
+        self.0.secret_box(SECRET_BOX).put(key, value).await.map_err(|e| box_error(veydan_lock::BoxFailure::of(e)))
     }
     async fn delete(&self, key: &str) -> messenger_core::Result<()> {
-        self.0.secret_box(SECRET_BOX).delete(key).await.map_err(locked)
+        self.0.secret_box(SECRET_BOX).delete(key).await.map_err(|e| box_error(veydan_lock::BoxFailure::of(e)))
     }
     async fn is_unlocked(&self) -> bool {
         self.0.secret_box(SECRET_BOX).is_unlocked()
@@ -138,7 +149,10 @@ pub async fn open(data_dir: &Path, secret: Option<&str>) -> Result<(Arc<Lock>, A
         .connect_with(SqliteConnectOptions::new().filename(&db))
         .await
         .map_err(|e| (ERROR, format!("the data file could not be opened: {e}")))?;
-    let lock = Arc::new(Lock::new(pool));
+    // The extension knows no module of the product: it never moves what a
+    // replaced key encrypted (the product does), and reads such a value as
+    // a failure of the store.
+    let lock = Arc::new(Lock::without_adoption(pool));
     lock.open_default().await.map_err(|e| (ERROR, format!("the lock could not be read: {e}")))?;
     if !lock.secret_box(SECRET_BOX).is_unlocked() {
         let Some(secret) = secret.filter(|s| !s.is_empty()) else {
@@ -147,6 +161,9 @@ pub async fn open(data_dir: &Path, secret: Option<&str>) -> Result<(Arc<Lock>, A
         match lock.unlock(secret).await {
             Ok(true) => {}
             Ok(false) => return Err((LOCKED, "the secret does not open the lock".into())),
+            // Not «wrong»: the secret was not tried, and asking for it
+            // again at once would only be answered the same.
+            Err(veydan_lock::Error::Wait(seconds)) => return Err((WAIT, seconds.to_string())),
             Err(e) => return Err((LOCKED, format!("the lock could not be opened: {e}"))),
         }
         if !lock.secret_box(SECRET_BOX).is_unlocked() {
@@ -407,6 +424,140 @@ mod tests {
         let b = uuid_like();
         assert_eq!(b.len(), 36);
         assert_eq!(b.split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
+    }
+
+    /// A data file with the tables of the lock, as the app makes it.
+    async fn data_file(path: &Path) -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(path).create_if_missing(true))
+            .await
+            .unwrap();
+        let settings = "CREATE TABLE app_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)";
+        for step in veydan_lock::SCHEMA_STEPS.iter().chain([&settings]) {
+            sqlx::query(sqlx::AssertSqlSafe(*step)).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    /// The store of the extension over a real lock (the mapping of the
+    /// app's own store): after a synced row brought another vault key, the
+    /// secret of the account that the replaced key encrypted is no value
+    /// «that does not read» but a failure of the store — neither a secret
+    /// brought to confirm the device (`pq_adopt`), nor an install, nor the
+    /// reset of the account writes over it — and once the old PIN is named
+    /// it reads as it was. A value no key of the device opens is written
+    /// over by a secret brought, and by nothing else that comes from
+    /// elsewhere (`pq_install`).
+    #[test]
+    fn the_secret_under_a_replaced_key_that_waits_is_never_written_over() {
+        use messenger_core::MessengerError;
+        use messenger_runtime::pqaccount::PqAdopted;
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data_file(&dir.path().join("a.db")).await;
+            let lock = Arc::new(Lock::new(db.clone()));
+            lock.open_default().await.unwrap();
+            lock.set(Some("4821".into()), None, Some("pin".into()), None).await.unwrap();
+            let config = MessengerConfig::new(dir.path().join(MESSENGER_SUBDIR));
+            let messenger = MessengerRuntime::start(config, Arc::new(LockSecrets(lock.clone()))).await.unwrap();
+            // No relay is asked: the record of the account is the one kept here (none).
+            messenger.relays().set_silent(true).await.unwrap();
+            messenger.identity().create("a password").await.unwrap();
+            let made = messenger.identity().pq_create().await.unwrap();
+
+            // The row of another device, without a lock, takes the place of
+            // this one's while the app is locked; the sync keeps the old wrap.
+            let other = data_file(&dir.path().join("b.db")).await;
+            let b = Lock::new(other.clone());
+            b.open_default().await.unwrap();
+            b.secret_box("x").put("k", b"v").await.unwrap();
+            let theirs = veydan_lock::key_id(&other).await.unwrap().unwrap();
+            other.close().await;
+            lock.lock();
+            lock.keep_replaced_key(Some(&theirs)).await.unwrap();
+            let mut conn = db.acquire().await.unwrap();
+            let b_path = dir.path().join("b.db").display().to_string();
+            sqlx::query("ATTACH DATABASE ? AS b").bind(b_path).execute(&mut *conn).await.unwrap();
+            sqlx::query("DELETE FROM main.password_vault").execute(&mut *conn).await.unwrap();
+            sqlx::query("INSERT INTO main.password_vault SELECT * FROM b.password_vault").execute(&mut *conn).await.unwrap();
+            sqlx::query("DETACH DATABASE b").execute(&mut *conn).await.unwrap();
+            drop(conn);
+            lock.open_default().await.unwrap();
+            assert_eq!(lock.closed_keys().await.unwrap(), 1);
+
+            let identity = messenger.identity();
+            assert!(matches!(identity.pq_stored().await, Err(MessengerError::Storage(_))));
+            assert!(matches!(identity.pq_install([7; 32], 2).await, Err(MessengerError::Storage(_))));
+            assert!(matches!(identity.pq_install_over_unreadable([7; 32], 2).await, Err(MessengerError::Storage(_))));
+            assert!(matches!(messenger.pq_adopt(&[7; 32], 2).await, Err(MessengerError::Storage(_))), "an error to try again, no refusal");
+
+            assert_eq!(lock.open_replaced_keys("4821").await.unwrap(), 0);
+            let kept = identity.pq().await.unwrap().unwrap();
+            assert_eq!(kept.generation, 1);
+            assert!(kept.same_secret(&made.secret), "the secret is the one made here");
+
+            // A value no key of the device opens: the AAD binds it to its
+            // box and name, so one moved from another box is such a value.
+            lock.secret_box("other").put("identity.pq", b"another box").await.unwrap();
+            sqlx::query("DELETE FROM lock_secrets WHERE box = 'messenger' AND key = 'identity.pq'").execute(&db).await.unwrap();
+            sqlx::query("UPDATE lock_secrets SET box = 'messenger' WHERE box = 'other'").execute(&db).await.unwrap();
+            assert_eq!(lock.closed_keys().await.unwrap(), 0);
+            assert!(matches!(identity.pq().await, Err(MessengerError::Crypto(_))));
+            let refused = identity.pq_install([8; 32], 5).await.unwrap_err();
+            assert!(matches!(&refused, MessengerError::Invalid(m) if m.starts_with("pq_unreadable:")), "{refused}");
+            assert_eq!(messenger.pq_adopt(&[8; 32], 5).await.unwrap(), PqAdopted::Installed { generation: 5 });
+            let taken = identity.pq().await.unwrap().unwrap();
+            assert_eq!(taken.generation, 5);
+            assert_eq!(*taken.secret.to_bytes(), [8; 32]);
+            messenger.shutdown().await;
+            db.close().await;
+        });
+    }
+
+    /// Wrong secrets in a row cost a wait (`lock_state` of the data file,
+    /// shared with the app), and during it the extension is told so with
+    /// the seconds left — the right PIN included, which is not tried: it
+    /// must not read as a wrong one (the review of pq/lock-rescue, M1).
+    #[test]
+    fn a_wait_after_wrong_secrets_is_told_as_a_wait_with_its_seconds() {
+        let rt = runtime().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data_file(&dir.path().join(DB_FILE)).await;
+            let lock = Lock::new(db.clone());
+            lock.open_default().await.unwrap();
+            lock.set(Some("4821".into()), None, Some("pin".into()), None)
+                .await
+                .unwrap();
+            drop(lock);
+
+            assert_eq!(open(dir.path(), None).await.err().unwrap().0, LOCKED);
+            for _ in 0..3 {
+                assert_eq!(
+                    open(dir.path(), Some("0000")).await.err().unwrap().0,
+                    LOCKED
+                );
+            }
+            // As after many more of them: the wait is long, whatever the clock of the test does.
+            let counted = sqlx::query(
+                "UPDATE lock_state SET value = 8 WHERE key = 'attempts_failed' AND value = 3",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            assert_eq!(
+                counted.rows_affected(),
+                1,
+                "the three wrong secrets were counted in the data file"
+            );
+            for secret in ["0000", "4821"] {
+                let (code, seconds) = open(dir.path(), Some(secret)).await.err().unwrap();
+                assert_eq!(code, WAIT);
+                assert!(seconds.parse::<u64>().unwrap() > 1, "{seconds}");
+            }
+            db.close().await;
+        });
     }
 
     #[test]

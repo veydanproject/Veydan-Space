@@ -47,7 +47,13 @@ pub struct HttpManifestFetcher {
 
 impl HttpManifestFetcher {
     pub fn new() -> Result<Self> {
-        let client = messenger_http::builder(Duration::from_secs(5), Duration::from_secs(10))?
+        Self::on(messenger_vlink::Net::global().clone())
+    }
+
+    /// The same, following the rule `net` instead of the one of the process
+    /// (the manifest through a bridge for the shell, `messenger_runtime::net::ManifestBridge`).
+    pub fn on(net: messenger_vlink::Net) -> Result<Self> {
+        let client = messenger_http::builder_on(net, Duration::from_secs(5), Duration::from_secs(10))?
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("veydan-messenger")
             .build()
@@ -71,6 +77,52 @@ impl ManifestFetcher for HttpManifestFetcher {
             }
         }
         String::from_utf8(body).map_err(|_| MessengerError::Invalid("manifest is not utf-8".into()))
+    }
+}
+
+/// The signed manifest through a bridge (internal/platform-spec.md 14.8):
+/// the shell asks it so under the screen of a block of an update when the
+/// project's places and GitHub are out of reach. A rule of its own
+/// (`Net::new`, not the one of the process) sends the hosts of the
+/// addresses it is made for through `bridges`, and nothing else; its door
+/// to the bridge closes when this is dropped. Nothing of the messenger
+/// starts for it.
+pub struct ManifestBridge {
+    net: messenger_vlink::Net,
+    fetcher: HttpManifestFetcher,
+}
+
+impl ManifestBridge {
+    pub async fn over(bridges: Vec<messenger_vlink::BridgeRef>, urls: &[String]) -> Result<Self> {
+        let hosts: std::collections::BTreeSet<String> = urls
+            .iter()
+            .filter_map(|u| u.strip_prefix("https://"))
+            .filter_map(|rest| rest.split(['/', '?', '#', ':']).next())
+            .filter(|host| !host.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let net = messenger_vlink::Net::new();
+        net.configure(messenger_vlink::NetConfig { active: true, hosts, bridges })
+            .await
+            .map_err(|e| MessengerError::Transport(e.to_string()))?;
+        let fetcher = HttpManifestFetcher::on(net.clone())?;
+        Ok(Self { net, fetcher })
+    }
+
+    /// The body at `url`, through the bridge.
+    pub async fn get(&self, url: &str) -> Result<String> {
+        self.fetcher.fetch(url).await
+    }
+
+    /// Whether a request to `host` goes through the bridge.
+    pub fn bridged(&self, host: &str) -> bool {
+        self.net.route(host) == messenger_vlink::Route::Bridge
+    }
+}
+
+impl Drop for ManifestBridge {
+    fn drop(&mut self) {
+        self.net.close();
     }
 }
 
@@ -125,6 +177,23 @@ mod tests {
     use crate::manifest::{ManifestSource, EMBEDDED_MANIFEST_JSON};
     use nostr::key::Keys;
     use std::collections::HashMap;
+
+    /// The manifest of a block through a bridge (platform-spec 14.8): only
+    /// the hosts of its addresses go the bridge way, by a rule of its own
+    /// that leaves the process's alone.
+    #[tokio::test]
+    async fn the_manifest_through_a_bridge_takes_only_its_own_hosts_there() {
+        let bridge: messenger_vlink::BridgeRef = format!("198.51.100.9:8443#{}", "c".repeat(64)).parse().unwrap();
+        let urls = vec![
+            "https://eu-1-media.example.com/manifest.json".to_string(),
+            "https://US-1-media.example.com:443/manifest.json".to_string(),
+        ];
+        let way = ManifestBridge::over(vec![bridge], &urls).await.unwrap();
+        assert!(way.bridged("eu-1-media.example.com"));
+        assert!(way.bridged("us-1-media.example.com"));
+        assert!(!way.bridged("relay.example.com"));
+        assert!(!messenger_vlink::Net::global().is_active(), "the rule of the process is not touched");
+    }
 
     struct Fake(HashMap<String, Result<String>>);
 

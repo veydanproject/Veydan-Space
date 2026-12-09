@@ -40,6 +40,11 @@
   import { dmErrorCode, isTauriHost, messengerError, MAX_PASTE_BYTES, MAX_SEND_BYTES, mediaErrorCode, messengerApi, type DmAction, type MessengerChat, type MessengerMessage, type SearchCursor } from '../api';
   import { classifyPaste, clipboardPicture, RECEIVED_CONTENT } from '../media/clipboard';
   import { mediaErrorText, tooLargeName } from '../media/errors';
+  import { pqStore } from '../pq/pqStore.svelte';
+  import { pqWaits } from '../pq/codes';
+  import { editKeeping, replyKeeping, watchHeard, watchRefused, watchStart, withKeyLines, keyLinePeer, KEY_LINE_TEXT, type WordWatch } from '../pq/logic';
+  import PqMark from '../pq/PqMark.svelte';
+  import { groupStore } from '../groups/groupStore.svelte';
   import { bytes } from '../shared/format';
   import TransfersChip from './TransfersChip.svelte';
   import { transferStore } from '../media/transferStore.svelte';
@@ -111,6 +116,34 @@
   const answer = (m: MessengerMessage) => { editing = null; replyTo = m; };
   let editing = $state<MessengerMessage | null>(null);
   let error = $state('');
+  // The relays have not said whether a key is there: the text stays in the field and nothing goes by itself;
+  // `pq.peer_word` says that it can go now (pq/pqStore.svelte.ts).
+  let watch = $state<WordWatch>(watchStart(0));
+  const wordCame = $derived(watch.came);
+  /** What was refused: a message (its text is in the field: «send it again») or an act with no text (a reaction: «you can try again»). */
+  let refusedText = $state(true);
+  const wordPeer = $derived(chat.peer_pubkey ?? '');
+  const wordsHeard = $derived(pqStore.peerWords[wordPeer] ?? 0);
+  $effect(() => {
+    const n = wordsHeard;
+    const next = watchHeard(untrack(() => watch), n);
+    if (next === untrack(() => watch)) return;
+    watch = next;
+    if (next.came) error = '';
+  });
+  // Another chat starts with nothing waiting.
+  $effect(() => { void chat.id; untrack(() => { watch = watchStart(pqStore.peerWords[chat.peer_pubkey ?? ''] ?? 0); }); });
+  const pqGroupId = $derived(isGroup && chat.id.startsWith('group:') ? chat.id.slice(6) : '');
+  const pqGroup = $derived(pqGroupId ? groupStore.byChat(chat.id) : null);
+  /** The lines «the protection key changed» of a chat with a person: read when it opens, one more for each `pq.key_changed`; never in a group. */
+  const keyPeer = $derived(keyLinePeer(chat));
+  $effect(() => { const peer = keyPeer; if (peer) void pqStore.loadKeyChanges(peer); });
+  const timelineMessages = $derived(keyPeer ? withKeyLines(chat.id, chatStore.messages, pqStore.keyChanges[keyPeer] ?? [], chatStore.hasMore) : chatStore.messages);
+  const pqMark = $derived(isGroup ? (pqGroupId ? pqStore.groupMark(pqGroupId) : null) : pqStore.chatMark(chat.peer_pubkey));
+  /** A private group I am in, by what `group.pq` told; a public one never. */
+  const pqApplies = $derived(isGroup ? pqGroup?.kind !== 'public' && pqStore.groupApplies[pqGroupId] !== false : true);
+  /** The chat carries the mark: a message sealed without the layer in it is the one a quiet sign is for. */
+  const pqMarked = $derived(!!pqMark?.shown && pqApplies);
   let atBottom = $state(true);
   /** New messages from the others that came while the reader was up the conversation. */
   let unseen = $state(0);
@@ -915,6 +948,7 @@
 
   /** Relationship refusals arrive as stable codes; everything else as text. */
   function explain(e: unknown): string {
+    watch = watchRefused(watch, pqWaits(e));
     const own = explainError?.(e);
     if (own) return own;
     const code = dmErrorCode(e);
@@ -992,23 +1026,27 @@
 
   async function guard(fn: () => Promise<unknown>) {
     error = '';
+    watch = { ...watch, came: false };
+    refusedText = false;
     try { await fn(); } catch (e) { error = explain(e); }
   }
 
   async function send(text: string, fmt: TextFormat | null) {
     error = '';
+    watch = { ...watch, came: false };
+    refusedText = true;
     try {
       if (editing) {
+        // A refused edit stays an edit: the mode and the text wait for the second try, which is never a new message.
         const id = editing.id;
-        editing = null;
-        await chatStore.edit(id, text, fmt);
+        await editKeeping(() => editing, () => (editing = null), id, () => chatStore.edit(id, text, fmt));
       } else if (picked.length) {
         await sendPicked(text, fmt);
       } else {
-        const r = replyTo?.id;
-        replyTo = null;
+        const quoted = replyTo;
         atBottom = true;
-        await chatStore.send(text, r, fmt);
+        // A refused answer is still an answer: the quote comes back with the text.
+        await replyKeeping(quoted, () => replyTo, () => editing, (m) => (replyTo = m), () => chatStore.send(text, quoted?.id, fmt));
       }
     } catch (e) {
       error = explain(e);
@@ -1018,6 +1056,7 @@
 
   async function record(rec: MessengerRecording) {
     error = "";
+    refusedText = false;
     atBottom = true;
     try { await chatStore.sendRecording(rec); }
     catch (e) { error = explain(e); throw e; }
@@ -1178,20 +1217,23 @@
     picked = [];
     original = false;
     atBottom = true;
-    const reply = replyTo?.id;
-    replyTo = null;
+    const quoted = replyTo;
+    const reply = quoted?.id;
     const batch = files.length > 1 ? crypto.randomUUID() : undefined;
-    for (const [i, f] of files.entries()) {
-      try {
-        await chatStore.sendFile(f.path, !reply && i === files.length - 1 ? text : undefined, batch ? { id: batch, pos: i } : undefined, asIs, f.poster, fmt);
-      } catch (e) {
-        // What did not leave waits again.
-        picked = files.slice(i).map(({ poster, ...file }) => ({ key: ++pickSeq, file, poster }));
-        original = asIs;
-        throw e;
+    // A refused file (or the text after it) brings the quote back, as a refused text does.
+    await replyKeeping(quoted, () => replyTo, () => editing, (m) => (replyTo = m), async () => {
+      for (const [i, f] of files.entries()) {
+        try {
+          await chatStore.sendFile(f.path, !reply && i === files.length - 1 ? text : undefined, batch ? { id: batch, pos: i } : undefined, asIs, f.poster, fmt);
+        } catch (e) {
+          // What did not leave waits again.
+          picked = files.slice(i).map(({ poster, ...file }) => ({ key: ++pickSeq, file, poster }));
+          original = asIs;
+          throw e;
+        }
       }
-    }
-    if (reply && text) await chatStore.send(text, reply, fmt);
+      if (reply && text) await chatStore.send(text, reply, fmt);
+    });
   }
 
   function openMenu(e: MouseEvent, m: MessengerMessage, album?: MessengerMessage[]) {
@@ -1333,7 +1375,7 @@
     return list;
   });
 
-  const systemLine = (m: MessengerMessage) => systemText?.(m) ?? $t(`msg_sys_${m.text}` as "msg_sys_request_sent", { name: chat.title });
+  const systemLine = (m: MessengerMessage) => m.text === KEY_LINE_TEXT && m.id.startsWith('pq-key:') ? $t('msg_pq_key_changed') : systemText?.(m) ?? $t(`msg_sys_${m.text}` as "msg_sys_request_sent", { name: chat.title });
 </script>
 
 {#snippet readers()}
@@ -1382,9 +1424,9 @@
 {#snippet bubble(item: Extract<TimelineItem, { type: "bubble" }>)}
   {#snippet row()}
     <MessageBubble message={item.message} first={item.first} last={item.last} showAuthor={item.showAuthor} peerTitle={chat.title} {author} highlighted={highlighted === item.message.id}
-      onmenu={choosing ? (e) => e.preventDefault() : openMenu} onreplyclick={filtering ? goToFound : jumpTo} onretry={(m) => guard(() => chatStore.retry(m.id))} media={attachment} onreacterror={(e) => (error = explain(e))}
+      onmenu={choosing ? (e) => e.preventDefault() : openMenu} onreplyclick={filtering ? goToFound : jumpTo} onretry={(m) => guard(() => chatStore.retry(m.id))} media={attachment} onreacterror={(e) => { refusedText = false; error = explain(e); }}
       onreply={!choosing && !filtering && canReply(item.message) ? () => answer(item.message) : undefined}
-      actions={phone || choosing ? undefined : hoverActions(item.message)} selected={selectedId === item.message.id} mark={filtering ? asked : ''} />
+      actions={phone || choosing ? undefined : hoverActions(item.message)} selected={selectedId === item.message.id} mark={filtering ? asked : ''} {pqMarked} />
   {/snippet}
   {#if filtering}{@render pressable(item.message.id, row)}{:else}{@render chooser(item.id, row)}{/if}
 {/snippet}
@@ -1393,7 +1435,7 @@
   {@const who = item.messages[0].sender_pubkey}
   {#snippet row()}
     <AlbumBubble messages={item.messages} variant={item.variant} first={item.first} last={item.last} author={item.showAuthor && author ? author(who) : null} authorTint={tint(who)} {highlighted}
-      onmenu={choosing ? (e) => e.preventDefault() : (e, m) => openMenu(e, m, item.messages)} onretry={(m) => guard(() => chatStore.retry(m.id))} onreacterror={(e) => (error = explain(e))}
+      onmenu={choosing ? (e) => e.preventDefault() : (e, m) => openMenu(e, m, item.messages)} onretry={(m) => guard(() => chatStore.retry(m.id))} onreacterror={(e) => { refusedText = false; error = explain(e); }}
       onreply={!choosing && !filtering && canReply(item.messages[item.messages.length - 1]) ? () => answer(item.messages[item.messages.length - 1]) : undefined}
       actions={phone || choosing ? undefined : hoverActions(item.messages[item.messages.length - 1], item.messages)} selected={!!selectedId && item.messages.some((p) => p.id === selectedId)} mark={filtering ? asked : ''} />
   {/snippet}
@@ -1439,7 +1481,7 @@
     {#snippet identity()}
       <Avatar url={chat.picture} label={chat.title} seed={chat.peer_pubkey ?? chat.id} size={40} online={presence === 'online'} />
       <div class="who">
-        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
+        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}<PqMark mark={pqMark} applies={pqApplies} group={isGroup} />{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
         <div class="sub">
                     {#if chat.server_id && phone}<ServerLabel server={chat.server_id} size="icon" info />{/if}
           <span class="sub-text">{#if !sessionActive}{$t('msg_chat_locked')}
@@ -1541,7 +1583,7 @@
         {/if}
       </div>
     {:else}
-      <Timeline messages={chatStore.messages} many={isGroup} systemText={systemLine} {bubble} {album} />
+      <Timeline messages={timelineMessages} many={isGroup} systemText={systemLine} {bubble} {album} />
     {/if}
     {/if}
     </div>
@@ -1556,6 +1598,7 @@
 
   <div class="bottom" class:float={true} bind:clientHeight={bottomH}>
   {#if error}<div class="error-line">{error}</div>{/if}
+  {#if wordCame}<div class="ready-line" role="status">{$t(refusedText ? 'msg_pq_word_came' : 'msg_pq_word_retry')}</div>{/if}
 
   {#if searching}
     <!-- Searching, nothing is written: how many the search found stands in the composer's place. -->
@@ -1723,6 +1766,8 @@
     display: inline-flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); color: #fff;
   }
   .unpick::before { content: ''; position: absolute; inset: -10px; }
+  /* The look of a system line of the timeline (content/Timeline.svelte `.system`). */
+  .ready-line { padding: 6px var(--sp-4); font-size: var(--fs-xs); color: var(--accent-text); background: var(--accent-bg); border-top: 1px solid var(--bubble-in-border); }
   .error-line { padding: 6px var(--sp-4); font-size: var(--fs-xs); color: var(--danger-text); background: var(--danger-bg); border-top: 1px solid var(--danger-border); }
   .readers { display: flex; flex-direction: column; gap: var(--sp-1); max-height: 50vh; overflow-y: auto; }
   .reader { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; color: var(--text); font-size: var(--fs-sm); }

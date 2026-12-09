@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms of the licence (its section 7): NOTICE.md
 
+import { sentenceKey } from './vaultWords';
 import { describe, expect, it } from 'vitest';
 import { mockCommand } from '$lib/core/api';
 import {
@@ -185,6 +186,12 @@ describe('the old device', () => {
       ['link_code', 'cloud_link_err_code'],
       ['no_relay', 'cloud_link_err_no_relay'],
       ['no_host', 'cloud_link_err_own_servers'],
+      // What the device link answers when what came is not what this device waits for.
+      ['link_update_needed', 'cloud_link_err_update_needed'],
+      ['link_kind', 'cloud_link_err_kind'],
+      ['link_other_account', 'cloud_link_err_other_account'],
+      ['link_code_forged', 'cloud_link_err_forged'],
+      ['pq_unsealed', 'cloud_link_err_unsealed'],
     ]) {
       mockCommand('cloud_link_resolve', refuse(code));
       await link.resolve('abandon about');
@@ -201,5 +208,7 @@ describe('the helpers of a link', () => {
     expect(timeLeft(1000, 2000)).toBe('0:00');
     expect(linkErrorKey(null)).toBeNull();
     expect(linkErrorKey({ code: 'something_new', message: 'x', request_id: null })).toBeNull();
+    // ...and an unknown code ends in the general sentence of the Cloud pages, never in its raw text.
+    expect(sentenceKey('something_new')).toBe('cloud_w_unknown');
   });
 });

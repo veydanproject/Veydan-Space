@@ -33,6 +33,9 @@ pub mod desktop_notify;
 pub mod notify_jni;
 // Calls: the commands of the page, forwarded to the runtime.
 pub mod calls;
+// The post-quantum protection of the account: its state, turning it on,
+// the secret made anew, the account from a key backup.
+pub mod pq;
 // Moderation: requests of strangers, whom I take messages from, groups, invitations.
 pub mod moderation;
 // A report of a person to the moderators of the project, and its way to the server.
@@ -219,14 +222,26 @@ pub struct MessengerState {
 }
 
 /// The configuration of the messenger whose data lie in `data_dir`, as
-/// this build has it: with the pinned key of the bot of Veydan Cloud. One
-/// for the runtime and for the push handler, which runs without the app
-/// (`notify_jni`), so both take the bot's messages the same way.
+/// this build has it: with the pinned key of the bot of Veydan Cloud, and
+/// with the post-quantum protection that turns on by itself in the loop of
+/// a session (internal/pq-plan.md, decision D27: for everyone, no switch;
+/// `messenger_runtime::pqkeys::enable`). One for the runtime and for the
+/// push handler, which runs without the app (`notify_jni`) and without a
+/// session, so both take the bot's messages the same way.
 pub(crate) fn config_at(data_dir: impl Into<std::path::PathBuf>) -> MessengerConfig {
-    MessengerConfig::new(data_dir).with_bot(crate::cloud_seams::VCLOUD_BOT_PUBKEY)
+    MessengerConfig::new(data_dir).with_bot(crate::cloud_seams::VCLOUD_BOT_PUBKEY).with_pq_auto()
 }
 
 impl MessengerState {
+    /// Another identity signs on this device now (made, imported, removed):
+    /// whoever keeps a course or a copy of the account looks again at once
+    /// — a re-creation of the sync vault of the identity before ends
+    /// instead of waiting for its hour (internal/cloud-recovery.md 14.3,
+    /// fifteenth review, L2-1).
+    fn signer_changed(&self) {
+        crate::pq_account::poke(&self.app);
+    }
+
     pub fn new(app: tauri::AppHandle, app_data_dir: &Path) -> Self {
         Self {
             app,
@@ -313,6 +328,11 @@ impl MessengerState {
                 let _ = (app, rt);
             })
             .await;
+        // A phone whose runtime did not run this time (the app started under
+        // the screen of an update the network asks for): the push handler
+        // still holds the keys of the last run and would open what comes.
+        #[cfg(mobile)]
+        push::quiet_handler(&self.app).await;
         #[cfg(desktop)]
         {
             if let Some(desktop) = self.desktop.get().cloned() {
@@ -384,9 +404,15 @@ fn serve(
     let mut tasks = vec![
         spawn_relay_status_watcher(app.clone(), rt.clone()),
         spawn_manifest_refresher(rt.clone()),
+        spawn_required_update(app.clone(), rt.clone()),
     ];
     tasks.extend(spawn_net_watcher(rt.clone()));
     tasks.extend(spawn_lock_watcher(app, rt.clone()));
+    // The first state of this runtime is told as a change: the modules
+    // that keep a copy of the account (the sync vault, the escrow) look,
+    // whatever failed while the messenger was not there (seventh review,
+    // S2).
+    crate::pq_account::poke(app);
     #[cfg(mobile)]
     tasks.extend(push::spawn_bridge(app.clone(), rt.clone()));
     #[cfg(mobile)]
@@ -470,6 +496,63 @@ fn spawn_manifest_refresher(rt: Arc<MessengerRuntime>) -> Task {
             tokio::time::sleep(Duration::from_secs(60 * 60)).await;
         }
     })
+}
+
+/// How often the shell is told again whether the messenger asks the
+/// project's network itself (a choice of servers changes it).
+const REQUIRED_RECHECK: Duration = Duration::from_secs(60);
+
+/// Gives the shell the manifest in use, from which it reads the update the
+/// network asks for (`veydan_shell::required`), and tells it whether the
+/// messenger asks the project's network for the next one itself: at the
+/// start of the runtime, after every manifest applied and every minute.
+/// The signed event as it was fetched, so the shell reads it with its own
+/// rules; the built-in manifest as it is. While the runtime does not run
+/// (the module off, a start that failed, a runtime stopped: the task is
+/// dropped) the shell asks itself.
+fn spawn_required_update(app: tauri::AppHandle, rt: Arc<MessengerRuntime>) -> Task {
+    tauri::async_runtime::spawn(async move {
+        let _shell_asks_after = ShellAsksItself(app.clone());
+        let mut adopted = rt.relays().watch_adopted();
+        loop {
+            adopted.borrow_and_update();
+            give_the_shell_the_manifest(&app, rt.relays()).await;
+            if let Ok(Err(_)) = tokio::time::timeout(REQUIRED_RECHECK, adopted.changed()).await {
+                break;
+            }
+        }
+    })
+}
+
+/// When the task of [`spawn_required_update`] ends, the shell asks for the
+/// manifest itself again.
+struct ShellAsksItself(tauri::AppHandle);
+
+impl Drop for ShellAsksItself {
+    fn drop(&mut self) {
+        veydan_shell::required::module_asks(&self.0, false);
+    }
+}
+
+/// Whether the messenger asks the project's network for the manifest: only
+/// with the Veydan servers chosen (`MessengerRuntime::manifest_refresh`).
+fn messenger_asks_for_the_manifest(mode: Option<messenger_runtime::ServersMode>) -> bool {
+    mode == Some(messenger_runtime::ServersMode::Veydan)
+}
+
+async fn give_the_shell_the_manifest<R: tauri::Runtime>(app: &tauri::AppHandle<R>, relays: &messenger_runtime::RelayService) {
+    let asks = relays.servers_mode().await.map(messenger_asks_for_the_manifest).unwrap_or(false);
+    veydan_shell::required::module_asks(app, asks);
+    offer_manifest_in_use(app, relays).await;
+}
+
+/// The manifest `relays` keeps in use, to the shell.
+async fn offer_manifest_in_use<R: tauri::Runtime>(app: &tauri::AppHandle<R>, relays: &messenger_runtime::RelayService) {
+    match relays.manifest_in_use_signed().await {
+        Ok(Some(event)) => veydan_shell::required::offer_signed(app, &event).await,
+        Ok(None) => veydan_shell::required::offer_built_in(app, messenger_runtime::EMBEDDED_MANIFEST_JSON).await,
+        Err(e) => eprintln!("messenger: the manifest in use is not given to the shell: {e}"),
+    }
 }
 
 /// Keeps an eye on the way to the project's servers: relays that stay down
@@ -592,28 +675,54 @@ impl HostSecretStore {
         }
         Ok(self.app.state())
     }
+}
 
-    fn locked(e: veydan_lock::Error) -> MessengerError {
-        match e {
-            veydan_lock::Error::VaultLocked | veydan_lock::Error::VaultMismatch => MessengerError::SecretsLocked,
-            veydan_lock::Error::Db(m) => MessengerError::Storage(m),
-            other => MessengerError::Crypto(other.to_string()),
+/// The box of the lock in the words of `SecretStore`, for the app's store
+/// and the doubles of its tests alike: what an error says of the value is
+/// the lock's word ([`veydan_lock::SecretBox::read`], `BoxFailure::of`). `Crypto` is a
+/// value there that no key of this device opens, so the messenger may
+/// write over it (`IdentityService::pq_stored`); a value under a replaced
+/// key of the vault that is still closed, like any failure of the store,
+/// is `Storage`, which says nothing of what it holds; a closed vault is
+/// `SecretsLocked`.
+pub(crate) mod lock_box {
+    use messenger_core::{MessengerError, Result};
+    use veydan_lock::{BoxFailure, SecretBox};
+    use zeroize::Zeroizing;
+
+    pub(crate) fn error(f: BoxFailure) -> MessengerError {
+        match f {
+            BoxFailure::Locked => MessengerError::SecretsLocked,
+            BoxFailure::Undecryptable => MessengerError::Crypto(veydan_lock::Error::DecryptFailed.to_string()),
+            BoxFailure::Store(m) => MessengerError::Storage(m),
         }
+    }
+
+    pub(crate) async fn get(b: SecretBox<'_>, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        b.read(key).await.map_err(error)
+    }
+
+    pub(crate) async fn put(b: SecretBox<'_>, key: &str, value: &[u8]) -> Result<()> {
+        b.put(key, value).await.map_err(|e| error(BoxFailure::of(e)))
+    }
+
+    pub(crate) async fn delete(b: SecretBox<'_>, key: &str) -> Result<()> {
+        b.delete(key).await.map_err(|e| error(BoxFailure::of(e)))
     }
 }
 
 #[async_trait]
 impl SecretStore for HostSecretStore {
     async fn get(&self, key: &str) -> messenger_core::Result<Option<Zeroizing<Vec<u8>>>> {
-        self.lock()?.secret_box(SECRET_BOX).get(key).await.map_err(Self::locked)
+        lock_box::get(self.lock()?.secret_box(SECRET_BOX), key).await
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> messenger_core::Result<()> {
-        self.lock()?.secret_box(SECRET_BOX).put(key, value).await.map_err(Self::locked)
+        lock_box::put(self.lock()?.secret_box(SECRET_BOX), key, value).await
     }
 
     async fn delete(&self, key: &str) -> messenger_core::Result<()> {
-        self.lock()?.secret_box(SECRET_BOX).delete(key).await.map_err(Self::locked)
+        lock_box::delete(self.lock()?.secret_box(SECRET_BOX), key).await
     }
 
     async fn is_unlocked(&self) -> bool {
@@ -625,9 +734,13 @@ impl SecretStore for HostSecretStore {
 }
 
 /// Every event of the lock may change whether the push handler is to hold
-/// keys: they follow at once. After a reset the key the messenger kept is
-/// gone, and so is the identity: the messenger stands without a key until
-/// one is imported. The box may still be closed when the reset is told
+/// keys: they follow at once. Giving up what no key at hand reads
+/// (`Lock::give_up_unread`) may take the key the messenger kept, and the
+/// demo data wipes every box: the identity goes with its key, and the
+/// messenger stands without a key until one is imported. A reset of the
+/// vault empties no box — it carries the key to its new key, or is refused
+/// while the key is unread (`Error::SecretsUnread`) — so the identity
+/// stays through it. The box may still be closed when the loss is told
 /// (demo data wipes the key row and sets a lock after), so each event that
 /// may have opened it looks again, and so do events lost on the way.
 fn spawn_lock_watcher(app: &tauri::AppHandle, rt: Arc<MessengerRuntime>) -> Option<Task> {
@@ -656,8 +769,8 @@ fn spawn_lock_watcher(app: &tauri::AppHandle, rt: Arc<MessengerRuntime>) -> Opti
     }))
 }
 
-/// What the lock did while the messenger was off reached no watcher: a reset
-/// then emptied the box all the same. A runtime that has just started looks
+/// What the lock did while the messenger was off reached no watcher: a
+/// give-up or the demo data then took the key all the same. A runtime that has just started looks
 /// once, as the watcher looks at each event; a box that is closed now is
 /// looked into by the watcher when it opens.
 async fn caught_up(rt: &MessengerRuntime) {
@@ -665,30 +778,89 @@ async fn caught_up(rt: &MessengerRuntime) {
     forget_lost_identity(rt).await;
 }
 
-/// The identity goes when its key is no longer in the open box: a reset of
-/// the lock emptied it. A closed box or a key that does not decrypt keeps it.
+/// The identity goes when its key is no longer in the open box: giving up
+/// what nothing reads, or the demo data, took it (a reset of the vault
+/// carries the key to its new key or is refused, and keeps it). A closed box or a key that does not decrypt keeps
+/// it, and so does a secret beside the key that cannot be read now
+/// (`drop_identity`). The key is asked for again when the removal has its
+/// turn (`IdentityService::delete_lost`): an import that wrote it back
+/// meanwhile keeps its identity.
 async fn forget_lost_identity(rt: &MessengerRuntime) {
     if !matches!(rt.identity().load_keys().await, Err(MessengerError::SecretMissing(_))) {
         return;
     }
-    if let Err(e) = drop_identity(rt).await {
+    if let Err(e) = remove_identity(rt, true).await {
         eprintln!("messenger: the identity whose key is gone stays: {e}");
     }
+}
+
+/// Whether a secret the removal of the identity deletes is kept on this
+/// device and cannot be read now: the key of the account, its post-quantum
+/// secret or the earlier ones. The store says so with `SecretsLocked` (the
+/// vault is closed, or its key is another lock's) and with `Storage` (the
+/// value may be under a replaced key of the vault that waits for the PIN
+/// this device had: `lock_box`). A value that is not there, or that no key
+/// of this device will open (`Crypto`), is not one: nothing is lost with it.
+async fn secrets_unread(rt: &MessengerRuntime) -> bool {
+    let unread = |e: &MessengerError| {
+        matches!(
+            e,
+            MessengerError::SecretsLocked | MessengerError::Storage(_)
+        )
+    };
+    let identity = rt.identity();
+    identity.load_keys().await.is_err_and(|e| unread(&e))
+        || identity.pq_stored().await.is_err_and(|e| unread(&e))
+        || identity.pq_earlier().await.is_err_and(|e| unread(&e))
 }
 
 /// Remove the identity: the push registration, the key, the row, the session.
 /// Its chats, contacts and groups stay with the record of whose they are
 /// (`messenger_store::account`): the same key imported again finds them,
 /// another key made or imported wipes them first (`IdentityService::persist`).
-async fn drop_identity(rt: &MessengerRuntime) -> messenger_core::Result<()> {
+///
+/// Refused with `secrets_unread`, nothing touched — the registration of
+/// push neither — while a secret of the identity cannot be read now
+/// ([`secrets_unread`]): the removal deletes the values of the box without
+/// a key, so on a device whose vault waits for an earlier PIN, or whose
+/// lock does not open its key, it would delete the only copy of the key of
+/// the account and of its post-quantum secret, unread (pq-plan §11, row
+/// 131). Leaving them in the box instead would break the rule the removal
+/// stands on — no secret of an account outlives its identity on the
+/// device: the next key imported would find them as its own. The ways on:
+/// the one that reads them — the PIN this device had or its recovery key
+/// (`vault_replaced_keys_open`, the recovery of the lock); the person's
+/// own backup of the key imported over the identity, which writes the key
+/// again and removes nothing ([`messenger_identity_import`]); and the word
+/// of the person that what waits is given up
+/// (`vault_replaced_keys_give_up`), after which nothing is unread.
+async fn drop_identity(rt: &MessengerRuntime) -> CmdResult<()> {
+    remove_identity(rt, false).await
+}
+
+/// [`drop_identity`]; with `lost`, of an identity whose key is gone from
+/// the box (the watcher of the lock), and only while it still is when the
+/// removal has its turn: one at a time with an import
+/// (`IdentityService::delete_lost`).
+async fn remove_identity(rt: &MessengerRuntime, lost: bool) -> CmdResult<()> {
+    if secrets_unread(rt).await {
+        return Err(AppError::SecretsUnread);
+    }
     // The push server is told to forget the device while there is still a
     // key to sign the request with. It is not a reason to keep the identity:
     // a registration nobody renews runs out by itself.
     if let Err(e) = rt.push_unregister().await {
         eprintln!("messenger push: the registration was not taken back: {e}");
     }
-    rt.identity().delete().await?;
-    rt.refresh_signer().await?;
+    if lost {
+        if !rt.identity().delete_lost().await.map_err(map_err)? {
+            // The key is back (an import): the identity is not a lost one.
+            return Ok(());
+        }
+    } else {
+        rt.identity().delete().await.map_err(map_err)?;
+    }
+    rt.refresh_signer().await.map_err(map_err)?;
     // The push handler's copy of the keys goes with the identity.
     push::lock_changed();
     Ok(())
@@ -703,6 +875,11 @@ async fn unlocked(lock: Option<&Lock>) -> CmdResult<()> {
 }
 
 fn map_err(e: MessengerError) -> AppError {
+    // An error of the identity the screens word themselves goes as its
+    // stable code (`identity_other_account`), as the refusals below do.
+    if let Some(code) = messenger_runtime::identity_error_code(&e) {
+        return AppError::Other(code.into());
+    }
     match e {
         MessengerError::SecretsLocked => AppError::VaultLocked,
         MessengerError::Storage(m) => AppError::Db(m),
@@ -788,14 +965,27 @@ pub async fn messenger_identity_create(
         backup_password(&password)?;
         let rt = messenger.runtime()?;
         let created = rt.identity().create(&password).await.map_err(map_err)?;
-        rt.refresh_signer().await.map_err(map_err)?;
+        if rt.refresh_signer().await.map_err(map_err)? {
+            messenger.signer_changed();
+        }
         Ok(created)
     })
     .await
 }
 
-/// `kind` is `nsec` (also accepts hex), `ncryptsec` (needs `password`) or
+/// `kind` is `nsec` (also accepts hex), `ncryptsec` (needs `password`; the
+/// key backup of either kind, `ncryptsec1…` or `vbackup1…`, whose
+/// post-quantum secret is taken when the record of the account agrees:
+/// `messenger_identity_import_backup` tells what became of it) or
 /// `mnemonic` (`password` is the optional BIP-39 passphrase).
+///
+/// With an identity on the device the import is refused, with one
+/// exception that loses nothing: the key of that very identity, of any
+/// kind, while the stored one does not read — the vault keeps it under a
+/// replaced key that waits for a PIN nobody has, or it was given up
+/// (`vault_replaced_keys_give_up`). Then the key is written again under
+/// the key the vault has open, and the account goes on with its chats
+/// (`IdentityService::take`; pq-plan §11, row 131).
 #[tauri::command]
 pub async fn messenger_identity_import(
     kind: String,
@@ -806,19 +996,38 @@ pub async fn messenger_identity_import(
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         let rt = messenger.runtime()?;
-        let svc = rt.identity();
-        let pw = password.unwrap_or_default();
-        let res = match kind.as_str() {
-            "nsec" => svc.import_nsec(&secret).await,
-            "ncryptsec" => svc.import_ncryptsec(&secret, &pw).await,
-            "mnemonic" => svc.import_mnemonic(&secret, &pw).await,
-            other => Err(MessengerError::Invalid(format!("unknown import kind: {other}"))),
-        };
-        let identity = res.map_err(map_err)?;
-        rt.refresh_signer().await.map_err(map_err)?;
+        let (identity, signer) =
+            import_identity(&rt, &kind, &secret, &password.unwrap_or_default()).await?;
+        if signer {
+            messenger.signer_changed();
+        }
         Ok(identity)
     })
     .await
+}
+
+/// The import of [`messenger_identity_import`] on the runtime: the
+/// identity, and whether the session took another signer.
+async fn import_identity(
+    rt: &MessengerRuntime,
+    kind: &str,
+    secret: &str,
+    pw: &str,
+) -> CmdResult<(Identity, bool)> {
+    let svc = rt.identity();
+    let res = match kind {
+        "nsec" => svc.import_nsec(secret).await,
+        "ncryptsec" => rt
+            .identity_import_backup(secret, pw)
+            .await
+            .map(|imported| imported.identity),
+        "mnemonic" => svc.import_mnemonic(secret, pw).await,
+        other => Err(MessengerError::Invalid(format!(
+            "unknown import kind: {other}"
+        ))),
+    };
+    let identity = res.map_err(map_err)?;
+    Ok((identity, rt.refresh_signer().await.map_err(map_err)?))
 }
 
 #[tauri::command]
@@ -826,8 +1035,15 @@ pub async fn messenger_identity_export(
     password: String,
     messenger: tauri::State<'_, MessengerState>,
 ) -> CmdResult<String> {
-    backup_password(&password)?;
-    messenger.runtime()?.identity().export_ncryptsec(&password).await.map_err(map_err)
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        backup_password(&password)?;
+        // One string of either kind: `vbackup1…` with the post-quantum
+        // secret when this device is its rightful holder, else the
+        // `ncryptsec1…` an account always got (`pq_backup_export`).
+        messenger.runtime()?.pq_backup_export(&password).await.map_err(map_err)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -835,7 +1051,9 @@ pub async fn messenger_identity_delete(messenger: tauri::State<'_, MessengerStat
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         let rt = messenger.runtime()?;
-        drop_identity(&rt).await.map_err(map_err)
+        drop_identity(&rt).await?;
+        messenger.signer_changed();
+        Ok(())
     })
     .await
 }
@@ -2684,21 +2902,87 @@ pub async fn messenger_net_offer_dismiss(messenger: tauri::State<'_, MessengerSt
 mod tests {
     use super::*;
 
-    /// The box `messenger` of a lock as the messenger's store, without the app.
+    /// The shell asks for the manifest itself in the products without the
+    /// messenger, and checks what the messenger gives it, with the key and
+    /// at the places of the messenger: one key, one list.
+    #[test]
+    fn the_shell_reads_the_manifest_by_the_messengers_key_and_places() {
+        assert_eq!(veydan_shell::required::PROJECT_MANIFEST_PUBKEY, messenger_runtime::PROJECT_MANIFEST_PUBKEY);
+        assert_eq!(veydan_shell::required::MANIFEST_URLS, messenger_runtime::MANIFEST_URLS);
+    }
+
+    /// The app is the host that turns the post-quantum protection on by
+    /// itself (decision D27): the runtime does so only on this word of its
+    /// configuration, which a bot and a tool do not give.
+    #[test]
+    fn the_app_turns_the_protection_on_by_itself() {
+        assert!(config_at("data").pq_auto);
+        assert!(!MessengerConfig::new("data").pq_auto);
+    }
+
+    /// The messenger asks the project for the manifest with the Veydan
+    /// servers only: with its own servers, or none chosen yet, the shell asks.
+    #[test]
+    fn the_shell_asks_unless_the_messenger_has_the_veydan_servers() {
+        use messenger_runtime::ServersMode;
+        assert!(messenger_asks_for_the_manifest(Some(ServersMode::Veydan)));
+        assert!(!messenger_asks_for_the_manifest(Some(ServersMode::Own)));
+        assert!(!messenger_asks_for_the_manifest(None));
+    }
+
+    /// Only a value of the vault that no key of this device opens is
+    /// `Crypto` to the messenger (stored and unreadable, written over by
+    /// an explicit reset); a closed vault is `SecretsLocked`, and every
+    /// other failure — the database, a value under a replaced key that is
+    /// still closed — is `Storage`, which says nothing of what it holds.
+    #[test]
+    fn only_a_value_no_key_opens_is_crypto() {
+        use veydan_lock::BoxFailure;
+        assert!(matches!(lock_box::error(BoxFailure::Undecryptable), MessengerError::Crypto(_)));
+        assert!(matches!(lock_box::error(BoxFailure::Store("busy".into())), MessengerError::Storage(_)));
+        assert!(matches!(lock_box::error(BoxFailure::Locked), MessengerError::SecretsLocked));
+        // The text of the box is kept: the reset of the secret tells a
+        // replaced key that waits by it (`pq::reset_refusal`).
+        let waits = format!("{} (1 waiting)", veydan_lock::ERR_REPLACED_WAITS);
+        let kept = lock_box::error(BoxFailure::Store(waits.clone()));
+        assert!(matches!(kept, MessengerError::Storage(m) if m == waits));
+    }
+
+    /// Review round 4, m6: a stored key that reads and is another
+    /// account's reaches the screens as the stable code
+    /// `identity_other_account` (the message of `other`, as the refusals
+    /// of the messenger go), not as English text; a value that went bad
+    /// stays the text it was.
+    #[test]
+    fn a_key_of_another_account_is_told_by_its_code() {
+        let told = |e: MessengerError| match map_err(e) {
+            AppError::Other(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            told(MessengerError::Crypto("stored secret does not match identity".into())),
+            "identity_other_account"
+        );
+        assert_eq!(told(MessengerError::Crypto("bad value".into())), "crypto error: bad value");
+        assert_eq!(told(MessengerError::Invalid("dm_waiting_approval".into())), "dm_waiting_approval");
+    }
+
+    /// The box `messenger` of a lock as the messenger's store, without the
+    /// app: the very mapping of `HostSecretStore` (`lock_box`).
     struct LockBox(Arc<Lock>);
 
     #[async_trait]
     impl SecretStore for LockBox {
         async fn get(&self, key: &str) -> messenger_core::Result<Option<Zeroizing<Vec<u8>>>> {
-            self.0.secret_box(SECRET_BOX).get(key).await.map_err(HostSecretStore::locked)
+            lock_box::get(self.0.secret_box(SECRET_BOX), key).await
         }
 
         async fn put(&self, key: &str, value: &[u8]) -> messenger_core::Result<()> {
-            self.0.secret_box(SECRET_BOX).put(key, value).await.map_err(HostSecretStore::locked)
+            lock_box::put(self.0.secret_box(SECRET_BOX), key, value).await
         }
 
         async fn delete(&self, key: &str) -> messenger_core::Result<()> {
-            self.0.secret_box(SECRET_BOX).delete(key).await.map_err(HostSecretStore::locked)
+            lock_box::delete(self.0.secret_box(SECRET_BOX), key).await
         }
 
         async fn is_unlocked(&self) -> bool {
@@ -2719,6 +3003,80 @@ mod tests {
         for days in [Some(veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS), Some(365), Some(0), None] {
             assert_eq!(chunk_type_of(days), CHUNK_TYPE, "{days:?}");
         }
+    }
+
+    /// The way the vault of this device is reset since 2026-12-09: only a
+    /// vault the lock does not open. Another device changed the PIN while
+    /// this one was locked — the same key under a wrap 1357 does not open
+    /// — and this one keeps its own lock: a mismatch, nothing at hand reads
+    /// the box. The reset refuses while the key of the messenger is in it
+    /// unread; the person gives that up with the word (no recovery key to
+    /// hand), and the reset runs.
+    async fn give_up_and_reset(db: &sqlx::Pool<sqlx::Sqlite>, lock: &Lock) {
+        lock.lock();
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let theirs = Lock::new(db.clone());
+        theirs.open_default().await.unwrap();
+        assert!(theirs.unlock("1357").await.unwrap());
+        theirs.set(Some("9999".into()), Some("1357".into()), Some("pin".into()), None).await.unwrap();
+        sqlx::query("UPDATE password_vault SET lock_hash = ?").bind(hash).execute(db).await.unwrap();
+        lock.refresh_after_sync().await;
+        assert!(lock.unlock("1357").await.unwrap());
+        assert_eq!(lock.status().await.vault, "mismatch");
+        assert_eq!(
+            lock.reset("1357", false, |_| Box::pin(async { Ok(()) })).await.unwrap_err(),
+            veydan_lock::Error::SecretsUnread
+        );
+        lock.give_up_unread(veydan_lock::GIVE_UP_WORD, Some("1357"), true).await.unwrap();
+        lock.reset("1357", true, |_| Box::pin(async { Ok(()) })).await.unwrap();
+    }
+
+    /// A reset that carries: another device changed the PIN while this one
+    /// was open and held the key, so the key of the messenger moves to the
+    /// new key of the reset, and the identity stays (2026-12-09: a reset
+    /// empties no box; it carries what it reads or is refused).
+    #[tokio::test]
+    async fn a_reset_that_carries_the_key_of_the_vault_keeps_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        // The data file as the shell opens it: the tables of the core and of the lock.
+        let lock_schema = veydan_core::Schema { module: "lock", steps: veydan_lock::SCHEMA_STEPS };
+        let db = veydan_core::db::open(&dir.path().join(veydan_core::db::DB_FILE), &[veydan_core::SCHEMA, lock_schema])
+            .await
+            .unwrap();
+        let lock = Arc::new(Lock::new(db.clone()));
+        lock.open_default().await.unwrap();
+        lock.set(Some("1357".into()), None, Some("pin".into()), None).await.unwrap();
+        let config = MessengerConfig::new(dir.path().join(DATA_SUBDIR));
+        let rt = MessengerRuntime::start(config, Arc::new(LockBox(lock.clone()))).await.unwrap();
+        let created = rt.identity().create("backup words").await.unwrap();
+
+        let hash: Option<String> = sqlx::query_scalar("SELECT lock_hash FROM password_vault")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let theirs = Lock::new(db.clone());
+        theirs.open_default().await.unwrap();
+        assert!(theirs.unlock("1357").await.unwrap());
+        theirs.set(Some("9999".into()), Some("1357".into()), Some("pin".into()), None).await.unwrap();
+        sqlx::query("UPDATE password_vault SET lock_hash = ?").bind(hash).execute(&db).await.unwrap();
+        lock.refresh_after_sync().await;
+        let status = lock.status().await;
+        assert_eq!(status.vault, "mismatch");
+        assert!(status.reset_carries, "{status:?}");
+
+        // The key of the row is carried: no recovery key is asked for.
+        lock.reset("1357", false, |_| Box::pin(async { Ok(()) })).await.unwrap();
+        assert_eq!(lock.status().await.vault, "ok");
+        forget_lost_identity(&rt).await;
+        let kept = rt.identity().get().await.unwrap().expect("the identity stays");
+        assert_eq!(kept.npub, created.identity.npub);
+        assert!(rt.identity().load_keys().await.is_ok());
+        assert!(rt.status().await.unwrap().identity_present);
+        rt.shutdown().await;
+        db.close().await;
     }
 
     #[tokio::test]
@@ -2744,7 +3102,7 @@ mod tests {
         forget_lost_identity(&rt).await;
         assert!(rt.identity().get().await.unwrap().is_some());
 
-        lock.reset("1357", |_| Box::pin(async { Ok(()) })).await.unwrap();
+        give_up_and_reset(&db, &lock).await;
         forget_lost_identity(&rt).await;
         assert!(rt.identity().get().await.unwrap().is_none());
         assert!(!rt.status().await.unwrap().identity_present);
@@ -2763,6 +3121,435 @@ mod tests {
         assert!(rt.identity().get().await.unwrap().is_none());
         rt.shutdown().await;
         db.close().await;
+    }
+
+    /// A device whose vault took the row of another one, behind the PIN
+    /// `2468`, while it was locked behind `1357`: the key of the account
+    /// and its post-quantum secret stay under the replaced key, which
+    /// waits. The lock is left closed.
+    struct Stuck {
+        db: sqlx::SqlitePool,
+        lock: Arc<Lock>,
+        rt: MessengerRuntime,
+        created: CreatedIdentity,
+        /// The bytes of the post-quantum secret the device made.
+        made: Vec<u8>,
+    }
+
+    impl Stuck {
+        /// The values of the identity in the box of the messenger.
+        async fn stored(&self) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM lock_secrets WHERE box = 'messenger' AND key LIKE 'identity.%'")
+                .fetch_one(&self.db)
+                .await
+                .unwrap()
+        }
+    }
+
+    async fn stuck(dir: &tempfile::TempDir) -> Stuck {
+        // A data file as the shell opens it: the tables of the core and of the lock.
+        let open = |name: &'static str| {
+            let path = dir.path().join(name);
+            async move {
+                let lock_schema = veydan_core::Schema {
+                    module: "lock",
+                    steps: veydan_lock::SCHEMA_STEPS,
+                };
+                veydan_core::db::open(&path, &[veydan_core::SCHEMA, lock_schema])
+                    .await
+                    .unwrap()
+            }
+        };
+        let db = open("a.db").await;
+        let lock = Arc::new(Lock::new(db.clone()));
+        lock.open_default().await.unwrap();
+        lock.set(Some("1357".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let config = MessengerConfig::new(dir.path().join(DATA_SUBDIR));
+        let rt = MessengerRuntime::start(config, Arc::new(LockBox(lock.clone())))
+            .await
+            .unwrap();
+        rt.relays().set_silent(true).await.unwrap();
+        let created = rt.identity().create("backup words").await.unwrap();
+        let made = rt.identity().pq_create().await.unwrap();
+
+        // The row of another device, behind its own PIN, takes the place
+        // of this one's while the app is locked; the sync keeps the old wrap.
+        let other = open("b.db").await;
+        let b = Lock::new(other.clone());
+        b.open_default().await.unwrap();
+        b.set(Some("2468".into()), None, Some("pin".into()), None)
+            .await
+            .unwrap();
+        let theirs = veydan_lock::key_id(&other).await.unwrap().unwrap();
+        other.close().await;
+        lock.lock();
+        lock.keep_replaced_key(Some(&theirs)).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let b_path = dir.path().join("b.db").display().to_string();
+        sqlx::query("ATTACH DATABASE ? AS b")
+            .bind(b_path)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM main.password_vault")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO main.password_vault SELECT * FROM b.password_vault")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DETACH DATABASE b")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        lock.refresh_after_sync().await;
+        let made = made.secret.to_bytes().to_vec();
+        Stuck {
+            db,
+            lock,
+            rt,
+            created,
+            made,
+        }
+    }
+
+    /// Pq-plan §11, row 131 (b): a synced row behind another PIN took the
+    /// place of the device's while it was locked, and the key of the
+    /// account and its post-quantum secret stay under the replaced key,
+    /// which waits for the PIN the device had. The removal of the identity
+    /// would delete both without a key, unread: it is refused with
+    /// `secrets_unread` and touches nothing. Once the earlier PIN has
+    /// opened the key the values read, and the removal goes through.
+    #[tokio::test]
+    async fn the_identity_is_not_removed_while_its_secrets_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stuck(&dir).await;
+        let Stuck {
+            lock,
+            rt,
+            created,
+            made,
+            ..
+        } = &s;
+        assert_eq!(s.stored().await, 2);
+
+        // Behind the closed lock, and behind the open one whose replaced key waits.
+        assert!(matches!(
+            drop_identity(rt).await,
+            Err(AppError::SecretsUnread)
+        ));
+        assert!(lock.unlock("2468").await.unwrap());
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+        assert!(secrets_unread(rt).await);
+        assert!(matches!(
+            drop_identity(rt).await,
+            Err(AppError::SecretsUnread)
+        ));
+        forget_lost_identity(rt).await;
+        assert_eq!(
+            rt.identity().get().await.unwrap().unwrap().npub,
+            created.identity.npub
+        );
+        assert_eq!(s.stored().await, 2, "nothing was deleted");
+
+        // The PIN the device had opens the replaced key: the values read.
+        assert_eq!(lock.open_replaced_keys("1357").await.unwrap(), 0);
+        assert!(!secrets_unread(rt).await);
+        assert_eq!(
+            rt.identity()
+                .pq()
+                .await
+                .unwrap()
+                .unwrap()
+                .secret
+                .to_bytes()
+                .to_vec(),
+            *made
+        );
+        drop_identity(rt).await.unwrap();
+        assert!(rt.identity().get().await.unwrap().is_none());
+        assert_eq!(s.stored().await, 0);
+        rt.shutdown().await;
+        s.db.close().await;
+    }
+
+    /// Pq-plan §11, rows 108, 109: on the stuck device, open behind the
+    /// PIN of the row that came, the reset of the post-quantum secret
+    /// (`messenger_pq_reset`) cannot read the secret it would replace: it
+    /// waits under the replaced key for the PIN this device had. The
+    /// command answers the word `pq_reset_store_pin` — not `db`, which any
+    /// failure of a disk is — and nothing is written: the PIN named, the
+    /// secret the device made is the one there. Another failure of the
+    /// store stays `db`.
+    #[tokio::test]
+    async fn a_reset_the_store_refuses_for_the_earlier_pin_is_told_by_its_word() {
+        use messenger_runtime::pqaccount::{PqResetReason, RESET_WORD};
+        let dir = tempfile::tempdir().unwrap();
+        let s = stuck(&dir).await;
+        let Stuck { lock, rt, made, .. } = &s;
+        assert!(lock.unlock("2468").await.unwrap());
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+
+        let refused = rt
+            .pq_reset_account_for(RESET_WORD, PqResetReason::Lost)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, MessengerError::Storage(_)),
+            "{refused:?}"
+        );
+        assert!(
+            matches!(map_err(refused.clone()), AppError::Db(_)),
+            "the word is the reset's alone"
+        );
+        let told = serde_json::to_value(pq::reset_refusal(refused)).unwrap();
+        assert_eq!(
+            told,
+            serde_json::json!({ "code": "other", "message": "pq_reset_store_pin" })
+        );
+        let disk = pq::reset_refusal(MessengerError::Storage("disk I/O error".into()));
+        assert!(matches!(disk, AppError::Db(m) if m == "disk I/O error"));
+
+        assert_eq!(lock.open_replaced_keys("1357").await.unwrap(), 0);
+        let kept = rt.identity().pq().await.unwrap().unwrap();
+        assert_eq!(
+            kept.secret.to_bytes().to_vec(),
+            *made,
+            "nothing was written"
+        );
+        rt.shutdown().await;
+        s.db.close().await;
+    }
+
+    /// A key backup under a wrong password, and a string that is no backup,
+    /// reach the page as the codes `backup_wrong_password` and
+    /// `backup_not_backup` from each command that opens one — the imports
+    /// (`messenger_identity_import` with `ncryptsec`,
+    /// `messenger_identity_import_backup`: `map_err`) and
+    /// `messenger_pq_take_backup` (`pq::refusal`) — never as the English
+    /// of the identity the page would have to match.
+    #[tokio::test]
+    async fn the_refusals_of_a_key_backup_reach_the_page_as_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_schema = veydan_core::Schema {
+            module: "lock",
+            steps: veydan_lock::SCHEMA_STEPS,
+        };
+        let db = veydan_core::db::open(
+            &dir.path().join(veydan_core::db::DB_FILE),
+            &[veydan_core::SCHEMA, lock_schema],
+        )
+        .await
+        .unwrap();
+        let lock = Arc::new(Lock::new(db.clone()));
+        lock.open_default().await.unwrap();
+        let config = MessengerConfig::new(dir.path().join(DATA_SUBDIR));
+        let rt = MessengerRuntime::start(config, Arc::new(LockBox(lock.clone())))
+            .await
+            .unwrap();
+        rt.relays().set_silent(true).await.unwrap();
+        let created = rt.identity().create("the password").await.unwrap();
+        let word = |e: AppError| serde_json::to_value(e).unwrap();
+        let code = |c: &str| serde_json::json!({ "code": "other", "message": c });
+
+        let wrong = rt
+            .identity_import_backup(&created.ncryptsec, "another one")
+            .await
+            .unwrap_err();
+        assert_eq!(word(map_err(wrong)), code("backup_wrong_password"));
+        let wrong = rt
+            .pq_take_backup(&created.ncryptsec, "another one")
+            .await
+            .unwrap_err();
+        assert_eq!(word(pq::refusal(wrong)), code("backup_wrong_password"));
+        let wrong = import_identity(&rt, "ncryptsec", &created.ncryptsec, "another one")
+            .await
+            .unwrap_err();
+        assert_eq!(word(wrong), code("backup_wrong_password"));
+
+        let none = rt
+            .identity_import_backup(&created.identity.npub, "the password")
+            .await
+            .unwrap_err();
+        assert_eq!(word(map_err(none)), code("backup_not_backup"));
+        let none = rt
+            .pq_take_backup("vbackup1qqqqqqqq", "the password")
+            .await
+            .unwrap_err();
+        assert_eq!(word(pq::refusal(none)), code("backup_not_backup"));
+        rt.shutdown().await;
+        db.close().await;
+    }
+
+    /// The watcher of the lock removes an identity whose key is gone from
+    /// the open box (`forget_lost_identity`). On the stuck device the key
+    /// is gone while the post-quantum secret still waits under the
+    /// replaced key: the removal would delete it unread, so the identity
+    /// and the secret stay (pq-plan §11, row 131 (b); the test of the
+    /// review, m1: before, the watcher returned at its first guard and the
+    /// refusal was never asked).
+    #[tokio::test]
+    async fn the_watcher_keeps_an_identity_whose_key_is_gone_while_a_secret_of_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stuck(&dir).await;
+        let Stuck {
+            lock,
+            rt,
+            created,
+            made,
+            ..
+        } = &s;
+        assert!(lock.unlock("2468").await.unwrap());
+        assert_eq!(lock.closed_keys().await.unwrap(), 1);
+
+        lock.secret_box(SECRET_BOX)
+            .delete("identity.nsec")
+            .await
+            .unwrap();
+        assert!(matches!(
+            rt.identity().load_keys().await,
+            Err(MessengerError::SecretMissing(_))
+        ));
+        assert_eq!(
+            s.stored().await,
+            1,
+            "the post-quantum secret alone, under the key that waits"
+        );
+        forget_lost_identity(rt).await;
+        caught_up(rt).await;
+        assert_eq!(
+            rt.identity().get().await.unwrap().unwrap().npub,
+            created.identity.npub
+        );
+        assert_eq!(s.stored().await, 1, "nothing was deleted");
+
+        // The earlier PIN opens what waits: the secret reads, and only
+        // then the identity whose key is gone goes.
+        assert_eq!(lock.open_replaced_keys("1357").await.unwrap(), 0);
+        assert_eq!(
+            rt.identity()
+                .pq()
+                .await
+                .unwrap()
+                .unwrap()
+                .secret
+                .to_bytes()
+                .to_vec(),
+            *made
+        );
+        forget_lost_identity(rt).await;
+        assert!(rt.identity().get().await.unwrap().is_none());
+        assert_eq!(s.stored().await, 0);
+        rt.shutdown().await;
+        s.db.close().await;
+    }
+
+    /// The ways out of the stuck device that need no PIN nobody has
+    /// (the review of pq/lock-rescue, B1). The person's own backup of the
+    /// key, imported over the identity by the command of the import,
+    /// writes the key again under the key the vault has open: the account
+    /// goes on, its chats and the secret that waits are untouched; the key
+    /// of another account stays refused. And the word of the person gives
+    /// up what waits (`Lock::give_up_unread`): nothing is unread any more,
+    /// and the removal of the identity goes through.
+    #[tokio::test]
+    async fn the_own_backup_writes_the_key_again_and_the_word_gives_up_what_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stuck(&dir).await;
+        let Stuck {
+            lock, rt, created, ..
+        } = &s;
+        assert!(lock.unlock("2468").await.unwrap());
+        assert!(matches!(
+            rt.identity().load_keys().await,
+            Err(MessengerError::Storage(_))
+        ));
+        messenger_store::chats::ensure_dm(rt.store(), "bb", None)
+            .await
+            .unwrap();
+        let chats = || async {
+            messenger_store::chats::list(rt.store(), true)
+                .await
+                .unwrap()
+                .len()
+        };
+
+        // Another key, of any kind, is refused and changes nothing.
+        let other = {
+            use nostr::nips::nip19::ToBech32 as _;
+            nostr::key::Keys::generate()
+                .secret_key()
+                .to_bech32()
+                .unwrap()
+        };
+        assert!(import_identity(rt, "nsec", &other, "").await.is_err());
+        assert!(
+            import_identity(rt, "ncryptsec", &created.ncryptsec, "another password")
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            rt.identity().load_keys().await,
+            Err(MessengerError::Storage(_))
+        ));
+
+        // Its own backup: the key reads again, nothing else moved.
+        let (back, _) = import_identity(rt, "ncryptsec", &created.ncryptsec, "backup words")
+            .await
+            .unwrap();
+        assert_eq!(back.npub, created.identity.npub);
+        assert_eq!(
+            rt.identity()
+                .load_keys()
+                .await
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            created.identity.pubkey.as_hex()
+        );
+        assert_eq!(chats().await, 1, "the chats of the account stay");
+        assert_eq!(s.stored().await, 2);
+        assert_eq!(
+            lock.closed_keys().await.unwrap(),
+            1,
+            "the secret of the account still waits"
+        );
+        // A key that reads is not imported twice.
+        assert!(
+            import_identity(rt, "ncryptsec", &created.ncryptsec, "backup words")
+                .await
+                .is_err()
+        );
+
+        // The removal is still refused: the post-quantum secret waits.
+        assert!(matches!(
+            drop_identity(rt).await,
+            Err(AppError::SecretsUnread)
+        ));
+        assert!(
+            lock.give_up_unread("delete", Some("2468"), false).await.is_err(),
+            "not the word"
+        );
+        lock.give_up_unread(veydan_lock::GIVE_UP_WORD, Some("2468"), false)
+            .await
+            .unwrap();
+        assert_eq!(lock.closed_keys().await.unwrap(), 0);
+        assert_eq!(
+            s.stored().await,
+            1,
+            "the key the vault reads stays, the secret nobody reads went"
+        );
+        assert!(rt.identity().load_keys().await.is_ok());
+        assert!(!secrets_unread(rt).await);
+        drop_identity(rt).await.unwrap();
+        assert!(rt.identity().get().await.unwrap().is_none());
+        assert_eq!(s.stored().await, 0);
+        rt.shutdown().await;
+        s.db.close().await;
     }
 
     /// The demo data wiped the lock and the messenger dropped its identity;
@@ -2829,7 +3616,7 @@ mod tests {
         slot.stop(|_| async {}).await;
 
         assert!(lock.unlock("1357").await.unwrap());
-        lock.reset("1357", |_| Box::pin(async { Ok(()) })).await.unwrap();
+        give_up_and_reset(&db, &lock).await;
         start().await.unwrap();
         let rt = slot.runtime().unwrap();
         assert!(rt.identity().get().await.unwrap().is_none());

@@ -19,6 +19,8 @@ import { cloudApi } from '$lib/cloud/api';
 import { dropBotCards, takeBotCards } from '$lib/cloud/botCards';
 import { ensureAccount } from '$lib/cloud/ensure';
 import RecoveryStep from '$lib/cloud/RecoveryStep.svelte';
+import LockTrusted from '$lib/cloud/LockTrusted.svelte';
+import { forgetLockRequest, lockRequestRunning } from '$lib/cloud/social.svelte';
 
 // The sync settings of the core ask the module of the account and its room
 // (vcloud-plan.md 4.5, 4.7), and the first start has it make the account
@@ -65,4 +67,20 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   // The last step of the first start: the Recovery Key, issued in the wizard itself.
   onboarding: [{ id: 'recovery', title: 'ob_step_protect', order: 40, component: RecoveryStep }],
   setup: [recoveryWords],
+  // The boxes `cloud` (the 12 words kept here, the trusted people, the account as last heard) and
+  // `recovery_shares` (the shares others gave this person) of the lock: giving up what is closed and the demo
+  // data take them (platform-spec 8; the reset of the vault carries them to its new key). The account itself
+  // is the server's and comes back with the key of the messenger.
+  vaultBoxes: ['cloud', 'recovery_shares'],
+  vaultResetNote: (lost) => [
+    ...(lost.includes('cloud') ? (['cloud_vault_gone_words'] as const) : []),
+    ...(lost.includes('recovery_shares') ? (['cloud_vault_gone_shares'] as const) : []),
+  ],
+  // «Забыл пароль» on the locked screen: the trusted people put the 12 words together (cloud-recovery.md §8.5).
+  lockRecover: {
+    title: 'cloud_lock_way',
+    component: LockTrusted,
+    running: lockRequestRunning,
+    forget: forgetLockRequest,
+  },
 };

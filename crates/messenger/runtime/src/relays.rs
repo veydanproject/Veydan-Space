@@ -111,6 +111,10 @@ pub struct RelayService {
     /// The key (hex) a stored manifest has to be signed by: the project's,
     /// or the one `MessengerRuntime::set_manifest_remote` was given.
     pinned: std::sync::RwLock<String>,
+    /// Counts the manifests applied and remembered (`adopt`): who follows
+    /// the manifest in use (the update the network asks for, read by the
+    /// shell) reads it again when it moves.
+    adopted: tokio::sync::watch::Sender<u64>,
 }
 
 impl RelayService {
@@ -122,6 +126,7 @@ impl RelayService {
             store,
             pool: RwLock::new(Arc::new(RelayPool::new(signer))),
             pinned: std::sync::RwLock::new(PROJECT_MANIFEST_PUBKEY.to_string()),
+            adopted: tokio::sync::watch::channel(0).0,
         };
         if svc.servers_mode().await? == Some(ServersMode::Veydan) {
             let (current, _, _) = svc.in_use().await?;
@@ -222,6 +227,21 @@ impl RelayService {
         Ok((m, origin))
     }
 
+    /// The manifest in use as it came: the event the project signed, kept
+    /// as it was fetched (`KEY_SIGNED`), or `None` while the one built into
+    /// the app ([`EMBEDDED_MANIFEST_JSON`]) is in use. What the shell reads
+    /// the update the network asks for from: its parser, not this build's
+    /// `Manifest`, so a field this build does not know is not lost.
+    pub async fn manifest_in_use_signed(&self) -> Result<Option<String>> {
+        Ok(self.in_use().await?.2)
+    }
+
+    /// Moves at every manifest applied and remembered: then
+    /// [`Self::manifest_in_use_signed`] may say another.
+    pub fn watch_adopted(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.adopted.subscribe()
+    }
+
     /// The manifest in use is older than the one applied last: the stored
     /// one was not taken (`in_use`), and the rows stand as it left them.
     pub async fn behind_applied(&self) -> Result<bool> {
@@ -284,6 +304,7 @@ impl RelayService {
             Some(s) => settings::set(&self.store, KEY_SIGNED, s).await?,
             None => settings::delete(&self.store, KEY_SIGNED).await?,
         }
+        self.adopted.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changes)
     }
 
@@ -671,6 +692,7 @@ mod tests {
             bridges: vec![],
             banned_keys: vec![],
             banned_groups: vec![],
+            updates: None,
         }
     }
 
@@ -733,6 +755,64 @@ mod tests {
         assert_eq!((in_use.serial, origin.as_str()), (m.serial, "https://example.test/m.json"));
         assert_eq!(in_use.banned_keys, vec![banned], "read from the signed event, not the stripped copy");
         assert!(!svc.behind_applied().await.unwrap(), "nothing to ask for again");
+        svc.shutdown().await;
+    }
+
+    /// The same trap, for `updates`, which this build carries without
+    /// reading: a build before it kept the signed event as it came and
+    /// wrote its own document without the field. What the shell is given is
+    /// that event, so the entries are there from the first start of the
+    /// build that reads them, at the serial already applied.
+    #[tokio::test]
+    async fn the_updates_an_older_build_did_not_know_reach_the_shell_from_the_event_it_kept() {
+        let store = veydan_store().await;
+        let keys = Keys::generate();
+        let mut m = Manifest::parse_content(EMBEDDED_MANIFEST_JSON).unwrap();
+        m.serial += 1;
+        m.updates = Some(serde_json::json!([{ "product": "space", "below": "5.3.0", "level": "block" }]));
+        let signed = m.sign(&keys).unwrap();
+        // What an older build wrote of it: its own struct, without the field.
+        let mut older = serde_json::to_value(&m).unwrap();
+        older.as_object_mut().unwrap().remove("updates");
+        settings::set(&store, KEY_SIGNED, &signed).await.unwrap();
+        settings::set(&store, KEY_JSON, &older.to_string()).await.unwrap();
+        settings::set(&store, KEY_ORIGIN, "https://example.test/m.json").await.unwrap();
+        settings::set(&store, KEY_SERIAL, &m.serial.to_string()).await.unwrap();
+
+        let svc = RelayService::init(store.clone(), None).await.unwrap();
+        svc.set_pinned(&keys.public_key().to_hex());
+        let given = svc.manifest_in_use_signed().await.unwrap().expect("the signed event");
+        assert_eq!(given, signed, "the event as it came");
+        let read = Manifest::parse_signed(&given, Some(&keys.public_key().to_hex())).unwrap();
+        assert_eq!(read.updates, m.updates);
+        assert_eq!(svc.current_manifest().await.unwrap().0.updates, m.updates);
+        svc.shutdown().await;
+    }
+
+    /// Every manifest applied and remembered moves the watch the shell's
+    /// follower waits on, and the event in use is then the new one; the
+    /// built-in manifest is given as none.
+    #[tokio::test]
+    async fn an_adopted_manifest_moves_the_watch_and_becomes_the_event_in_use() {
+        let store = veydan_store().await;
+        let svc = RelayService::init(store, None).await.unwrap();
+        let mut watch = svc.watch_adopted();
+        assert_eq!(svc.manifest_in_use_signed().await.unwrap(), None, "the built-in one");
+        let before = *watch.borrow_and_update();
+
+        let mut m = Manifest::parse_content(EMBEDDED_MANIFEST_JSON).unwrap();
+        m.serial += 1;
+        m.updates = Some(serde_json::json!([{ "product": "chat", "below": "5.3.0", "level": "warn" }]));
+        svc.adopt_for_test(&m, false).await.unwrap();
+        assert!(watch.has_changed().unwrap());
+        assert_ne!(*watch.borrow_and_update(), before);
+        let given = svc.manifest_in_use_signed().await.unwrap().expect("the signed event");
+        assert_eq!(Manifest::parse_signed(&given, None).unwrap().updates, m.updates);
+
+        // A region switch applies the same manifest again: the watch moves, the event stays.
+        svc.set_region("ru").await.unwrap();
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(svc.manifest_in_use_signed().await.unwrap().as_deref(), Some(given.as_str()));
         svc.shutdown().await;
     }
 

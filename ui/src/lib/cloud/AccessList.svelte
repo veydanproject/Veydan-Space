@@ -7,7 +7,10 @@
   §11): one list of the ways into the account — another device, the
   Recovery Key, the trusted people — and the help to a friend. The Recovery
   Key is set up and reissued here: both ask the secret of the lock and show
-  the 12 words once, with the check of three words (RecoveryKeyCard).
+  the 12 words, with the check of three words (RecoveryKeyCard). The words
+  shown are in force only after «Done» of the card (row 134 of the plan):
+  until then the old ones stand, and a card that was left is offered again
+  here — the same words, or «Cancel» to give them up.
   Another device and the help to a friend go over the relays and need no
   account; the Recovery Key and the trusted people keep their copy in the
   account, so without one they are not offered.
@@ -25,7 +28,9 @@
   import RecoveryKeyCard from '$lib/core/lock/RecoveryKeyCard.svelte';
   import { asCloudError, cloudApi, socialApi, type CloudError, type CloudRecoveryInfo, type CloudRecoveryKeyStatus, type CloudTrustees } from '$lib/cloud/api';
   import { dateOf } from '$lib/cloud/account';
-  import { recoveryRefusal } from '$lib/cloud/recoveryKey';
+  import { escrowNotes, lockWordsLine } from '$lib/cloud/accessWords';
+  import { noteStale, staleNotice } from '$lib/cloud/social.svelte';
+  import { confirmedWay, issueWords, keyElsewhere, peopleSilent, recoveryRefusal, waitingLine, wordsActions, wordsAgain, wordsFinal } from '$lib/cloud/recoveryKey';
   import { cloudPage } from '$lib/cloud/status.svelte';
   import { connectCloudVault, loadVaultState, type VaultState } from '$lib/cloud/vault';
   import Actions from '$lib/cloud/Actions.svelte';
@@ -51,6 +56,8 @@
   let busy = $state(false);
   let error = $state('');
   let words = $state<string | null>(null);
+  /** Names the words of the card: «Done» and «Cancel» act on these alone. */
+  let token = $state<string | null>(null);
   let how = $state(false);
   /** The last refusal was `no_sync_vault`: the way to the settings of sync is shown. */
   let noVault = $state(false);
@@ -61,9 +68,19 @@
 
   const lockOn = $derived(appLock.status.enabled);
   const issued = $derived(status?.issued === true);
-  /** The key was issued on another device: nothing of it is here, yet the server says the recovery is configured (the row of the lock proves nothing) (KA1-02). */
-  const elsewhere = $derived(status !== null && !status.issued && recovery?.configured === true);
+  /** Words were shown and are not in force yet, and their card is not open: they are offered again. */
+  const waiting = $derived(status?.words_prepared === true && !words);
+  /** The person confirmed them and they are not in force yet: the app finishes by itself (`wait`), or it needs the person (`retry`, `anew`). Not confirmed: `null`. */
+  const way = $derived(confirmedWay(status, Date.now() / 1000));
+  /** The confirmed words took the place of the others in the storage: no cancel and no «issue anew» from here, only the words again with the secret of the lock. */
+  const final = $derived(wordsFinal(status));
+  const offers = $derived(wordsActions(way, final));
+  /** The key was issued on another device: nothing of it is here, yet the server says the recovery is configured (the row of the lock proves nothing) (KA1-02), or the words of this device were replaced there. */
+  const elsewhere = $derived(keyElsewhere(status, recovery));
+  /** The person's word to issue anew: sent with the call. */
   let anyway = $state(false);
+  /** The call itself was refused as «issued elsewhere» (the storage knows what vcloud does not): the open form offers «Issue anew». */
+  let anew = $state(false);
   const keyLine = $derived.by(() => {
     if (!status) return loadError ? loadError.message || loadError.code : '';
     if (elsewhere) return $t('cloud_recovery_elsewhere');
@@ -72,9 +89,16 @@
       ? $t('cloud_recovery_issued', { date: dateOf(status.escrow_written_at, $locale) })
       : $t('cloud_recovery_key');
   });
+  /** What the words say of the lock of this device, and of the copy kept under them (never an alarm: notes with the reissue as the way on). */
+  const lockWords = $derived(lockWordsLine(status));
+  const notes = $derived(escrowNotes(status));
+  const notesShown = $derived(!asking && !words && !waiting && issued && !elsewhere);
   const trusteesLine = $derived.by(() => {
     if (!issued) return $t('cloud_trustees_need_key');
     if (recovery?.configured && trustees && !trustees.configured) return $t('cloud_trustees_missing');
+    // A set that is stale says why, here too: nothing of it is sent from this device.
+    const stale = trustees ? staleNotice(trustees) : null;
+    if (stale) return $t(stale.key);
     if (recovery?.configured && recovery.k && recovery.n) return $t('cloud_recovery_on', { k: String(recovery.k), n: String(recovery.n) });
     return $t('cloud_trustees_off');
   });
@@ -100,12 +124,15 @@
     noVault = false;
     if (what === 'setup') vault = await loadVaultState();
     // The explicit word of the owner: the button said «issue anew» and the form asks again.
-    anyway = what === 'setup' && elsewhere;
+    anyway = elsewhere;
+    anew = false;
     asking = what;
   }
 
   async function issue() {
-    if (!asking) return;
+    // Words that wait are shown again by the call that made them: the same words come.
+    const what = asking ?? (waiting ? (issued ? 'reissue' : 'setup') : null);
+    if (!what || busy) return;
     busy = true;
     error = '';
     noVault = false;
@@ -114,14 +141,31 @@
         await connectCloudVault(cloudPage.status?.account?.plan ?? cloudPage.status?.kept?.plan ?? null);
         vault = 'joined';
       }
-      const current = lockOn ? secret : null;
-      const issuedKey = asking === 'setup' ? await cloudApi.recoveryKeyShowOnce(current, anyway) : await cloudApi.recoveryKeyReissue(current, anyway);
-      words = issuedKey.words;
+      // Words that wait are asked for by their token: a row that is behind the app never gets other words in their place.
+      const result = await issueWords(what, lockOn ? secret : null, anyway, asking ? null : wordsAgain(status));
+      if ('anew' in result) {
+        // Refused although nothing here said so: the form stays, says why, and its button is «Issue anew».
+        anyway = true;
+        anew = true;
+        error = recoveryRefusal(result.anew, (key) => $t(key));
+        return;
+      }
+      words = result.shown.words;
+      token = result.shown.token;
+      noteStale(result.shown.trustees_stale, (key) => $t(key));
       asking = null;
+      anyway = false;
+      anew = false;
       secret = '';
       await load();
     } catch (e) {
       const refusal = asCloudError(e);
+      if (!asking && refusal.code === 'reissue_not_prepared') {
+        // The words wait no more (the app put them in force meanwhile, or they were given up): the row was behind, and says how they stand now.
+        secret = '';
+        await load();
+        return;
+      }
       noVault = refusal.code === 'no_sync_vault';
       // The vault of the account was not joined: the words of the settings of sync.
       const joinKey = joinErrorKey(e);
@@ -131,38 +175,151 @@
     }
   }
 
-  function done() {
+  /**
+   * «Done» of the card: the words are written down and checked. Only now they take the place
+   * of the old ones (`cloud_recovery_key_confirm`, for the words of this card alone). A
+   * confirmation that could not end yet stays the person's word: the card closes and the row
+   * says the words are being put in place. Words that are not the ones waiting any more, or a
+   * lock that changed since they were shown: the card closes and what waits is offered again.
+   */
+  async function done() {
+    if (busy || !token) return;
+    busy = true;
+    error = '';
+    try {
+      noteStale((await cloudApi.recoveryKeyConfirm(token))?.trustees_stale, (key) => $t(key));
+      words = null;
+      token = null;
+      void appLock.refresh();
+      await load();
+    } catch (e) {
+      const refusal = asCloudError(e);
+      await load();
+      // Also words that are no more: other words were confirmed on another device since, and these were given up.
+      if (refusal.code === 'reissue_secret_needed' || refusal.code === 'reissue_not_prepared' || status?.words_confirmed || status?.words_prepared === false) {
+        words = null;
+        token = null;
+      }
+      // The form that opens says what to do (the secret again), and so does the row of words
+      // being put in place; the other refusals are told.
+      error = refusal.code === 'reissue_secret_needed' || status?.words_confirmed ? '' : recoveryRefusal(refusal, (key) => $t(key));
+    } finally {
+      busy = false;
+    }
+  }
+
+  /**
+   * The way out of words confirmed that cannot be put in force beside what the storage holds of another
+   * device: they are given up, and the form to issue anew opens with the person's word given.
+   */
+  async function issueAnew() {
+    const what = issued ? 'reissue' : 'setup';
+    await giveUp();
+    if (error || status?.words_prepared) return;
+    await start(what);
+    anyway = true;
+    anew = true;
+  }
+
+  /** «Later» of a card whose words are not given up any more: it closes, and the row offers the words again. */
+  function later() {
     words = null;
-    void appLock.refresh();
+    token = null;
+    error = '';
+  }
+
+  /** «Cancel»: the words that are not in force yet are given up, the old ones stand. */
+  async function giveUp() {
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      await cloudApi.recoveryKeyCancel(token);
+      words = null;
+      token = null;
+      secret = '';
+      void appLock.refresh();
+    } catch (e) {
+      error = recoveryRefusal(asCloudError(e), (key) => $t(key));
+    } finally {
+      await load();
+      busy = false;
+    }
   }
 </script>
 
 <RowList label={$t('cloud_access_title')} id="recovery-key">
   <NavRow variant="list" icon="smartphone" title={$t('cloud_link_add_entry')} sub={$t('cloud_link_add_sub')} href="/cloud/add-device" />
   {#if hasAccount}
-    <NavRow variant="list" icon="key" title={$t('cloud_recovery_key')} sub={keyLine} tone={status && !issued ? 'warn' : undefined}>
+    <NavRow variant="list" icon="key" title={$t('cloud_recovery_key')} sub={keyLine} tone={status && (!issued || elsewhere) ? 'warn' : undefined}>
       {#snippet end()}
-        {#if !asking && !words && status}
-          {#if issued}
+        {#if !asking && !words && !waiting && status}
+          {#if issued && !elsewhere}
             <button class="btn btn-ghost btn-sm" type="button" onclick={() => start('reissue')}>{$t('cloud_recovery_reissue_short')}</button>
           {:else}
-            <button class="btn btn-primary btn-sm" type="button" onclick={() => start('setup')}>{elsewhere ? $t('cloud_recovery_elsewhere_anew') : $t('cloud_recovery_setup_short')}</button>
+            <button class="btn btn-primary btn-sm" type="button" onclick={() => start(issued ? 'reissue' : 'setup')}>{elsewhere ? $t('cloud_recovery_elsewhere_anew') : $t('cloud_recovery_setup_short')}</button>
           {/if}
         {/if}
       {/snippet}
     </NavRow>
 
+    {#if notesShown && (lockWords || notes.length)}
+      <div class="panel on-glass notes" class:m={isMobile}>
+        {#if lockWords}
+          <Notice tone={lockWords.tone}>{$t(lockWords.key)}
+            {#snippet action()}{#if lockWords.reissue}<button class="btn btn-ghost btn-sm" type="button" onclick={() => start('reissue')}>{$t('cloud_recovery_reissue_short')}</button>{/if}{/snippet}
+          </Notice>
+        {/if}
+        {#each notes as note (note.key)}
+          <Notice tone={note.tone}>{$t(note.key)}
+            {#snippet action()}{#if note.reissue}<button class="btn btn-ghost btn-sm" type="button" onclick={() => start('reissue')}>{$t('cloud_recovery_reissue_short')}</button>{/if}{/snippet}
+          </Notice>
+        {/each}
+      </div>
+    {/if}
+
     {#if words}
       <div class="panel on-glass" class:m={isMobile}>
         <RecoveryKeyCard code={words} ondone={done} />
+        {#if error}<Notice tone="danger">{error}</Notice>{/if}
+        <Actions>
+          {#if final}
+            <!-- Nothing is given up after the replace: the card is only closed, the words wait. -->
+            <button class="btn btn-ghost" type="button" disabled={busy} onclick={later}>{$t('common_later')}</button>
+          {:else}
+            <button class="btn btn-ghost" type="button" disabled={busy} onclick={giveUp}>{$t('common_cancel')}</button>
+          {/if}
+        </Actions>
       </div>
+    {:else if waiting}
+      <form class="panel on-glass" class:m={isMobile} onsubmit={(e) => { e.preventDefault(); void issue(); }}>
+        <!-- Words confirmed that need the person are told as such: the old ones are still the ones in force. -->
+        <Notice tone={way === 'wait' ? 'info' : way === 'unsettled' ? 'warn' : way ? 'danger' : 'warn'}>{$t(waitingLine(way, final, peopleSilent(status), status?.words_confirmed_stuck ?? null))}</Notice>
+        {#if lockOn && offers.secret}
+          <div class="form-group">
+            <label for="cloud-recovery-secret">{$t('cloud_recovery_lock_secret')}</label>
+            <input id="cloud-recovery-secret" type="password" bind:value={secret} autocomplete="current-password" disabled={busy} />
+          </div>
+        {/if}
+        {#if error}<Notice tone="danger">{error}</Notice>{/if}
+        <Actions>
+          {#if offers.cancel}
+            <button class="btn btn-ghost" type="button" disabled={busy} onclick={giveUp}>{$t('common_cancel')}</button>
+          {/if}
+          {#if offers.anew}
+            <button class="btn btn-primary" type="button" disabled={busy} onclick={issueAnew}>{$t('cloud_recovery_elsewhere_anew')}</button>
+          {:else if offers.show}
+            <button class="btn btn-primary" type="submit" disabled={busy || (lockOn && !secret)}>{$t('cloud_recovery_show_words')}</button>
+          {/if}
+        </Actions>
+      </form>
     {:else if asking}
       <form class="panel on-glass" class:m={isMobile} onsubmit={(e) => { e.preventDefault(); void issue(); }}>
         <h3>{asking === 'setup' ? $t('cloud_recovery_setup') : $t('cloud_recovery_reissue')}</h3>
-        {#if asking === 'reissue'}
-          <Notice tone="warn">{$t('cloud_recovery_reissue_hint')}</Notice>
-        {:else if elsewhere}
+        {#if elsewhere || anew}
           <Notice tone="warn">{$t('cloud_recovery_elsewhere_hint')}</Notice>
+        {:else if asking === 'reissue'}
+          <Notice tone="warn">{$t('cloud_recovery_reissue_hint')}</Notice>
         {:else}
           {#if lockOn && appLock.status.recovery_version !== null}
             <Notice tone="warn">{$t('cloud_recovery_setup_replaces')}</Notice>
@@ -189,7 +346,7 @@
             <a class="btn btn-primary" href={syncHref}>{$t('nav_settings')} → {$t('settings_sync_section')}</a>
           {:else}
             <button class="btn btn-primary" type="submit" disabled={busy || (lockOn && !secret)}>
-              {asking === 'setup' ? $t('cloud_recovery_show_words') : $t('cloud_recovery_reissue')}
+              {anew ? $t('cloud_recovery_elsewhere_anew') : asking === 'setup' ? $t('cloud_recovery_show_words') : $t('cloud_recovery_reissue')}
             </button>
           {/if}
         </Actions>
@@ -197,9 +354,11 @@
           <a class="link" href={syncHref}>{$t('nav_settings')} → {$t('settings_sync_section')}</a>
         {/if}
       </form>
+    {:else if error}
+      <div class="panel on-glass" class:m={isMobile}><Notice tone="danger">{error}</Notice></div>
     {/if}
 
-    <NavRow variant="list" icon="users" title={$t('cloud_trustees_entry')} sub={trusteesLine} href="/cloud/trustees" disabled={!issued} />
+    <NavRow variant="list" icon="users" title={$t('cloud_trustees_entry')} sub={trusteesLine} tone={trustees && staleNotice(trustees) ? 'warn' : undefined} href="/cloud/trustees" disabled={!issued} />
   {/if}
   <NavRow variant="list" icon="heart" title={$t('cloud_trustees_help_entry')} sub={$t('cloud_help_sub')} href="/cloud/help" />
 </RowList>

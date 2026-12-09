@@ -1114,7 +1114,7 @@ async fn a_join_comes_on_the_live_subscription_and_no_subscription_replays_old_w
     for i in 0..OLD {
         let content = messenger_core::Envelope::new("receipt").encode();
         let at = now - i64::try_from(i).unwrap() * 3600;
-        let wrap = communities_core::notes::wrap_note(&Keys::generate(), &owner_pk, &content, at).unwrap();
+        let wrap = communities_core::notes::wrap_note(&Keys::generate(), &owner_pk, None, &content, at).unwrap();
         network.publish(wrap.json, HashSet::from([RELAY.to_string()]));
     }
 
@@ -1356,7 +1356,7 @@ async fn a_channel_made_now_holds_no_event_of_its_owner_over_slow_relays_and_hos
     let both: HashSet<String> = HashSet::from([RELAY.to_string(), RELAY2.to_string()]);
     let page = communities_core::transport::CATCH_UP_LIMIT;
     for i in 0..page + 40 {
-        let w = communities_core::notes::wrap_note(&friend, &me, &format!("{{\"t\":\"receipt\",\"n\":{i}}}"), now - i * 60).unwrap();
+        let w = communities_core::notes::wrap_note(&friend, &me, None, &format!("{{\"t\":\"receipt\",\"n\":{i}}}"), now - i * 60).unwrap();
         network.publish(w.json, both.clone());
     }
     let a = App::start(&network, owner.clone(), Db::open(&dir.join("owner.db")).await.unwrap(), Arc::new(super::tests::MemSecrets::default()), hosts.clone(), vec![NO_RETRY]).await;

@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Nenhum",
     "pw_field_tags": "Tags",
     "pw_btn_generate": "Gerar",
-    "pw_btn_reveal": "Mostrar",
-    "pw_btn_hide": "Ocultar",
     "pw_autohide_in": "Será ocultada em {n} s",
     "pw_delete_confirm": "Excluir a senha \"{name}\"?",
     "pw_discard_confirm": "Descartar as alterações?",

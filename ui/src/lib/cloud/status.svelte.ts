@@ -35,7 +35,7 @@ export function statusLine(status: CloudStatus | null, words: { notConnected: st
 /** The line of a failure: its code first, the words to branch on, then what the server said. */
 export function errorLine(error: CloudError | null): string {
   if (!error) return '';
-  return error.message ? `${error.code}: ${error.message}` : error.code;
+  return error.message && error.message !== error.code ? `${error.code}: ${error.message}` : error.code;
 }
 
 /** The status of a `cloud_status` that failed: no answer, the refusal, what was kept before. */
@@ -206,6 +206,19 @@ class CloudPageState {
    * identity of the messenger and its data on this device go too.
    */
   async deleteAccount(form: DeleteForm): Promise<CloudDeleteReceipt | null> {
+    // The identity is asked to go from this device with the account. Where
+    // it cannot go — a secret of it is kept under an earlier key of the
+    // vault and was never read (`secrets_unread`: the removal is refused,
+    // `messenger_identity_delete`) — nothing is deleted at all: the account
+    // and its escrow on the server would be gone and the identity still
+    // here, with no way back. Asked first, refused up front.
+    if (form.wipeDevice) {
+      const free = await this.run(async () => {
+        if ((await api.lock.status()).secrets_unread) throw { code: 'secrets_unread' };
+        return true;
+      });
+      if (!free) return null;
+    }
     const receipt = await this.run(() =>
       cloudApi.deleteAccount({
         confirm: form.word,

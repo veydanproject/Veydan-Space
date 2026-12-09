@@ -29,7 +29,7 @@ pub mod push;
 pub mod sealed;
 pub mod settings;
 
-pub use bundle::{GroupKeyEntry, KeyBundle};
+pub use bundle::{GroupKeyEntry, KeyBundle, PQ_STATE_WAIT};
 pub use sealed::{is_sealed, unseal_as, Unsealed};
 pub use describe::{call_over, describe, describe_as, describe_on_phone, invite_expired, invite_times, CALL_INVITE_TTL_SECS};
 pub use live::{live, Face};

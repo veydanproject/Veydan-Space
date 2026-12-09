@@ -17,6 +17,7 @@ messenger-store.workspace = true
 messenger-ingress.workspace = true
 messenger-contacts.workspace = true
 messenger-dm.workspace = true
+messenger-giftwrap.workspace = true
 messenger-groups.workspace = true
 messenger-transport.workspace = true
 messenger-vlink.workspace = true
@@ -33,6 +34,9 @@ hex.workspace = true
 # The blob of a sealed push: base64url of the bytes of a NIP-44 payload.
 base64.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
+# The post-quantum secret of the account in the bundle (bundle.rs), in the
+# stored form of the app's `identity.pq`.
+veydan-pq.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

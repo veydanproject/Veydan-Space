@@ -17,10 +17,19 @@
 #include "livekit/peer_connection.h"
 #include "livekit/peer_connection_factory.h"
 
+#include <algorithm>
+#include <iomanip>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
 #include <string_view>
 
 #include "api/data_channel_interface.h"
+#include "api/dtls_transport_interface.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
 #include "livekit/candidate.h"
@@ -29,9 +38,41 @@
 #include "livekit/media_stream.h"
 #include "livekit/rtc_error.h"
 #include "livekit/rtp_transceiver.h"
+#include "p2p/base/transport_info.h"
+#include "pc/session_description.h"
 #include "rtc_base/logging.h"
+#include "rtc_base/ssl_stream_adapter.h"
 
 namespace livekit_ffi {
+
+namespace {
+
+// Veydan (PATCH.md, section 5): the table of what the DTLS handshakes of
+// the live connections of this process agreed on, by the local ICE ufrag
+// of the transport. RTCTransportStats of M150 has tlsVersion and
+// dtlsCipher but no key-exchange group, and the crate libwebrtc keeps its
+// handle of a connection to itself, so our Rust finds the transport by the
+// ufrag the stats do give (iceLocalUsernameFragment). Never destroyed: a
+// connection may be dropped while the process exits.
+std::mutex& DtlsTableMutex() {
+  static std::mutex* m = new std::mutex();
+  return *m;
+}
+
+std::map<std::string, DtlsInfo>& DtlsTable() {
+  static auto* t = new std::map<std::string, DtlsInfo>();
+  return *t;
+}
+
+const char* DtlsRoleName(const webrtc::DtlsTransportInformation& info) {
+  if (!info.role()) {
+    return "?";
+  }
+  return *info.role() == webrtc::DtlsTransportTlsRole::kClient ? "client"
+                                                               : "server";
+}
+
+}  // namespace
 
 webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
     RtcConfiguration config) {
@@ -98,6 +139,10 @@ PeerConnection::PeerConnection(
 
 PeerConnection::~PeerConnection() {
   RTC_LOG(LS_VERBOSE) << "PeerConnection::~PeerConnection()";
+  std::lock_guard<std::mutex> lock(DtlsTableMutex());
+  for (const auto& key : dtls_keys_) {
+    DtlsTable().erase(key);
+  }
 }
 
 bool PeerConnection::Initialize(
@@ -362,6 +407,12 @@ void PeerConnection::close() const {
 
 void PeerConnection::OnSignalingChange(
     webrtc::PeerConnectionInterface::SignalingState new_state) {
+  if (new_state == webrtc::PeerConnectionInterface::SignalingState::kStable &&
+      peer_connection_ &&
+      peer_connection_->peer_connection_state() ==
+          webrtc::PeerConnectionInterface::PeerConnectionState::kConnected) {
+    RecordDtls(false);
+  }
   observer_->on_signaling_change(static_cast<SignalingState>(new_state));
 }
 
@@ -403,8 +454,77 @@ void PeerConnection::OnStandardizedIceConnectionChange(
       static_cast<IceConnectionState>(new_state));
 }
 
+DtlsInfo dtls_info_by_ice_ufrag(rust::Str ice_ufrag) {
+  std::lock_guard<std::mutex> lock(DtlsTableMutex());
+  auto& table = DtlsTable();
+  auto it = table.find(std::string(ice_ufrag));
+  if (it == table.end()) {
+    return DtlsInfo{false, 0, 0, 0, false};
+  }
+  return it->second;
+}
+
+// Called on the signaling thread: when the connection comes up (`log`:
+// one line per transport, the version, cipher suite, key-exchange group
+// and role, for a bug report: 0xfefc DTLS 1.3, 0xfefd DTLS 1.2; 0x11ec
+// X25519MLKEM768, 0x001d X25519, 0x0017 P-256), and quietly after a
+// renegotiation while it is up, for the ufrag of an ICE restart.
+void PeerConnection::RecordDtls(bool log) {
+  if (!peer_connection_) {
+    return;
+  }
+  const webrtc::SessionDescriptionInterface* local =
+      peer_connection_->local_description();
+  if (local == nullptr || local->description() == nullptr) {
+    return;
+  }
+  std::set<webrtc::DtlsTransportInterface*> logged;
+  std::lock_guard<std::mutex> lock(DtlsTableMutex());
+  auto& table = DtlsTable();
+  for (const auto& t : peer_connection_->GetTransceivers()) {
+    std::optional<std::string> mid = t->mid();
+    auto dtls = t->sender()->dtls_transport();
+    if (!mid || !dtls) {
+      continue;
+    }
+    const webrtc::TransportInfo* transport =
+        local->description()->GetTransportInfoByName(*mid);
+    webrtc::DtlsTransportInformation info = dtls->Information();
+    if (transport == nullptr || !info.tls_version()) {
+      continue;
+    }
+    const std::string& ufrag = transport->description.ice_ufrag;
+    uint16_t group = static_cast<uint16_t>(info.ssl_group_id().value_or(0));
+    table[ufrag] = DtlsInfo{
+        true, static_cast<uint16_t>(*info.tls_version()),
+        static_cast<uint16_t>(info.ssl_cipher_suite().value_or(0)), group,
+        info.role() && *info.role() == webrtc::DtlsTransportTlsRole::kClient};
+    if (std::find(dtls_keys_.begin(), dtls_keys_.end(), ufrag) ==
+        dtls_keys_.end()) {
+      dtls_keys_.push_back(ufrag);
+    }
+    if (log && logged.insert(dtls.get()).second) {
+      std::ostringstream line;
+      line << std::hex << std::setfill('0') << "Veydan DTLS: version=0x"
+           << std::setw(4) << *info.tls_version() << " cipher=0x"
+           << std::setw(4) << info.ssl_cipher_suite().value_or(0)
+           << " group=0x" << std::setw(4) << group << " ("
+           << webrtc::SSLStreamAdapter::GetEphemeralKeyExchangeCipherGroupName(
+                  group)
+                  .value_or("?")
+           << ") role=" << DtlsRoleName(info);
+      RTC_LOG(LS_INFO) << line.str();
+    }
+  }
+}
+
 void PeerConnection::OnConnectionChange(
     webrtc::PeerConnectionInterface::PeerConnectionState new_state) {
+  if (new_state ==
+          webrtc::PeerConnectionInterface::PeerConnectionState::kConnected &&
+      peer_connection_) {
+    RecordDtls(true);
+  }
   observer_->on_connection_change(static_cast<PeerConnectionState>(new_state));
 }
 

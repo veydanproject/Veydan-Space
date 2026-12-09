@@ -85,6 +85,9 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// The seam itself; see the module.
 pub struct ArchiveBridge {
     store: Store,
+    /// The post-quantum key of this device (`crate::pqkeys`): the wraps
+    /// the backfill opens again may be hybrid ones.
+    pq: messenger_giftwrap::PqSlot,
     hooks: RwLock<Option<Arc<dyn ArchiveHooks>>>,
     waker: RwLock<Option<Waker>>,
     /// The steps of the running session's ingress; `None` between sessions.
@@ -100,9 +103,10 @@ pub struct ArchiveBridge {
 }
 
 impl ArchiveBridge {
-    pub fn new(store: Store) -> Self {
+    pub fn new(store: Store, pq: messenger_giftwrap::PqSlot) -> Self {
         Self {
             store,
+            pq,
             hooks: RwLock::new(None),
             waker: RwLock::new(None),
             ingress: RwLock::new(None),
@@ -249,11 +253,12 @@ impl ArchiveBridge {
             let Some(last) = rows.last() else { break };
             after = last.0;
             let opener = keys.clone();
+            let held = self.pq.get();
             let classified = tokio::task::spawn_blocking(move || {
                 rows.into_iter()
                     .filter(|(_, raw, _)| raw.source != messenger_core::EventSource::Archive)
                     .map(|(_, raw, received_at)| {
-                        let inbound = classify(&raw, Some(&opener));
+                        let inbound = classify(&raw, Some(&opener), messenger_giftwrap::Kems::of(held.as_deref()));
                         (raw, inbound, received_at)
                     })
                     .collect::<Vec<_>>()
@@ -365,6 +370,9 @@ impl Replayer for ArchiveBridge {
             Processed::Applied => Replayed::Applied,
             Processed::Duplicate => Replayed::Duplicate,
             Processed::Ignored => Replayed::Ignored,
+            // A hybrid wrap this device cannot open yet: the ingress keeps
+            // it (`msg_pq_pending`) and takes it when the secret comes.
+            Processed::Sealed => Replayed::Ignored,
             // The checked ways in give a failure as its error, with its
             // class (`Storage` stops the replay); the arm only closes the match.
             Processed::Failed => return Err(MessengerError::Other("the handler refused the event".into())),
@@ -768,7 +776,7 @@ mod tests {
     #[tokio::test]
     async fn the_catch_up_starts_where_the_archive_ends() {
         let store = Store::open_in_memory().await.unwrap();
-        let bridge = ArchiveBridge::new(store);
+        let bridge = ArchiveBridge::new(store, messenger_giftwrap::PqSlot::default());
         let now = Timestamp(10_000);
         assert_eq!(bridge.since_without_cursor(&ArchiveScope::Dm, 100, now).await, 0, "no archive");
         let recorder = Arc::new(Recorder::default());
@@ -787,7 +795,7 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_database_waits_for_the_restore() {
         let store = Store::open_in_memory().await.unwrap();
-        let bridge = Arc::new(ArchiveBridge::new(store));
+        let bridge = Arc::new(ArchiveBridge::new(store, messenger_giftwrap::PqSlot::default()));
         // The clock stands still once the store is open: its pool keeps
         // real timers.
         tokio::time::pause();

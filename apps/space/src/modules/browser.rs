@@ -143,7 +143,16 @@ mod desktop {
 
     pub(super) fn setup(app: &mut tauri::App) -> SetupResult {
         std::fs::create_dir_all(app.state::<Core>().app_data_dir.join("profiles"))?;
-        app.manage(BrowserState::default());
+        let state = BrowserState::default();
+        // A browser it launched is what the person may work in while the
+        // window of the app is in the tray: a held update waits for it as
+        // for an editor busy (`veydan_shell::required::busy_while`). A lock
+        // taken this instant counts as running.
+        let running = state.running.processes.clone();
+        veydan_shell::required::busy_while(app.handle(), move || {
+            running.try_lock().map_or(true, |processes| !processes.is_empty())
+        });
+        app.manage(state);
         // Keep the tray's running-profiles submenu + tooltip in sync.
         let handle = app.handle().clone();
         app.listen("profiles://running-changed", move |_| {
@@ -162,7 +171,10 @@ mod desktop {
     /// has no entries in the tray; that is the shell's to leave out.
     pub(super) fn stop(app: AppHandle) -> BoxFuture<'static, Result<(), AppError>> {
         Box::pin(async move {
-            if app.state::<Shell>().exiting() {
+            // On the way out, and under the update the network asks for
+            // (the browsers talk to the network): every browser it runs.
+            let shell = app.state::<Shell>();
+            if shell.exiting() || shell.stands_still() {
                 crate::browser::launch::stop_all(&app.state::<BrowserState>().running).await;
             }
             Ok(())

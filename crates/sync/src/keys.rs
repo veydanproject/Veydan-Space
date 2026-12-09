@@ -173,7 +173,23 @@ fn unwrap_vmk(wrapped: &WrappedKey, kek: &[u8; 32], vault_id: &str) -> Result<Vm
 impl Manifest {
     /// New vault: random id, random master key, wrapped under the passphrase.
     pub fn create(passphrase: &str) -> Result<(Manifest, Vmk)> {
-        let vault_id = hex::encode(random_bytes(16));
+        Self::create_with_id(&Self::new_vault_id(), passphrase)
+    }
+
+    /// The id of a new vault: 32 hex characters of 16 random bytes.
+    pub fn new_vault_id() -> String {
+        hex::encode(random_bytes(16))
+    }
+
+    /// [`Self::create`] under an id chosen before: for a passphrase that is
+    /// derived from the id of the vault it protects (the backend `cloud`,
+    /// internal/cloud-recovery.md 14.2). The manifest is the same manifest
+    /// of version 1, field for field.
+    pub fn create_with_id(vault_id: &str, passphrase: &str) -> Result<(Manifest, Vmk)> {
+        if vault_id.len() != 32 || !vault_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(SyncError::Format("a vault id is 32 lowercase hex characters".into()));
+        }
+        let vault_id = vault_id.to_string();
         let kdf = KdfParams {
             algo: "argon2id".into(),
             m_cost_kib: ARGON_M_COST_KIB,

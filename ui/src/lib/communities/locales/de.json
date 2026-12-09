@@ -1,5 +1,6 @@
 {
   "desktop": {
+    "chan_vault_gone": "Auch die Schlüssel der Kanäle auf diesem Gerät werden gelöscht. Ist dieses Gerät der Schlüsselverwalter eines deiner Kanäle, stelle den Schlüsselverwalter auf der Seite des Kanals wieder her: Seine Leser bekommen neue Schlüssel.",
     "chan_module": "Kanäle",
     "chan_title": "Kanal",
     "chan_nav": "Kanäle",
@@ -206,6 +207,8 @@
     "chan_keeper_emergency": "Das andere Gerät ist verloren – hier wiederherstellen",
     "chan_keeper_emergency_cta": "Wiederherstellen",
     "chan_keeper_emergency_confirm": "Den Schlüsselverwalter hier ohne dein anderes Gerät wiederherstellen? Alle Leser bekommen neue Schlüssel, und das verlorene Gerät kann keine mehr verteilen. Tu das nur, wenn das Gerät verloren oder kaputt ist.",
+    "chan_keeper_lost": "Die Schlüssel des Schlüsselverwalters auf diesem Gerät sind verloren: Neue Leser warten, und die Schlüssel werden nicht gewechselt. Stell den Schlüsselverwalter hier wieder her.",
+    "chan_keeper_lost_confirm": "Den Schlüsselverwalter auf diesem Gerät wiederherstellen? Alle Leser bekommen neue Schlüssel; Entfernte und Gebannte bleiben draußen.",
     "chan_member_transfer": "Kanal übergeben",
     "chan_transfer_confirm": "Den Kanal an {name} übergeben? Sobald angenommen, wird {name} Eigentümer und du Admin; sein Gerät wird Schlüsselverwalter, und die Leser wechseln innerhalb einer Woche zu seinen Schlüsseln.",
     "chan_transfer_cta": "Übergeben",
@@ -649,7 +652,13 @@
     "chan_level_req_refuse_title": "Ablehnen: {name}",
     "chan_level_req_refuse_hint": "Der Leser erhält die Absage mit deiner Begründung. Seine Stufen bleiben, wie sie sind.",
     "chan_level_req_reason": "Begründung (optional)",
-    "chan_err_not_found": "Die Datei ist im Speicher nicht mehr verfügbar."
+    "chan_err_not_found": "Die Datei ist im Speicher nicht mehr verfügbar.",
+    "chan_err_pq_peer_key_unknown": "Nicht gesendet: Es ließ sich nicht prüfen, ob diese Person den Schutzschlüssel hat. Dein Text bleibt erhalten. Versuche es erneut, wenn die Verbindung wieder da ist.",
+    "chan_err_pq_own_key_unknown": "Noch nicht gesendet: deine App konnte deinen eigenen Schutzschlüssel nicht mit dem Netz abgleichen. Dein Text bleibt erhalten, versuche es gleich noch einmal.",
+    "chan_err_pq_needs_confirm": "Dieses Gerät ist noch nicht bestätigt. Bestätige es von einem anderen Gerät, mit der Schlüssel-Sicherung oder mit den 12 Wörtern.",
+    "chan_err_pq_relays_unreachable": "Keine Antwort vom Netz. Prüfe deine Verbindung und versuche es erneut.",
+    "chan_err_pq_unreadable": "Der auf diesem Gerät gespeicherte Schutzschlüssel lässt sich nicht lesen. Bestätige dieses Gerät erneut.",
+    "chan_err_pq_off": "Dieses Konto hat keinen Schutzschlüssel, deshalb gibt es nichts neu zu erstellen oder weiterzugeben."
   },
   "mobile": {}
 }

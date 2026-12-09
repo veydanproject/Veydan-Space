@@ -19,6 +19,12 @@ class LockStore {
     hint: null,
     has_recovery: false,
     recovery_version: null,
+    recovery_held: false,
+    secrets_unread: false,
+    unsupported: false,
+    reset_carries: false,
+    give_up_boxes: [],
+    asks_recovery: false,
   });
   ready = $state(false);
   /** The first read of the status failed; the gate shows an error with a retry, never the app. */
@@ -32,6 +38,17 @@ class LockStore {
    * again after the unlock) and is kept in memory only.
    */
   newRecoveryKey = $state<string | null>(null);
+  /**
+   * The words of `newRecoveryKey` are the key the lock already had: a way
+   * of another module put them together and opened the lock with them
+   * (`ModuleDef.lockRecover`), and they are shown once more to be written
+   * down. False for a key a recovery has just issued.
+   */
+  keyKept = $state(false);
+  /** A line the way of the module adds under the words. */
+  recoveryNote = $state<string | null>(null);
+  /** The recovery flow shows the way of another module, not the 12 words. */
+  recoverOther = $state(false);
 
   private _lastTouch = 0;
   private _unlisten: (() => void) | null = null;
@@ -121,10 +138,30 @@ class LockStore {
     if (epoch === this._epoch) this.status = status;
   }
 
+  /**
+   * The way of another module opened the lock with the 12 words it put
+   * together: they are shown once on step 3, as a new key would be, and
+   * outlive a lock that comes before Done. Its command said the lock is
+   * open, so the status says so at once and is read again: «Готово» shows
+   * the app without waiting for `lock://unlocked`, and a read begun before
+   * (which may still see the lock closed) cannot overwrite it.
+   */
+  async keepWords(words: string, note: string | null): Promise<void> {
+    this.newRecoveryKey = words;
+    this.keyKept = true;
+    this.recoveryNote = note;
+    this._epoch++;
+    this.status = { ...this.status, locked: false };
+    await this.refresh();
+  }
+
   /** Step 3 of the recovery was confirmed: the app opens. */
   finishRecovery() {
     this.newRecoveryKey = null;
+    this.keyKept = false;
+    this.recoveryNote = null;
     this.recovering = false;
+    this.recoverOther = false;
   }
 
   async setTimeout(minutes: number) {

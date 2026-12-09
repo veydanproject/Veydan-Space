@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Veydan Project
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms of the licence (its section 7): NOTICE.md
+
+[package]
+name = "client-tls"
+description = "The crypto providers of the TLS a client of the project opens: the hybrid post-quantum key exchange X25519MLKEM768 offered first, X25519 beside it"
+version = "0.1.0"
+edition = "2021"
+authors = ["Veydan Project"]
+license-file = "../../LICENSE"
+publish = false
+
+# A crate of the platform with no crate of the repository and no Tauri
+# (internal/platform-spec.md 6.1): the shell, the sync, the adapter of the
+# messenger and the messenger's own HTTP and transport (the products, the
+# Bot SDK, the push process of Android) take the same providers.
+[dependencies]
+# Both providers are compiled into every product and the Bot SDK already
+# (reqwest's `rustls` brings aws-lc-rs, the messenger names ring): ML-KEM
+# exists in rustls only in aws-lc-rs, the suites and signatures of the
+# messenger stay ring's. `prefer-post-quantum` is not asked for: the order
+# is written here, whatever features the rest of the tree unifies.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "ring", "std"] }
+
+[features]
+# The handshake on loopback the tests of the crates that build a client
+# configuration run against (`testing`); nothing of the library.
+testing = []

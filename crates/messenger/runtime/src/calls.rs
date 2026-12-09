@@ -2266,6 +2266,7 @@ mod tests {
                 reply_to: None,
                 rumor_kind: 14,
                 srv: None,
+                hybrid: false,
             };
             let ctx = messenger_core::Context { my_pubkey: me.clone(), session_started_at: now, clock: Arc::new(messenger_core::traits::SystemClock) };
             (msg, invite, ctx)
@@ -2292,6 +2293,76 @@ mod tests {
         rt.calls.flush().await;
         assert!(rt.call_state().await.unwrap().call.is_some(), "rings again");
         rt.shutdown().await;
+    }
+
+    /// The `call.*` signals the relay `url` holds for `rt`, opened with
+    /// what `rt` holds: their type, and whether the wrap was the hybrid one.
+    async fn signals_to(url: &str, rt: &MessengerRuntime) -> Vec<(String, bool)> {
+        let keys = rt.session_keys().await.unwrap();
+        let kem = rt.identity().pq().await.unwrap().map(|pq| pq.secret.kem());
+        let me = rt.session_pubkey().await.unwrap();
+        let mut out = Vec::new();
+        for wrap in crate::pqkeys::tests::wraps_on(url, &me).await {
+            let opened = messenger_giftwrap::open(&keys, kem.as_ref(), &wrap).expect("a wrap to me opens");
+            let t = messenger_core::Envelope::parse(&opened.rumor.content).unwrap().t;
+            if t.starts_with(messenger_core::envelope::T_CALL_PREFIX) {
+                out.push((t, opened.hybrid));
+            }
+        }
+        out
+    }
+
+    /// Row 188 of §11 of internal/pq-plan.md: `a_call_to_a_contact_queues_the_invitation`
+    /// between two devices of the app ([`crate::testing::log_in_protected`])
+    /// over a local relay, on the fake engine: the invitation reaches the
+    /// peer, whose device rings; the call taken there, the answer reaches
+    /// the caller, and both are in the call; hung up, the end reaches the
+    /// peer, whose call is over. Every signal went in a hybrid wrap that
+    /// opened with the secret of its receiver. The signals of a
+    /// call take the key held and ask nobody (internal/messenger-wire.md
+    /// §0, «Что не под правилом»): each device holds the other's key, as
+    /// two people who wrote to each other do.
+    #[tokio::test]
+    async fn a_call_between_two_devices_of_the_app_rings_and_is_answered_in_hybrid_wraps() {
+        use crate::pqkeys::tests::{families::protected_with, friends, until};
+        let relay = messenger_testkit::local_relay().await;
+        let url = relay.url().await.as_str_without_trailing_slash().to_string();
+        let with = |engine: &FakeEngine| CallBackends { registry: RegistrySource::Off, ..CallBackends::with_engine(Some(Arc::new(engine.clone()))) };
+        let (alice_engine, bob_engine) = (FakeEngine::new(), FakeEngine::new());
+        let (_a, alice, alice_pk) = protected_with(&[&url], with(&alice_engine)).await;
+        let (_b, bob, bob_pk) = protected_with(&[&url], with(&bob_engine)).await;
+        friends(&alice, &bob_pk).await;
+        friends(&bob, &alice_pk).await;
+        for (rt, peer) in [(&alice, &bob_pk), (&bob, &alice_pk)] {
+            assert!(rt.pq_seal_key(peer, true).await.unwrap().is_some(), "the key of the other is held");
+        }
+        let mut rings = bob.ui_events();
+
+        let view = alice.call_start(bob_pk.as_hex(), CallMedia::Audio).await.unwrap();
+        assert_eq!((view.phase, view.direction), (CallPhase::Outgoing, CallDirection::Out));
+        until("bob's device rings", || async { bob.call_state().await.unwrap().call.is_some_and(|c| c.phase == CallPhase::Incoming && c.call_id == view.call_id) }).await;
+        let mut seen = Vec::new();
+        while let Ok(ev) = rings.try_recv() {
+            seen.push(ev.name);
+        }
+        assert!(seen.iter().any(|n| n == UI_EVENT_CALL_INCOMING), "{seen:?}");
+        let taken = bob.call_accept(&view.call_id).await.unwrap();
+        assert_eq!(taken.direction, CallDirection::In);
+        until("alice's device hears the answer", || async {
+            alice.call_state().await.unwrap().call.is_some_and(|c| matches!(c.phase, CallPhase::Connecting | CallPhase::Active))
+        })
+        .await;
+        until("the answer is on the relay", || async { signals_to(&url, &alice).await.iter().any(|(t, _)| t == messenger_core::envelope::T_CALL_ANSWER) }).await;
+
+        alice.call_end(&view.call_id).await.unwrap();
+        until("bob's call is over", || async { bob.call_state().await.unwrap().call.is_none() }).await;
+        let (to_bob, to_alice) = (signals_to(&url, &bob).await, signals_to(&url, &alice).await);
+        for t in [messenger_core::envelope::T_CALL_INVITE, messenger_core::envelope::T_CALL_END] {
+            assert!(to_bob.iter().any(|(of, _)| of == t), "{t}: {to_bob:?}");
+        }
+        assert!(to_bob.iter().chain(&to_alice).all(|(_, hybrid)| *hybrid), "every signal in a hybrid wrap: {to_bob:?} {to_alice:?}");
+        alice.shutdown().await;
+        bob.shutdown().await;
     }
 
     /// The session stops under a call (here: the secrets lock, as on a
@@ -2567,9 +2638,15 @@ mod tests {
             node.seats(&node.rooms()[0]).is_empty(),
             "my seat is gone from the node"
         );
+        // The event of the end is sent behind the leave: it is waited
+        // for, not looked for the moment the leave returned.
         let mut seen = Vec::new();
-        while let Ok(ev) = events.try_recv() {
-            seen.push(ev.name);
+        while !seen.iter().any(|n| n == UI_EVENT_GROUP_CALL_ENDED) {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), events.recv()).await {
+                Ok(Ok(ev)) => seen.push(ev.name),
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                _ => panic!("no {UI_EVENT_GROUP_CALL_ENDED} among {seen:?}"),
+            }
         }
         for name in [
             UI_EVENT_GROUP_CALL_STATE,
@@ -2747,6 +2824,7 @@ mod tests {
             reply_to: None,
             rumor_kind: 14,
             srv: None,
+            hybrid: false,
         };
         let ctx = messenger_core::Context {
             my_pubkey: me,
@@ -2876,6 +2954,7 @@ mod tests {
             reply_to: None,
             rumor_kind: 14,
             srv: Some(s2.clone()),
+            hybrid: false,
         };
         let ctx = messenger_core::Context { my_pubkey: me.clone(), session_started_at: now, clock: Arc::new(messenger_core::traits::SystemClock) };
         rt.calls().on_dm(&msg, &invite, &ctx).await.unwrap();

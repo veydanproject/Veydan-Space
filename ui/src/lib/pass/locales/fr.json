@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Aucun",
     "pw_field_tags": "Tags",
     "pw_btn_generate": "Générer",
-    "pw_btn_reveal": "Afficher",
-    "pw_btn_hide": "Masquer",
     "pw_autohide_in": "Masqué dans {n} s",
     "pw_delete_confirm": "Supprimer le mot de passe « {name} » ?",
     "pw_discard_confirm": "Abandonner les modifications ?",

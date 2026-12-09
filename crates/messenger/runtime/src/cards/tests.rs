@@ -56,7 +56,7 @@ async fn deliver(from: &MessengerRuntime, to: &MessengerRuntime) {
             json: event.json.clone(),
             source: EventSource::Relay { url: RelayUrl::parse("wss://relay.example").unwrap() },
         };
-        to.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys)), &ctx, &sink).await;
+        to.dispatcher.dispatch(messenger_ingress::classify(&raw, Some(&keys), None), &ctx, &sink).await;
     }
 }
 
@@ -204,6 +204,63 @@ async fn my_card_carries_my_phone_and_picture_and_a_passed_on_one_never_a_phone(
     for rt in [alice, bob, carol] {
         rt.shutdown().await;
     }
+}
+
+/// The type of every envelope the relay `url` holds for `rt`, opened with
+/// the keys and the secret of its account, and whether its wrap was the
+/// hybrid one.
+async fn forms(url: &str, rt: &MessengerRuntime) -> Vec<(String, bool)> {
+    let keys = rt.session_keys().await.unwrap();
+    let kem = rt.identity().pq().await.unwrap().unwrap().secret.kem();
+    let mut out = Vec::new();
+    for wrap in crate::pqkeys::tests::wraps_on(url, &pk(&keys)).await {
+        let opened = messenger_giftwrap::open(&keys, Some(&kem), &wrap).expect("a wrap to me opens");
+        out.push((Envelope::parse(&opened.rumor.content).unwrap().t, opened.hybrid));
+    }
+    out
+}
+
+/// Row 188 of §11 of internal/pq-plan.md: my card with my phone on two
+/// devices of the app ([`crate::testing::log_in_protected`]) over a local
+/// relay. My devices are told my phone, the card goes to Bob with it, he
+/// takes it into his book and his devices are told; every wrap of it —
+/// the card, the signal of his book and the notes to the devices of each
+/// — is a hybrid one. The signal carries no words and takes the key held
+/// (internal/messenger-wire.md §0, «Что не под правилом»): each holds the
+/// other's key, as two people who wrote to each other do.
+#[tokio::test]
+async fn my_card_with_my_phone_goes_between_two_devices_of_the_app_in_hybrid_wraps() {
+    use crate::pqkeys::tests::{families::protected_on, friends, until};
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let (_a, alice, alice_pk) = protected_on(&[&url]).await;
+    let (_b, bob, bob_pk) = protected_on(&[&url]).await;
+    friends(&alice, &bob_pk).await;
+    friends(&bob, &alice_pk).await;
+    for (rt, other) in [(&alice, &bob_pk), (&bob, &alice_pk)] {
+        assert!(rt.pq_seal_key(other, true).await.unwrap().is_some(), "the key of the other is held");
+    }
+    alice.own_private_set(Some("+1 (555) 000-1111"), true).await.unwrap();
+    let sent = alice.card_send(bob_pk.as_hex(), None, true).await.unwrap();
+    assert_eq!(sent.card.as_ref().and_then(|c| c.phone.as_deref()), Some("+15550001111"));
+    assert_eq!(sent.seal.as_deref(), Some("hybrid"));
+
+    until("bob has the card", || async { bob.dm().message(&sent.id).await.unwrap().is_some_and(|m| m.card.is_some()) }).await;
+    let got = bob.dm().message(&sent.id).await.unwrap().unwrap();
+    assert_eq!(got.card.as_ref().and_then(|c| c.phone.as_deref()), Some("+15550001111"));
+    bob.card_accept(&got.id).await.unwrap();
+    assert!(bob.contacts().is_contact(&alice_pk).await.unwrap());
+    assert_eq!(bob.contact_private_get(alice_pk.as_hex()).await.unwrap().phone.as_deref(), Some("+15550001111"));
+
+    until("the notes to the devices of each are on the relay", || async {
+        forms(&url, &alice).await.iter().any(|(t, _)| t == T_OWN_PROFILE) && forms(&url, &bob).await.iter().any(|(t, _)| t == T_OWN_CARD)
+    })
+    .await;
+    let (to_alice, to_bob) = (forms(&url, &alice).await, forms(&url, &bob).await);
+    assert!(to_bob.iter().any(|(t, _)| t == messenger_core::envelope::T_CONTACT), "{to_bob:?}");
+    assert!(to_alice.iter().chain(&to_bob).all(|(_, hybrid)| *hybrid), "nothing under NIP-44: {to_alice:?} {to_bob:?}");
+    alice.shutdown().await;
+    bob.shutdown().await;
 }
 
 #[tokio::test]

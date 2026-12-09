@@ -7,7 +7,7 @@
 // spreads this object and adds its groups (platform-spec 11.5), so call sites
 // read `api.<group>.<command>` wherever they are.
 
-import type { LockStatus, LockSecret, LockSetResult, HostInfo, UpdateCheck } from '$lib/core/types';
+import type { LockStatus, LockSecret, LockSetResult, HostInfo, UpdateCheck, UpdateRequired } from '$lib/core/types';
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -61,8 +61,15 @@ const devLabels: Record<string, { name: string; color?: string }> = {
 const devMocks: Record<string, unknown> = {
   update_supported: true,
   updater_check: null,
+  update_required: { level: 'none', current: '0.0.0', below: null, can_open: false, serial: null, held: false, held_since: null },
+  update_required_check: { level: 'none', current: '0.0.0', below: null, can_open: false, serial: null, held: false, held_since: null },
+  update_required_shown: null,
+  update_required_busy: null,
   app_start_error: null,
-  lock_status: { enabled: false, locked: false, timeout_min: 5, vault: 'none', kind: 'password', hint: null, has_recovery: false, recovery_version: null },
+  // A plain browser has no share sheet of the system: nothing was shared (`core/shares`). The fallback of an
+  // unknown command, an empty list, would pass for a share without its files.
+  shares_take: null,
+  lock_status: { enabled: false, locked: false, timeout_min: 5, vault: 'none', kind: 'password', hint: null, has_recovery: false, recovery_version: null, recovery_held: false, secrets_unread: false, unsupported: false, reset_carries: false, give_up_boxes: [], asks_recovery: false },
   labels_resolve: (args?: Record<string, unknown>): LabelName[] =>
     ((args?.items ?? []) as LabelRef[]).map(({ kind, id }) => {
       const label = devLabels[`${kind}:${id}`];
@@ -107,6 +114,16 @@ export const api = {
     unlock: (password: string) => call<LockStatus>('lock_unlock', { password }),
     lock: () => call<LockStatus>('lock_lock'),
     touch: () => call<void>('lock_touch'),
+    /** How many keys the vault replaced are still closed: what this device kept under them waits for their secret. */
+    replacedKeys: () => call<number>('vault_replaced_keys'),
+    /** The PIN or password this device had before, or the recovery key (12 words or the code): how many keys stay closed. */
+    replacedKeysOpen: (secret: string) => call<number>('vault_replaced_keys_open', { secret }),
+    /**
+     * Gives up what waits for a secret nobody has (`confirm` is the word `DELETE`). `secret`: the PIN or password of
+     * the lock, where there is one. `recoveryUnused`: the person says the recovery key is not to be had.
+     */
+    giveUp: (confirm: string, secret: string | null, recoveryUnused: boolean) =>
+      call<LockStatus>('vault_replaced_keys_give_up', { confirm, secret, recoveryUnused }),
   },
 
   media: {
@@ -138,6 +155,17 @@ export const api = {
     check: (manual: boolean) => call<UpdateCheck>('update_check', { manual }),
     /** Opens the release page of the version the last check found. */
     open: () => call<void>('update_open'),
+    /** What the network asks of this build, from the signed manifest (on every platform, from a store too). */
+    required: () => call<UpdateRequired>('update_required'),
+    /** Opens where the update is: the manifest's address, the store's page or the release page. */
+    requiredOpen: () => call<void>('update_required_open'),
+    /** «Check again»: the shell asks the project's places now, then answers as `required`. */
+    requiredCheck: () => call<UpdateRequired>('update_required_check'),
+    /** What the page shows: `app`, or `update` (the screen of a block, in place of the app). */
+    requiredShown: (screen: 'app' | 'update') => call<void>('update_required_shown', { screen }),
+    /** What this window is in the middle of: a held block waits for every window. */
+    requiredBusy: (inCall: boolean, editor: boolean) =>
+      call<void>('update_required_busy', { call: inCall, editor }),
   },
 
   /**
@@ -176,7 +204,10 @@ export const api = {
     changeStorage: (cfg: SyncConfig) => call<'same' | 'foreign' | 'empty' | 'vault'>('sync_change_storage', { cfg }),
     changePassphrase: (old: string, newPassphrase: string) =>
       call<void>('sync_change_passphrase', { old, new: newPassphrase }),
-    status: () => call<SyncStatus>('sync_status'),
+    /** `freshDevices`: only the screen of the device list asks, once on open; it makes the host read the cards anew. */
+    status: (freshDevices?: boolean) => (freshDevices ? call<SyncStatus>('sync_status', { freshDevices: true }) : call<SyncStatus>('sync_status')),
+    /** Remove a device from the list (D31): nothing is deleted in the vault. Refused with a word of `deviceForgetKey`. */
+    deviceForget: (id: string, confirm: boolean) => call<SyncStatus>('sync_device_forget', { id, confirm }),
     runNow: () => call<SyncStatus>('sync_run_now'),
     /** Background cycle if a vault is joined and the rate limit allows. */
     trigger: () => call<void>('sync_trigger'),
@@ -326,10 +357,26 @@ export interface SyncProgress {
   detail: string;
 }
 
+/** Whether a device holds the protection key of the account, by its card (platform-spec 9.8). */
+export type DeviceKey = 'confirmed' | 'unconfirmed' | 'unknown';
+
 export interface StorageDevice {
   id: string;
   name: string;
   own: boolean;
+  /** An older build of the host sends none of the fields below. */
+  key?: DeviceKey;
+  generation?: number | null;
+  /** When its card was written, seconds of that device's own clock. */
+  card_at?: number | null;
+  /** Its last write, seconds of the server (Veydan Cloud only). */
+  last_write_at?: number | null;
+  /** An id this install wrote under before. */
+  former_own?: boolean;
+  /** The log a re-creation made up for devices that did not come back: no device stands behind it. */
+  carried?: boolean;
+  /** A device forgot it and it has not written since. */
+  forgotten?: boolean;
 }
 
 export interface SyncDebugEntry {

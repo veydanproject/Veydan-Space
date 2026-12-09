@@ -37,12 +37,42 @@ const REREAD_STUCK_CYCLES: u32 = 5;
 /// The pause between two tries of the start checks that failed.
 const PREPARE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One device found under `devices/` on the last cycle.
+/// One device found under `devices/` on the last cycle. Kept as JSON in
+/// the setting `sync_devices`: every field after `own` has a default, so a
+/// list kept by a build before them reads (platform-spec 9.8, «Карточка
+/// устройства»).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageDevice {
     pub id: String,
     pub name: String,
     pub own: bool,
+    /// Whether it holds the key of the account, by its card.
+    #[serde(default)]
+    pub key: crate::devices::DeviceKey,
+    /// The generation of the secret its card says it holds.
+    #[serde(default)]
+    pub generation: Option<u32>,
+    /// When its card was written, unix seconds of its clock.
+    #[serde(default)]
+    pub card_at: Option<u64>,
+    /// Its last write, unix seconds of the server, where the storage tells
+    /// it (Veydan Cloud).
+    #[serde(default)]
+    pub last_write_at: Option<u64>,
+    /// An id this install wrote under before (`sync_former_devices`).
+    #[serde(default)]
+    pub former_own: bool,
+    /// The log a re-creation made up for the rows of devices that did not
+    /// come back: no device stands behind it.
+    #[serde(default)]
+    pub carried: bool,
+    /// A device forgot it and it has not written since: the list hides it.
+    #[serde(default)]
+    pub forgotten: bool,
+    /// What names the key of the secret its card says it holds
+    /// (`held_fp` of the card); none from a card without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_fp: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,21 +184,71 @@ pub async fn status(core: &Core, sync: &SyncManager) -> CmdResult<SyncStatus> {
     })
 }
 
-/// Engine for the joined vault.
+/// Engine for the joined vault. Every reader opens it here — the cycle,
+/// Space, notes, the messenger — so the module may refuse the vault here,
+/// before anything reads it: one joined while the relays were silent, of
+/// an account they now say has a key record (14.2, fifth review, F). Only
+/// the cycle lets the module ask the relays; every other reader goes by
+/// what is kept (sixth review, 3).
 pub async fn open_engine(core: &Core) -> CmdResult<Engine> {
+    opened(core, false).await
+}
+
+async fn opened(core: &Core, ask: bool) -> CmdResult<Engine> {
     let db = &core.db;
     let cfg = load_config(db).await;
     let binding = load_binding(db)
         .await
         .ok_or_else(|| AppError::other("no vault joined"))?;
+    let storage = config::bound_storage(db, &cfg).await?;
+    config::cloud_check_bound(db, &binding.vault_id, storage.as_ref(), ask).await?;
     let vmk = Vmk::from_base64(&binding.vmk_b64).map_err(AppError::other)?;
     let device = config::device_id(db).await?;
-    Ok(Engine::with_key(
-        build_storage(&cfg)?,
-        &vmk,
-        &binding.vault_id,
-        &device,
-    ))
+    Ok(Engine::with_key(storage, &vmk, &binding.vault_id, &device))
+}
+
+/// The engine of a cycle: the root of the storage is read first and says
+/// where the vault of the binding is (`join::locate`). A vault found in a
+/// catalogue the device did not know of is remembered there; a root that
+/// points to the successor of the vault moves the device to it
+/// (`join::follow`) before the engine is opened, or ends the cycle with
+/// the word of the refusal, nothing written. The manifest of the place is
+/// checked as before. The module is asked about the vault in
+/// [`open_engine`], after the move: a device refused in its vault still
+/// follows a sealed successor (fifth review, B).
+async fn placed_engine(core: &Core, registry: &Registry) -> CmdResult<Engine> {
+    let db = &core.db;
+    let cfg = load_config(db).await;
+    let binding = load_binding(db)
+        .await
+        .ok_or_else(|| AppError::other("no vault joined"))?;
+    let root = config::load_root(db).await;
+    let storage = build_storage(&cfg)?;
+    let place = join::locate(storage.as_ref(), &binding.vault_id, &root).await?;
+    // The root names the vault of the binding again (a switch taken back):
+    // «pointed away» is over, and the escrow names it again (seventh
+    // review, F5).
+    if matches!(place, join::Place::Root | join::Place::Catalogue(_)) {
+        let away = veydan_core::settings::get(db, config::POINTED_AWAY_KEY).await;
+        if away.as_deref() == Some(binding.vault_id.as_str()) {
+            veydan_core::settings::delete(db, config::POINTED_AWAY_KEY).await?;
+        }
+    }
+    match place {
+        join::Place::Root if root.is_empty() => {}
+        join::Place::Root => config::save_root(db, "").await?,
+        join::Place::Catalogue(catalogue) if catalogue == root => {}
+        join::Place::Catalogue(catalogue) => config::save_root(db, &catalogue).await?,
+        join::Place::Moved { catalogue, manifest } => {
+            // Before the follow: a device that cannot move writes no escrow
+            // naming the vault it saw pointed away from (D1).
+            veydan_core::settings::set(db, config::POINTED_AWAY_KEY, &binding.vault_id).await?;
+            join::follow(core, registry, storage, &catalogue, &manifest).await?
+        }
+    }
+    let engine = opened(core, true).await?;
+    engine.verify_manifest().await.map_err(AppError::other)?;
+    Ok(engine)
 }
 
 /// Vault joined and background sync is on.
@@ -226,7 +306,11 @@ pub(crate) enum Begin<'a> {
 /// last start and the last error as they were; one that goes takes the
 /// held one with it.
 pub(crate) async fn begin<'a>(db: &sqlx::SqlitePool, sync: &'a SyncManager) -> CmdResult<Begin<'a>> {
-    let why = config::cloud_waiting(db).await;
+    let why = if sync.stands_still() {
+        Some(crate::STILL_FOR_UPDATE.to_string())
+    } else {
+        config::cloud_waiting(db).await
+    };
     let told = sync.note_waiting(why.as_deref());
     if let Some(why) = why {
         return Ok(Begin::Waits { why, told });
@@ -724,6 +808,9 @@ pub async fn collect(cx: &mut Cycle<'_>) -> CmdResult<Gathered> {
     let mut commits = Vec::new();
     let mut pending = Vec::new();
     let mut counts = Vec::new();
+    // A quiet column this build is the first to sync: its rows are read
+    // again from the logs, with this cycle's pull.
+    rows::reread_new_quiet(&cx.core.db, registry).await?;
     let reread = state::reread(&cx.core.db).await;
     for step in registry.plan().collect {
         let collected = match step.part {
@@ -944,8 +1031,7 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
     let registry = sync.registry();
     let plan = registry.plan();
     let cfg = load_config(db).await;
-    let engine = open_engine(core).await?;
-    engine.verify_manifest().await.map_err(AppError::other)?;
+    let engine = placed_engine(core, registry).await?;
 
     let (mut local, last_hlc) = state::load_local_state(db).await?;
     let mut clock = HlcClock::new(engine.device_id().to_string(), last_hlc.as_ref());
@@ -1002,6 +1088,10 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         collect(&mut cx).await?
     };
     log(&host, "info", "collect", &counts.join(", "));
+    // The app came to stand still for an update the network asks for: the
+    // cycle stops before it sends anything — what was collected is not
+    // marked sent and goes with the next cycle, as after a failed push.
+    sync.halt()?;
     progress(&host, "push", 22, 0, 0, "");
     log(&host, "info", "push", &format!("{} ops", ops.len()));
     if !ops.is_empty() {
@@ -1012,23 +1102,33 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         saves.save(db).await?;
     }
 
+    sync.halt()?;
     progress(&host, "pull", 30, 0, 0, "devices/");
-    let mut pulled = engine
-        .pull(&mut local, |current, total, key| {
-            progress(
-                &host,
-                "pull",
-                progress_pct(30, 40, current, total),
-                current,
-                total,
-                key,
-            );
-        })
-        .await
-        .map_err(|e| {
-            log(&host, "error", "pull", &e.to_string());
-            AppError::other(e)
-        })?;
+    // The pull only reads the storage into memory: dropped when the app
+    // comes to stand still, it leaves the data file as a failed read does
+    // (nothing applied, no head moved: the next cycle reads it again).
+    let pull = engine.pull(&mut local, |current, total, key| {
+        progress(
+            &host,
+            "pull",
+            progress_pct(30, 40, current, total),
+            current,
+            total,
+            key,
+        );
+    });
+    let pulled = tokio::select! {
+        pulled = pull => Some(pulled),
+        () = sync.stood_still() => None,
+    };
+    let Some(pulled) = pulled else {
+        log(&host, "info", "pull", crate::STILL_FOR_UPDATE);
+        return Err(AppError::other(crate::STILL_FOR_UPDATE));
+    };
+    let mut pulled = pulled.map_err(|e| {
+        log(&host, "error", "pull", &e.to_string());
+        AppError::other(e)
+    })?;
     let mut unread: Vec<String> = pulled.errors.iter().map(|(peer, _)| peer.clone()).collect();
     if pulled.peers.is_empty() {
         log(&host, "info", "pull", "no other devices");
@@ -1241,6 +1341,67 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
     for stream in &streams {
         rows::finish_apply(&host, core, &stream.tables, &stream.outcome).await;
     }
+    // What this device says of a row on its own word (`Hooks::quiet`: who
+    // holds the recovery of the lock) goes out now, with the row as this
+    // cycle read it from the vault — never by the collect before the pull,
+    // where the row of a device that fell behind would win over a secret
+    // changed or a wrap written elsewhere since. A row to which an op of
+    // this cycle is still to be applied stays in (`rows::collect_quiet`);
+    // what waits of other rows keeps nothing in — an op that comes again
+    // every cycle would keep the word in for good (review of pq/fork,
+    // round 3). A device that has just joined publishes nothing yet, and
+    // an app that stands still sends nothing.
+    //
+    // A cycle that could not read the log of a peer says nothing either:
+    // an op of that peer newer than the row is not among those pulled, so
+    // nothing here could see that the row is behind (round 4) — the next
+    // cycle that reads every log says it. A log that stays unread (a file
+    // that broke for good) holds the word for `state::QUIET_WAIT_CYCLES`
+    // cycles and no longer, as it holds a join (`join::after_fresh_cycle`):
+    // the products without the Cloud module learn who holds the recovery
+    // from this word alone.
+    if fresh.is_none() && !sync.stands_still() {
+        // What this cycle read again of every log was applied above: a row
+        // waits for the logs still to be read again, as in the collect.
+        let known = match &reread {
+            Some((_, true)) => None,
+            _ => state::reread(db).await,
+        };
+        let mut quiet = rows::LocalChanges { ops: Vec::new(), states: Vec::new() };
+        for step in plan.collect {
+            if let Part::Rows { entities, .. } = step.part {
+                let changes =
+                    rows::collect_quiet(core, &mut clock, &registry.rows(entities), known.as_deref(), &pulled.ops)
+                        .await?;
+                quiet.ops.extend(changes.ops);
+                quiet.states.extend(changes.states);
+            }
+        }
+        if !quiet.ops.is_empty() {
+            if !unread.is_empty() && state::quiet_waits(db).await? {
+                log(
+                    &host,
+                    "info",
+                    "push",
+                    &format!("{} ops after the apply wait for the logs not read", quiet.ops.len()),
+                );
+            } else {
+                log(&host, "info", "push", &format!("{} ops after the apply", quiet.ops.len()));
+                if let Err(failed) = push_own(&engine, db, registry, &mut local, &clock, quiet.ops).await {
+                    log(&host, "error", "push", &failed.error.to_string());
+                    return Err(failed.error);
+                }
+                for st in &quiet.states {
+                    state::save_row_state(db, st).await?;
+                }
+                state::quiet_went(db).await?;
+            }
+        } else if unread.is_empty() {
+            // The cycles are counted in a row: a word that went away
+            // without a push leaves none to the next one (round 5).
+            state::quiet_went(db).await?;
+        }
+    }
 
     for step in &pending {
         for e in &step.errors {
@@ -1360,7 +1521,11 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         keep(db, config::LAST_CLEAN_CYCLE_KEY, &Utc::now().to_rfc3339()).await?;
     }
 
-    if engine.own_chunk_count().await.map_err(AppError::other)? > COMPACT_AFTER_CHUNKS {
+    // What the cycle did stands; the compaction waits for a cycle that does
+    // not stand still.
+    if !sync.stands_still()
+        && engine.own_chunk_count().await.map_err(AppError::other)? > COMPACT_AFTER_CHUNKS
+    {
         progress(&host, "compact", 94, 0, 0, "");
         log(&host, "info", "compact", "compacting");
         // What the cycle did stands; the log is compacted on a later one.
@@ -1372,10 +1537,32 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
 
     // Every platform collects (platform-spec 9.2, rule 2): a user with
     // phones alone frees the storage too.
-    if clean && gc::due(db).await {
+    housekeeping(&host, &engine, db, registry, sync, &cfg, clean, &mut warnings).await?;
+
+    Ok(warnings)
+}
+
+/// The end of a cycle that went through: the collection of what the vault
+/// no longer needs, the card of this device and the list of devices. They
+/// talk to the storage too: none of them while the app stands still for the
+/// update the network asks for (a cycle that came this far before it did);
+/// what the cycle did stands, and they wait for a cycle that does not.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn housekeeping(
+    host: &Host<'_>,
+    engine: &Engine,
+    db: &sqlx::SqlitePool,
+    registry: &crate::Registry,
+    sync: &SyncManager,
+    cfg: &crate::config::SyncConfig,
+    clean: bool,
+    warnings: &mut Vec<String>,
+) -> CmdResult<()> {
+    let host = *host;
+    if clean && !sync.stands_still() && gc::due(db).await {
         progress(&host, "gc", 97, 0, 0, "");
         log(&host, "info", "gc", "running");
-        match gc::run(&engine, db, registry).await {
+        match gc::run(engine, db, registry).await {
             // A bug of this build, never of the vault: said where it is seen.
             Ok(outcome) if !outcome.breach.is_empty() => {
                 let line = format!(
@@ -1402,32 +1589,23 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         }
     }
 
-    if let Err(e) = engine.publish_device_name(&cfg.device_name).await {
-        warnings.push(format!("device name: {e}"));
-    }
-    match engine.list_device_cards().await {
-        Ok(cards) => {
-            let own = engine.device_id();
-            let devices: Vec<StorageDevice> = cards
-                .into_iter()
-                .map(|(id, name)| StorageDevice {
-                    own: id == own,
-                    name: if id == own && name.is_empty() {
-                        cfg.device_name.clone()
-                    } else {
-                        name
-                    },
-                    id,
-                })
-                .collect();
-            if let Ok(json) = serde_json::to_string(&devices) {
-                settings::set(db, "sync_devices", &json).await?;
-            }
+    if !sync.stands_still() {
+        if let Err(e) = engine.publish_device_name(&cfg.device_name).await {
+            warnings.push(format!("device name: {e}"));
         }
-        Err(e) => warnings.push(format!("device list: {e}")),
+        // The card of this device (only on an account with a secret),
+        // then the list, which reads it.
+        let (standing, now) = (crate::devices::standing(sync).await, crate::devices::now());
+        if let Err(e) = crate::devices::publish_card(engine, db, sync, standing, now, false).await {
+            warnings.push(format!("device card: {e}"));
+        }
+        let asked = sync.take_devices_asked();
+        if let Err(e) = crate::devices::refresh(engine, db, &cfg.device_name, standing, asked, now).await {
+            warnings.push(format!("device list: {e}"));
+        }
     }
 
-    Ok(warnings)
+    Ok(())
 }
 
 /// Check the install marker and the fingerprint of the registry, then start
@@ -1584,6 +1762,73 @@ mod tests {
         }
     }
 
+    /// The module `cloud` that refuses the vault `refused` before a cycle
+    /// (a vault joined while the relays were silent, of an account they
+    /// now say has a key record).
+    struct Refuses {
+        refused: &'static str,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CloudCredentials for Refuses {
+        fn signer(&self) -> Arc<dyn RequestSigner> {
+            Arc::new(Signs)
+        }
+        fn refresh_hosts(&self) -> BoxFuture<'_, CmdResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn passphrase(&self) -> BoxFuture<'_, CmdResult<Zeroizing<String>>> {
+            Box::pin(async { Ok(Zeroizing::new("derived".to_string())) })
+        }
+        fn check_bound<'a>(
+            &'a self,
+            vault_id: &'a str,
+            _storage: &'a dyn veydan_sync::Storage,
+            _ask: bool,
+        ) -> BoxFuture<'a, CmdResult<()>> {
+            Box::pin(async move {
+                self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                match vault_id == self.refused {
+                    true => Err(AppError::other("vault_needs_confirm: refused")),
+                    false => Ok(()),
+                }
+            })
+        }
+    }
+
+    /// Every reader of the vault opens it by `open_engine` — the cycle,
+    /// Space (profiles, attachments), notes, the messenger — and that is
+    /// where the module is asked (fifth review, F): a refused device reads
+    /// it nowhere. Another vault is let through.
+    #[tokio::test]
+    async fn the_engine_of_a_refused_vault_is_never_opened() {
+        let _turn = CLOUD_SLOT_TURN.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = veydan_core::db::open(&dir.path().join("app.db"), &[veydan_core::SCHEMA])
+            .await
+            .unwrap();
+        let key = Vmk([7; 32]).to_base64();
+        for (key, value) in [
+            ("sync_enabled", "1"),
+            ("sync_vault_id", "v1"),
+            ("sync_vault_key", key.as_str()),
+            ("sync_backend", CLOUD_BACKEND),
+            (config::CLOUD_HOSTS_KEY, r#"["http://127.0.0.1:9"]"#),
+        ] {
+            settings::set(&db, key, value).await.unwrap();
+        }
+        let core = Core::new(db, dir.path().to_owned(), veydan_core::Directory::default());
+        let module = Arc::new(Refuses { refused: "v1", asked: Default::default() });
+        register_sync_cloud_credentials(module.clone());
+        let refused = open_engine(&core).await.err().expect("refused");
+        assert!(refused.to_string().contains("vault_needs_confirm"), "{refused}");
+        assert_eq!(module.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        settings::set(&core.db, "sync_vault_id", "v2").await.unwrap();
+        open_engine(&core).await.expect("another vault");
+        unregister_sync_cloud_credentials();
+        core.db.close().await;
+    }
+
     /// The order of a start on a phone (ROO-371): sync starts before the
     /// messenger. A cycle asked for then — by an edit, the background, the
     /// scheduler — waits: no start, no error, the reason told once however
@@ -1657,6 +1902,45 @@ mod tests {
         settings::set(&db, "sync_backend", "folder").await.unwrap();
         assert!(matches!(begin(&db, &sync).await.unwrap(), Begin::Go { .. }));
         unregister_sync_cloud_credentials();
+        db.close().await;
+    }
+
+    /// While the update the network asks for stands in place of the app no
+    /// cycle goes out, whatever the backend, a transfer in flight is
+    /// cancelled, and the cycle asked for meanwhile goes when it is lifted.
+    #[tokio::test]
+    async fn no_cycle_goes_while_the_app_stands_still_for_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = veydan_core::db::open(&dir.path().join("app.db"), &[veydan_core::SCHEMA])
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("sync_enabled", "1"),
+            ("sync_vault_id", "v1"),
+            ("sync_vault_key", "a2V5"),
+            ("sync_backend", "folder"),
+            ("sync_interval_sec", "300"),
+        ] {
+            settings::set(&db, key, value).await.unwrap();
+        }
+        let sync = SyncManager::new(Registry::new());
+        let transfer = sync.begin_transfer("n1/a.bin");
+        sync.stand_still(true);
+        assert!(transfer.is_cancelled(), "the transfer in flight is cancelled");
+        let mut told = Vec::new();
+        for _ in 0..3 {
+            let Begin::Waits { why, told: line } = begin(&db, &sync).await.unwrap() else {
+                panic!("a cycle went while the app stands still");
+            };
+            assert_eq!(why, crate::STILL_FOR_UPDATE);
+            told.extend(line);
+        }
+        assert_eq!(told, ["waiting: update_required"], "told once");
+        assert!(!sync.is_running());
+        assert!(due(&db, &sync).await, "the cycle asked for is held");
+
+        sync.stand_still(false);
+        assert!(matches!(begin(&db, &sync).await.unwrap(), Begin::Go { .. }));
         db.close().await;
     }
 }

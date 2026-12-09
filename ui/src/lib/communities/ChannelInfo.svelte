@@ -170,10 +170,12 @@
 
   /** Where the keeper is and what may be done about it (wire §15): taking it over here, its move, the recovery. */
   const move = $derived(keeperMove(keeper, !!detail.keeper, now()));
+  /** The recovery is of this device's own keeper, or one stopped half-way: «Восстановить», with no other device to name. */
+  const recoverHere = $derived(move.place === 'lost' || (move.place === 'taking' && keeper?.taking === 'emergency'));
 
-  /** «Сделать хранителем это устройство», or the recovery when the device that keeps it is lost. */
+  /** «Сделать хранителем это устройство», or the recovery when the device that keeps it, or its keys here, are lost. */
   async function take(emergency: boolean) {
-    const text = tr(emergency ? 'chan_keeper_emergency_confirm' : 'chan_keeper_take_confirm');
+    const text = tr(!emergency ? 'chan_keeper_take_confirm' : recoverHere ? 'chan_keeper_lost_confirm' : 'chan_keeper_emergency_confirm');
     if (!(await confirmStore.ask(text, tr(emergency ? 'chan_keeper_emergency_cta' : 'chan_keeper_take_cta'), emergency, 'key'))) return;
     await run(async () => { keeper = await channelsApi.keeper.take(cid, emergency); });
   }
@@ -393,6 +395,7 @@
   /** Where the keeper is, in words: the line of its card and of its row. */
   const moveText = $derived(
     move.place === 'here' ? $t('chan_keeper_here_line')
+    : move.place === 'lost' ? $t('chan_keeper_lost')
     : move.place === 'handing' ? $t('chan_keeper_handing')
     : move.place === 'taking' ? $t('chan_keeper_taking')
     : move.place === 'take' ? $t('chan_keeper_other_device')
@@ -432,18 +435,18 @@
       <span class="keeper-name">{$t('chan_keeper')}</span>
       <Pill kind="state" text={keeperState} tone={keeperOnline ? 'ok' : 'warn'} />
     </div>
-    <p class="text" class:moving={move.place === 'handing' || move.place === 'taking'}>
+    <p class="text" class:moving={move.place === 'handing' || move.place === 'taking'} class:warn={move.place === 'lost'}>
       {#if move.place === 'handing' || move.place === 'taking'}<Icon name="loader" size={14} />{/if}
       {moveText}
     </p>
-    {#if move.place === 'taking'}<p class="text">{$t('chan_keeper_taking_hint')}</p>{/if}
+    {#if move.place === 'taking' && keeper?.taking !== 'emergency'}<p class="text">{$t('chan_keeper_taking_hint')}</p>{/if}
     {#if keeper?.kept_here && keeper.storage_error}<p class="text warn">{$t('chan_storage_refused', { why: keeper.storage_error })}</p>{/if}
     {#if keeper?.kept_here && freeMedia}<p class="text">{$t('chan_free_media_note', { days: String(plan.retention_days) })}</p>{/if}
     {#if move.place === 'take' && !iphone}
       <button class="btn btn-ghost btn-sm wrap" disabled={busy} onclick={() => take(false)}><Icon name="smartphone" size={18} />{$t('chan_keeper_take')}</button>
     {/if}
     {#if move.emergency}
-      <button class="btn btn-danger-soft btn-sm wrap" disabled={busy} onclick={() => take(true)}><Icon name="alert-triangle" size={18} />{$t('chan_keeper_emergency')}</button>
+      <button class="btn btn-danger-soft btn-sm wrap" disabled={busy} onclick={() => take(true)}><Icon name="alert-triangle" size={18} />{recoverHere ? $t('chan_keeper_emergency_cta') : $t('chan_keeper_emergency')}</button>
     {/if}
     {#if iphone}<p class="text warn">{$t('chan_keeper_iphone')}</p>
     {:else if background.asleep}<p class="text warn">{$t('chan_keeper_phone')}</p>{/if}

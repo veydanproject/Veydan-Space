@@ -10,6 +10,9 @@
 export type { GroupMembership, LinkGroupKind, LinkPreview, LinkView, PrivateServerView, ServerAccess, ServerPreview } from './generated/links';
 export type { DmHistoryPage, SharedCounts, SharedSection } from './generated/shared';
 export type { ChatHit, ChatSearchResult, SearchCursor, SearchPage } from './generated/search';
+import { get as readStore } from 'svelte/store';
+import { t as translate } from '$lib/core/i18n';
+import { backupRefusal, pqRefusal } from './pq/codes';
 import type { ChatSearchResult, SearchCursor, SearchPage } from './generated/search';
 export type { BotCard } from './generated/bot';
 import type { BotCard } from './generated/bot';
@@ -281,6 +284,11 @@ export interface MessengerMessage {
   kb?: MessageKeyboard | null;
   /** The button of `kb` I pressed last and when (unix seconds): kept so a reload still shows it waiting. */
   pressed?: { d: string; at: number } | null;
+  /**
+   * How the wrap that carried it was sealed: `hybrid` or `classical`; absent when it is not known
+   * (read from the archive, a message of a group). Only a `classical` one is marked (pq/seal.ts).
+   */
+  seal?: 'hybrid' | 'classical' | null;
 }
 
 // The keyboard of a bot's message: the shapes of the core's contract
@@ -677,6 +685,61 @@ export interface MessengerMediaServerInput {
 export function mediaErrorCode(e: unknown): string | null {
   const m = /\berr\.[a-z_]+\b/.exec(typeof e === 'string' ? e : messengerError(e));
   return m ? m[0] : null;
+}
+
+/** The state of this device against the key record of its account (`messenger_pq_status`). */
+export type PqState = 'off' | 'ready' | 'unpublished' | 'needs_confirm';
+
+/** The answer of `messenger_pq_status`: what this device holds of the post-quantum protection and of the copies of its secret. */
+export interface PqStatus {
+  state: PqState;
+  record_gen?: number;
+  holds_secret: boolean;
+  generation: number | null;
+  record_generation: number | null;
+  /** What this device stores as the secret does not read. */
+  unreadable: boolean;
+  /** The last backup line issued here carried the secret of this generation; 0: without one; null: none known. */
+  backup_generation: number | null;
+  /** The account has a secret the backup line known here does not carry. */
+  backup_predates: boolean;
+  escrow_generation: number | null;
+  escrow_predates: boolean;
+  /** Why the 12 words are written without the secret on purpose (`shares`, `shares_unknown`). */
+  escrow_withheld: string | null;
+  /** Messages that wait for the secret this device does not hold yet. */
+  pending: number;
+  /** Wraps of a key that this device replaced: somebody still seals to it. */
+  opened_earlier: number;
+  /** How the protection came on this account (Rust names it when it turns the protection on by itself). Absent: not told. */
+  origin?: 'created' | 'link' | 'words' | 'backup' | 'unknown';
+  /** The protection is being turned on: why it has not finished (`relays_unreachable`), or just that it is under way. */
+  enabling?: string | null;
+  /** While `enabling` is `relay_silent`: the servers that did not answer. */
+  enabling_relays?: string[];
+}
+
+/** The mark of a chat or of a group (`messenger_pq_chat_mark`, `_group_mark`). */
+export interface PqMark {
+  protected: boolean;
+  /** What the screen draws; the screen reads this, never `protected`. */
+  shown: boolean;
+  /** Of a chat: why there is no mark while this device does its part, the newest message of the peer came without the layer. */
+  peer_classical?: boolean;
+}
+
+/** One change of the protection key of a contact (`messenger_pq_key_changes`, event `pq.key_changed`); `at` in seconds. */
+export interface PqKeyChange {
+  from_gen: number;
+  to_gen: number;
+  at: number;
+}
+
+/** The answer of `messenger_pq_take_backup`: `installed`, or why the record of the account refused the secret. */
+export interface PqTaken {
+  pq: string;
+  state: PqState;
+  record_gen?: number;
 }
 
 /** Runtime UI event as forwarded by the host. */
@@ -1633,6 +1696,15 @@ function mockPresence(): MessengerPresence[] {
   return list;
 }
 
+const mockPqStatus: PqStatus = {
+  state: 'ready', holds_secret: true, generation: 1, record_generation: 1, unreadable: false,
+  backup_generation: 1, backup_predates: false, escrow_generation: null, escrow_predates: false,
+  escrow_withheld: null, pending: 0, opened_earlier: 0,
+};
+const pqPreview = () => ((globalThis as { __pq?: { keyChanges?: PqKeyChange[]; status?: Partial<PqStatus>; chat?: PqMark; group?: PqMark; cloud?: boolean; cloudKept?: boolean; cloudDown?: boolean; sendError?: string; takeError?: string; takeAnswer?: string; resetError?: string } }).__pq ?? {});
+// The preview plays the events too: `window.__demoEmit('pq.peer_word', { peer, key: true })`.
+if (demo) (globalThis as { __demoEmit?: (name: string, payload: unknown) => void }).__demoEmit = (name, payload) => demoEmit(name, payload);
+
 const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   messenger_status: () => ({
     compiled: true,
@@ -1684,6 +1756,9 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   messenger_chat_set_muted: (a) => { mockChats = mockChats.map((c) => c.id === a?.chatId ? { ...c, is_muted: Boolean(a?.muted) } : c); },
   messenger_chat_delete: (a) => { mockChats = mockChats.filter((c) => c.id !== a?.chatId); },
   messenger_dm_send_text: (a) => {
+    // The preview of a refusal: `window.__pq.sendError` is the text the send is refused with.
+    const refused = pqPreview().sendError;
+    if (refused) throw { code: 'other', message: refused };
     const c = mockChat(String(a?.to));
     const now = Math.floor(Date.now() / 1000);
     const target = a?.replyTo ? mockFind(String(a.replyTo)) : undefined;
@@ -2100,6 +2175,33 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     mockRelays = mockRelays.filter((r) => r.source === 'user');
     mockMediaServers = mockMediaServers.filter((s) => s.source === 'user');
   },
+  // The post-quantum protection in the browser preview: a protected account with a copy of its secret,
+  // unless the page sets `window.__pq` ({ status, chat, group, cloud }) to show another state.
+  messenger_pq_status: () => ({ ...mockPqStatus, ...pqPreview().status }),
+  messenger_pq_chat_mark: () => pqPreview().chat ?? { protected: true, shown: true },
+  messenger_pq_group_mark: () => pqPreview().group ?? { protected: true, shown: true },
+  messenger_pq_key_changes: () => pqPreview().keyChanges ?? [],
+  messenger_pq_take_backup: () => {
+    const p = pqPreview();
+    if (p.takeError) throw { code: 'other', message: p.takeError };
+    return { pq: p.takeAnswer ?? 'installed', state: 'ready' };
+  },
+  messenger_pq_reset: () => {
+    const p = pqPreview();
+    // As the command refuses: `{ code: 'other', message: <word> }` (`pq_reset_store_pin`, `pq_relays_unreachable`, …).
+    if (p.resetError) throw { code: 'other', message: p.resetError };
+    return { state: 'ready', created: true };
+  },
+  cloud_recovery_take_secret: () => {
+    const p = pqPreview();
+    if (p.takeError) throw { code: p.takeError, message: p.takeError };
+    return { pq: p.takeAnswer ?? 'installed', unconfirmed: false };
+  },
+  cloud_status: () => {
+    const p = pqPreview();
+    if (p.cloudDown) throw { code: 'messenger_stopped', message: 'unknown command cloud_status' };
+    return { configured: true, account: p.cloud ? { npub: 'npub1preview' } : null, kept: p.cloudKept ? { npub: 'npub1preview' } : null };
+  },
   messenger_server_preview: (a) => {
     const view = mockInspect(String(a?.link));
     const server = view.kind === 'server' ? view : view.kind === 'contact' || view.kind === 'group' ? view.server : null;
@@ -2341,6 +2443,12 @@ function isUnknownCommand(e: unknown): boolean {
 
 /** Human-readable text for a host error or anything else thrown. */
 export function messengerError(e: unknown): string {
+  // A refusal of the post-quantum protection is a sentence, never its word (pq/codes.ts).
+  const pq = pqRefusal(e, (key, params) => readStore(translate)(key as 'msg_title', params));
+  if (pq) return pq;
+  // So is a key backup that was not opened (the import of an account): a wrong password, a string that is no backup.
+  const backup = backupRefusal(e, (key) => readStore(translate)(key as 'msg_title'));
+  if (backup) return backup;
   if (e != null && typeof e === 'object' && 'code' in e) {
     const err = e as MessengerError;
     return err.message ?? err.code;
@@ -2527,6 +2635,32 @@ export const messengerApi = {
   /** The archive of chats in the sync storage: its size, its months and the state of the restore (events `archive.progress`, `archive.synced`). */
   archive: {
     status: () => invoke<ArchiveStatus>('messenger_archive_status'),
+  },
+
+  /** The post-quantum protection of the account (`messenger_pq_*`; pq/pqStore.svelte.ts reads it). */
+  pq: {
+    status: () => invoke<PqStatus>('messenger_pq_status'),
+    chatMark: (peer: string) => invoke<PqMark>('messenger_pq_chat_mark', { peer }),
+    groupMark: (groupId: string) => invoke<PqMark>('messenger_pq_group_mark', { groupId }),
+    /** The changes of the protection key of `peer`, oldest first. */
+    keyChanges: (peer: string) => invoke<PqKeyChange[]>('messenger_pq_key_changes', { peer }),
+    /** The secret of the account from the backup line, on a device that has the account. */
+    takeBackup: (secret: string, password: string) => invoke<PqTaken>('messenger_pq_take_backup', { secret, password }),
+    /** The secret of the account from the 12 words, on a device that has the account (module Cloud). */
+    takeWords: (words: string) => invoke<{ pq: string }>('cloud_recovery_take_secret', { words }),
+    /** The protection key made anew, after the person confirmed in so many words (`confirm` is `reset`). */
+    /** `lost`: what this device stores does not read, so nobody else holds that secret (the sync vault is not flagged as leaked). */
+    reset: () => invoke<{ created: boolean }>('messenger_pq_reset', { confirm: 'reset', reason: 'lost' }),
+    /** The module Cloud answers or does not exist here: whether this account has Veydan Cloud. */
+    hasCloud: async (): Promise<boolean> => {
+      try {
+        // `kept`: the account is kept on this device while its server is away: a Cloud user all the same.
+        const s = await invoke<{ account?: unknown; kept?: unknown } | null>('cloud_status');
+        return !!s?.account || !!s?.kept;
+      } catch {
+        return false;
+      }
+    },
   },
 
   /** The way to the project's servers: directly, or through a bridge. */

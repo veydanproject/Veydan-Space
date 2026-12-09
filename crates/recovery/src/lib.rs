@@ -8,10 +8,14 @@
 //!
 //! - [`rk`]: the Recovery Key, 128 bits shown as 12 words, and the HKDF
 //!   labels every other key is derived from (§3).
-//! - [`escrow`]: the escrow v1 the owner's device puts into vstore, sealed
-//!   under the key (§4).
+//! - [`escrow`]: the escrow the owner's device puts into vstore, sealed
+//!   under the key (§4): version 1, and version 2 with the post-quantum
+//!   secret of the account.
 //! - [`devicelink`]: the inner wrap of the nsec when a new device is linked
-//!   with a code of 8 words (§6).
+//!   with a code of 8 words (§6): version 1, and version 2, which carries
+//!   the post-quantum secret to a new device or to one that lacks it alone.
+//! - [`pq`]: that secret as the two formats carry it, 32 bytes and a
+//!   generation (`internal/pq-plan.md` §3); nothing is derived from it here.
 //! - [`gf256`], [`shamir`]: the shares of the key for the trusted people
 //!   (§8.2).
 //! - [`pow`]: the proof of work of an activation or a recovery request (§9)
@@ -31,11 +35,15 @@ pub mod escrow;
 pub mod gf256;
 pub mod kdf;
 pub mod pow;
+pub mod pq;
 pub mod rk;
 pub mod shamir;
+#[cfg(test)]
+mod v2_tests;
 
-pub use escrow::{Escrow, EscrowError, LockKey, RecoveryParams, Storage, SyncKeys};
+pub use escrow::{Escrow, EscrowError, EscrowV2, LockKey, RecoveryParams, Storage, SyncKeys};
 pub use kdf::{KdfError, KdfParams};
 pub use pow::{Challenge, PowError, Purpose};
+pub use pq::PqSecret;
 pub use rk::{AuthKey, Label, RecoveryKey, RkError};
 pub use shamir::{Recovered, ShamirError, Share, ShareError};

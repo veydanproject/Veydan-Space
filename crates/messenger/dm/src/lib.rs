@@ -51,6 +51,8 @@ pub mod service;
 pub mod snapshot;
 pub mod view;
 pub mod pushtags;
+/// Whose post-quantum keys this device knows, as the wraps ask it.
+pub mod pq;
 pub mod wrap;
 /// How wide I made the panes of the app, the same on every computer of mine.
 pub mod ui_prefs;
@@ -71,8 +73,10 @@ pub use relations::{contacts_updated, ActionResult, RelationView, UI_EVENT_DM_RE
 pub use relationship::{Action, DmFrom, InboundKind, MAX_REQUEST_CHARS};
 pub use requests::{DmSettings, RequestView, DEFAULT_KEEP_DAYS, KEY_DM_FROM, KEY_KEEP_DAYS, MAX_REQUESTS, UI_EVENT_DM_REQUEST};
 pub use snapshot::{Applied as RelationsApplied, Known as RelationsKnown, Piece as RelationsPiece};
-pub use service::{DmService, Prepared};
+pub use service::{DmService, Prepared, UI_EVENT_PQ_PEER_SEAL};
 pub use peer::{to_my_devices, DmPeer};
+pub use pq::{Ask, PqDirectory, OWN_KEY_UNKNOWN, PEER_KEY_UNKNOWN};
+pub use wrap::SealTo;
 pub use cards::StoredCard;
 pub use view::{CardView, ChatView, MessageView, ReactionView};
 pub use keyboard::{KbState, PreparedPress, Pressed, PRESS_TTL_SECS, UI_EVENT_DM_PRESS};

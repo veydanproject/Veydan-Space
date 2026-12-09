@@ -38,6 +38,8 @@ pub mod messages;
 pub mod outbox;
 pub mod own_avatar;
 pub mod own_private;
+pub mod pq_keys;
+pub mod pq_pending;
 pub mod presence;
 pub mod profiles;
 mod queued;

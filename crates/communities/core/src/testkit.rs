@@ -61,34 +61,104 @@ impl Clock for FakeClock {
     }
 }
 
-/// The secret store of one device.
+/// The secret store of one device, and the faults a scenario gives it.
 #[derive(Default)]
-pub struct MemSecrets(Mutex<HashMap<String, Vec<u8>>>);
+pub struct MemSecrets {
+    values: Mutex<HashMap<String, Vec<u8>>>,
+    faults: Mutex<Vec<SecretFault>>,
+}
+
+/// How a value of the store fails, as the box of the app can: a value under
+/// a key that is not open (a replaced key waiting for its PIN: `Storage`),
+/// the lock closed (`SecretsLocked`), a value that does not open (`Crypto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Storage,
+    Locked,
+    Crypto,
+}
+
+impl Fault {
+    fn error(self, name: &str) -> MessengerError {
+        match self {
+            Fault::Storage => MessengerError::Storage(format!("{name}: its key waits for the PIN")),
+            Fault::Locked => MessengerError::SecretsLocked,
+            Fault::Crypto => MessengerError::Crypto(format!("{name}: does not open")),
+        }
+    }
+}
+
+/// One fault of a name: every read of it, or one write after `skip` that pass.
+struct SecretFault {
+    name: String,
+    fault: Fault,
+    /// `None`: the reads; `Some(n)`: the write after `n` more that pass, once.
+    put_after: Option<usize>,
+}
 
 impl MemSecrets {
     /// Everything held (the bench saves it with the state of a phase).
     pub fn dump(&self) -> HashMap<String, Vec<u8>> {
-        lock(&self.0).clone()
+        lock(&self.values).clone()
     }
 
     pub fn load(&self, all: HashMap<String, Vec<u8>>) {
-        *lock(&self.0) = all;
+        *lock(&self.values) = all;
+    }
+
+    /// Every read of `name` fails with `fault` until `heal`.
+    pub fn fail_reads(&self, name: &str, fault: Fault) {
+        lock(&self.faults).push(SecretFault { name: name.to_string(), fault, put_after: None });
+    }
+
+    /// The write of `name` after `skip` more that pass fails with `fault`,
+    /// once (an interruption half-way through a run of writes).
+    pub fn fail_write(&self, name: &str, skip: usize, fault: Fault) {
+        lock(&self.faults).push(SecretFault { name: name.to_string(), fault, put_after: Some(skip) });
+    }
+
+    /// No fault of `name` any more.
+    pub fn heal(&self, name: &str) {
+        lock(&self.faults).retain(|f| f.name != name);
+    }
+
+    fn read_fault(&self, name: &str) -> Option<MessengerError> {
+        lock(&self.faults).iter().find(|f| f.name == name && f.put_after.is_none()).map(|f| f.fault.error(name))
+    }
+
+    fn write_fault(&self, name: &str) -> Option<MessengerError> {
+        let mut faults = lock(&self.faults);
+        let i = faults.iter().position(|f| f.name == name && f.put_after.is_some())?;
+        match faults[i].put_after {
+            Some(0) => Some(faults.remove(i).fault.error(name)),
+            Some(n) => {
+                faults[i].put_after = Some(n - 1);
+                None
+            }
+            None => None,
+        }
     }
 }
 
 #[async_trait]
 impl SecretStore for MemSecrets {
     async fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        Ok(lock(&self.0).get(key).cloned().map(Zeroizing::new))
+        if let Some(e) = self.read_fault(key) {
+            return Err(e);
+        }
+        Ok(lock(&self.values).get(key).cloned().map(Zeroizing::new))
     }
 
     async fn put(&self, key: &str, value: &[u8]) -> Result<()> {
-        lock(&self.0).insert(key.to_string(), value.to_vec());
+        if let Some(e) = self.write_fault(key) {
+            return Err(e);
+        }
+        lock(&self.values).insert(key.to_string(), value.to_vec());
         Ok(())
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        lock(&self.0).remove(key);
+        lock(&self.values).remove(key);
         Ok(())
     }
 
@@ -577,11 +647,78 @@ impl BlobHosts for MemHosts {
     }
 }
 
+/// The post-quantum records of the people of a test, as the relays would
+/// hold them (kind 10390): what every device's keyring knows of the others.
+/// Empty by default: every note goes under NIP-44, as before the plan.
+#[derive(Default)]
+pub struct PqRecords(Mutex<HashMap<String, crate::notes::KemPublicKey>>);
+
+/// The keyring of one device of a test (`messenger_giftwrap::PqKeyring`),
+/// as the messenger lends its own: the records of the world, the keys this
+/// device holds, and a failure on demand.
+pub struct TestKeyring {
+    records: Arc<PqRecords>,
+    held: Mutex<Option<Arc<crate::notes::Held>>>,
+    /// Every answer of `seal_key` an error (a directory that does not read).
+    pub fail: std::sync::atomic::AtomicBool,
+    /// The relays give no whole answer about key records: there is no
+    /// word that somebody without a record has none
+    /// (`PqKeyring::seal_key_by_word` then refuses).
+    pub wordless: std::sync::atomic::AtomicBool,
+    /// How many keys were asked for, and how many of them might wait.
+    pub asked: AtomicUsize,
+    pub waited: AtomicUsize,
+}
+
+impl TestKeyring {
+    /// The keys this device opens with from now on.
+    pub fn set_held(&self, held: Option<crate::notes::Held>) {
+        *lock(&self.held) = held.map(Arc::new);
+    }
+}
+
+impl crate::notes::PqKeyring for TestKeyring {
+    fn seal_key<'a>(&'a self, whom: &'a nostr::key::PublicKey, wait: bool) -> messenger_giftwrap::KeyFuture<'a> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if wait {
+                self.waited.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(messenger_giftwrap::SealError::Failed("the directory does not read".into()));
+            }
+            Ok(lock(&self.records.0).get(&whom.to_hex()).cloned())
+        })
+    }
+
+    fn seal_key_by_word<'a>(&'a self, whom: &'a nostr::key::PublicKey) -> messenger_giftwrap::KeyFuture<'a> {
+        Box::pin(async move {
+            match self.seal_key(whom, true).await? {
+                // As the runtime's keyring: silence is not «no record».
+                None if self.wordless.load(Ordering::SeqCst) => Err(messenger_giftwrap::SealError::NoWord(crate::notes::PEER_KEY_UNKNOWN.into())),
+                key => Ok(key),
+            }
+        })
+    }
+
+    fn held(&self) -> Option<Arc<crate::notes::Held>> {
+        lock(&self.held).clone()
+    }
+}
+
+/// The post-quantum key of the account secret `[byte; 32]`.
+#[cfg(test)]
+pub fn pq_secret(byte: u8) -> crate::notes::KemSecret {
+    veydan_pq::AccountSecret::from_bytes([byte; 32]).kem()
+}
+
 /// The world of a test: one relay, one set of hosts, one clock.
 pub struct World {
     pub relay: Arc<Relay>,
     pub hosts: Arc<MemHosts>,
     pub clock: Arc<FakeClock>,
+    /// The post-quantum records of its people.
+    pub pq: Arc<PqRecords>,
 }
 
 impl Default for World {
@@ -594,7 +731,18 @@ impl World {
     pub fn new() -> Self {
         let (hosts, clock) = (MemHosts::new(), FakeClock::new());
         *lock(&hosts.clock) = Some(clock.clone());
-        Self { relay: Relay::new(), hosts, clock }
+        Self { relay: Relay::new(), hosts, clock, pq: Arc::default() }
+    }
+
+    /// The person of `node` turns the post-quantum protection on with the
+    /// secret `[byte; 32]`: the record published, and `node` holds it (a
+    /// second device of the person holds nothing until
+    /// [`Node::pq_install`]).
+    #[cfg(test)]
+    pub fn pq_on(&self, node: &Node, byte: u8) {
+        let kem = pq_secret(byte);
+        lock(&self.pq.0).insert(node.me.as_hex().to_string(), kem.public_key().clone());
+        node.pq.set_held(Some(crate::notes::Held::new(kem, 1)));
     }
 
     /// A device of a new person.
@@ -642,7 +790,10 @@ impl World {
             true
         })));
         svc.set_signer(Some(keys.clone()));
-        Node { keys, me, svc, net, secrets, events_seen: Mutex::new(0), inbox_seen: Mutex::new(HashMap::new()), hold: Mutex::new(BTreeSet::new()), held: Mutex::new(Vec::new()), errors: Mutex::new(Vec::new()), wake_at: Mutex::new(None) }
+        let pq = Arc::new(TestKeyring { records: self.pq.clone(), held: Mutex::new(None), fail: Default::default(), wordless: Default::default(), asked: AtomicUsize::new(0), waited: AtomicUsize::new(0) });
+        let lent: Arc<dyn crate::notes::PqKeyring> = pq.clone();
+        svc.set_pq(Some(lent));
+        Node { keys, me, svc, net, secrets, pq, events_seen: Mutex::new(0), inbox_seen: Mutex::new(HashMap::new()), hold: Mutex::new(BTreeSet::new()), held: Mutex::new(Vec::new()), errors: Mutex::new(Vec::new()), wake_at: Mutex::new(None) }
     }
 
     /// Pumps until nothing new arrives or goes out anywhere.
@@ -666,6 +817,8 @@ pub struct Node {
     pub svc: ChannelService,
     pub net: Arc<Net>,
     pub secrets: Arc<MemSecrets>,
+    /// The keyring the messenger of this device lends.
+    pub pq: Arc<TestKeyring>,
     events_seen: Mutex<usize>,
     inbox_seen: Mutex<HashMap<String, usize>>,
     /// Kinds this device does not hear for now (kept for `release`).
@@ -705,6 +858,22 @@ impl Node {
     /// notes of the week again at every start).
     pub fn replay_inboxes(&self) {
         lock(&self.inbox_seen).clear();
+    }
+
+    /// The secret `[byte; 32]` comes to this device (confirmed by another
+    /// one), and the notes that waited for it are taken, as the module's
+    /// loop takes them (`ChannelService::sealed_due`): how many were due.
+    #[cfg(test)]
+    pub async fn pq_install(&self, byte: u8) -> usize {
+        self.pq.set_held(Some(crate::notes::Held::new(pq_secret(byte), 1)));
+        let due = self.svc.sealed_due().await.unwrap_or_else(|e| panic!("sealed: {e}"));
+        for w in &due {
+            match self.svc.on_wrap_heard(&self.keys, w, false).await {
+                Ok(out) => self.wake(out.and_then(|o| o.wake)),
+                Err(e) => self.note_err(e),
+            }
+        }
+        due.len()
     }
 
     /// The gift wraps to `who` not heard yet, taken in; how many came.

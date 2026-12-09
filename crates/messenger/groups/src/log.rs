@@ -175,6 +175,109 @@ impl OpLog {
         self.rejected.get(id)
     }
 
+    /// An operation of the log by its id.
+    pub fn op(&self, id: &OpId) -> Option<&Op> {
+        self.ops.get(id)
+    }
+
+    /// The operations that brought a key `who` was to hold: every applied
+    /// operation with a key (a `Leave` aside, whose key is ignored) after
+    /// which `who` was a member — the envelopes of a key go to those who
+    /// hold it after the operation, so one from before `who` came, or the
+    /// one that removed them, brought nothing for them. In the order of
+    /// the journal.
+    pub fn keyed_for(&self, who: &PubKey) -> Vec<&Op> {
+        let mut out = Vec::new();
+        let mut replay: Option<GroupState> = None;
+        for op in self.order.iter().filter(|id| !self.rejected.contains_key(*id)).filter_map(|id| self.ops.get(id)) {
+            match replay.as_mut() {
+                None => replay = GroupState::genesis(op).ok(),
+                Some(s) => {
+                    let _ = s.apply(op);
+                }
+            }
+            if op.key.is_none() || matches!(op.body, OpBody::Leave) {
+                continue;
+            }
+            if replay.as_ref().is_some_and(|s| s.is_member(who)) {
+                out.push(op);
+            }
+        }
+        out
+    }
+
+    /// The pages of key envelopes that hold something for `who`: of every
+    /// applied operation that names pages, the one page `who` would find
+    /// their envelope in, when they were a member right after the
+    /// operation (`keyed_for`). In the order of the journal. Nothing is
+    /// replayed when no operation names a page.
+    pub fn pages_of(&self, who: &PubKey) -> Vec<(&Op, usize)> {
+        if !self.ops.values().any(|o| !o.pages.is_empty()) {
+            return Vec::new();
+        }
+        self.keyed_for(who).into_iter().filter_map(|op| op.page_of(who).map(|(index, _)| (op, index))).collect()
+    }
+
+    /// The keys an applied operation of the journal announces (a `Leave`
+    /// aside), each with whether the operation that first announced it,
+    /// in the order of the journal, says every envelope of it was a
+    /// hybrid one (`Op::hybrid`). An operation that names a key announced
+    /// before changes nothing of it, as in the state
+    /// (`GroupState::take_key`): a key that went out in classical
+    /// envelopes stays classical whatever a later operation says of it,
+    /// and so it still leaves this device the way a classical key does.
+    pub fn announced_keys(&self) -> HashMap<KeyId, bool> {
+        let mut out: HashMap<KeyId, bool> = HashMap::new();
+        for op in self.order.iter().filter(|id| !self.rejected.contains_key(*id)).filter_map(|id| self.ops.get(id)) {
+            if matches!(op.body, OpBody::Leave) {
+                continue;
+            }
+            if let Some(key) = &op.key {
+                out.entry(key.clone()).or_insert(op.hybrid);
+            }
+        }
+        out
+    }
+
+    /// When the operation that first announced `key` in the order of the
+    /// journal (the one [`Self::announced_keys`] takes the word of) was
+    /// made, by its `created_at`; `None` when no applied operation
+    /// announces it.
+    pub fn announced_at(&self, key: &KeyId) -> Option<i64> {
+        self.order
+            .iter()
+            .filter(|id| !self.rejected.contains_key(*id))
+            .filter_map(|id| self.ops.get(id))
+            .filter(|op| !matches!(op.body, OpBody::Leave))
+            .find(|op| op.key.as_ref() == Some(key))
+            .map(|op| op.created_at)
+    }
+
+    /// When `who` last came into the group: the `created_at` of the applied
+    /// operation after which they were a member and before which they were
+    /// not (the creation for its author). `None` when they are not a
+    /// member now.
+    pub fn member_since(&self, who: &PubKey) -> Option<i64> {
+        let mut replay: Option<GroupState> = None;
+        let mut since = None;
+        for op in self.order.iter().filter(|id| !self.rejected.contains_key(*id)).filter_map(|id| self.ops.get(id)) {
+            let before = replay.as_ref().is_some_and(|s| s.is_member(who));
+            match replay.as_mut() {
+                None => replay = GroupState::genesis(op).ok(),
+                Some(s) => {
+                    let _ = s.apply(op);
+                }
+            }
+            let after = replay.as_ref().is_some_and(|s| s.is_member(who));
+            match (before, after) {
+                (false, true) => since = Some(op.created_at),
+                (_, false) => since = None,
+                _ => {}
+            }
+        }
+        since
+    }
+
     /// Ids of parents that operations kept aside are waiting for.
     pub fn missing(&self) -> Vec<OpId> {
         let mut out: BTreeSet<OpId> = BTreeSet::new();

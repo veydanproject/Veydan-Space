@@ -28,7 +28,6 @@ use crate::peer::DmPeer;
 use crate::relationship::{outbound_permission, DenyReason, OutboundPermission};
 use crate::service::{updated, DmService};
 use crate::view::MessageView;
-use crate::wrap::wrap_note;
 use messenger_core::emoji::is_reaction;
 use messenger_core::{Effect, Envelope, EventId, MessengerError, Outbound, PubKey, Result};
 use messenger_store::messages as repo;
@@ -199,8 +198,11 @@ impl DmService {
             };
             return Err(MessengerError::Invalid(code.into()));
         }
+        // A reaction says what I think of a message: under NIP-44 only on
+        // the word of the relays, and refused before it is put here.
+        self.seal_for_note(keys, &peer).await?;
         let (set, at) = self.react_locally(&row.chat_id, &me, &row.id, emoji).await?;
-        let w = wrap_note(keys, &peer, &Envelope::reaction(&row.id, emoji, set).encode(), at, true, None)?;
+        let w = self.wrap_note(keys, &peer, &Envelope::reaction(&row.id, emoji, set).encode(), at, true, None).await?;
         let to_peer = self.route_to_peer(&peer, w.to_peer).await?;
         let to_self = w.to_self.map(|event| peer.to_self(event));
         let message = self.message(&row.id).await?.ok_or_else(|| MessengerError::Storage("message vanished".into()))?;

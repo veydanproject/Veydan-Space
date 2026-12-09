@@ -67,7 +67,7 @@ impl Lock {
     }
 
     async fn take_over(&self) -> Result<()> {
-        let mut tx = self.db.begin().await.map_err(Error::db)?;
+        let mut tx = crate::vault::begin_write(&self.db).await?;
         if let Some(meta) = read_lock(&mut tx).await? {
             match synced_lock(&mut *tx).await? {
                 SyncedLock::NoRow | SyncedLock::Unstated => {
@@ -170,7 +170,7 @@ mod tests {
         let (db, _dir) = pool().await;
         let key = key_row(&db, "own", PIN).await;
         let meta = settings_lock(&db, PIN).await;
-        store_lock_meta(&db, Some(&meta)).await.unwrap();
+        store_lock_meta(&db, "own", Some(&meta)).await.unwrap();
         sqlx::query("INSERT INTO passwords (id, password_enc, vault_id) VALUES ('pw-1', ?, 'own')")
             .bind(encrypt_field(&key, "pw-1", "password", "hunter2").unwrap())
             .execute(&db)
@@ -335,7 +335,7 @@ mod tests {
     async fn a_row_that_names_no_lock_wins_over_the_settings() {
         let (db, _dir) = pool().await;
         key_row(&db, "own", DEFAULT_SECRET).await;
-        store_lock_meta(&db, None).await.unwrap();
+        store_lock_meta(&db, "own", None).await.unwrap();
         settings_lock(&db, PIN).await;
 
         let lock = Lock::new(db.clone());

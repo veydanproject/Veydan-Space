@@ -4,6 +4,9 @@
 
 import { describe, expect, it } from 'vitest';
 import { module } from './mobile';
+import { vaultResetNotes } from '$lib/core/module';
+import { pqStore } from '../pq/pqStore.svelte';
+import type { PqStatus } from '../api';
 
 const bar = (path: string) => module.bar?.(new URL(path, 'http://app'));
 
@@ -90,5 +93,41 @@ describe('a wide window (core/ui/split)', () => {
     } finally {
       take();
     }
+  });
+});
+
+describe('what a reset of the lock says the messenger loses (row 24)', () => {
+  const ready: PqStatus = {
+    state: 'ready', holds_secret: true, generation: 2, record_generation: 2, unreadable: false,
+    backup_generation: null, backup_predates: false, escrow_generation: null, escrow_predates: false,
+    escrow_withheld: null, pending: 0, opened_earlier: 0,
+  };
+
+  it('names the protection key that goes with the key, and whether a copy of it is kept, as the status has it now', () => {
+    try {
+      pqStore.status = { ...ready, escrow_generation: 2 };
+      expect(vaultResetNotes(module)).toEqual(['pw_reset_confirm_messenger', 'msg_pq_gone_kept']);
+      pqStore.status = { ...ready, backup_generation: 1, backup_predates: true };
+      expect(vaultResetNotes(module)).toEqual(['pw_reset_confirm_messenger', 'msg_pq_gone_none']);
+      pqStore.status = { ...ready, state: 'off', holds_secret: false };
+      expect(vaultResetNotes(module)).toEqual(['pw_reset_confirm_messenger']);
+      pqStore.status = null;
+      expect(vaultResetNotes(module)).toEqual(['pw_reset_confirm_messenger']);
+    } finally {
+      pqStore.status = null;
+    }
+  });
+
+  it('reads a module that gives one paragraph, or none, as before', () => {
+    expect(vaultResetNotes({ vaultResetNote: 'pw_reset_confirm_messenger' })).toEqual(['pw_reset_confirm_messenger']);
+    expect(vaultResetNotes({})).toEqual([]);
+  });
+
+  it('says it while the box of the messenger would lose values, and not else', () => {
+    expect(module.vaultBoxes).toEqual(['messenger']);
+    expect(vaultResetNotes(module, ['messenger'])).toEqual(['pw_reset_confirm_messenger']);
+    expect(vaultResetNotes(module, ['communities', 'cloud'])).toEqual([]);
+    // A module that names no box loses nothing the lock names.
+    expect(vaultResetNotes({ vaultResetNote: 'pw_reset_confirm_messenger' }, ['messenger'])).toEqual([]);
   });
 });

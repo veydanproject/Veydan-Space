@@ -79,6 +79,11 @@ pub const KEY_PRESENCE_SINCE: &str = "presence.since";
 /// around. A rotation without a session leaves the note owed until the
 /// next one.
 pub const KEY_PRESENCE_DEVICES_TOLD: &str = "presence.devices_told";
+/// The generation of the post-quantum secret the key of the current epoch
+/// stands on, as the device that won the epoch told it (`g` of
+/// `own.presence`); none: the classical key (internal/messenger-wire.md §8,
+/// «Ключи при защите»). Never set on an account without the protection.
+pub const KEY_PRESENCE_GEN: &str = "presence.gen";
 /// My presence key moved to another epoch, or the switch moved on another
 /// device: `{}`.
 pub const UI_EVENT_PRESENCE_EPOCH_CHANGED: &str = "presence.epoch_changed";
@@ -164,7 +169,7 @@ impl DmService {
         // A note of the module `cloud` to my devices (`recovery.cancel`): the
         // module hears it through the seam (messenger-wire.md §3).
         if envelope.t.starts_with(crate::notes::T_RECOVERY_PREFIX) {
-            return Ok(vec![crate::notes::cloud_note_event(&envelope.t, &envelope.fields, &msg.sender)]);
+            return Ok(vec![crate::notes::cloud_note_event(&envelope.t, &envelope.fields, &msg.sender, msg.hybrid)]);
         }
         let Some(chat_id) = envelope.str_field("chat") else { return Ok(vec![]) };
         match envelope.t.as_str() {
@@ -247,6 +252,45 @@ impl DmService {
         settings::set(&self.store, KEY_PRESENCE_EPOCH, &s.epoch.to_string()).await
     }
 
+    /// The generation the key of the current epoch stands on
+    /// ([`KEY_PRESENCE_GEN`]); `None`: the classical key.
+    pub async fn presence_gen(&self) -> Result<Option<u32>> {
+        Ok(settings::get(&self.store, KEY_PRESENCE_GEN).await?.and_then(|s| s.parse().ok()))
+    }
+
+    /// Written only when it changes: an account without the protection
+    /// never has the setting.
+    async fn set_presence_gen(&self, generation: Option<u32>) -> Result<()> {
+        if self.presence_gen().await? == generation {
+            return Ok(());
+        }
+        match generation {
+            Some(g) => settings::set(&self.store, KEY_PRESENCE_GEN, &g.to_string()).await,
+            None => settings::delete(&self.store, KEY_PRESENCE_GEN).await,
+        }
+    }
+
+    /// The note `own.presence` of `state`, with `g` when the key of its
+    /// epoch stands on a generation of the secret: without it, the very
+    /// note of before.
+    pub async fn presence_note(&self, state: &PresenceState) -> Result<Envelope> {
+        let note = state.note();
+        Ok(match self.presence_gen().await? {
+            Some(g) => note.with("g", g),
+            None => note,
+        })
+    }
+
+    /// [`Self::rotate_presence`] by a device whose keys of presence stand
+    /// on the generation `generation` of the secret (`None`: the classical
+    /// keys, or a device that tells no key): written as the form of the
+    /// new epoch ([`KEY_PRESENCE_GEN`]).
+    pub async fn rotate_presence_in(&self, sharing: bool, generation: Option<u32>) -> Result<PresenceState> {
+        let next = self.rotate_presence(sharing).await?;
+        self.set_presence_gen(generation).await?;
+        Ok(next)
+    }
+
     /// This device moves my presence key to the next epoch, sharing or not
     /// from now on. The epoch begins a second from now and never at or
     /// before the one it follows, so whatever was told of the old key,
@@ -309,6 +353,12 @@ impl DmService {
         let theirs = PresenceState { epoch, since, sharing };
         let mine = self.presence_state().await?;
         let next = mine.merged(theirs);
+        // The note won the epoch (a newer one, or the same begun later):
+        // its key is the one told to contacts, and so is its form.
+        if epoch > mine.epoch || (epoch == mine.epoch && since > mine.since) {
+            let generation = envelope.fields.get("g").and_then(|v| v.as_u64()).and_then(|g| u32::try_from(g).ok());
+            self.set_presence_gen(generation).await?;
+        }
         if next != mine {
             self.set_presence_state(&next).await?;
             if epoch > mine.epoch {

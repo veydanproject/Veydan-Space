@@ -100,6 +100,10 @@ mod scenarios_upload_keys;
 mod scenarios_cloud_keys;
 #[cfg(test)]
 mod scenarios_delivery;
+#[cfg(test)]
+mod scenarios_pq;
+#[cfg(test)]
+mod scenarios_lost;
 /// The fakes of the tests, also the world of `communities-bench`.
 #[cfg(any(test, feature = "tools"))]
 #[doc(hidden)]

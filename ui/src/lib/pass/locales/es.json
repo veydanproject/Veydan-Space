@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Ninguno",
     "pw_field_tags": "Etiquetas",
     "pw_btn_generate": "Generar",
-    "pw_btn_reveal": "Mostrar",
-    "pw_btn_hide": "Ocultar",
     "pw_autohide_in": "Se ocultará en {n} s",
     "pw_delete_confirm": "¿Eliminar la contraseña «{name}»?",
     "pw_discard_confirm": "¿Descartar los cambios?",

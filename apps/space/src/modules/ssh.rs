@@ -188,7 +188,17 @@ fn sync(registry: &mut Registry) {
 #[cfg(desktop)]
 fn setup(app: &mut tauri::App) -> veydan_shell::SetupResult {
     use tauri::Manager;
-    app.manage(crate::commands::ssh::SshState::default());
+    let state = crate::commands::ssh::SshState::default();
+    // An open terminal or a transfer under way is what the person is in the
+    // middle of: a held update waits for it as for an editor busy
+    // (`veydan_shell::required::busy_while`).
+    let (sessions, sftp) = (state.sessions.clone(), state.sftp.clone());
+    veydan_shell::required::busy_while(app.handle(), move || {
+        let terminals = sessions.read().map_or(true, |s| !s.is_empty());
+        let transfers = sftp.transfers.lock().map_or(true, |t| !t.is_empty());
+        terminals || transfers
+    });
+    app.manage(state);
     Ok(())
 }
 

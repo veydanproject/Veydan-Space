@@ -249,7 +249,7 @@ pub struct KeeperStatus {
 ///   lead back to a lock, which is why `take_link` is lock-free).
 /// - `keepers`, `locks`, `logs`, `fetches` are tokio mutexes held only to
 ///   look something up. `statuses`, `troubles`, `walls`, `uploading`,
-///   `rotate_asked`, `keeper_pks`, `transfers`, `foreign_wraps`, `admits_joined`,
+///   `rotate_asked`, `keeper_pks`, `lost_keepers`, `keeper_troubles`, `transfers`, `foreign_wraps`, `admits_joined`,
 ///   `notes_caught`, `pages_asked`, `page_seen`, `failed_once`, `missing_asked`, `uncreated` are leaves: std mutexes, never held
 ///   across an await.
 /// - `flushing` (the outbox worker) is taken by nobody who holds a
@@ -285,6 +285,17 @@ pub struct ChannelService {
     /// The key of each keeper in `keepers`, read without its lock: a keeper
     /// whose series the journal has gone past is not handed out (wire §15).
     pub(crate) keeper_pks: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// The keepers kept here whose secrets are gone from the secret store
+    /// (`secrets_gone`: a vault reset, the lock's give-up): the key of the
+    /// series their row names and when that was found. Not kept here any
+    /// more (`keeper` is none), looked at again after `LOST_RECHECK_SECS`,
+    /// until the owner recovers the keeper on this device (wire §15).
+    pub(crate) lost_keepers: Arc<std::sync::Mutex<HashMap<String, (String, i64)>>>,
+    /// The keepers kept here that failed to load for another reason than a
+    /// loss (a value under a key waiting for its PIN, the lock closed, a
+    /// value that does not open): the error last said, so that a loop over
+    /// the channels kept here says it once and goes on to the others.
+    pub(crate) keeper_troubles: Arc<std::sync::Mutex<HashMap<String, String>>>,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// The journal of each channel, verified and ordered once: rebuilt
     /// only when it is not here, kept in step by `store_op`.
@@ -389,6 +400,21 @@ pub struct Turned {
     pub outcome: Outcome,
 }
 
+/// How long a keeper whose secrets were found gone stays so before the
+/// secret store is looked at again: a root that came back by a note of my
+/// other device (`own.channel_keys`, wire §15) puts its rows together again.
+pub const LOST_RECHECK_SECS: i64 = 60;
+
+/// Whether loading the keeper of a channel failed because its secrets are
+/// gone from the secret store (internal/communities-wire.md §15, «Секреты
+/// хранителя потеряны»): its key, or the root without which its rows do not
+/// add up. A value that went is missing, never unreadable (a closed lock is
+/// `SecretsLocked`, a value under a key not open yet a failure of the
+/// store): nothing else is taken for a loss.
+pub(crate) fn secrets_gone(e: &MessengerError, community_id: &str) -> bool {
+    matches!(e, MessengerError::SecretMissing(name) if *name == crate::secrets::keeper_name(community_id) || *name == crate::secrets::root_name(community_id))
+}
+
 fn word<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
@@ -418,11 +444,14 @@ impl ChannelService {
                 cloud: Arc::default(),
                 retention_days: Arc::default(),
                 chunk_type: Arc::default(),
+                pq: Arc::default(),
             },
             clock,
             signer,
             keepers: Arc::new(Mutex::new(HashMap::new())),
             keeper_pks: Arc::default(),
+            lost_keepers: Arc::default(),
+            keeper_troubles: Arc::default(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             logs: Arc::new(Mutex::new(HashMap::new())),
             transfers: Arc::default(),
@@ -473,6 +502,25 @@ impl ChannelService {
         if let Ok(mut s) = self.signer.write() {
             *s = keys;
         }
+    }
+
+    /// The post-quantum keys of the messenger every note is sealed to and
+    /// opened with (internal/pq-plan.md, task 6): the app's seam, the
+    /// runtime's in the SDK. The messenger keeps the cache, its ratchet and
+    /// the secret; nothing of them is kept here.
+    pub fn set_pq(&self, pq: crate::notes::Pq) {
+        *self.env.pq.write().unwrap_or_else(|e| e.into_inner()) = pq;
+    }
+
+    /// The keyring set, if any.
+    pub fn pq(&self) -> crate::notes::Pq {
+        self.env.pq()
+    }
+
+    /// What names the post-quantum keys this device opens with now
+    /// (`Held::tag`), `None` without any.
+    pub fn pq_tag(&self) -> Option<String> {
+        self.env.held().map(|h| h.tag.clone())
     }
 
     /// Where the lines of the way of a note to the keeper go: the log of
@@ -748,6 +796,11 @@ impl ChannelService {
     /// The keeper of a channel kept on this device, loaded once; none when
     /// the journal names a later series than the one kept here (wire §15):
     /// that keeper only hands its state over (`hand_over`), it acts no more.
+    /// None too when its secrets are gone from the secret store
+    /// (`secrets_gone`): not kept here any more (`keeper_lost`), and
+    /// nothing else of the device waits on it — the notes to my own key,
+    /// the other keepers, the subscriptions (before, every one of them
+    /// failed on its error, for good).
     pub async fn keeper(&self, community_id: &str) -> Result<Option<Arc<Mutex<Keeper>>>> {
         let log = self.log(community_id).await?;
         let current = log.as_ref().and_then(|l| l.state().keeper().map(|k| k.pubkey.as_hex().to_string()));
@@ -764,10 +817,80 @@ impl ChannelService {
         if current.as_deref() != Some(row.keeper_pubkey.as_str()) {
             return Ok(None);
         }
-        let k = Arc::new(Mutex::new(Keeper::load(self.env.clone(), log.state(), self.now()).await?));
+        let now = self.now();
+        if self.lost_since(community_id, &row.keeper_pubkey).is_some_and(|at| now - at < LOST_RECHECK_SECS) {
+            return Ok(None);
+        }
+        // Boxed: a load reads the keeper's whole state (its scopes, a
+        // recovery written back), a future of kilobytes, and whoever looks
+        // for the keeper would carry it inline — the status of the keeper
+        // on the page among them (`keeper_lost`), a command on the bridge
+        // thread of Android (`command_futures` of the module).
+        let k = match Box::pin(Keeper::load(self.env.clone(), log.state(), now)).await {
+            Ok(k) => k,
+            Err(e) if secrets_gone(&e, community_id) => {
+                self.note_lost(community_id, &row.keeper_pubkey, &e, now);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let k = Arc::new(Mutex::new(k));
         map.insert(community_id.to_string(), k.clone());
         self.remember_keeper(community_id, &row.keeper_pubkey);
+        self.forget_lost(community_id);
         Ok(Some(k))
+    }
+
+    /// Whether the keeper kept here lost its secrets (`keeper`): its row
+    /// names the current series, and its key or the root its rows need is
+    /// not in the secret store. It lets nobody in and changes no key; the
+    /// owner recovers it on this device (`keeper_take` with `emergency`,
+    /// wire §15). An error on the way (a closed lock) says nothing of it.
+    pub async fn keeper_lost(&self, community_id: &str) -> Result<bool> {
+        if !matches!(self.keeper(community_id).await, Ok(None)) {
+            return Ok(false);
+        }
+        let Some(row) = db::keeper::keeper(&self.env.db, community_id).await? else { return Ok(false) };
+        let current = self.log(community_id).await?.and_then(|l| l.state().keeper().map(|k| k.pubkey.as_hex().to_string()));
+        Ok(current.as_deref() == Some(row.keeper_pubkey.as_str()) && self.lost_since(community_id, &row.keeper_pubkey).is_some())
+    }
+
+    /// When the secrets of the keeper of `pubkey` were found gone.
+    fn lost_since(&self, community_id: &str, pubkey: &str) -> Option<i64> {
+        self.lost_keepers.lock().ok()?.get(community_id).filter(|(pk, _)| pk == pubkey).map(|(_, at)| *at)
+    }
+
+    /// Notes a keeper whose secrets are gone; said once, not at every look.
+    fn note_lost(&self, community_id: &str, pubkey: &str, e: &MessengerError, now: i64) {
+        let before = self.lost_keepers.lock().ok().and_then(|mut m| m.insert(community_id.to_string(), (pubkey.to_string(), now)));
+        if before.is_none_or(|(pk, _)| pk != pubkey) {
+            tracing::warn!(community = %community_id, error = %e, "the secrets of the keeper are gone from the secret store: not kept here until the owner recovers it");
+            self.say(&format!("keeper {}: its secrets are gone from this device ({e}); it acts no more until the owner recovers it here", short(community_id)));
+        }
+    }
+
+    /// The keeper of a channel is kept here again, or not at all, or the
+    /// store is to be looked at again now (a take, a root that came).
+    pub(crate) fn forget_lost(&self, community_id: &str) {
+        if let Ok(mut m) = self.lost_keepers.lock() {
+            m.remove(community_id);
+        }
+        if let Ok(mut m) = self.keeper_troubles.lock() {
+            m.remove(community_id);
+        }
+    }
+
+    /// A keeper kept here that did not load, met by a loop over every
+    /// channel kept here (a gift wrap, the subscriptions): said once until
+    /// its error changes, and the loop goes on to the others — one channel's
+    /// trouble held up every note of the device before.
+    pub(crate) fn keeper_trouble(&self, community_id: &str, e: &MessengerError) {
+        let text = e.to_string();
+        let before = self.keeper_troubles.lock().ok().and_then(|mut m| m.insert(community_id.to_string(), text.clone()));
+        if before.as_ref() != Some(&text) {
+            tracing::warn!(community = %community_id, error = %e, "the keeper kept here did not load: the other channels go on");
+            self.say(&format!("keeper {}: not loaded ({text}); the other channels go on", short(community_id)));
+        }
     }
 
     /// Notes the key of a keeper put in `keepers`.
@@ -1285,10 +1408,17 @@ impl ChannelService {
         self.statuses.lock().ok()?.get(community_id).cloned().map(|s| KeeperStatus { rotate_asked: asked, ..s })
     }
 
-    /// Drops the keepers held in memory: the next call loads them from
-    /// their rows (a restart of the app, in the tests).
+    /// Drops the keepers held in memory, and what was found of their
+    /// secrets: the next call loads them from their rows (a restart of the
+    /// app, in the tests).
     pub async fn unload_keepers(&self) {
         self.keepers.lock().await.clear();
+        if let Ok(mut m) = self.lost_keepers.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.keeper_troubles.lock() {
+            m.clear();
+        }
     }
 
     /// A turn of the keepers, its jobs and the outbox settled: turns, the
@@ -2053,6 +2183,19 @@ impl ChannelService {
             (_, JoinMode::Request) => {
                 let request = Request { community_id: link.community_id.clone(), note: note.to_string(), created_at: self.now() };
                 request.check(self.now()).map_err(invalid)?;
+                // The request carries the words the person typed, to
+                // every moderator: it goes by the word of the relays
+                // about each of them (row 138 of §11 of
+                // internal/pq-plan.md, round 4). While the relays have
+                // said nothing of one of them the command is refused
+                // with the code of a message (`pq_peer_key_unknown`)
+                // before anything is queued or kept: nothing shows the
+                // request as sent, the messenger asks behind, and the
+                // person asks again.
+                let pq = self.env.pq();
+                for m in state.moderators() {
+                    crate::notes::word_for(&pq, &m).await?;
+                }
                 for m in state.moderators() {
                     self.send_note(Some(state), &link.community_id, &m, wire::T_REQUEST, &request, None).await?;
                 }
@@ -2345,6 +2488,21 @@ impl ChannelService {
     /// The channels this device keeps.
     pub async fn kept(&self) -> Result<Vec<String>> {
         db::keeper::kept(&self.env.db).await
+    }
+
+    /// The channels kept here whose keeper runs, or will once its value
+    /// reads: all of `kept` but those whose secrets are gone (`keeper_lost`),
+    /// which act no more until the owner recovers them. What the service of
+    /// a phone in the background is kept going for: a lost keeper held it
+    /// on for ever, its switch hidden.
+    pub async fn kept_running(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for cid in self.kept().await? {
+            if !self.keeper_lost(&cid).await? {
+                out.push(cid);
+            }
+        }
+        Ok(out)
     }
 
     /// The pubkey of the keeper of a channel kept here.

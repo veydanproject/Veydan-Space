@@ -11,8 +11,8 @@ use std::sync::{Arc, RwLock};
 use veydan_core::{settings, AppError, BoxFuture, CmdResult};
 use veydan_sync::storage_cloud::VaultTransport;
 use veydan_sync::{
-    CloudStorage, LargeFileConfig, LocalDir, PeerHead, RequestSigner, S3Config, S3Storage, Storage,
-    WebDavConfig, WebDavStorage,
+    CloudStorage, Engine, LargeFileConfig, LocalDir, Manifest, PeerHead, RequestSigner, S3Config,
+    S3Storage, Storage, Vmk, WebDavConfig, WebDavStorage,
 };
 use zeroize::Zeroizing;
 
@@ -365,12 +365,187 @@ pub async fn load_binding(db: &Pool<Sqlite>) -> Option<VaultBinding> {
     Some(VaultBinding { vault_id, vmk_b64 })
 }
 
+/// Binds the device to the vault `b`. Refused with [`WORD_ROLLED_BACK`]
+/// for a vault this device knows to have a successor ([`VaultPast`]): a
+/// device only moves forward, whatever brought the id (a join, a link, the
+/// twelve words). The folder of another vault is forgotten: the device
+/// finds the one of this vault by the pointer (`join::locate`).
 pub async fn save_binding(db: &Pool<Sqlite>, b: &VaultBinding) -> CmdResult<()> {
+    let mut past = load_past(db).await;
+    past.refuse_superseded(&b.vault_id)?;
+    let was = settings::get(db, "sync_vault_id").await.unwrap_or_default();
+    if was != b.vault_id {
+        settings::delete(db, VAULT_ROOT_KEY).await?;
+    }
+    // The mark of a join under the passphrase of before is of its vault
+    // alone: a join that failed after it leaves it, and a binding of
+    // another vault ends it (internal/cloud-recovery.md 14.2, seventh
+    // review, F6).
+    if let Some(mark) = settings::get(db, PQ_UNVERIFIED_KEY).await {
+        let of = serde_json::from_str::<serde_json::Value>(&mark).ok();
+        if of.as_ref().and_then(|m| m["vault_id"].as_str()) != Some(b.vault_id.as_str()) {
+            settings::delete(db, PQ_UNVERIFIED_KEY).await?;
+        }
+    }
+    if past.bind(&b.vault_id) {
+        save_past(db, &past).await?;
+    }
     settings::set(db, "sync_vault_id", &b.vault_id).await?;
     settings::set(db, "sync_vault_key", &b.vmk_b64).await?;
     binding_changed();
     Ok(())
 }
+
+/// The folder of the storage the vault of the binding lives in: the id of
+/// its catalogue (`v2-<id>/`, internal/cloud-recovery.md 14.3), empty for a
+/// vault at the root. The device finds it by the pointer and keeps it
+/// here; no binding carries it.
+pub const VAULT_ROOT_KEY: &str = "sync_vault_root";
+
+pub async fn load_root(db: &Pool<Sqlite>) -> String {
+    settings::get(db, VAULT_ROOT_KEY).await.unwrap_or_default()
+}
+
+pub async fn save_root(db: &Pool<Sqlite>, root: &str) -> CmdResult<()> {
+    if root.is_empty() {
+        settings::delete(db, VAULT_ROOT_KEY).await
+    } else {
+        settings::set(db, VAULT_ROOT_KEY, root).await
+    }
+}
+
+/// `storage` seen from the catalogue `root`; itself when `root` is empty.
+pub fn rooted(storage: Box<dyn Storage>, root: &str) -> CmdResult<Box<dyn Storage>> {
+    if root.is_empty() {
+        return Ok(storage);
+    }
+    let folder = veydan_sync::rooted::catalogue_of(root);
+    Ok(Box::new(veydan_sync::Rooted::new(Arc::from(storage), &folder).map_err(AppError::other)?))
+}
+
+/// The storage of the config, seen from where the vault of the binding
+/// lives in it.
+pub async fn bound_storage(db: &Pool<Sqlite>, cfg: &SyncConfig) -> CmdResult<Box<dyn Storage>> {
+    rooted(build_storage(cfg)?, &load_root(db).await)
+}
+
+/// The refusal to go to a vault that is behind this device: one it was
+/// bound to before, an ancestor of one, or one whose claim to be the
+/// successor does not hold (internal/cloud-recovery.md 14.3, «только
+/// вперёд»). Nothing is written anywhere; the binding stays.
+pub const WORD_ROLLED_BACK: &str = "vault_rolled_back";
+/// The word of a successor whose read stops at a broken file of a log: the
+/// device does not move until it reads whole (the rows hidden past the
+/// break would go again with new clocks), and asks again at its next cycle.
+pub const WORD_SUCCESSOR_UNREAD: &str = "vault_successor_unread";
+/// The successor has not read whole for 5 cycles or 10 minutes: the device
+/// stays where it is, with what it changed, and reads the successor again
+/// once a day (14.3, fourth review, finding 7).
+pub const WORD_SUCCESSOR_BROKEN: &str = "vault_successor_broken";
+
+/// Where [`VaultPast`] is kept. No unbind and no leave clears it.
+pub const VAULT_PAST_KEY: &str = "sync_vault_past";
+
+/// What this device remembers of the vaults behind it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultPast {
+    /// Every vault the device was bound to, the one of now among them.
+    #[serde(default)]
+    pub bound: Vec<String>,
+    /// The vaults it knows to have a successor: those it moved from and
+    /// the ancestors named by the origins it accepted.
+    #[serde(default)]
+    pub superseded: Vec<String>,
+    /// How many times each vault it moved to had been made anew.
+    #[serde(default)]
+    pub moves: std::collections::BTreeMap<String, u32>,
+}
+
+impl VaultPast {
+    fn bind(&mut self, vault_id: &str) -> bool {
+        if self.bound.iter().any(|v| v == vault_id) {
+            return false;
+        }
+        self.bound.push(vault_id.to_string());
+        true
+    }
+
+    /// Refuses a vault known to have a successor.
+    pub fn refuse_superseded(&self, vault_id: &str) -> CmdResult<()> {
+        if self.superseded.iter().any(|v| v == vault_id) {
+            return Err(AppError::other(WORD_ROLLED_BACK));
+        }
+        Ok(())
+    }
+
+    /// May the device bound to `current` move to `next`, whose accepted
+    /// origin names `ancestors` and `moves`? Only forward: `next` is none
+    /// of the vaults behind the device, `current` is among its ancestors,
+    /// and it was made anew more times than `current`.
+    pub fn refuse_backward(&self, current: &str, next: &str, ancestors: &[String], moves: u32) -> CmdResult<()> {
+        let behind = self.bound.iter().chain(&self.superseded).any(|v| v == next);
+        let follows = ancestors.iter().any(|a| a == current);
+        let counted = usize::try_from(moves).is_ok_and(|n| n == ancestors.len());
+        let further = moves > self.moves.get(current).copied().unwrap_or(0);
+        if behind || !follows || !counted || !further || next == current {
+            return Err(AppError::other(WORD_ROLLED_BACK));
+        }
+        Ok(())
+    }
+
+    /// The device moved from `current` to `next`.
+    pub fn moved(&mut self, current: &str, next: &str, ancestors: &[String], moves: u32) {
+        self.bind(next);
+        for old in std::iter::once(current).chain(ancestors.iter().map(String::as_str)) {
+            if !self.superseded.iter().any(|v| v == old) {
+                self.superseded.push(old.to_string());
+            }
+        }
+        self.moves.insert(next.to_string(), moves);
+    }
+}
+
+pub async fn load_past(db: &Pool<Sqlite>) -> VaultPast {
+    settings::get_json(db, VAULT_PAST_KEY).await.unwrap_or_default()
+}
+
+pub(crate) async fn save_past(db: &Pool<Sqlite>, past: &VaultPast) -> CmdResult<()> {
+    let json = serde_json::to_string(past).map_err(AppError::other)?;
+    settings::set(db, VAULT_PAST_KEY, &json).await
+}
+
+/// A restore or a link gave this device the vault `given`, and it took the
+/// successor `next` of it (third review, D1): the device stands as one
+/// that moved from `given`, so a later try of the same restore knows its
+/// vault, and nothing behind it is taken again.
+pub async fn took_successor(db: &Pool<Sqlite>, given: &str, next: &str, ancestors: &[String], moves: u32) -> CmdResult<()> {
+    let mut past = load_past(db).await;
+    past.moved(given, next, ancestors, moves);
+    save_past(db, &past).await
+}
+
+/// The vaults `ids` have a successor for this device: the ancestors an
+/// origin it accepted under a seal names (third review, minors). A root
+/// that points back to one of them is a rollback from then on.
+pub async fn note_superseded(db: &Pool<Sqlite>, ids: &[String]) -> CmdResult<()> {
+    let mut past = load_past(db).await;
+    let before = past.superseded.len();
+    for id in ids {
+        if !past.superseded.iter().any(|v| v == id) {
+            past.superseded.push(id.clone());
+        }
+    }
+    match past.superseded.len() == before {
+        true => Ok(()),
+        false => save_past(db, &past).await,
+    }
+}
+
+/// The vault this device was bound to when its cycle last found the root
+/// pointing to a vault made anew from it (third review, D1): an escrow
+/// written by it from then on would name a vault the account left, over
+/// the one a device that moved wrote; it writes none until it moves.
+pub const POINTED_AWAY_KEY: &str = "sync_pointed_away";
 
 /// Who hears that the binding of this device to a vault was saved or
 /// cleared, or that the settings of sync — where the vault lives — were
@@ -391,7 +566,7 @@ pub fn on_binding_changed(listener: BindingListener) {
         .push(listener);
 }
 
-fn binding_changed() {
+pub(crate) fn binding_changed() {
     let listeners = binding_slot()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -501,6 +676,7 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
     let keys = [
         "sync_vault_id",
         "sync_vault_key",
+        VAULT_ROOT_KEY,
         "sync_device_id",
         "sync_own_seq",
         "sync_own_head",
@@ -515,6 +691,9 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
         "sync_last_warning",
         "sync_last_applied",
         "sync_devices",
+        crate::devices::FORGOT_KEY,
+        crate::devices::CARD_KEY,
+        crate::devices::READS_KEY,
         "sync_gc_last",
         "sync_gc_blobs_total",
         "sync_gc_removed",
@@ -525,6 +704,8 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
         crate::state::REREAD_KEY,
         crate::state::REREAD_PEERS_KEY,
         crate::state::REREAD_STUCK_KEY,
+        crate::state::QUIET_REREAD_KEY,
+        crate::state::QUIET_WAIT_KEY,
         crate::rows::TWINS_KEY,
     ];
     for key in keys.into_iter().chain(registry.hold_keys()) {
@@ -538,6 +719,11 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
 
 /// The value of `sync_backend` for Veydan Cloud.
 pub const CLOUD_BACKEND: &str = "cloud";
+/// The mark the module `cloud` keeps of a vault joined under the
+/// passphrase of before while the relays were silent (14.2). A join
+/// writes it before the binding; a leave and a move to the successor wipe
+/// it here, nothing else of sync does (sixth review, 1).
+pub const PQ_UNVERIFIED_KEY: &str = "cloud_vault_pq_unverified";
 /// The `public_url`s of `storage[]`, a JSON array in the order to try them.
 pub const CLOUD_HOSTS_KEY: &str = "sync_cloud_hosts";
 
@@ -570,6 +756,141 @@ pub trait CloudCredentials: Send + Sync {
     fn waiting(&self) -> Option<String> {
         None
     }
+    /// The master key of the vault whose manifest was read from `storage`
+    /// (a join): the module tries every passphrase the identity gives for
+    /// it and answers in its own words when none opens
+    /// (internal/cloud-recovery.md 14.2). Nothing is written. `ask` says
+    /// where the manifest was found and what the person allowed. The
+    /// default is the one passphrase of [`Self::passphrase`].
+    fn unlock<'a>(
+        &'a self,
+        storage: &'a dyn Storage,
+        manifest: &'a Manifest,
+        ask: Ask,
+    ) -> BoxFuture<'a, CmdResult<Vmk>> {
+        let _ = (storage, ask);
+        Box::pin(async move {
+            let passphrase = self.passphrase().await?;
+            let (_, vmk) = Engine::unlock_any(manifest, vec![passphrase])
+                .await
+                .map_err(AppError::other)?;
+            Ok(vmk)
+        })
+    }
+    /// The key of the vault `manifest` names, found in the catalogue the
+    /// root points to (`storage` is that catalogue), when it is the
+    /// successor of the vault `from` this device is bound to: the module
+    /// opens it, reads its origin and checks the seal of the secret of the
+    /// account on it (14.3). The caller checks that the device only moves
+    /// forward. The default refuses: without a module nothing vouches for
+    /// a successor.
+    fn successor<'a>(
+        &'a self,
+        storage: &'a dyn Storage,
+        manifest: &'a Manifest,
+        from: &'a str,
+    ) -> BoxFuture<'a, CmdResult<Successor>> {
+        let _ = (storage, manifest, from);
+        Box::pin(async move { Err(AppError::other(WORD_ROLLED_BACK)) })
+    }
+    /// What makes the manifest of a new vault of the identity, or the
+    /// refusal of the module to make one (14.4). The default wraps under
+    /// [`Self::passphrase`].
+    fn new_vault(&self) -> BoxFuture<'_, CmdResult<VaultMaker>> {
+        Box::pin(async move {
+            let passphrase = self.passphrase().await?;
+            let make: VaultMaker = Box::new(move || Manifest::create(&passphrase));
+            Ok(make)
+        })
+    }
+    /// Before a cycle of the vault `vault_id` this device is bound to: the
+    /// module refuses it in its words — the cycle then neither reads nor
+    /// writes, and what was changed here stays here — or lets it go
+    /// (internal/cloud-recovery.md 14.2, fourth review, C3). `storage` is
+    /// where the vault lives, its manifest at the top; `ask`: the relays
+    /// may be asked (the cycle), else only what is kept counts (every other
+    /// reader, sixth review, 3). The default lets it go.
+    fn check_bound<'a>(
+        &'a self,
+        vault_id: &'a str,
+        storage: &'a dyn Storage,
+        ask: bool,
+    ) -> BoxFuture<'a, CmdResult<()>> {
+        let _ = (vault_id, storage, ask);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// [`CloudCredentials::check_bound`] on the backend `cloud`; nothing on
+/// another backend or without a module.
+pub async fn cloud_check_bound(
+    db: &Pool<Sqlite>,
+    vault_id: &str,
+    storage: &dyn Storage,
+    ask: bool,
+) -> CmdResult<()> {
+    if !on_cloud(db).await {
+        return Ok(());
+    }
+    match sync_cloud_credentials() {
+        Some(module) => module.check_bound(vault_id, storage, ask).await,
+        None => Ok(()),
+    }
+}
+
+/// Makes the manifest of a new vault and its master key, off the runtime
+/// (`Engine::create_with`).
+pub type VaultMaker = Box<dyn FnOnce() -> veydan_sync::Result<(Manifest, Vmk)> + Send>;
+
+/// How a join asks the module for the key of a manifest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ask {
+    /// The manifest lies in a catalogue the root points to: a vault made
+    /// under a passphrase of the second kind, never tried with the first.
+    pub catalogue: bool,
+    /// The person said to join a vault that opens only by the passphrase
+    /// of the first kind although the account has a key record
+    /// (`vault_downgraded`, 14.2): the sha256 of the manifest they were
+    /// shown (`refused_manifest` of the status of the vault). A word for
+    /// one manifest is no word for another put there since (third review,
+    /// minors).
+    pub accept_v1: Option<[u8; 32]>,
+}
+
+/// The word `accept_v1` of a command: 64 hex characters, the sha256 of
+/// the manifest the person was shown.
+pub fn accepted_manifest(word: Option<&str>) -> CmdResult<Option<[u8; 32]>> {
+    let Some(word) = word else { return Ok(None) };
+    let bytes = word.as_bytes();
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0u8; 32];
+    if bytes.len() != 64 {
+        return Err(AppError::other("accept_v1: the sha256 of the manifest shown, 64 hex characters"));
+    }
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => out[i] = hi << 4 | lo,
+            _ => return Err(AppError::other("accept_v1: the sha256 of the manifest shown, 64 hex characters")),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// What the module answers for a successor it vouches for.
+pub struct Successor {
+    pub vmk: Vmk,
+    /// The vaults the successor was carried over from, the nearest first.
+    pub ancestors: Vec<String>,
+    /// How many times it was made anew.
+    pub moves: u32,
+}
+
+/// What opens or makes the vault of a join or a create: the passphrase a
+/// person typed, or, on the backend `cloud`, the module that derives it
+/// from the identity.
+pub enum VaultOpener {
+    Typed(Zeroizing<String>),
+    Cloud(Arc<dyn CloudCredentials>, Ask),
 }
 
 /// The credentials of the process: one app, one module `cloud`.
@@ -623,17 +944,22 @@ pub async fn save_cloud_hosts(db: &Pool<Sqlite>, hosts: &[String]) -> CmdResult<
     Ok(true)
 }
 
-/// The passphrase a create or a join uses: the one the user typed, or, on
-/// the backend `cloud`, the one derived from the identity (whatever was
-/// typed). The hosts are refreshed first, so the storage built after it
-/// goes where the manifest says.
-pub async fn vault_passphrase(db: &Pool<Sqlite>, typed: String) -> CmdResult<Zeroizing<String>> {
+/// What opens or makes the vault of a create or a join: the passphrase
+/// the user typed, or, on the backend `cloud`, the module, which derives
+/// it from the identity (whatever was typed). The hosts are refreshed
+/// first, so the storage built after it goes where the manifest says.
+pub async fn vault_opener(db: &Pool<Sqlite>, typed: String) -> CmdResult<VaultOpener> {
+    vault_opener_with(db, typed, Ask::default()).await
+}
+
+/// [`vault_opener`] with what the person allowed the join.
+pub async fn vault_opener_with(db: &Pool<Sqlite>, typed: String, ask: Ask) -> CmdResult<VaultOpener> {
     if !on_cloud(db).await {
-        return Ok(Zeroizing::new(typed));
+        return Ok(VaultOpener::Typed(Zeroizing::new(typed)));
     }
     let credentials = sync_cloud_credentials().ok_or_else(no_cloud)?;
     credentials.refresh_hosts().await?;
-    credentials.passphrase().await
+    Ok(VaultOpener::Cloud(credentials, ask))
 }
 
 /// Why the cycles of the backend `cloud` wait: the module's
@@ -712,6 +1038,18 @@ pub fn profile_files_estimate(data_dir: &std::path::Path) -> u64 {
 
 /// Storage adapter for the configured backend.
 pub fn build_storage(cfg: &SyncConfig) -> CmdResult<Box<dyn Storage>> {
+    build_storage_signed(cfg, None)
+}
+
+/// [`build_storage`] whose backend `cloud` signs its requests with
+/// `signer` in place of the one of the credentials: the module `cloud`
+/// gives one that signs only as one account (the course of a re-creation
+/// of the vault, internal/cloud-recovery.md 14.3). The other backends sign
+/// nothing and are built as always.
+pub fn build_storage_signed(
+    cfg: &SyncConfig,
+    signer: Option<Arc<dyn RequestSigner>>,
+) -> CmdResult<Box<dyn Storage>> {
     match cfg.backend.as_str() {
         CLOUD_BACKEND => {
             let credentials = sync_cloud_credentials().ok_or_else(no_cloud)?;
@@ -720,8 +1058,9 @@ pub fn build_storage(cfg: &SyncConfig) -> CmdResult<Box<dyn Storage>> {
                     || "no host of Veydan Cloud is known on this device yet".into(),
                 )));
             }
-            let mut storage = CloudStorage::new(&cfg.cloud_hosts, credentials.signer())
-                .map_err(AppError::other)?;
+            let signer = signer.unwrap_or_else(|| credentials.signer());
+            let mut storage =
+                CloudStorage::new(&cfg.cloud_hosts, signer).map_err(AppError::other)?;
             if let Some(transport) = credentials.transport() {
                 storage = storage.with_transport(transport);
             }
@@ -872,7 +1211,7 @@ mod cloud_tests {
         settings::set(&db, "sync_backend", CLOUD_BACKEND)
             .await
             .unwrap();
-        assert!(vault_passphrase(&db, "typed".into()).await.is_err());
+        assert!(vault_opener(&db, "typed".into()).await.is_err());
 
         let fake = Arc::new(Fake {
             db: db.clone(),
@@ -895,10 +1234,9 @@ mod cloud_tests {
         assert!(err.contains("own servers"), "{err}");
         *fake.why.write().unwrap() = None;
 
-        // A create or a join on the backend cloud: the hosts first, then the
-        // derived passphrase, whatever was typed.
-        let pass = vault_passphrase(&db, "typed".into()).await.unwrap();
-        assert_eq!(pass.as_str(), "derived-from-the-identity");
+        // A create or a join on the backend cloud: the hosts first, then
+        // the module, whatever was typed.
+        assert!(matches!(vault_opener(&db, "typed".into()).await.unwrap(), VaultOpener::Cloud(..)));
         assert_eq!(fake.refreshed.load(Ordering::Relaxed), 1);
         cfg = load_config(&db).await;
         assert_eq!(cfg.backend, CLOUD_BACKEND);
@@ -914,13 +1252,31 @@ mod cloud_tests {
         assert!(save_cloud_hosts(&db, &[]).await.unwrap());
         assert!(load_config(&db).await.cloud_hosts.is_empty());
 
+        // The opener of a create or a join is the module, after the hosts;
+        // what it does not answer itself goes by its one passphrase.
+        let opener = vault_opener(&db, "typed".into()).await.unwrap();
+        assert_eq!(fake.refreshed.load(Ordering::Relaxed), 2);
+        let VaultOpener::Cloud(module, ask) = opener else {
+            panic!("the module opens on the backend cloud");
+        };
+        let (manifest, vmk) = (module.new_vault().await.unwrap())().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let storage = LocalDir::new(vault.path());
+        assert_eq!(ask, Ask::default());
+        assert_eq!(module.unlock(&storage, &manifest, ask).await.unwrap().0, vmk.0);
+        // Without a module that vouches for it, no vault is a successor.
+        let refused = module.successor(&storage, &manifest, "f0").await.err().map(|e| e.to_string());
+        assert!(refused.unwrap_or_default().contains(WORD_ROLLED_BACK));
+        assert_eq!(manifest.unlock("derived-from-the-identity").unwrap().0, vmk.0);
+        assert!(std::fs::read_dir(vault.path()).unwrap().next().is_none());
+
         // Another backend keeps the passphrase the user typed.
         settings::set(&db, "sync_backend", "folder").await.unwrap();
-        let pass = vault_passphrase(&db, "typed by the user".into())
-            .await
-            .unwrap();
-        assert_eq!(pass.as_str(), "typed by the user");
-        assert_eq!(fake.refreshed.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            vault_opener(&db, "typed by the user".into()).await.unwrap(),
+            VaultOpener::Typed(p) if p.as_str() == "typed by the user"
+        ));
+        assert_eq!(fake.refreshed.load(Ordering::Relaxed), 2);
         unregister_sync_cloud_credentials();
     }
 

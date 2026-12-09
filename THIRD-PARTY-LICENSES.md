@@ -9,9 +9,9 @@ Veydan Space, together with its license. It is provided to satisfy the
 attribution requirements of the MIT, Apache-2.0, BSD, ISC, MPL-2.0 and other
 licenses under which these components are distributed.
 
-- **Rust / Cargo crates:** 896
+- **Rust / Cargo crates:** 916
 - **JavaScript / npm packages:** 156
-- **Total third-party components:** 1052
+- **Total third-party components:** 1072
 
 > Entries marked with an asterisk (`*`) are platform-specific dependencies
 > (Windows / macOS / Android / WASM targets) that are **not** compiled into the
@@ -40,17 +40,17 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 |---|---:|
 | MIT OR Apache-2.0 | 319 |
 | MIT | 164 |
-| MIT OR Apache-2.0 (platform dep) | 115 |
+| MIT OR Apache-2.0 (platform dep) | 117 |
 | Apache-2.0 OR MIT | 111 |
-| MIT (platform dep) | 30 |
+| MIT (platform dep) | 31 |
+| Apache-2.0 | 18 |
 | Unicode-3.0 | 18 |
 | Zlib OR Apache-2.0 OR MIT (platform dep) | 16 |
-| Apache-2.0 | 12 |
+| Apache-2.0 (platform dep) | 13 |
 | CC0-1.0 | 12 |
 | BSD-3-Clause | 10 |
 | Unlicense OR MIT | 10 |
-| Apache-2.0 OR MIT (platform dep) | 7 |
-| Apache-2.0 (platform dep) | 5 |
+| Apache-2.0 OR MIT (platform dep) | 8 |
 | ISC | 5 |
 | MIT OR Apache-2.0 OR Zlib | 5 |
 | MPL-2.0 | 5 |
@@ -77,11 +77,13 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 | Apache-2.0 OR BSL-1.0 OR MIT | 1 |
 | Apache-2.0 OR GPL-2.0-only | 1 |
 | Apache-2.0 WITH LLVM-exception | 1 |
+| BSD-3-Clause (platform dep) | 1 |
 | BSD-3-Clause AND MIT | 1 |
 | BSD-3-Clause OR MIT | 1 |
 | bzip2-1.0.6 | 1 |
 | CC0-1.0 OR MIT-0 | 1 |
 | CDLA-Permissive-2.0 (platform dep) | 1 |
+| ISC (platform dep) | 1 |
 | ISC AND (Apache-2.0 OR ISC) | 1 |
 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | 1 |
 | MIT AND BSD-3-Clause | 1 |
@@ -103,7 +105,7 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 
 ---
 
-## Full acknowledgements — Rust crates (896)
+## Full acknowledgements — Rust crates (916)
 
 Thank you to the authors of the following Cargo crates:
 
@@ -126,7 +128,7 @@ Thank you to the authors of the following Cargo crates:
 | arbitrary | 1.4.2 | MIT OR Apache-2.0 * |
 | arboard | 3.6.1 | MIT OR Apache-2.0 |
 | arc-swap | 1.9.2 | MIT OR Apache-2.0 |
-| argon2 | 0.6.0-rc.8 | MIT OR Apache-2.0 |
+| argon2 | 0.6.0 | MIT OR Apache-2.0 |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | async-broadcast | 0.7.2 | MIT OR Apache-2.0 |
 | async-channel | 2.5.0 | Apache-2.0 OR MIT |
@@ -158,6 +160,7 @@ Thank you to the authors of the following Cargo crates:
 | bcrypt-pbkdf | 0.11.0 | MIT OR Apache-2.0 |
 | bech32 | 0.9.1 | MIT |
 | bech32 | 0.12.0 | MIT |
+| bindgen | 0.73.2 | BSD-3-Clause * |
 | bip39 | 2.2.2 | CC0-1.0 |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT |
@@ -169,7 +172,7 @@ Thank you to the authors of the following Cargo crates:
 | bitcoin-io | 0.1.101 | CC0-1.0 |
 | bitflags | 1.3.2 | MIT OR Apache-2.0 |
 | bitflags | 2.13.0 | MIT OR Apache-2.0 |
-| blake2 | 0.11.0-rc.6 | MIT OR Apache-2.0 |
+| blake2 | 0.11.0 | MIT OR Apache-2.0 |
 | block | 0.1.6 | MIT * |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 |
@@ -197,6 +200,7 @@ Thank you to the authors of the following Cargo crates:
 | cbc | 0.2.1 | MIT OR Apache-2.0 |
 | cc | 1.2.65 | MIT OR Apache-2.0 |
 | cesu8 | 1.1.0 | Apache-2.0 OR MIT * |
+| cexpr | 0.6.0 | Apache-2.0 OR MIT * |
 | cfb | 0.7.3 | MIT |
 | cfg_aliases | 0.2.1 | MIT |
 | cfg-expr | 0.15.8 | MIT OR Apache-2.0 |
@@ -208,6 +212,7 @@ Thank you to the authors of the following Cargo crates:
 | chrono | 0.4.45 | MIT OR Apache-2.0 |
 | cipher | 0.4.4 | MIT OR Apache-2.0 |
 | cipher | 0.5.2 | MIT OR Apache-2.0 |
+| clang-sys | 1.9.1 | Apache-2.0 * |
 | clap | 4.6.7 | MIT OR Apache-2.0 * |
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 * |
 | clap_lex | 1.1.1 | MIT OR Apache-2.0 * |
@@ -234,10 +239,12 @@ Thank you to the authors of the following Cargo crates:
 | core-graphics | 0.25.0 | MIT OR Apache-2.0 * |
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 * |
 | core-media-sys | 0.1.2 | MIT * |
+| core-models | 0.0.7 | Apache-2.0 * |
 | core-video-sys | 0.1.4 | MIT * |
 | cpubits | 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.0 | MIT OR Apache-2.0 |
+| crabgrind | 0.4.0 | MIT * |
 | crc | 3.4.0 | MIT OR Apache-2.0 |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.0 | MIT OR Apache-2.0 |
@@ -245,7 +252,7 @@ Thank you to the authors of the following Cargo crates:
 | crossbeam-queue | 0.3.12 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.21 | MIT OR Apache-2.0 |
 | crunchy | 0.2.4 | MIT * |
-| crypto-bigint | 0.7.10 | Apache-2.0 OR MIT |
+| crypto-bigint | 0.7.11 | Apache-2.0 OR MIT |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 |
 | crypto-primes | 0.7.2 | Apache-2.0 OR MIT |
@@ -275,7 +282,7 @@ Thank you to the authors of the following Cargo crates:
 | defmt-macros | 1.1.1 | MIT OR Apache-2.0 |
 | defmt-parser | 1.0.0 | MIT OR Apache-2.0 |
 | delegate | 0.13.5 | MIT OR Apache-2.0 |
-| der | 0.8.0 | Apache-2.0 OR MIT |
+| der | 0.8.3 | Apache-2.0 OR MIT |
 | deranged | 0.5.8 | MIT OR Apache-2.0 |
 | derive_arbitrary | 1.4.2 | MIT OR Apache-2.0 * |
 | derive_more | 2.1.1 | MIT |
@@ -392,7 +399,7 @@ Thank you to the authors of the following Cargo crates:
 | gtk | 0.18.2 | MIT |
 | gtk-sys | 0.18.2 | MIT |
 | gtk3-macros | 0.18.2 | MIT |
-| h2 | 0.4.15 | MIT |
+| h2 | 0.4.16 | MIT |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | hash32 | 0.3.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 |
@@ -402,6 +409,12 @@ Thank you to the authors of the following Cargo crates:
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 |
 | hashlink | 0.11.1 | MIT OR Apache-2.0 |
 | hashlink | 0.12.2 | MIT OR Apache-2.0 |
+| hax-lib | 0.3.7 | Apache-2.0 * |
+| hax-lib | 0.4.2 | Apache-2.0 * |
+| hax-lib-macros | 0.3.7 | Apache-2.0 * |
+| hax-lib-macros | 0.4.2 | Apache-2.0 * |
+| hax-lib-macros-types | 0.3.7 | Apache-2.0 * |
+| hax-lib-macros-types | 0.4.2 | Apache-2.0 * |
 | heapless | 0.8.0 | MIT OR Apache-2.0 |
 | heapless | 0.9.3 | MIT OR Apache-2.0 |
 | heck | 0.4.1 | MIT OR Apache-2.0 |
@@ -486,8 +499,15 @@ Thank you to the authors of the following Cargo crates:
 | libappindicator-sys | 0.9.0 | Apache-2.0 OR MIT |
 | libbz2-rs-sys | 0.2.5 | bzip2-1.0.6 |
 | libc | 0.2.186 | MIT OR Apache-2.0 |
+| libcrux-intrinsics | 0.0.10 | Apache-2.0 |
+| libcrux-ml-kem | 0.0.12 | Apache-2.0 |
+| libcrux-platform | 0.0.4 | Apache-2.0 |
+| libcrux-secrets | 0.0.8 | Apache-2.0 |
+| libcrux-sha3 | 0.0.12 | Apache-2.0 |
+| libcrux-traits | 0.0.10 | Apache-2.0 |
 | libdbus-sys | 0.2.7 | Apache-2.0 OR MIT |
 | libloading | 0.7.4 | ISC |
+| libloading | 0.8.9 | ISC * |
 | libredox | 0.1.18 | MIT * |
 | libsqlite3-sys | 0.39.1 | MIT |
 | libwebrtc | 0.3.51 | Apache-2.0 |
@@ -530,14 +550,15 @@ Thank you to the authors of the following Cargo crates:
 | nokhwa-core | 0.1.9 | Apache-2.0 * |
 | nom | 7.1.3 | MIT |
 | nom | 8.0.0 | MIT |
-| nostr | 0.45.5 | MIT |
+| nostr | 0.45.10 | MIT |
 | nostr-database | 0.45.2 | MIT |
 | nostr-gossip | 0.45.1 | MIT |
-| nostr-sdk | 0.45.6 | MIT |
+| nostr-sdk | 0.45.7 | MIT |
 | notify | 8.2.0 | CC0-1.0 |
 | notify-types | 2.1.0 | MIT OR Apache-2.0 |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 * |
 | num_enum_derive | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 * |
+| num-bigint | 0.4.8 | MIT OR Apache-2.0 * |
 | num-bigint | 0.5.1 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
 | num-integer | 0.1.46 | MIT OR Apache-2.0 |
@@ -599,11 +620,11 @@ Thank you to the authors of the following Cargo crates:
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | piper | 0.2.5 | MIT OR Apache-2.0 |
-| pkcs1 | 0.8.0-rc.4 | Apache-2.0 OR MIT |
+| pkcs1 | 0.8.0 | Apache-2.0 OR MIT |
 | pkcs5 | 0.8.1 | Apache-2.0 OR MIT |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 |
-| plist | 1.9.0 | MIT |
+| plist | 1.10.0 | MIT |
 | png | 0.17.16 | MIT OR Apache-2.0 |
 | png | 0.18.1 | MIT OR Apache-2.0 |
 | polling | 3.11.0 | Apache-2.0 OR MIT |
@@ -617,6 +638,7 @@ Thank you to the authors of the following Cargo crates:
 | ppmd-rust | 1.5.0 | CC0-1.0 OR MIT-0 |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 |
 | precomputed-hash | 0.1.1 | MIT |
+| prettyplease | 0.3.0 | MIT OR Apache-2.0 * |
 | primefield | 0.14.0 | Apache-2.0 OR MIT |
 | primeorder | 0.14.0 | Apache-2.0 OR MIT |
 | proc-macro-crate | 1.3.1 | MIT OR Apache-2.0 |
@@ -660,12 +682,12 @@ Thank you to the authors of the following Cargo crates:
 | rfc6979 | 0.6.0 | Apache-2.0 OR MIT |
 | rfd | 0.16.0 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
-| rsa | 0.10.0-rc.18 | MIT OR Apache-2.0 |
+| rsa | 0.10.0 | MIT OR Apache-2.0 |
 | rscam | 0.5.5 | MIT OR Apache-2.0 |
 | rsqlite-vfs | 0.1.1 | MIT * |
 | rtrb | 0.3.5 | MIT OR Apache-2.0 |
 | rusqlite | 0.41.1 | MIT |
-| russh | 0.65.1 | Apache-2.0 |
+| russh | 0.65.4 | Apache-2.0 |
 | russh-cryptovec | 0.62.0 | Apache-2.0 |
 | russh-sftp | 2.3.0 | Apache-2.0 |
 | russh-util | 0.52.0 | Apache-2.0 |
@@ -711,7 +733,7 @@ Thank you to the authors of the following Cargo crates:
 | serde_core | 1.0.228 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.228 | MIT OR Apache-2.0 |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 |
-| serde_json | 1.0.150 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.20 | MIT OR Apache-2.0 |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 |
@@ -744,7 +766,7 @@ Thank you to the authors of the following Cargo crates:
 | soup3 | 0.5.0 | MIT |
 | soup3-sys | 0.5.0 | MIT |
 | spin | 0.9.8 | MIT |
-| spki | 0.8.0 | Apache-2.0 OR MIT |
+| spki | 0.8.1 | Apache-2.0 OR MIT |
 | sponge-cursor | 0.1.0 | MIT OR Apache-2.0 |
 | sqlite-wasm-rs | 0.5.5 | MIT * |
 | sqlx | 0.9.0 | MIT OR Apache-2.0 |
@@ -755,7 +777,7 @@ Thank you to the authors of the following Cargo crates:
 | sqlx-postgres | 0.9.0 | MIT OR Apache-2.0 |
 | ssh-cipher | 0.3.0 | Apache-2.0 OR MIT |
 | ssh-encoding | 0.3.0 | Apache-2.0 OR MIT |
-| ssh-key | 0.7.0-rc.11 | Apache-2.0 OR MIT |
+| ssh-key | 0.7.0-rc.12 | Apache-2.0 OR MIT |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | string_cache | 0.9.0 | MIT OR Apache-2.0 |
 | string_cache_codegen | 0.6.1 | MIT OR Apache-2.0 |

@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Yok",
     "pw_field_tags": "Etiketler",
     "pw_btn_generate": "Oluştur",
-    "pw_btn_reveal": "Göster",
-    "pw_btn_hide": "Gizle",
     "pw_autohide_in": "{n} sn sonra gizlenecek",
     "pw_delete_confirm": "\"{name}\" parolası silinsin mi?",
     "pw_discard_confirm": "Değişiklikler atılsın mı?",

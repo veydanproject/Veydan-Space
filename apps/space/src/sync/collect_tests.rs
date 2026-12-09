@@ -336,12 +336,15 @@ async fn a_cycle_pushes_what_it_pushed_at_stage_3() {
             .iter()
             .map(op_json)
             .collect();
-        // The key row carries `recovery_version` since 5.x (platform-spec 8.1):
-        // stage 3 knew no such column, and a row it wrote is of version 1.
+        // The key row carries `recovery_version` and `recovery_holder` since
+        // 5.x (platform-spec 8.1): stage 3 knew no such columns, and a row
+        // it wrote is of version 1 and held by nobody.
         for op in ops.iter_mut().filter(|op| op["entity_type"] == "password_vault") {
             let ours = hash_of(&op["payload"]);
             let version = op["payload"].as_object_mut().and_then(|m| m.remove("recovery_version"));
             assert_eq!(version, Some(serde_json::Value::from(1)), "cycle {round}");
+            let holder = op["payload"].as_object_mut().and_then(|m| m.remove("recovery_holder"));
+            assert_eq!(holder, Some(serde_json::Value::from(0)), "cycle {round}");
             key_hashes = Some((ours, hash_of(&op["payload"])));
         }
         let expected_ops = expected["ops"].as_array().unwrap();

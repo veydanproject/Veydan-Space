@@ -74,8 +74,6 @@
     "pw_field_totp_none": "없음",
     "pw_field_tags": "태그",
     "pw_btn_generate": "생성",
-    "pw_btn_reveal": "보기",
-    "pw_btn_hide": "숨기기",
     "pw_autohide_in": "{n}초 후 숨겨짐",
     "pw_delete_confirm": "비밀번호 “{name}”을(를) 삭제할까요?",
     "pw_discard_confirm": "변경 사항을 버릴까요?",

@@ -32,6 +32,7 @@
   import ToastHost from '$lib/core/ui/ToastHost.svelte';
   import { startUpdateCheck } from '$lib/core/store/update-check.svelte';
   import { distribution, loadDistribution } from '$lib/core/store/distribution.svelte';
+  import UpdateRequiredBanner from '$lib/core/UpdateRequiredBanner.svelte';
   import { t } from '$lib/core/mobile/i18n';
   import { derived } from 'svelte/store';
 
@@ -175,6 +176,8 @@
   {/if}
   <!-- A new data file: the first start (section 12). -->
   <Wizard />
+  <!-- The network asks for an update (a block is the root layout's screen). -->
+  <UpdateRequiredBanner />
 {/if}
 <!-- The app's confirmation questions (ui/confirm.svelte.ts), above everything else. -->
 {#if !appLock.gated}

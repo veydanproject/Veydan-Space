@@ -69,10 +69,35 @@ async fn describe_in(config: &MessengerConfig, bundle: Option<&KeyBundle>, push:
     let out = match bundle {
         Some(bundle) => match bundle.keys() {
             Ok(keys) => {
-                let describe = Describe::new(store.clone(), keys.clone(), config.bot_pubkey.as_deref(), config.push_inbox_dir());
+                // The post-quantum secret of the account, when the bundle
+                // carries one, and after it the secrets it replaced on
+                // this device: a hybrid wrap opens with one of them and
+                // with nothing else. Without them (a device not confirmed,
+                // a bundle from before the secret, one whose secret does
+                // not read) such a wrap is one that waits for the secret
+                // (`Classified::Sealed`): told without a word of it — on a
+                // device that holds no secret or is to be confirmed. On
+                // one that holds the secret of its account a hybrid wrap
+                // nothing opens is what a NIP-44 wrap that does not open
+                // is: nothing (`KeyBundle::sealed_waits`).
+                let kem = match bundle.held() {
+                    Ok(held) => held,
+                    Err(e) => {
+                        eprintln!("messenger notify: {e}");
+                        None
+                    }
+                };
+                let sealed_waits = bundle.sealed_waits(kem.is_some());
+                let focus_form = focus::form_of_bundle(bundle);
+                let describe = Describe::new(store.clone(), keys.clone(), kem, sealed_waits, config.bot_pubkey.as_deref(), config.push_inbox_dir());
                 match (describe.run(bundle, push).await, on_phone) {
                     (Ok(Outcome::Show(notice)), true) => match notice.chat.as_deref() {
-                        Some(chat) if focus::read_elsewhere(&store, &keys, chat, SystemClock.now().secs()).await => {
+                        Some(chat)
+                            if match &focus_form {
+                                Some(form) => focus::read_elsewhere(&store, &keys, form, chat, SystemClock.now().secs()).await,
+                                None => false,
+                            } =>
+                        {
                             Ok(Outcome::Quiet { reason: Reason::ReadElsewhere })
                         }
                         _ => Ok(Outcome::Show(notice)),
@@ -92,6 +117,12 @@ async fn describe_in(config: &MessengerConfig, bundle: Option<&KeyBundle>, push:
 struct Describe {
     store: Store,
     keys: Keys,
+    /// The post-quantum keys of the account, beside `keys`: the one of
+    /// its secret and those of the secrets that one replaced.
+    kem: Option<messenger_giftwrap::Held>,
+    /// Whether a hybrid wrap to me that `kem` does not open waits for the
+    /// secret of the account (`KeyBundle::sealed_waits`).
+    sealed_waits: bool,
     me: PubKey,
     contacts: ContactService,
     dm: DmService,
@@ -100,12 +131,12 @@ struct Describe {
 }
 
 impl Describe {
-    fn new(store: Store, keys: Keys, bot: Option<&str>, inbox: PathBuf) -> Self {
+    fn new(store: Store, keys: Keys, kem: Option<messenger_giftwrap::Held>, sealed_waits: bool, bot: Option<&str>, inbox: PathBuf) -> Self {
         let profiles = ProfileService::new(store.clone());
         let contacts = ContactService::new(store.clone(), profiles.clone());
         let dm = DmService::new(store.clone(), contacts.clone(), profiles, Arc::new(SystemClock)).with_bot(bot);
         let me = PubKey::parse(&keys.public_key().to_hex()).expect("a public key is 64 hex chars");
-        Self { store, keys, me, contacts, dm, inbox }
+        Self { store, keys, kem, sealed_waits, me, contacts, dm, inbox }
     }
 
     async fn run(&self, bundle: &KeyBundle, push: &PushData) -> Result<Outcome> {
@@ -136,7 +167,7 @@ impl Describe {
             // (`Unreachable`), and what cannot be read is an error, as
             // it is with the content shown.
             if push.call {
-                let outcome = self.call_only(&settings, push).await?;
+                let outcome = self.call_only(&settings, push, &plain).await?;
                 return Ok(outcome.unwrap_or(Outcome::Quiet { reason: Reason::NotACall }));
             }
             return Ok(Outcome::Plain(plain));
@@ -152,7 +183,35 @@ impl Describe {
             return Ok(Outcome::Quiet { reason: Reason::Own });
         }
 
-        let outcome = match messenger_ingress::classify(&raw, Some(&self.keys)) {
+        let inbound = match messenger_ingress::classify_sealed(&raw, Some(&self.keys), messenger_giftwrap::Kems::of(self.kem.as_ref())) {
+            messenger_ingress::Classified::Is(inbound) => inbound,
+            // A hybrid wrap to me that no key of the bundle opens, on a
+            // device without a secret or to be confirmed: something came,
+            // and that is all the phone can say — the same whether the
+            // push says it carries a call, since who calls and which call
+            // are inside the wrap and nothing rings without them. Who
+            // wrote is inside too, so a muted chat is not known here. The
+            // wrap is not left for the app as a message shown is: the app
+            // keeps it to wait when a relay brings it (`msg_pq_pending`),
+            // and nothing marks it seen. Marked `waits`: the phone shows
+            // it for a push marked as a call too, where it drops every
+            // other «something came». One whose outside says it ends a
+            // ringing is no word for the person (`ends_a_ringing`).
+            messenger_ingress::Classified::Sealed if self.sealed_waits && ends_a_ringing(&raw) => {
+                return Ok(Outcome::Quiet {
+                    reason: Reason::NotAMessage,
+                })
+            }
+            messenger_ingress::Classified::Sealed if self.sealed_waits => return Ok(Outcome::Plain(Plain { waits: true, ..plain })),
+            // The same wrap on a device that holds the secret of its
+            // account: anyone can publish one, and the push server
+            // forwards it by its kind and tags. It is told as a NIP-44
+            // wrap that does not open is — not at all — or a stranger
+            // would reach the screen past the requests, the block list
+            // and the muted chats.
+            messenger_ingress::Classified::Sealed => return Ok(Outcome::Quiet { reason: Reason::Invalid }),
+        };
+        let outcome = match inbound {
             Inbound::Dm(dm) => self.dm_notice(dm, &settings, push.count).await?,
             // The event may name another group than the push did.
             Inbound::Group(g) if banned::group_contains(&self.store, &g.group_id).await? => Outcome::Quiet { reason: Reason::Blocked },
@@ -195,11 +254,11 @@ impl Describe {
     /// mutual contact rings (`Some`, with no name and no picture under
     /// the settings that brought us here), the end of a call stops the
     /// ringing; any other content is left unread (`None`).
-    async fn call_only(&self, settings: &Settings, push: &PushData) -> Result<Option<Outcome>> {
+    async fn call_only(&self, settings: &Settings, push: &PushData, plain: &Plain) -> Result<Option<Outcome>> {
         let Some(raw) = self.event_of(push).await? else {
             return Ok(Some(Outcome::Quiet { reason: Reason::Unreachable }));
         };
-        let outcome = self.call_in(settings, &raw).await?;
+        let outcome = self.call_in(settings, &raw, plain).await?;
         // Left for the app, as under any settings (`run`).
         if matches!(outcome, Some(Outcome::Call(_) | Outcome::CallEnd(_))) {
             self.leave(&raw);
@@ -208,8 +267,24 @@ impl Describe {
     }
 
     /// What `raw` says of a call, for [`Describe::call_only`].
-    async fn call_in(&self, settings: &Settings, raw: &messenger_core::RawEvent) -> Result<Option<Outcome>> {
-        let Inbound::Dm(dm) = messenger_ingress::classify(raw, Some(&self.keys)) else { return Ok(None) };
+    async fn call_in(&self, settings: &Settings, raw: &messenger_core::RawEvent, plain: &Plain) -> Result<Option<Outcome>> {
+        let dm = match messenger_ingress::classify_sealed(raw, Some(&self.keys), messenger_giftwrap::Kems::of(self.kem.as_ref())) {
+            messenger_ingress::Classified::Is(Inbound::Dm(dm)) => dm,
+            messenger_ingress::Classified::Is(_) => return Ok(None),
+            // A hybrid wrap no key of the bundle opens, on a device
+            // without a secret or to be confirmed: whether it is a call is
+            // not known, so it is told
+            // as what it is, something that came (see `run`) — unless its
+            // outside says it ends a ringing (`ends_a_ringing`).
+            messenger_ingress::Classified::Sealed if self.sealed_waits && ends_a_ringing(raw) => {
+                return Ok(Some(Outcome::Quiet {
+                    reason: Reason::NotAMessage,
+                }))
+            }
+            messenger_ingress::Classified::Sealed if self.sealed_waits => return Ok(Some(Outcome::Plain(Plain { waits: true, ..plain.clone() }))),
+            // Anywhere else it is nothing, as any wrap that does not open.
+            messenger_ingress::Classified::Sealed => return Ok(None),
+        };
         if dm.rumor_kind == KIND_PEER_NOTE_RUMOR {
             return self.call_signal(&dm).await.map(Some);
         }
@@ -657,7 +732,7 @@ async fn plain(store: &Store, push: &PushData) -> Result<(Plain, bool)> {
         }
         _ => (ChatKind::Dm, None, None, false),
     };
-    Ok((Plain { kind, chat, title, count: push.count }, muted))
+    Ok((Plain { kind, chat, title, count: push.count, waits: false }, muted))
 }
 
 /// "Something came", unless it came in a muted group.
@@ -675,9 +750,65 @@ pub(crate) fn https(picture: Option<String>) -> Option<String> {
     picture.filter(|p| p.starts_with("https://") && p.len() <= 2048)
 }
 
+/// The outside of `raw` says it ends a ringing (`["call", "0"]`,
+/// `messenger_dm::wrap::Wake::CallEnd`), read as the push server reads it
+/// (the first tag `call`; `vpush-server::pipeline::classify::call_mark`).
+/// The server marks such a push as a call, as it does an invitation: on
+/// a device whose keys do not open the wrap (no secret of the account, or
+/// one to be confirmed) the end of every call would otherwise be told as
+/// «something came» (row 152 of internal/pq-plan.md). Anyone may put the
+/// tag on a wrap: what it hides is a wrap the device could not read
+/// anyway, and the app takes it when it runs.
+fn ends_a_ringing(raw: &RawEvent) -> bool {
+    let Some(tags) = raw.json.get("tags").and_then(|t| t.as_array()) else {
+        return false;
+    };
+    // The value of the first `call` tag that has one: a tag of the name
+    // alone is skipped, as `values` of vpush skips it.
+    let first = tags
+        .iter()
+        .filter_map(|t| t.as_array())
+        .find_map(|t| match t.as_slice() {
+            [name, value, ..] if name.as_str() == Some(messenger_dm::wrap::CALL_TAG) => {
+                Some(value.as_str())
+            }
+            _ => None,
+        });
+    first.flatten() == Some(messenger_dm::wrap::CALL_END)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mark of an end is read as vpush reads it: the first `call` tag
+    /// that has a value; a tag of the name alone is skipped.
+    #[test]
+    fn the_end_of_a_ringing_is_the_first_call_tag_with_a_value() {
+        let raw = |tags: serde_json::Value| RawEvent {
+            id: messenger_core::EventId::parse(&"ab".repeat(32)).unwrap(),
+            kind: 1059,
+            pubkey: PubKey::parse(&"cd".repeat(32)).unwrap(),
+            created_at: Timestamp(1_000),
+            json: serde_json::json!({ "tags": tags }),
+            source: EventSource::Archive,
+        };
+        assert!(ends_a_ringing(&raw(serde_json::json!([
+            ["p", "x"],
+            ["call", "0"]
+        ]))));
+        assert!(
+            ends_a_ringing(&raw(serde_json::json!([["call"], ["call", "0"]]))),
+            "a tag without a value is skipped"
+        );
+        assert!(
+            !ends_a_ringing(&raw(serde_json::json!([["call", "1"], ["call", "0"]]))),
+            "the first value is the mark"
+        );
+        assert!(!ends_a_ringing(&raw(serde_json::json!([["call"]]))));
+        assert!(!ends_a_ringing(&raw(serde_json::json!([["silent", "1"]]))));
+        assert!(!ends_a_ringing(&raw(serde_json::json!({}))));
+    }
 
     /// An invitation from a clock ahead of mine is good for 45 s from
     /// now, not from its time: the phone would otherwise ring on from a

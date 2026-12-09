@@ -79,14 +79,21 @@ pub fn confirmed(word: &str) -> bool {
 /// under way, the escrows it retired and the trusted people. A new
 /// activation of the same npub starts from nothing (the first issue, not
 /// `already_set_up`). The shares this device keeps for others lie in a box
-/// of their own (`recovery_shares`) and stay.
-pub const RECOVERY_KEYS: [&str; 6] = [
+/// of their own (`recovery_shares`) and stay, and so does the highest
+/// generation this device used (`KEY_TOP`): vcloud forgets its record with
+/// the account, and the next deal of these words still goes above every
+/// share out there (cloud-recovery.md §1, round 9 of the review, 4).
+pub const RECOVERY_KEYS: [&str; 10] = [
     crate::escrow::KEY_RK,
     crate::escrow::KEY_GENERATION,
     crate::escrow::KEY_ESCROW_STATE,
+    crate::escrow::KEY_SHARES,
     crate::reissue::KEY_PENDING,
     crate::reissue::KEY_RETIRED,
     crate::social::KEY_TRUSTEES,
+    crate::social::KEY_INTENTS,
+    crate::second_wrap::KEY_HOLDER,
+    crate::second_wrap::KEY_JUDGED,
 ];
 
 /// Forgets the account in the box: what recovery kept of it, then the
@@ -99,20 +106,68 @@ pub async fn erase_box(boxed: &dyn LockBox) -> Result<(), CloudError> {
 }
 
 /// Deletes the account on the server and forgets it here: the receipt of
-/// the server, then the box erased ([`erase_box`]).
+/// the server, then `revoke` (the shares revoked, how many), then the box
+/// erased ([`erase_box`]). `revoke` runs only once the server deleted the
+/// account (merge of 5б, Fable 2.3); a deletion that failed leaves the box
+/// and the shares as they were.
 pub async fn delete_account(
     api: &dyn CloudApi,
     boxed: &dyn LockBox,
-) -> Result<Deleted, CloudError> {
+    revoke: impl std::future::Future<Output = u32>,
+) -> Result<(Deleted, u32), CloudError> {
     let deleted = api.delete().await?;
+    let revoked = revoke.await;
     erase_box(boxed).await?;
-    Ok(deleted)
+    Ok((deleted, revoked))
 }
 
 /// This device lets go of the account: nothing kept, no activation shown,
 /// and the screens told.
 async fn unbind<R: Runtime>(app: &AppHandle<R>, receipt: &DeleteReceipt) {
-    let _ = erase_box(account::boxed(app).as_ref()).await;
+    let boxed = account::boxed(app);
+    // Not beside a pass that tells the lock whose its recovery is
+    // (`second_wrap::mark`): the key it read would hold the row again
+    // after the release below.
+    let passes = app.try_state::<crate::second_wrap::Passes>();
+    let _alone = match &passes {
+        Some(passes) => Some(passes.alone().await),
+        None => None,
+    };
+    // A course of a re-creation of its vault ends with the account: its
+    // storage is gone, and a course left would be driven against whatever
+    // the same key activates next (fifteenth review, L2-1).
+    if let Some(core) = app.try_state::<veydan_core::Core>() {
+        if let Err(e) = crate::recreate::account_left(&core.db, boxed.as_ref()).await {
+            eprintln!("cloud: the re-creation of the vault was not ended with the account: {e}");
+        }
+    }
+    let _ = erase_box(boxed.as_ref()).await;
+    // The words of the account went with it: the lock is told that
+    // nobody holds its recovery (platform-spec 8.1, `recovery_holder`),
+    // and issues its own words again where its row has no second wrap —
+    // at the next change of its secret, or by the button of its
+    // settings. A second wrap in place stays: the words that opened the
+    // lock keep opening it.
+    if let Some(lock) = app.try_state::<veydan_lock::Lock>() {
+        if let Err(e) = lock.recovery_release().await {
+            eprintln!("cloud: the lock was not told that the account is gone: {e}");
+        }
+    }
+    // What the vault noted of the words goes with them (twelfth review, 2).
+    if let Some(core) = app.try_state::<veydan_core::Core>() {
+        crate::vault::forget_shares(&core.db).await;
+    }
+    // The vault went with the account: the archive of this device goes
+    // nowhere from now on, whatever binding is left (the storage no longer
+    // opens, and no look tells the messenger anything more). The messenger
+    // marks the keys of the groups that lay there (internal/messenger-wire.md
+    // §4, «Ключ, лежавший в хранилище под одним nsec»).
+    if let Some(pq) = veydan_shell::seam::<dyn seams::PqAccount, R, _>(app) {
+        let gone = seams::VaultNote { vault: "unknown".into(), closed: false, exposed: Vec::new(), bound: false, moved_at: 0 };
+        if let Err(e) = pq.vault_noted(&gone).await {
+            eprintln!("cloud: the messenger was not told that the vault is gone with the account: {e}");
+        }
+    }
     if let Some(activation) = app.try_state::<Activation>() {
         activation.reset();
     }
@@ -123,8 +178,8 @@ async fn unbind<R: Runtime>(app: &AppHandle<R>, receipt: &DeleteReceipt) {
 /// the word DELETE (else `confirm_required`), `lock_secret` the secret of
 /// the lock when one is set (else `lock_wrong`). Then the request, and this
 /// device unbinds. With `revoke_shares` (plan 4.6) the trusted people are
-/// asked to drop their shares first, best effort: how many were asked is
-/// in the receipt.
+/// asked to drop their shares once the account is deleted, best effort:
+/// how many were asked is in the receipt.
 #[tauri::command]
 pub async fn cloud_delete_account<R: Runtime>(
     app: AppHandle<R>,
@@ -149,18 +204,32 @@ pub async fn cloud_delete_account<R: Runtime>(
             ))
         }
     }
-    // Plan 4.6: the shares are revoked before the request of deletion, best
-    // effort (without the escrow a share is useless anyway).
-    let shares_revoked = if revoke_shares {
+    // Plan 4.6: the shares are revoked best effort (without the escrow a
+    // share is useless anyway) — only once vcloud deleted the account
+    // (merge of 5б, Fable 2.3): the trusted people keep a revoke for good,
+    // and one sent before a deletion that failed would leave the set of
+    // this device unable to heal. The set is read before the box goes.
+    let boxed = account::boxed(&app);
+    let revoking = if revoke_shares {
         match crate::social::social_of(&app).await {
-            Ok(social) => social.revoke_all().await.unwrap_or(0),
-            Err(_) => 0,
+            Ok(social) => crate::social::load(boxed.as_ref())
+                .await
+                .ok()
+                .flatten()
+                .map(|set| (social, set)),
+            Err(_) => None,
         }
     } else {
-        0
+        None
     };
-    let deleted =
-        delete_account(crate::client(&app).as_ref(), account::boxed(&app).as_ref()).await?;
+    let revoke = async {
+        match &revoking {
+            Some((social, set)) => social.revoke_set(set).await,
+            None => 0,
+        }
+    };
+    let (deleted, shares_revoked) =
+        delete_account(crate::client(&app).as_ref(), boxed.as_ref(), revoke).await?;
     let receipt = DeleteReceipt {
         deleted_at: deleted.deleted_at,
         receipt: deleted.receipt,
@@ -267,8 +336,42 @@ mod tests {
             .expect("refresh");
         assert!(crate::account::read(&boxed).await.expect("read").is_some());
         keep_recovery(&boxed).await;
-        let deleted = delete_account(&api, &boxed).await.expect("deleted");
+        crate::escrow::note_top(&boxed, 7).await.expect("top");
+        // A deletion the server did not make revokes nothing and keeps the
+        // box as it was.
+        let revoked = std::sync::atomic::AtomicU32::new(0);
+        let revoke = || async {
+            revoked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            3
+        };
+        fake.go_down();
+        assert!(delete_account(&api, &boxed, revoke()).await.is_err());
+        assert_eq!(
+            revoked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing revoked"
+        );
+        assert!(crate::account::read(&boxed).await.expect("read").is_some());
+        assert_ne!(
+            recovery_left(&boxed).await,
+            Vec::<&str>::new(),
+            "recovery kept"
+        );
+        fake.come_back();
+        let (deleted, shares_revoked) = delete_account(&api, &boxed, revoke())
+            .await
+            .expect("deleted");
+        assert_eq!(
+            (
+                revoked.load(std::sync::atomic::Ordering::SeqCst),
+                shares_revoked
+            ),
+            (1, 3)
+        );
         assert_eq!(deleted.receipt.len(), 14);
+        // vcloud forgets its record of the generations with the account: the
+        // device's own is the one floor left (round 9 of the review, 4).
+        assert_eq!(crate::escrow::load_top(&boxed).await, Ok(7));
         assert_eq!(crate::account::read(&boxed).await, Ok(None));
         assert_eq!(
             recovery_left(&boxed).await,
@@ -279,7 +382,9 @@ mod tests {
             fake.last_path().as_deref(),
             Some("/cloud/v1/account?confirm=DELETE")
         );
-        let again = delete_account(&api, &boxed).await.expect("again");
+        let (again, _) = delete_account(&api, &boxed, async { 0 })
+            .await
+            .expect("again");
         assert_eq!(again.receipt, deleted.receipt);
         assert_eq!(
             api.account().await.map_err(|e| e.code),
@@ -309,6 +414,8 @@ mod tests {
         let fake = Fake::start(2).await;
         fake.add_account();
         let app = fake.app();
+        let pq = Arc::new(crate::vault::tests::fake_pq(crate::vault::tests::Stand::Secret(1, [1; 32])));
+        veydan_shell::provide::<dyn seams::PqAccount, _, _>(app.handle(), pq.clone());
         crate::account::refresh(&fake.client(), crate::account::boxed(app.handle()).as_ref())
             .await
             .expect("refresh");
@@ -336,10 +443,86 @@ mod tests {
         );
         assert_eq!(crate::account::load(app.handle()).await, Ok(None));
         assert_eq!(state.view(), ActivationView::IDLE);
+        // The messenger is told the archive of this device goes nowhere.
+        assert_eq!(
+            pq.noted(),
+            Some(seams::VaultNote { vault: "unknown".into(), closed: false, exposed: vec![], bound: false, moved_at: 0 })
+        );
         let seen = seen.lock().expect("seen").clone();
         assert_eq!(seen.len(), 1);
         let payload: serde_json::Value = serde_json::from_str(&seen[0]).expect("json");
         assert_eq!(payload["receipt"], crate::fake::RECEIPT);
+    }
+
+    /// The fork of words (2026-12-07): while the account has its words
+    /// the row of the lock says so, and the lock issues none of its own.
+    /// The account deleted, its words are gone: the command tells the
+    /// lock that nobody holds its recovery, and the lock issues its own
+    /// words again — a lock set after the deletion would have none
+    /// otherwise, for good. Through the command and a lock over a data
+    /// file, as `lock_set` sets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_account_deleted_gives_the_lock_its_own_words_back() {
+        use veydan_core::{db, Schema};
+        use veydan_lock::Lock;
+        let fake = Fake::start(2).await;
+        fake.add_account();
+        let app = fake.app();
+        let dir = tempfile::tempdir().expect("dir");
+        let schema = Schema { module: "lock", steps: veydan_lock::SCHEMA_STEPS };
+        let pool = db::open(&dir.path().join(db::DB_FILE), &[veydan_core::SCHEMA, schema]).await.expect("db");
+        let lock = Lock::new(pool.clone());
+        lock.open_default().await.expect("open");
+        // As the words of the account left it (`reissue`, step 6).
+        assert!(lock.recovery_hold().await.expect("held"));
+        app.manage(lock);
+        let boxed = crate::account::boxed(app.handle());
+        crate::account::refresh(&fake.client(), boxed.as_ref()).await.expect("refresh");
+        keep_recovery(boxed.as_ref()).await;
+
+        cloud_delete_account(app.handle().clone(), "DELETE".into(), None, false).await.expect("deleted");
+        assert!(recovery_left(boxed.as_ref()).await.is_empty(), "whose the key was and what the wrap was under go too");
+        let lock = app.state::<Lock>();
+        assert!(!lock.recovery_held().await.expect("row"), "nobody holds the recovery of the lock");
+        let own = lock
+            .set(Some("4821".into()), None, Some("pin".into()), None)
+            .await
+            .expect("set")
+            .expect("the words of the lock");
+        lock.recovery_check(&own).await.expect("they open it");
+        pool.close().await;
+    }
+
+    /// The device lets go of the account between the passes that tell the
+    /// lock whose its recovery is, never beside one: a pass that read the
+    /// key of the box before it was erased would tell the row, after the
+    /// release, that the account holds its recovery — of an account that
+    /// is gone (review of pq/fork, round 2, 2). No clock: the task is
+    /// polled, and stands at the lane.
+    #[tokio::test]
+    async fn the_account_is_let_go_of_between_the_passes_of_the_lock_never_beside_one() {
+        let fake = Fake::start(2).await;
+        fake.add_account();
+        let app = fake.app();
+        app.manage(crate::second_wrap::Passes::default());
+        let boxed = crate::account::boxed(app.handle());
+        crate::account::refresh(&fake.client(), boxed.as_ref()).await.expect("refresh");
+        keep_recovery(boxed.as_ref()).await;
+        let passes = app.state::<crate::second_wrap::Passes>();
+        let pass = passes.alone().await;
+        let handle = app.handle().clone();
+        let receipt =
+            DeleteReceipt { deleted_at: 1, receipt: "7K2M-ABCD-EFGH".into(), shares_revoked: 0, from_card: true };
+        let unbound = tokio::spawn(async move { unbind(&handle, &receipt).await });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(crate::account::read(boxed.as_ref()).await.expect("read").is_some(), "the pass ends first");
+        assert_eq!(recovery_left(boxed.as_ref()).await.len(), RECOVERY_KEYS.len());
+        drop(pass);
+        unbound.await.expect("unbound");
+        assert!(crate::account::read(boxed.as_ref()).await.expect("read").is_none());
+        assert!(recovery_left(boxed.as_ref()).await.is_empty());
     }
 
     /// A lock that is set takes its own secret only: a wrong one, or none,

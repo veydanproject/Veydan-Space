@@ -15,7 +15,7 @@ use crate::relationship::{
 use crate::peer::DmPeer;
 use crate::snapshot::Known;
 use crate::service::{DmService, UI_EVENT_DM_MESSAGE};
-use crate::wrap::{wrap_as, Wake};
+use crate::wrap::Wake;
 use messenger_core::traits::UiEvent;
 use messenger_contacts::UI_EVENT_CONTACTS_UPDATED;
 use messenger_core::{Effect, Envelope, MessengerError, Outbound, PubKey, Result, TextFormat};
@@ -103,7 +103,55 @@ pub(crate) enum InboundGate {
 /// dropped as before. Only the peer's own requests suffer from a full one.
 pub const HELD_PER_CHAT: i64 = 16;
 
+tokio::task_local! {
+    /// Set while the task holds the turn of the relations
+    /// (`DmService::in_turn`), so that a writer called by another one
+    /// does not wait for itself.
+    static IN_TURN: ();
+}
+
 impl DmService {
+    /// Whether the caller runs inside the turn of the writers of a
+    /// relation ([`Self::in_turn`]): nothing there may wait for a relay.
+    pub(crate) fn within_turn() -> bool {
+        IN_TURN.try_with(|_| ()).is_ok()
+    }
+
+    /// `work` as the one writer of the relations: what reads a relation,
+    /// decides on it and writes it back holds the turn from the read to
+    /// the write. Taken by every way into a write: my actions
+    /// (`act_with`), what comes from the peer and my other devices
+    /// (`apply_inbound`, `apply_relations_snapshot`) and the sweep of the
+    /// requests (`sweep_requests`). Without it two of them that met lost
+    /// one word: an action of mine that read the relation, built its
+    /// signal and wrote back what it had read put the peer's accept that
+    /// landed between its read and its write out of the relation, and the
+    /// chat stayed «request sent» on my side while the peer's said it was
+    /// open (a text of mine sent as the peer's accept came, the accept of
+    /// an invitation answered at once). A writer within another one
+    /// (`pay_confirm` within the inbound) is already in the turn.
+    ///
+    /// The work is boxed as it is handed over, and the future of the turn
+    /// holds the box alone. Taken as an argument of an `async fn` it was
+    /// held twice, as the argument and inside the scope that runs it, and
+    /// every way into a write carried two copies of its writer: the sweep
+    /// of the requests left 11 KB on the thread of the command that
+    /// changes the settings of the requests, past what the bridge thread
+    /// of Android takes (`command_futures` of the app).
+    pub(crate) fn in_turn<'a, T: 'a>(
+        &'a self,
+        work: impl std::future::Future<Output = Result<T>> + 'a,
+    ) -> impl std::future::Future<Output = Result<T>> + 'a {
+        let work = Box::pin(work);
+        async move {
+            if IN_TURN.try_with(|_| ()).is_ok() {
+                return work.await;
+            }
+            let _turn = self.relations_turn.lock().await;
+            IN_TURN.scope((), work).await
+        }
+    }
+
     /// What stands between me and `peer` in one chat (a `&PubKey` is the
     /// home chat), as the store has it. The relation of a private chat is
     /// its own: a block at home does not shut it, nor its block the home
@@ -383,8 +431,14 @@ impl DmService {
         .encode();
         let decided = self.load_relation(peer).await?.decided_at;
         let at = self.next_created_at(chat_id).await?.max(decided.saturating_add(1));
+        // With the secret of an invitation the signal goes under NIP-44
+        // only on the word of the relays (judged here by what is known:
+        // `request_by_invite` asked before the turn).
+        if invite.is_some() && signal == Signal::Accept {
+            self.seal_for_note(keys, peer).await?;
+        }
         // A signal between the two apps: nobody is woken for it.
-        let w = wrap_as(keys, peer, &content, at, None, Wake::Nobody)?;
+        let w = self.wrap_as(keys, peer, &content, at, None, Wake::Nobody).await?;
         repo::insert(
             &self.store,
             &NewMessage {
@@ -424,7 +478,12 @@ impl DmService {
     /// goes with the text (`prepare_request_text`).
     pub async fn request_by_invite(&self, keys: &Keys, peer: impl Into<DmPeer>, invite: &str) -> Result<ActionResult> {
         check_invite_secret(invite)?;
-        self.act_with(keys, &peer.into(), Action::Request, true, Some(invite)).await
+        let peer = peer.into();
+        // The accept carries the secret of the invitation: the relays are
+        // asked here, before the turn, where nothing may wait for them,
+        // and the accept is refused when their word is not there.
+        self.seal_for_note(keys, &peer).await?;
+        self.act_with(keys, &peer, Action::Request, true, Some(invite)).await
     }
 
     /// A request the peer is told of at once, without a text and without a
@@ -458,6 +517,17 @@ impl DmService {
     /// invitation, so the peer is told at once (`apply_my_action`);
     /// `invite`: the secret that rides on the accept.
     pub(crate) async fn act_with(
+        &self,
+        keys: &Keys,
+        peer: &DmPeer,
+        action: Action,
+        with_message: bool,
+        invite: Option<&str>,
+    ) -> Result<ActionResult> {
+        self.in_turn(self.act_in_turn(keys, peer, action, with_message, invite)).await
+    }
+
+    async fn act_in_turn(
         &self,
         keys: &Keys,
         peer: &DmPeer,

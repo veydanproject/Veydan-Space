@@ -25,26 +25,32 @@
 //!
 //! A journal that names the owner's key as the keeper's inbox (wire §3
 //! `inbox`, every channel of the app) needs no wake: the note itself goes
-//! to the owner's inbox, marked the same way (`notes::wrap_note`),
+//! to the owner's inbox, marked the same way (`notes::note_by_word`),
 //! and the keeper's key the resolver looks for is not its recipient.
+//!
+//! The wake is built by the one builder of the notes, and is the one
+//! note that takes what the messenger holds
+//! (`communities_core::notes::note_held`): sealed in the hybrid
+//! post-quantum form when it holds a key of the owner (internal/pq-plan.md,
+//! task 6), NIP-44 when it holds none, asking no relay. Every other note
+//! goes by the word of the relays and is not sent into their silence
+//! (`notes::note_by_word`); the wake carries the name of the channel and
+//! nothing else — no key, no secret, no word of a person — nobody sends
+//! it again, and one that waited for a relay would wake the keeper late
+//! or never.
 
 use async_trait::async_trait;
 use messenger_core::outbound::WireEvent;
 use messenger_core::traits::RelayStatusSnapshot;
-use messenger_core::{Ack, Envelope, EventId, MessengerError, Outbound, PubKey, RawEvent, Result, Transport};
+use messenger_core::{Ack, Envelope, Outbound, PubKey, RawEvent, Result, Transport};
+use communities_core::notes::Pq;
 use nostr::key::Keys;
-use nostr::nips::nip59::GiftWrapBuilder;
-use nostr::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use veydan_core::BoxFuture;
 
-/// The mark on the outside of the wrap of a wake, as the messenger's
-/// `pushtags::CHANNEL` and the push plugin's `Keeper.kt` name it: the tag
-/// of a push this module owns.
-pub(crate) const PUSH_TAG: &str = communities_core::notes::PUSH_MARK;
 /// The type of the note inside.
 pub(crate) const T_WAKE: &str = "channel.wake";
 /// One wake a channel this often at most: a burst of notes to its keeper
@@ -53,25 +59,15 @@ pub(crate) const WAKE_EVERY: u64 = 30;
 /// How long the wake waits after the note to the keeper.
 const WAKE_AFTER: Duration = Duration::from_secs(1);
 
-fn crypto(e: impl std::fmt::Display) -> MessengerError {
-    MessengerError::Crypto(e.to_string())
-}
-
 /// The wake of the keeper of `community_id`, from `from` to the channel's
 /// `owner`: rumor 30079 `{"t": "channel.wake", "community_id"}`, sealed by
-/// `from`, wrapped to the owner with the mark of the push on the outside.
-pub(crate) fn wake_note(from: &Keys, owner: &PubKey, community_id: &str, created_at: i64) -> Result<WireEvent> {
-    let to = PublicKey::from_hex(owner.as_hex()).map_err(crypto)?;
+/// `from`, wrapped to the owner (to the post-quantum key `pq` holds of the
+/// owner, if any) with the mark of the push on the outside. A wake waits
+/// for no relay: it takes the key held.
+pub(crate) async fn wake_note(pq: &Pq, from: &Keys, owner: &PubKey, community_id: &str, created_at: i64) -> Result<WireEvent> {
     let mut envelope = Envelope::new(T_WAKE);
     envelope.fields.insert("community_id".into(), community_id.into());
-    let mut rumor = EventBuilder::new(Kind::from(messenger_core::envelope::KIND_PEER_NOTE_RUMOR), envelope.encode())
-        .tag(Tag::public_key(to))
-        .custom_created_at(Timestamp::from_secs(u64::try_from(created_at).unwrap_or(0)))
-        .finalize_unsigned(from.public_key());
-    rumor.ensure_id();
-    let mark = Tag::parse([PUSH_TAG, "1"]).map_err(crypto)?;
-    let event = GiftWrapBuilder::new(to, rumor).extra_tags([mark]).finalize(from).map_err(crypto)?;
-    Ok(WireEvent { id: EventId::parse(&event.id.to_hex()).ok_or_else(|| crypto("event id"))?, json: serde_json::to_value(&event)? })
+    communities_core::notes::note_held(pq, from, owner, &envelope.encode(), created_at).await
 }
 
 /// Whom a note to a keeper wakes.
@@ -80,6 +76,8 @@ pub(crate) struct Target {
     pub(crate) owner: PubKey,
     /// Who sends the wake: the identity at work.
     pub(crate) from: Keys,
+    /// The post-quantum keys of the messenger the wake is sealed with.
+    pub(crate) pq: Pq,
 }
 
 /// The keeper's key to the channel it keeps and its owner; none when the
@@ -137,7 +135,7 @@ impl WakingNet {
                 return;
             }
             let created_at = i64::try_from(now).unwrap_or(i64::MAX);
-            let event = match wake_note(&target.from, &target.owner, &target.community_id, created_at) {
+            let event = match wake_note(&target.pq, &target.from, &target.owner, &target.community_id, created_at).await {
                 Ok(event) => event,
                 Err(e) => {
                     crate::log::clog!("the keeper's wake was not made: {e}");
@@ -178,8 +176,14 @@ impl Transport for WakingNet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use messenger_core::RelayUrl;
-    use nostr::nips::nip59::UnwrappedGift;
+    use communities_core::notes::{self, Held, KemPublicKey, PqKeyring};
+    use messenger_core::{EventId, RelayUrl};
+
+    /// The mark on the outside of the wrap of a wake, as the messenger's
+    /// `pushtags::CHANNEL` and the push plugin's `Keeper.kt` name it: the
+    /// one of every note (`notes::note`).
+    const PUSH_TAG: &str = communities_core::notes::PUSH_MARK;
+    use nostr::prelude::{Event, PublicKey};
 
     /// The messenger's pool: what is sent, kept.
     #[derive(Default)]
@@ -226,7 +230,7 @@ mod tests {
         let (me, owner, keeper) = (Keys::generate(), Keys::generate(), Keys::generate());
         let (owner_pk, keeper_pk, from) = (pk(&owner), pk(&keeper), me.clone());
         let resolve: Resolve = Arc::new(move |k: PubKey| {
-            let hit = (k == keeper_pk).then(|| Target { community_id: "c1".into(), owner: owner_pk.clone(), from: from.clone() });
+            let hit = (k == keeper_pk).then(|| Target { community_id: "c1".into(), owner: owner_pk.clone(), from: from.clone(), pq: None });
             Box::pin(async move { hit })
         });
         net.set_resolve(Some(resolve));
@@ -241,7 +245,8 @@ mod tests {
         let tags = event.json["tags"].as_array().unwrap();
         assert!(tags.iter().any(|t| t[0] == PUSH_TAG && t[1] == "1"), "the mark of the push outside");
         let wrap: Event = serde_json::from_value(event.json.clone()).unwrap();
-        let gift = UnwrappedGift::from_gift_wrap(&owner, &wrap).unwrap();
+        // NIP-44 as before: any NIP-59 reader opens it with the nsec.
+        let gift = nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&owner, &wrap).unwrap();
         assert_eq!(gift.sender, me.public_key());
         let inside = Envelope::parse(&gift.rumor.content).unwrap();
         assert_eq!((inside.t.as_str(), inside.str_field("community_id")), (T_WAKE, Some("c1")));
@@ -266,5 +271,44 @@ mod tests {
         net.send(note(&pk(&Keys::generate()), true)).await.unwrap();
         settle().await;
         assert_eq!(pool.0.lock().unwrap().len(), 2);
+    }
+
+    /// The keys of the owner as the messenger of the sender holds them.
+    struct Owners(Option<KemPublicKey>);
+
+    impl PqKeyring for Owners {
+        fn seal_key<'a>(&'a self, _whom: &'a PublicKey, wait: bool) -> notes::KeyFuture<'a> {
+            assert!(!wait, "a wake waits for no relay");
+            let key = self.0.clone();
+            Box::pin(async move { Ok(key) })
+        }
+        fn seal_key_by_word<'a>(&'a self, _whom: &'a PublicKey) -> notes::KeyFuture<'a> {
+            panic!("a wake waits for no relay")
+        }
+        fn held(&self) -> Option<Arc<Held>> {
+            None
+        }
+    }
+
+    /// The wake to an owner whose post-quantum key the messenger holds is
+    /// sealed in the hybrid form: the owner's nsec alone does not open it,
+    /// with the secret it opens to the same `channel.wake` from me.
+    #[tokio::test]
+    async fn the_wake_is_sealed_to_the_post_quantum_key_of_the_owner() {
+        let (me, owner) = (Keys::generate(), Keys::generate());
+        let secret = veydan_pq::AccountSecret::from_bytes([7; 32]).kem();
+        let pq: Pq = Some(Arc::new(Owners(Some(secret.public_key().clone()))));
+        let event = wake_note(&pq, &me, &pk(&owner), "c1", 1_760_000_000).await.unwrap();
+        assert!(notes::is_hybrid(event.json["content"].as_str().unwrap()));
+        assert!(event.json["tags"].as_array().unwrap().iter().any(|t| t[0] == PUSH_TAG && t[1] == "1"), "the mark of the push outside");
+        assert!(notes::open(&owner, &event.json).is_err(), "not with the nsec alone");
+        let held = Held::new(secret, 1);
+        let opened = notes::open_held(&owner, Some(&held), &event.json).unwrap();
+        assert_eq!(opened.sender, pk(&me));
+        assert_eq!(Envelope::parse(&opened.content).unwrap().str_field("community_id"), Some("c1"));
+        // Without a key: NIP-44, as before.
+        let plain = wake_note(&Some(Arc::new(Owners(None))), &me, &pk(&owner), "c1", 1_760_000_000).await.unwrap();
+        assert!(!notes::is_hybrid(plain.json["content"].as_str().unwrap()));
+        assert!(notes::open(&owner, &plain.json).is_ok());
     }
 }

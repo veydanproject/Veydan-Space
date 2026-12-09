@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Additional terms of the licence (its section 7): NOTICE.md
 
-//! Escrow v1 (`internal/cloud-recovery.md` §4): what the owner's device
+//! The escrow (`internal/cloud-recovery.md` §4): what the owner's device
 //! puts into vstore at `escrow/<hex sha256(auth_pub)>` so that the Recovery
 //! Key alone brings the account back.
 //!
@@ -10,21 +10,37 @@
 //! header: v(1) ‖ kdf_m_kib u32 ‖ kdf_t u32 ‖ kdf_p u32 ‖ salt(16) ‖ nonce(24)
 //! body:   XChaCha20-Poly1305(key, nonce, aad, cbor(plaintext))
 //! key  =  Argon2id(password = HKDF(RK, escrow-enc/1), salt, header params)
-//! aad  =  "veydan-escrow/1" ‖ auth_pub (32 bytes x-only)
+//! aad  =  "veydan-escrow/<v>" ‖ auth_pub (32 bytes x-only)
+//!
+//! v 1: plaintext = { v: 1, npub, created_at, generation, nsec, sync, lock, recovery }
+//! v 2: plaintext = { v: 2, npub, created_at, generation, nsec, sync, lock, recovery,
+//!                    pq: null | { gen, pqs } }
 //! ```
 //!
 //! The reader knows no npub before it opens the escrow, so the AAD binds
 //! the ciphertext to its address instead: moved to another address, it
 //! does not open.
+//!
+//! Version 2 (`internal/pq-plan.md` §3) adds the post-quantum secret of the
+//! account and nothing else; the header, the key and the cipher are those
+//! of version 1, the label of the AAD carries the version. [`seal`],
+//! [`open`], [`Escrow`] and [`Header::parse`] are version 1 as it was
+//! written first and read nothing else: a version 2 escrow is
+//! `EscrowError::Version(2)` to them, before any key is derived.
+//! [`seal_v2`] writes version 2, [`open_any`] reads both.
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::cbor::{Decoder, Encoder, Malformed, MapReader};
 use crate::kdf::{self, KdfError, KdfParams, KEY_LEN, NONCE_LEN, SALT_LEN, TAG_LEN};
+use crate::pq::{decode_pq, encode_pq, PqSecret};
 use crate::rk::{self, RecoveryKey, RkError};
 
 pub const ESCROW_VERSION: u8 = 1;
 pub const ESCROW_AAD: &[u8] = b"veydan-escrow/1";
+/// Version 2: version 1 and the post-quantum secret of the account.
+pub const ESCROW_VERSION_2: u8 = 2;
+pub const ESCROW_AAD_2: &[u8] = b"veydan-escrow/2";
 /// vstore refuses a larger body (`spec/vstore.md` §8).
 pub const ESCROW_MAX_BYTES: usize = 4096;
 /// The names of the storage of the sync vault the escrow describes
@@ -39,7 +55,7 @@ const HEADER_LEN: usize = 1 + 12 + SALT_LEN + NONCE_LEN;
 pub enum EscrowError {
     #[error("the escrow is malformed")]
     Format,
-    #[error("escrow version {0} is not 1")]
+    #[error("escrow version {0} is not supported")]
     Version(u8),
     #[error("the escrow is larger than 4 KiB")]
     TooLarge,
@@ -202,12 +218,19 @@ impl std::fmt::Debug for Escrow {
 }
 
 impl Escrow {
-    /// The CBOR of the plaintext, keys in a fixed order.
+    /// The CBOR of the plaintext of version 1, keys in a fixed order.
     pub fn to_cbor(&self) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::new();
-        e.map(8)
+        self.encode(&mut e, ESCROW_VERSION, 8);
+        Zeroizing::new(e.finish())
+    }
+
+    /// A map of `pairs` pairs that starts with the eight of version 1,
+    /// `v` saying `version`; what a later version adds follows them.
+    fn encode(&self, e: &mut Encoder, version: u8, pairs: usize) {
+        e.map(pairs)
             .text("v")
-            .uint(ESCROW_VERSION as u64)
+            .uint(version as u64)
             .text("npub")
             .bytes(&self.npub)
             .text("created_at")
@@ -217,7 +240,7 @@ impl Escrow {
             .text("nsec")
             .bytes(&self.nsec)
             .text("sync");
-        encode_sync(&mut e, &self.sync);
+        encode_sync(e, &self.sync);
         e.text("lock");
         match &self.lock {
             None => {
@@ -239,14 +262,22 @@ impl Escrow {
             .uint(self.recovery.n as u64)
             .text("generation")
             .uint(self.recovery.generation as u64);
-        Zeroizing::new(e.finish())
     }
 
+    /// The plaintext of version 1 and of no other.
     pub fn from_cbor(bytes: &[u8]) -> Result<Self, EscrowError> {
         let mut dec = Decoder::new(bytes);
         let mut m = MapReader::open(&mut dec, 8)?;
+        let escrow = Self::decode(&mut m, ESCROW_VERSION)?;
+        m.close()?;
+        dec.end()?;
+        Ok(escrow)
+    }
+
+    /// `v`, which must be `version`, and the seven fields after it.
+    fn decode(m: &mut MapReader<'_, '_>, version: u8) -> Result<Self, EscrowError> {
         let v = m.key("v")?.u8()?;
-        if v != ESCROW_VERSION {
+        if v != version {
             return Err(EscrowError::Version(v));
         }
         let npub = m.key("npub")?.array::<32>()?;
@@ -272,8 +303,6 @@ impl Escrow {
         let n = rm.key("n")?.u8()?;
         let rgen = rm.key("generation")?.u32()?;
         rm.close()?;
-        m.close()?;
-        dec.end()?;
         Ok(Escrow {
             npub,
             created_at,
@@ -287,6 +316,127 @@ impl Escrow {
                 generation: rgen,
             },
         })
+    }
+}
+
+/// The most bytes of the word beside a secret kept out
+/// ([`EscrowV2::pq_why`]).
+pub const PQ_WHY_MAX: usize = 32;
+
+/// The plaintext of version 2: the fields of version 1 and the
+/// post-quantum secret of the account, `None` while the account has none.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct EscrowV2 {
+    /// The eight fields version 1 has, unchanged.
+    pub base: Escrow,
+    pub pq: Option<PqSecret>,
+    /// Beside `pq: null` alone, and only when its writer has a word to
+    /// say of why the secret is kept out: a tenth pair, `pq_why`, after
+    /// `pq`. One to [`PQ_WHY_MAX`] bytes of `a`–`z` and `_`; what a word
+    /// means is its writer's and its reader's (crates/cloud), and a word a
+    /// reader does not know is to it as no word. Not written beside a
+    /// secret, where a reader refuses it.
+    pub pq_why: Option<String>,
+}
+
+impl std::fmt::Debug for EscrowV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EscrowV2")
+            .field("base", &self.base)
+            .field("pq", &self.pq)
+            .field("pq_why", &self.pq_why)
+            .finish()
+    }
+}
+
+/// Whether `word` may stand as [`EscrowV2::pq_why`].
+fn pq_why_reads(word: &str) -> bool {
+    (1..=PQ_WHY_MAX).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+impl EscrowV2 {
+    /// The word that goes after `pq`: one beside no secret that reads.
+    fn why(&self) -> Option<&str> {
+        self.pq_why.as_deref().filter(|word| self.pq.is_none() && pq_why_reads(word))
+    }
+
+    /// The CBOR of the plaintext of version 2: nine pairs, `pq` the last;
+    /// ten with `pq_why` after a `pq` that is `null`.
+    pub fn to_cbor(&self) -> Zeroizing<Vec<u8>> {
+        let mut e = Encoder::new();
+        let why = self.why();
+        self.base.encode(&mut e, ESCROW_VERSION_2, 9 + usize::from(why.is_some()));
+        e.text("pq");
+        encode_pq(&mut e, self.pq.as_ref());
+        if let Some(why) = why {
+            e.text("pq_why").text(why);
+        }
+        Zeroizing::new(e.finish())
+    }
+
+    /// The plaintext of version 2 and of no other.
+    pub fn from_cbor(bytes: &[u8]) -> Result<Self, EscrowError> {
+        let mut dec = Decoder::new(bytes);
+        let mut m = MapReader::open_between(&mut dec, 9, 10)?;
+        let base = Escrow::decode(&mut m, ESCROW_VERSION_2)?;
+        let pq = decode_pq(m.key("pq")?)?;
+        let pq_why = match m.remaining() {
+            0 => None,
+            _ => {
+                let word = m.key("pq_why")?.text()?;
+                if pq.is_some() || !pq_why_reads(word) {
+                    return Err(EscrowError::Format);
+                }
+                Some(word.to_owned())
+            }
+        };
+        m.close()?;
+        dec.end()?;
+        Ok(EscrowV2 { base, pq, pq_why })
+    }
+}
+
+/// What [`open_any`] found, by the version of the escrow. Version 1 has no
+/// place for the post-quantum secret: whether the account has one is not
+/// known from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    V1(Escrow),
+    V2(EscrowV2),
+}
+
+impl Opened {
+    pub fn version(&self) -> u8 {
+        match self {
+            Opened::V1(_) => ESCROW_VERSION,
+            Opened::V2(_) => ESCROW_VERSION_2,
+        }
+    }
+
+    /// The fields both versions have.
+    pub fn base(&self) -> &Escrow {
+        match self {
+            Opened::V1(escrow) => escrow,
+            Opened::V2(escrow) => &escrow.base,
+        }
+    }
+
+    /// The post-quantum secret a version 2 escrow carries; `None` for
+    /// version 1 and for a version 2 written without one.
+    pub fn pq(&self) -> Option<&PqSecret> {
+        match self {
+            Opened::V1(_) => None,
+            Opened::V2(escrow) => escrow.pq.as_ref(),
+        }
+    }
+
+    /// The word a version 2 escrow says beside a secret kept out
+    /// ([`EscrowV2::pq_why`]).
+    pub fn pq_why(&self) -> Option<&str> {
+        match self {
+            Opened::V1(_) => None,
+            Opened::V2(escrow) => escrow.pq_why.as_deref(),
+        }
     }
 }
 
@@ -439,16 +589,29 @@ impl Header {
         out
     }
 
-    /// The header of `bytes`, checked for the version and the ceilings; the
-    /// body follows it.
+    /// The header of a version 1 escrow, checked for the version and the
+    /// ceilings; the body follows it. Any other version is
+    /// `EscrowError::Version`.
     pub fn parse(bytes: &[u8]) -> Result<(Self, &[u8]), EscrowError> {
+        Self::parse_versions(bytes, &[ESCROW_VERSION])
+    }
+
+    /// The header of an escrow of version 1 or 2, as [`Header::parse`].
+    pub fn parse_any(bytes: &[u8]) -> Result<(Self, &[u8]), EscrowError> {
+        Self::parse_versions(bytes, &[ESCROW_VERSION, ESCROW_VERSION_2])
+    }
+
+    fn parse_versions<'a>(
+        bytes: &'a [u8],
+        versions: &[u8],
+    ) -> Result<(Self, &'a [u8]), EscrowError> {
         if bytes.len() > ESCROW_MAX_BYTES {
             return Err(EscrowError::TooLarge);
         }
         if bytes.len() < HEADER_LEN + TAG_LEN {
             return Err(EscrowError::Format);
         }
-        if bytes[0] != ESCROW_VERSION {
+        if !versions.contains(&bytes[0]) {
             return Err(EscrowError::Version(bytes[0]));
         }
         let u32_at = |at: usize| {
@@ -478,9 +641,16 @@ impl Header {
     }
 }
 
+/// The AAD of version 1, for the tests of this file.
+#[cfg(test)]
 fn aad(auth_pub: &[u8; 32]) -> [u8; 47] {
+    aad_of(ESCROW_AAD, auth_pub)
+}
+
+/// The label of a version and the address key: 15 and 32 bytes.
+fn aad_of(label: &[u8], auth_pub: &[u8; 32]) -> [u8; 47] {
     let mut out = [0u8; 47];
-    out[..15].copy_from_slice(ESCROW_AAD);
+    out[..15].copy_from_slice(label);
     out[15..].copy_from_slice(auth_pub);
     out
 }
@@ -496,8 +666,8 @@ fn key_for(
     Ok(key)
 }
 
-/// Seals the escrow under the key with the production parameters, a fresh
-/// salt and a fresh nonce.
+/// Seals the escrow, as version 1, under the key with the production
+/// parameters, a fresh salt and a fresh nonce.
 pub fn seal(rk: &RecoveryKey, escrow: &Escrow) -> Result<Vec<u8>, EscrowError> {
     let salt = kdf::random_array()?;
     let nonce = kdf::random_array()?;
@@ -513,12 +683,48 @@ pub fn seal_with(
     salt: [u8; SALT_LEN],
     nonce: [u8; NONCE_LEN],
 ) -> Result<Vec<u8>, EscrowError> {
+    seal_plaintext(rk, ESCROW_VERSION, &escrow.to_cbor(), params, salt, nonce)
+}
+
+/// Seals the escrow as version 2 — with the post-quantum secret of the
+/// account, or saying that it has none — under the key with the production
+/// parameters, a fresh salt and a fresh nonce. A version of the app from
+/// before version 2 does not read it: the caller decides who may have to.
+pub fn seal_v2(rk: &RecoveryKey, escrow: &EscrowV2) -> Result<Vec<u8>, EscrowError> {
+    let salt = kdf::random_array()?;
+    let nonce = kdf::random_array()?;
+    seal_v2_at(rk, escrow, &KdfParams::production(), salt, nonce)
+}
+
+/// `seal_v2` with the parameters, the salt and the nonce given. Not a
+/// function of the crate's interface: a nonce is never the caller's to
+/// choose, and the test vectors are made and checked inside the crate.
+pub(crate) fn seal_v2_at(
+    rk: &RecoveryKey,
+    escrow: &EscrowV2,
+    params: &KdfParams,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Vec<u8>, EscrowError> {
+    seal_plaintext(rk, ESCROW_VERSION_2, &escrow.to_cbor(), params, salt, nonce)
+}
+
+/// The header of `version` and the plaintext under the label of that
+/// version.
+fn seal_plaintext(
+    rk: &RecoveryKey,
+    version: u8,
+    plaintext: &[u8],
+    params: &KdfParams,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<Vec<u8>, EscrowError> {
+    let label = label_of(version)?;
     let auth_pub = rk.escrow_auth()?.public_x_only();
     let key = key_for(rk, params, &salt)?;
-    let plaintext = escrow.to_cbor();
-    let body = kdf::seal(&key, &nonce, &aad(&auth_pub), &plaintext)?;
+    let body = kdf::seal(&key, &nonce, &aad_of(label, &auth_pub), plaintext)?;
     let header = Header {
-        version: ESCROW_VERSION,
+        version,
         kdf: *params,
         salt,
         nonce,
@@ -532,17 +738,65 @@ pub fn seal_with(
     Ok(out)
 }
 
-/// Opens a sealed escrow with the key. The header is checked before any
-/// work; a wrong key, a wrong address and a changed byte all end in
-/// `Decrypt`.
+/// The label of the AAD of a version this crate writes and reads.
+fn label_of(version: u8) -> Result<&'static [u8], EscrowError> {
+    match version {
+        ESCROW_VERSION => Ok(ESCROW_AAD),
+        ESCROW_VERSION_2 => Ok(ESCROW_AAD_2),
+        other => Err(EscrowError::Version(other)),
+    }
+}
+
+/// Opens a sealed escrow of version 1 with the key. The header is checked
+/// before any work — an escrow of another version is `Version` there, and
+/// no key is derived for it; a wrong key, a wrong address and a changed
+/// byte all end in `Decrypt`.
 pub fn open(rk: &RecoveryKey, bytes: &[u8]) -> Result<Escrow, EscrowError> {
     let (header, body) = Header::parse(bytes)?;
+    let plaintext = open_body(rk, &header, body)?;
+    let escrow = Escrow::from_cbor(&plaintext)?;
+    check_identity(&escrow)?;
+    Ok(escrow)
+}
+
+/// Opens a sealed escrow of version 1 or 2 with the key, and says which it
+/// was. The version of the header chooses the label of the AAD and the
+/// shape of the plaintext, and the plaintext must name the same version:
+/// the bytes of one version never open as the other.
+pub fn open_any(rk: &RecoveryKey, bytes: &[u8]) -> Result<Opened, EscrowError> {
+    let (header, body) = Header::parse_any(bytes)?;
+    let plaintext = open_body(rk, &header, body)?;
+    let opened = if header.version == ESCROW_VERSION_2 {
+        Opened::V2(EscrowV2::from_cbor(&plaintext)?)
+    } else {
+        Opened::V1(Escrow::from_cbor(&plaintext)?)
+    };
+    check_identity(opened.base())?;
+    Ok(opened)
+}
+
+/// The plaintext of the body under the key and the label of the header's
+/// version.
+fn open_body(
+    rk: &RecoveryKey,
+    header: &Header,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, EscrowError> {
+    let label = label_of(header.version)?;
     let auth_pub = rk.escrow_auth()?.public_x_only();
     let key = key_for(rk, &header.kdf, &header.salt)?;
-    let plaintext = kdf::open(&key, &header.nonce, &aad(&auth_pub), body)?;
-    let escrow = Escrow::from_cbor(&plaintext)?;
+    Ok(kdf::open(
+        &key,
+        &header.nonce,
+        &aad_of(label, &auth_pub),
+        body,
+    )?)
+}
+
+/// The npub of an escrow is the one its nsec gives.
+fn check_identity(escrow: &Escrow) -> Result<(), EscrowError> {
     match rk::npub_of(&escrow.nsec) {
-        Some(npub) if npub == escrow.npub => Ok(escrow),
+        Some(npub) if npub == escrow.npub => Ok(()),
         _ => Err(EscrowError::Identity),
     }
 }

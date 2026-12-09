@@ -7,7 +7,8 @@
 //! `Outbound`s and reports the outbox id back with `attach_outbox`).
 
 use crate::view::{preview, preview_of, ChatView, MessageView, ReactionView, ReplyPreview};
-use crate::wrap::{wrap_as, Wake};
+use crate::pq::{Ask, PqDirectory};
+use crate::wrap::{SealTo, Wake, Wrapped};
 use crate::view::CardView;
 use crate::botcard::BotCard;
 use crate::keyboard::KbState;
@@ -22,7 +23,7 @@ use messenger_core::{
 use messenger_store::chats::{self, ChatRow};
 use messenger_store::messages::{self as repo, MessageRow, NewMessage};
 use messenger_store::shared::{self, Counts, Section};
-use messenger_store::{dm_held, dm_routes, reactions, receipts, search, servers, settings, Store};
+use messenger_store::{dm_held, dm_routes, pq_keys, reactions, receipts, search, servers, settings, Store};
 use nostr::key::Keys;
 use nostr::nips::nip19::ToBech32;
 use nostr::prelude::PublicKey;
@@ -33,6 +34,12 @@ use std::sync::{Arc, RwLock};
 pub const UI_EVENT_DM_MESSAGE: &str = "dm.message";
 pub const UI_EVENT_DM_UPDATED: &str = "dm.updated";
 pub const UI_EVENT_CHATS_UPDATED: &str = "chats.updated";
+/// `{peer, classical}`: the newest message of `peer` (64 hex) whose wrap
+/// is known came under NIP-44 (`classical: true`), or under the hybrid
+/// seal again (`false`) — told when that changes, so the page reads the
+/// mark of the chat again (`MessengerRuntime::pq_chat_mark`). Each
+/// message says how it came by itself (`MessageView.seal`).
+pub const UI_EVENT_PQ_PEER_SEAL: &str = "pq.peer_seal";
 
 /// Plaintext budget of one message. NIP-44 caps the padded plaintext at
 /// 64 KiB and the rumor JSON wraps the text, so stay well below.
@@ -76,6 +83,10 @@ struct Landing<'a> {
     at: i64,
     from_me: bool,
     historical: bool,
+    /// The wrap of the message waited for the post-quantum secret of the
+    /// account and opened only now (`messenger_core::inbound::as_waited`):
+    /// history to everything else, and not read yet whatever its date.
+    waited: bool,
 }
 
 /// Up to when the peers of one chat have read it: the peer of a direct
@@ -113,11 +124,21 @@ pub struct DmService {
     /// The presses heard lately, by (message, data, presser), with when:
     /// told once within `PRESS_DEDUP_SECS` (`crate::keyboard`).
     pub(crate) presses: Arc<std::sync::Mutex<crate::keyboard::PressesSeen>>,
+    /// Whose post-quantum keys this device knows (`crate::pq`): the table
+    /// of the keys kept until the runtime installs its own (`set_pq`).
+    /// One for every clone of the service.
+    pub(crate) pq: Arc<RwLock<Arc<dyn PqDirectory>>>,
+    /// The turn of the writers of the relations (`Self::in_turn`): one at
+    /// a time, from the read of a relation to its write. One for every
+    /// clone of the service.
+    pub(crate) relations_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DmService {
     pub fn new(store: Store, contacts: ContactService, profiles: ProfileService, clock: Arc<dyn Clock>) -> Self {
+        let kept: Arc<dyn PqDirectory> = Arc::new(crate::pq::Kept(store.clone()));
         Self {
+            pq: Arc::new(RwLock::new(kept)),
             store,
             contacts,
             profiles,
@@ -128,6 +149,7 @@ impl DmService {
             bot: None,
             relations: Arc::default(),
             presses: Arc::default(),
+            relations_turn: Arc::default(),
         }
     }
 
@@ -166,6 +188,212 @@ impl DmService {
 
     pub fn set_signer(&self, keys: Option<Keys>) {
         *self.signer.write().unwrap() = keys;
+    }
+
+    /// The directory of post-quantum keys every wrap of this service, and
+    /// of its clones, is sealed by from now on (`crate::pq`).
+    pub fn set_pq(&self, directory: Arc<dyn PqDirectory>) {
+        *self.pq.write().unwrap() = directory;
+    }
+
+    // ─── Wraps ──────────────────────────────────────────────────────────────
+    //
+    // Every wrap the app sends is built here: the keys its copies are
+    // sealed to come from the directory, and the builders of
+    // `crate::wrap` do the rest. A copy whose receiver has a key is
+    // hybrid; no argument makes it a NIP-44 one.
+
+    fn pq_directory(&self) -> Arc<dyn PqDirectory> {
+        self.pq.read().unwrap().clone()
+    }
+
+    /// The post-quantum key of my account as this device knows it: what my
+    /// own copies and the notes to my devices are sealed to. `None`: none
+    /// known, they are NIP-44 wraps.
+    ///
+    /// «None known» is not «my account has none» until a relay told this
+    /// device of my record in this session (decision D23 of
+    /// internal/pq-plan.md): a note to my own devices waits for that, once
+    /// and bounded ([`Ask::Wait`]), so it is built where a wait is
+    /// allowed. Two places are not:
+    ///
+    /// - the turn of the writers of a relation: nothing waits for a relay
+    ///   there, and a note built in it takes what is held ([`Ask::Held`]).
+    ///   A note to my devices decides nothing from a relation outside that
+    ///   turn, so nothing it read goes stale by the wait;
+    /// - the gate of the ingress, while an event is handled
+    ///   (`messenger_core::inbound::gated`): every other event would wait
+    ///   with it. The directory of the runtime neither waits there nor
+    ///   answers «none» for a key it does not know yet: it refuses
+    ///   (`pq_own_unknown`), and no NIP-44 note leaves a device that only
+    ///   has not heard of its account's key. A handler that owes my
+    ///   devices a note hands it out and seals it outside the gate, as the
+    ///   calls do with their journal (`messenger_calls`, `OwnNotes`).
+    ///
+    /// What the wait costs an account without the protection, accepted:
+    /// one question per session, tens of milliseconds with a relay that
+    /// answers, none at all once the device knows the account has no
+    /// record (the fact kept from a session before, internal/messenger-wire.md
+    /// §8, M14); with relays connected and silent, up to five seconds on
+    /// the first note, then once in a minute at most, until the bound of
+    /// the questions, past which nothing waits.
+    pub async fn seal_to_me(&self, keys: &Keys) -> Result<Option<messenger_giftwrap::KemPublicKey>> {
+        let me = PubKey::parse(&keys.public_key().to_hex()).ok_or_else(|| MessengerError::Crypto("own key".into()))?;
+        let ask = if Self::within_turn() { Ask::Held } else { Ask::Wait };
+        self.pq_directory().key_of(&me, &me, None, ask).await
+    }
+
+    /// The keys the two copies of a wrap to `peer` are sealed to: the
+    /// peer's and mine, both asked as `ask` says. With [`Ask::Wait`] (a
+    /// message a person sends, [`Self::seal_for_message`]) the key of my
+    /// own account waits as the peer's does: for the one answer of a
+    /// relay about my record that this device lacks at the start of a
+    /// session (decision D23), never inside the turn of the writers of a
+    /// relation. With [`Ask::Held`] (what the app sends by itself, built
+    /// after its sender decided from the relation) nothing waits, and a
+    /// copy to myself made before that answer is sealed to what is held.
+    pub async fn seal_to(&self, keys: &Keys, peer: &DmPeer, ask: Ask) -> Result<SealTo> {
+        let me = PubKey::parse(&keys.public_key().to_hex()).ok_or_else(|| MessengerError::Crypto("own key".into()))?;
+        let directory = self.pq_directory();
+        let own_ask = if Self::within_turn() { Ask::Held } else { ask };
+        let mine = directory.key_of(&me, &me, None, own_ask).await?;
+        if peer.key == me {
+            return Ok(SealTo { peer: mine.clone(), me: mine });
+        }
+        let theirs = directory.key_of(&me, &peer.key, peer.server(), ask).await?;
+        Ok(SealTo { peer: theirs, me: mine })
+    }
+
+    /// The wraps of `events` are sealed to `key`, the key of my account:
+    /// when this device will not open them itself they are named as its
+    /// own among the wraps that wait (`PqDirectory::waits_for_own`).
+    async fn own_sealed(&self, key: Option<&messenger_giftwrap::KemPublicKey>, events: &[&messenger_core::outbound::WireEvent]) -> Result<()> {
+        let Some(key) = key else { return Ok(()) };
+        if events.is_empty() || !self.pq_directory().waits_for_own(key) {
+            return Ok(());
+        }
+        let now = self.clock.now().secs();
+        for event in events {
+            let created_at = event.json["created_at"].as_i64().unwrap_or(now);
+            let expires_at = event.json["tags"]
+                .as_array()
+                .and_then(|tags| tags.iter().find(|t| t[0] == "expiration"))
+                .and_then(|t| t[1].as_str()?.parse().ok());
+            messenger_store::pq_pending::put_mine(&self.store, &event.id, created_at, expires_at, now).await?;
+        }
+        Ok(())
+    }
+
+    /// The copies of `w` that are to my own account, named when they must
+    /// be (`own_sealed`).
+    async fn wrapped(&self, keys: &Keys, peer: &DmPeer, to: &SealTo, w: Wrapped) -> Result<Wrapped> {
+        let mut own: Vec<&messenger_core::outbound::WireEvent> = w.to_self.iter().collect();
+        if peer.key.as_hex() == keys.public_key().to_hex() {
+            own.push(&w.to_peer);
+        }
+        self.own_sealed(to.me.as_ref(), &own).await?;
+        Ok(w)
+    }
+
+    /// `crate::wrap::wrap_as`, each copy sealed to the key this device
+    /// knows of its receiver ([`Ask::Held`]).
+    ///
+    /// The seal and the naming of my own copies are boxed, here and in
+    /// every builder below: they wait on the directory and write to the
+    /// store, a future of kilobytes, and what sends a wrap by the way (the
+    /// signals of a call, a receipt, a note of presence, of a group or to
+    /// my devices, a confirm) would carry it all inline, up to the
+    /// commands of the app on the bridge thread of Android
+    /// (`command_futures` of the app).
+    pub async fn wrap_as(
+        &self,
+        keys: &Keys,
+        peer: impl Into<DmPeer>,
+        content: &str,
+        created_at: i64,
+        reply_to: Option<&str>,
+        wake: Wake,
+    ) -> Result<Wrapped> {
+        let peer = peer.into();
+        Box::pin(async move {
+            let to = self.seal_to(keys, &peer, Ask::Held).await?;
+            let w = crate::wrap::wrap_as_to(keys, &peer, content, created_at, reply_to, wake, &to)?;
+            self.wrapped(keys, &peer, &to, w).await
+        })
+        .await
+    }
+
+    /// `crate::wrap::wrap_expiring`, sealed as [`Self::wrap_as`].
+    pub async fn wrap_expiring(&self, keys: &Keys, peer: impl Into<DmPeer>, content: &str, created_at: i64, expiration: i64) -> Result<Wrapped> {
+        let peer = peer.into();
+        Box::pin(async move {
+            let to = self.seal_to(keys, &peer, Ask::Held).await?;
+            let w = crate::wrap::wrap_expiring_to(keys, &peer, content, created_at, expiration, &to)?;
+            self.wrapped(keys, &peer, &to, w).await
+        })
+        .await
+    }
+
+    /// `crate::wrap::wrap_note`, sealed as [`Self::wrap_as`].
+    pub async fn wrap_note(
+        &self,
+        keys: &Keys,
+        peer: impl Into<DmPeer>,
+        content: &str,
+        created_at: i64,
+        self_copy: bool,
+        expiration: Option<i64>,
+    ) -> Result<Wrapped> {
+        self.wrap_note_as(keys, peer, content, created_at, expiration, Wake::Nobody, self_copy.then_some(Wake::Nobody)).await
+    }
+
+    /// `crate::wrap::wrap_note_as`, sealed as [`Self::wrap_as`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wrap_note_as(
+        &self,
+        keys: &Keys,
+        peer: impl Into<DmPeer>,
+        content: &str,
+        created_at: i64,
+        expiration: Option<i64>,
+        peer_wake: Wake,
+        self_copy: Option<Wake>,
+    ) -> Result<Wrapped> {
+        let peer = peer.into();
+        Box::pin(async move {
+            let to = self.seal_to(keys, &peer, Ask::Held).await?;
+            let w = crate::wrap::wrap_note_as_to(keys, &peer, content, created_at, expiration, peer_wake, self_copy, &to)?;
+            self.wrapped(keys, &peer, &to, w).await
+        })
+        .await
+    }
+
+    /// `crate::wrap::wrap_own`, sealed to the key of my account when this
+    /// device knows one.
+    pub async fn wrap_own(&self, keys: &Keys, content: &str, created_at: i64) -> Result<messenger_core::outbound::WireEvent> {
+        self.wrap_own_on(keys, content, created_at, None).await
+    }
+
+    /// `crate::wrap::wrap_own_on`, sealed as [`Self::wrap_own`].
+    pub async fn wrap_own_on(&self, keys: &Keys, content: &str, created_at: i64, server: Option<&str>) -> Result<messenger_core::outbound::WireEvent> {
+        Box::pin(async move {
+            let kem = self.seal_to_me(keys).await?;
+            let event = crate::wrap::wrap_own_on_to(keys, content, created_at, server, kem.as_ref())?;
+            self.own_sealed(kem.as_ref(), &[&event]).await?;
+            Ok(event)
+        })
+        .await
+    }
+
+    /// `crate::keynotes::wrap_own_now`, sealed as [`Self::wrap_own`].
+    pub async fn wrap_own_now(&self, keys: &Keys, content: &str, created_at: i64) -> Result<messenger_core::outbound::WireEvent> {
+        Box::pin(async move {
+            let kem = self.seal_to_me(keys).await?;
+            let event = crate::keynotes::wrap_own_now(keys, kem.as_ref(), content, created_at)?;
+            self.own_sealed(kem.as_ref(), &[&event]).await?;
+            Ok(event)
+        })
+        .await
     }
 
     /// See `unread_floor`. The runtime sets it to the end of the previous
@@ -365,22 +593,51 @@ impl DmService {
     }
 
     /// Views of rows of one chat: the marks and the reactions are read once
-    /// for the whole list.
+    /// for the whole list. Boxed: a view reads a row and what hangs on it
+    /// (3 KB of future), and the lists of a chat, the searches and a single
+    /// message all await it on the way to a command of the app on the
+    /// bridge thread of Android (`command_futures` of the app).
     async fn views(&self, chat_id: &str, rows: Vec<MessageRow>) -> Result<Vec<MessageView>> {
-        let marks = self.marks(chat_id).await?;
-        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let mut reactions = self.reactions_of(chat_id, &ids, &marks).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let under = reactions.remove(&r.id).unwrap_or_default();
-            out.push(self.message_view(r, &marks, under).await?);
-        }
-        Ok(out)
+        Box::pin(async move {
+            let marks = self.marks(chat_id).await?;
+            let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+            let mut reactions = self.reactions_of(chat_id, &ids, &marks).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let under = reactions.remove(&r.id).unwrap_or_default();
+                out.push(self.message_view(r, &marks, under).await?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// How many messages each section of a chat holds.
     pub async fn shared_counts(&self, chat_id: &str) -> Result<Counts> {
         shared::counts(&self.store, chat_id).await
+    }
+
+    /// Whether the newest message `peer` wrote to me in a direct chat
+    /// since both keys were here came under NIP-44: the mark «protected»
+    /// of the chat is then not shown, whatever this device holds, until a
+    /// message of theirs comes under the hybrid seal
+    /// (internal/messenger-wire.md §0, «Вид обёртки у сообщения»).
+    ///
+    /// «Since both keys were here»: dated after this device first took
+    /// the key record of my account and the one of `peer` it holds
+    /// (`msg_pq_keys.first_seen_at`, the later of the two). What was
+    /// written before is history, as weak as it was (decision D5), and
+    /// takes nothing away; so is a message whose wrap is not known. With
+    /// either key missing there is no mark to take away: `false`.
+    pub async fn peer_classical(&self, me: &PubKey, peer: &PubKey) -> Result<bool> {
+        if me == peer {
+            return Ok(false);
+        }
+        let (Some(mine), Some(theirs)) = (pq_keys::get(&self.store, me.as_hex()).await?, pq_keys::get(&self.store, peer.as_hex()).await?) else {
+            return Ok(false);
+        };
+        let since = mine.first_seen_at.max(theirs.first_seen_at);
+        Ok(repo::last_incoming_seal(&self.store, peer.as_hex(), since).await?.as_deref() == Some(repo::SEAL_CLASSICAL))
     }
 
     pub async fn message(&self, id: &str) -> Result<Option<MessageView>> {
@@ -523,6 +780,9 @@ impl DmService {
 
     /// The two copies of one rumor of the chat with `peer`, each by the way
     /// of the chat: a private chat's go to its server and nowhere else.
+    /// `to`: the keys they are sealed to, asked by the caller before it
+    /// dated the message ([`Self::seal_for_message`]).
+    #[allow(clippy::too_many_arguments)]
     async fn publish_pair(
         &self,
         keys: &Keys,
@@ -531,12 +791,78 @@ impl DmService {
         created_at: i64,
         reply_to: Option<&str>,
         wake: Wake,
+        to: &SealTo,
     ) -> Result<(String, String, Outbound, Option<Outbound>)> {
-        let w = wrap_as(keys, peer, content, created_at, reply_to, wake)?;
+        let w = crate::wrap::wrap_as_to(keys, peer, content, created_at, reply_to, wake, to)?;
+        let w = self.wrapped(keys, peer, to, w).await?;
         let wire_id = w.to_peer.id.as_hex().to_string();
         let to_peer = self.route_to_peer(peer, w.to_peer).await?;
         let to_self = w.to_self.map(|event| peer.to_self(event));
         Ok((w.rumor_id.as_hex().to_string(), wire_id, to_peer, to_self))
+    }
+
+    /// The keys of a message a person sends, edits or takes back, or of a
+    /// file before it is uploaded: when no key of the peer is held the
+    /// relays are asked now and the message waits for the answer, a few
+    /// seconds at most ([`Ask::Wait`]), and it goes by their word alone
+    /// ([`Self::seal_by_word`]). Called before the message is dated, so
+    /// that the wait does not part its time from its row.
+    pub(crate) async fn seal_for_message(&self, keys: &Keys, peer: &DmPeer) -> Result<SealTo> {
+        self.seal_by_word(keys, peer, Ask::Wait).await
+    }
+
+    /// The keys of what the app builds on a person's action that is no
+    /// message and carries words or a secret all the same — a reaction, a
+    /// pressed button, an accept with an invitation, an invitation to a
+    /// group: by the word of the relays as a message ([`Self::seal_by_word`]),
+    /// asked with [`Ask::Note`]. Inside the turn of the writers of a
+    /// relation nothing waits for a relay ([`Ask::Held`]) and the rule is
+    /// judged by what is known: whoever builds there asks here first,
+    /// before the turn.
+    pub async fn seal_for_note(&self, keys: &Keys, peer: &DmPeer) -> Result<SealTo> {
+        let ask = if Self::within_turn() { Ask::Held } else { Ask::Note };
+        self.seal_by_word(keys, peer, ask).await
+    }
+
+    /// [`Self::seal_to`], and the rule «silence is not no record»
+    /// (decision D4 as rewritten 2026-12-07, internal/messenger-wire.md
+    /// §0): a copy goes under NIP-44 only on the word of the relays.
+    ///
+    /// - No key of my own account known: the account is one without the
+    ///   protection only when the relays said it has no record (in this
+    ///   session, as the directory keeps it). Without that word the wrap
+    ///   is refused, `pq_own_key_unknown` (`crate::pq::OWN_KEY_UNKNOWN`).
+    /// - No key of the peer held, whatever my own account has: NIP-44
+    ///   only when the relays said the peer has no record; else refused,
+    ///   `pq_peer_key_unknown` (`crate::pq::PEER_KEY_UNKNOWN`). An account
+    ///   without a record of its own asks about its peer as any other:
+    ///   the peer may have a key, and the wrap to it then goes hybrid.
+    ///
+    /// A refusal stores nothing and sends nothing, and the directory is
+    /// told, so that it keeps asking behind and says when the word came
+    /// (`PqDirectory::word_wanted`). Under the gate of the ingress nothing
+    /// waits for a relay and nothing is refused, as before.
+    async fn seal_by_word(&self, keys: &Keys, peer: &DmPeer, ask: Ask) -> Result<SealTo> {
+        let seal = self.seal_to(keys, peer, ask).await?;
+        if messenger_core::inbound::gated() {
+            return Ok(seal);
+        }
+        let me = PubKey::parse(&keys.public_key().to_hex()).ok_or_else(|| MessengerError::Crypto("own key".into()))?;
+        let directory = self.pq_directory();
+        let refused = if seal.me.is_none() && !directory.no_record(&me, &me, None).await? {
+            Some(crate::pq::OWN_KEY_UNKNOWN)
+        } else if seal.peer.is_none() && peer.key != me && !directory.no_record(&me, &peer.key, peer.server()).await? {
+            Some(crate::pq::PEER_KEY_UNKNOWN)
+        } else {
+            None
+        };
+        match refused {
+            Some(code) => {
+                directory.word_wanted(&me, &peer.key, peer.server());
+                Err(MessengerError::Invalid(code.into()))
+            }
+            None => Ok(seal),
+        }
     }
 
     fn me(keys: &Keys) -> String {
@@ -648,6 +974,14 @@ impl DmService {
             }
         }
         let me_hex = Self::me(keys);
+        // A message the gate refuses is refused before anything is asked.
+        self.gate_outbound(&chat.id, peer, &me_hex, content_type == repo::CT_TEXT).await?;
+        // Before the accept below, so that it finds the key the message found.
+        let seal = self.seal_for_message(keys, peer).await?;
+        // The question for the key may have waited seconds, and the peer's
+        // word may have come meanwhile (their accept): whether the message
+        // is a request is read after it, or an open chat would get a
+        // request's accept and line.
         let gate = self.gate_outbound(&chat.id, peer, &me_hex, content_type == repo::CT_TEXT).await?;
         // With an invitation the accept carries the secret that opens the
         // door, so it goes first and is dated first: a text that reached
@@ -662,13 +996,13 @@ impl DmService {
         let format = envelope.format();
         let created_at = self.next_created_at(&chat.id).await?;
         let (id, wire_id, to_peer, to_self) =
-            self.publish_pair(keys, peer, &content, created_at, reply_to, Wake::Peer).await?;
+            self.publish_pair(keys, peer, &content, created_at, reply_to, Wake::Peer, &seal).await?;
         let card = media_json.as_deref().filter(|_| content_type == repo::CT_CONTACT).and_then(|j| serde_json::from_str(j).ok());
         let line = match card {
             Some(card) => crate::view::card_line(&card),
             None => text.as_deref().map(|t| preview_of(t, format)).unwrap_or_else(|| format!("[{content_type}]")),
         };
-        repo::insert(
+        repo::insert_sealed(
             &self.store,
             &NewMessage {
                 id: id.clone(),
@@ -687,6 +1021,8 @@ impl DmService {
                 outbox_local_id: None,
                 media_json,
             },
+            // How its two copies were sealed, kept with the row.
+            seal.word(),
         )
         .await?;
         chats::touch(&self.store, &chat.id, created_at, Some(&line), false).await?;
@@ -748,8 +1084,9 @@ impl DmService {
         content: String,
         target: &str,
         created_at: i64,
+        seal: &SealTo,
     ) -> Result<()> {
-        repo::insert(
+        repo::insert_sealed(
             &self.store,
             &NewMessage {
                 id: id.into(),
@@ -768,6 +1105,7 @@ impl DmService {
                 outbox_local_id: None,
                 media_json: None,
             },
+            seal.word(),
         )
         .await?;
         Ok(())
@@ -801,13 +1139,15 @@ impl DmService {
             return Err(MessengerError::Invalid("only text messages and captions can be edited".into()));
         }
         let content = Envelope::edit(message_id, text).with_format(format).with_kb(kb.as_ref()).encode();
+        let seal = self.seal_for_message(keys, &peer).await?;
         let created_at = self.next_created_at(&row.chat_id).await?;
         // The peer's phone told of the message; the correction is for the app.
         let (id, wire_id, to_peer, to_self) =
-            self.publish_pair(keys, &peer, &content, created_at, None, Wake::Nobody).await?;
-        self.insert_hidden(keys, &row.chat_id, &id, &wire_id, repo::CT_EDIT, content, message_id, created_at).await?;
-        repo::set_text(&self.store, message_id, text, format, created_at).await?;
-        self.edit_keyboard(message_id, kb).await?;
+            self.publish_pair(keys, &peer, &content, created_at, None, Wake::Nobody, &seal).await?;
+        self.insert_hidden(keys, &row.chat_id, &id, &wire_id, repo::CT_EDIT, content, message_id, created_at, &seal).await?;
+        self.apply_edit(message_id, text, format, created_at, kb).await?;
+        // The words the message shows now travelled as this edit did.
+        repo::note_seal(&self.store, message_id, seal.word()).await?;
         chats::recompute_last(&self.store, &row.chat_id).await?;
         let message = self.message(message_id).await?.ok_or_else(|| MessengerError::Storage("message vanished".into()))?;
         Ok(Prepared { message, tracking_id: id, to_peer, to_self, followups: vec![], followups_first: false, became_contact: false, events: vec![], expiring: false })
@@ -817,10 +1157,11 @@ impl DmService {
     pub async fn prepare_delete(&self, keys: &Keys, message_id: &str) -> Result<Prepared> {
         let (row, peer) = self.own_target(keys, message_id).await?;
         let content = Envelope::delete(message_id).encode();
+        let seal = self.seal_for_message(keys, &peer).await?;
         let created_at = self.next_created_at(&row.chat_id).await?;
         let (id, wire_id, to_peer, to_self) =
-            self.publish_pair(keys, &peer, &content, created_at, None, Wake::Nobody).await?;
-        self.insert_hidden(keys, &row.chat_id, &id, &wire_id, repo::CT_DELETE, content, message_id, created_at).await?;
+            self.publish_pair(keys, &peer, &content, created_at, None, Wake::Nobody, &seal).await?;
+        self.insert_hidden(keys, &row.chat_id, &id, &wire_id, repo::CT_DELETE, content, message_id, created_at, &seal).await?;
         repo::mark_deleted(&self.store, message_id, created_at).await?;
         chats::recompute_last(&self.store, &row.chat_id).await?;
         let message = self.message(message_id).await?.ok_or_else(|| MessengerError::Storage("message vanished".into()))?;
@@ -897,7 +1238,53 @@ impl DmService {
         }
     }
 
+    /// A wrap of a chat as the ingress opened it, applied in the turn of
+    /// the writers of the relations (`Self::in_turn`).
     pub async fn apply_inbound(&self, msg: DmInbound, ctx: &Context) -> Result<Vec<Effect>> {
+        self.in_turn(self.apply_inbound_in_turn(msg, ctx)).await
+    }
+
+    /// How the wrap that brought `msg` is kept with its row
+    /// (`messenger_store::messages`, `seal`). A rumor read again from the
+    /// archive says nothing of its wrap. The copy of my own message that
+    /// another device of mine sent me says how that copy went, not the
+    /// peer's: a hybrid one leaves the message unknown, a NIP-44 one makes
+    /// it classical.
+    fn seal_of(msg: &DmInbound, from_me: bool) -> &'static str {
+        match (&msg.envelope.source, msg.hybrid) {
+            (EventSource::Archive, _) => repo::SEAL_UNKNOWN,
+            (_, false) => repo::SEAL_CLASSICAL,
+            (_, true) if from_me => repo::SEAL_UNKNOWN,
+            (_, true) => repo::SEAL_HYBRID,
+        }
+    }
+
+    /// [`Self::apply_message`], and the word of the mark of the chat when
+    /// what the peer's newest message says of its wrap changed with it
+    /// ([`UI_EVENT_PQ_PEER_SEAL`]): the first one under NIP-44 after
+    /// hybrid ones or none, the first hybrid one after that.
+    async fn apply_inbound_in_turn(&self, msg: DmInbound, ctx: &Context) -> Result<Vec<Effect>> {
+        let watched = msg.rumor_kind != KIND_OWN_RUMOR
+            && msg.rumor_kind != KIND_PEER_NOTE_RUMOR
+            && msg.sender != ctx.my_pubkey
+            && Self::seal_of(&msg, false) != repo::SEAL_UNKNOWN;
+        if !watched {
+            return self.apply_message(msg, ctx).await;
+        }
+        let (me, peer) = (ctx.my_pubkey.clone(), msg.sender.clone());
+        let before = self.peer_classical(&me, &peer).await?;
+        let mut effects = self.apply_message(msg, ctx).await?;
+        let after = self.peer_classical(&me, &peer).await?;
+        if before != after {
+            effects.push(Effect::Emit(UiEvent {
+                name: UI_EVENT_PQ_PEER_SEAL.into(),
+                payload: serde_json::json!({ "peer": peer.as_hex(), "classical": after }),
+            }));
+        }
+        Ok(effects)
+    }
+
+    async fn apply_message(&self, msg: DmInbound, ctx: &Context) -> Result<Vec<Effect>> {
         let me = &ctx.my_pubkey;
         let from_me = &msg.sender == me;
         // Of a key the network bans nothing is taken: no message, no
@@ -1046,7 +1433,8 @@ impl DmService {
             }
         }
 
-        let inserted = repo::insert(
+        let seal = Self::seal_of(&msg, from_me);
+        let inserted = repo::insert_sealed(
             &self.store,
             &NewMessage {
                 id: id.clone(),
@@ -1067,10 +1455,23 @@ impl DmService {
                 outbox_local_id: None,
                 media_json,
             },
+            seal,
         )
         .await?;
 
         if !inserted {
+            // Another wrap of a message held: its words travelled as this
+            // one did too. A copy under NIP-44 makes the row classical; a
+            // hybrid one names a row nothing was known of (history from
+            // the archive whose wrap a relay brings now).
+            let resealed = match repo::get(&self.store, &id).await? {
+                Some(row) if row.chat_id == chat_id && row.sender_pubkey == msg.sender.as_hex() => {
+                    repo::note_seal(&self.store, &id, seal).await?.then_some(row)
+                }
+                _ => None,
+            };
+            let resealed: Vec<Effect> =
+                resealed.filter(|r| !r.is_hidden).map(|row| Effect::Emit(updated(&row.chat_id, &id))).into_iter().collect();
             // A copy of a row whose landing never happened (the process was
             // killed between the two writes): the row is there, the chat
             // has no word of it. This copy lands it, once: after it the
@@ -1090,6 +1491,7 @@ impl DmService {
                             at: row.created_at,
                             from_me,
                             historical,
+                            waited: messenger_core::inbound::waited(),
                         })
                         .await;
                 }
@@ -1109,7 +1511,7 @@ impl DmService {
                     }
                 }
             }
-            return Ok(vec![]);
+            return Ok(resealed);
         }
         // Old news to the peer (history on a new login): no receipt, ever.
         if !from_me && !hidden && msg.created_at.secs() < self.clock.now().secs() - crate::notes::RECEIPT_WINDOW_SECS {
@@ -1149,6 +1551,7 @@ impl DmService {
                 at: msg.created_at.secs(),
                 from_me,
                 historical,
+                waited: messenger_core::inbound::waited(),
             })
             .await?,
         );
@@ -1194,7 +1597,7 @@ impl DmService {
     /// preview, the event and the notification. For a message as it comes
     /// and for a held one the gate lets through later, alike.
     async fn land(&self, l: Landing<'_>) -> Result<Vec<Effect>> {
-        let Landing { chat_id, peer, id, envelope, content_type, text, card_line, sender, at, from_me, historical } = l;
+        let Landing { chat_id, peer, id, envelope, content_type, text, card_line, sender, at, from_me, historical, waited } = l;
         let mut effects = Vec::new();
         // Edits or a delete that overtook this message on the wire. A text
         // of the peer is judged as an edit coming now (`apply_change`): the
@@ -1210,12 +1613,13 @@ impl DmService {
                     let t = edit.as_ref().and_then(text_of);
                     if let Some(t) = t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t.len() <= MAX_TEXT_BYTES) {
                         if from_me || self.edit_allowed(peer, &t, format).await? {
-                            repo::set_text(&self.store, id, &t, format, p.created_at).await?;
                             let kb = match &edit {
                                 Some(e) => self.kb_to_keep(e, sender, from_me).await?,
                                 None => None,
                             };
-                            self.edit_keyboard(id, kb).await?;
+                            self.apply_edit(id, &t, format, p.created_at, kb).await?;
+                            // As the edit that overtook it came (its own row keeps how).
+                            repo::note_seal(&self.store, id, &p.seal).await?;
                         }
                     }
                 }
@@ -1237,7 +1641,16 @@ impl DmService {
         };
         let live_incoming = !from_me && !historical;
         let floor = self.unread_floor.load(Ordering::SeqCst);
-        let counts_unread = !from_me && !hidden_before && (live_incoming || (floor >= 0 && at >= floor));
+        // A message whose wrap waited for the secret of the account was
+        // never shown, however old its date and whatever the device was
+        // doing then: not read, as one that comes now. It rings nothing
+        // (it is history below); the round that opened it tells how many
+        // landed (`pq.opened`).
+        let late = waited && !from_me && !hidden_before;
+        let counts_unread = !from_me && !hidden_before && (live_incoming || waited || (floor >= 0 && at >= floor));
+        if late {
+            messenger_core::inbound::waited_landed();
+        }
         chats::ensure_dm(&self.store, peer.key.as_hex(), peer.server()).await?;
         chats::touch(&self.store, chat_id, at, Some(&line), counts_unread).await?;
         chats::recompute_last(&self.store, chat_id).await?;
@@ -1303,6 +1716,7 @@ impl DmService {
             at: row.created_at,
             from_me: false,
             historical: !live,
+            waited: false,
         })
         .await
     }
@@ -1346,10 +1760,12 @@ impl DmService {
                 if !from_me && !self.edit_allowed(peer, &t, format).await? {
                     return Ok(vec![]);
                 }
-                repo::set_text(&self.store, target, &t, format, at).await?;
-                // The buttons go with the edit: replaced, or taken away
-                // when it has none; my press is forgotten.
-                self.edit_keyboard(target, kb).await?;
+                // The buttons go with the edit, in the same write:
+                // replaced, or taken away when it has none; my press is
+                // forgotten.
+                self.apply_edit(target, &t, format, at, kb).await?;
+                // The words the message shows now travelled as the edit did.
+                repo::note_seal(&self.store, target, Self::seal_of(msg, from_me)).await?;
             }
             // A card of the bot is not a message its sender takes back: the
             // bot never does, and whoever holds its key would silence the
@@ -1488,6 +1904,12 @@ mod tests {
 
         /// As it comes by the relay `url`.
         async fn receive_by(&self, event: &WireEvent, url: &str, via_sync: bool) -> Vec<Effect> {
+            self.receive_wrapped(event, url, via_sync, false).await
+        }
+
+        /// As it comes by the relay `url`, its wrap told as the ingress
+        /// tells it (`hybrid`).
+        async fn receive_wrapped(&self, event: &WireEvent, url: &str, via_sync: bool, hybrid: bool) -> Vec<Effect> {
             let ev: Event = serde_json::from_value(event.json.clone()).unwrap();
             let u = UnwrappedGift::from_gift_wrap(&self.keys, &ev).expect("addressed to this party");
             let mut rumor = u.rumor.clone();
@@ -1525,6 +1947,7 @@ mod tests {
                     .filter_map(|s| EventId::parse(s))
                     .next(),
                 rumor_kind: rumor.kind.as_u16(),
+                hybrid,
             };
             self.dm.apply_inbound(msg, &self.ctx()).await.unwrap()
         }
@@ -1944,6 +2367,43 @@ mod tests {
         assert_eq!(bob.dm.open_chat(&alice.pk()).await.unwrap().unread, 1, "only the missed one");
     }
 
+    /// A message whose wrap waited for the post-quantum secret of the
+    /// account and opens only now was never shown: it is not read yet,
+    /// however old its date and whatever the floor, and rings nothing; the
+    /// round that opened it hears how many landed. My own copy, and the
+    /// same message without the wait, count as before.
+    #[tokio::test]
+    async fn a_message_whose_wrap_waited_lands_as_not_read_and_silent() {
+        use messenger_core::inbound::as_waited;
+        use std::sync::atomic::AtomicU64;
+        let alice = Party::new().await;
+        let mut bob = Party::new().await;
+        bob.session_started_at = 1_000_000;
+        let landed = Arc::new(AtomicU64::new(0));
+        // No floor at all (a database restored), then one after the message.
+        let first = wrap(&alice.keys, bob.pk(), &Envelope::text("sealed long ago").encode(), 900_000, None).unwrap();
+        let fx = as_waited(landed.clone(), bob.receive_from(&first.to_peer, true)).await;
+        assert_eq!(names(&fx), vec!["dm.message"], "no notification");
+        assert_eq!(bob.dm.open_chat(&alice.pk()).await.unwrap().unread, 1);
+        bob.dm.set_unread_floor(999_500);
+        let second = wrap(&alice.keys, bob.pk(), &Envelope::text("and before the floor").encode(), 900_100, None).unwrap();
+        as_waited(landed.clone(), bob.receive_from(&second.to_peer, true)).await;
+        assert_eq!(bob.dm.open_chat(&alice.pk()).await.unwrap().unread, 2);
+        assert_eq!(landed.load(Ordering::SeqCst), 2);
+        // The same wrap again is a copy: nothing more.
+        as_waited(landed.clone(), bob.receive_from(&second.to_peer, true)).await;
+        assert_eq!((bob.dm.open_chat(&alice.pk()).await.unwrap().unread, landed.load(Ordering::SeqCst)), (2, 2));
+        // What I wrote on another device is read by who wrote it.
+        let mine = wrap(&bob.keys, alice.pk(), &Envelope::text("my own, late").encode(), 900_200, None).unwrap();
+        as_waited(landed.clone(), bob.receive_from(mine.to_self.as_ref().unwrap(), true)).await;
+        assert_eq!(landed.load(Ordering::SeqCst), 2);
+        // History that did not wait counts by the floor, as ever.
+        let old = wrap(&alice.keys, bob.pk(), &Envelope::text("plain history").encode(), 900_300, None).unwrap();
+        bob.receive_from(&old.to_peer, true).await;
+        assert_eq!(bob.dm.open_chat(&alice.pk()).await.unwrap().unread, 0, "my own message read the chat, and old history adds nothing");
+        assert!(!messenger_core::inbound::waited());
+    }
+
     // ─── Stage 5b: the relationship matrix in motion ────────────────────────
 
     use crate::relationship::Action;
@@ -1995,6 +2455,86 @@ mod tests {
             MessengerError::Invalid(s) => s,
             other => other.to_string(),
         }
+    }
+
+    /// A directory that holds the first question for a key of anybody but
+    /// me until it is let go (`go`), and says when it holds one
+    /// (`entered`): an action of mine stopped at the seal of its signal,
+    /// between its read of the relation and its write.
+    struct Stalling {
+        kept: crate::pq::Kept,
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::pq::PqDirectory for Stalling {
+        async fn key_of(&self, me: &PubKey, whom: &PubKey, server: Option<&str>, ask: crate::pq::Ask) -> Result<Option<messenger_giftwrap::KemPublicKey>> {
+            if whom != me && self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
+            crate::pq::PqDirectory::key_of(&self.kept, me, whom, server, ask).await
+        }
+    }
+
+    /// The peer's accept that lands while an action of mine is between its
+    /// read of the relation and its write is not lost: the writers of a
+    /// relation take turns (`DmService::in_turn`), so the accept is
+    /// applied after the action and the chat is open on my side, as it is
+    /// on the peer's. Before, the action wrote back the relation it had
+    /// read, without the accept, and my side stayed «request sent» for
+    /// good (private::tests::a_link_with_the_card_of_its_server_leads_there
+    /// of the runtime, red about once in ten runs).
+    #[tokio::test]
+    async fn an_accept_that_lands_during_an_action_of_mine_is_kept() {
+        use std::sync::atomic::AtomicBool;
+        let alice = gated().await;
+        let bob = gated().await;
+        let p = alice.dm.prepare_text(&alice.keys, &bob.pk(), "hello, may I?", None).await.unwrap();
+        bob.receive(&peer_event(&p)).await;
+        for w in for_peer(&p.followups) {
+            bob.receive(&w).await;
+        }
+        let acc = bob.dm.act(&bob.keys, &alice.pk(), Action::Accept).await.unwrap();
+        let accept = for_peer(&acc.outbounds);
+        assert_eq!(accept.len(), 1);
+        assert_eq!(mode(&alice, &bob).await, "request_sent");
+
+        let stall = Arc::new(Stalling {
+            kept: crate::pq::Kept(alice.dm.store().clone()),
+            armed: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        alice.dm.set_pq(stall.clone());
+        let landed = AtomicBool::new(false);
+        // My action (a request told at once, as opening the chat of a card
+        // sends it): held at the seal of its accept.
+        let bob_pk = bob.pk();
+        let act = alice.dm.request_told(&alice.keys, &bob_pk);
+        let arrive = async {
+            stall.entered.notified().await;
+            let receive = async {
+                let fx = alice.receive(&accept[0]).await;
+                landed.store(true, Ordering::SeqCst);
+                fx
+            };
+            // The action goes on once the accept has landed, or once the
+            // accept can only wait for the turn the action holds.
+            let release = async {
+                while !(landed.load(Ordering::SeqCst) || alice.dm.relations_turn.try_lock().is_err()) {
+                    tokio::task::yield_now().await;
+                }
+                stall.go.notify_one();
+            };
+            tokio::join!(receive, release).0
+        };
+        let (acted, _) = tokio::join!(act, arrive);
+        acted.unwrap();
+        assert_eq!(mode(&alice, &bob).await, "full_chat", "the accept of the peer stands");
+        assert_eq!(mode(&bob, &alice).await, "full_chat");
     }
 
     /// Alice and Bob in a mutual chat.
@@ -4486,6 +5026,29 @@ mod tests {
         k.public_key().to_hex()
     }
 
+    /// A note of the module `cloud` from a contact tells the module the
+    /// wrap it came in (R2 of task 5б): the trusted device keeps it beside
+    /// the share. Without it every share read as classical.
+    #[tokio::test]
+    async fn a_note_of_the_module_cloud_tells_the_wrap_it_came_in() {
+        let (alice, bob) = mutual().await;
+        alice.contacts.add(&alice.pk(), bob.pk().as_hex(), None).await.unwrap();
+        let share = Envelope::new("recovery.share").with("share", "AQID");
+        for hybrid in [true, false] {
+            let fx = alice.receive_wrapped(&receipt(&bob, &alice, &share), "wss://r.example", false, hybrid).await;
+            let payloads: Vec<&serde_json::Value> = fx
+                .iter()
+                .filter_map(|e| match e {
+                    Effect::Emit(u) if u.name == crate::notes::UI_EVENT_CLOUD_NOTE => Some(&u.payload),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(payloads.len(), 1, "{fx:?}");
+            assert_eq!(payloads[0]["t"], "recovery.share");
+            assert_eq!(payloads[0]["hybrid"], serde_json::Value::Bool(hybrid), "{}", payloads[0]);
+        }
+    }
+
     #[tokio::test]
     async fn a_presence_key_is_taken_with_its_proof_from_anyone_not_blocked() {
         let (alice, bob) = mutual().await;
@@ -4700,6 +5263,43 @@ mod tests {
         assert_eq!(desktop.dm.presence_state().await.unwrap(), state(4, 2_000, true));
         desktop.dm.presence_devices_unsure().await.unwrap();
         assert_eq!(desktop.dm.presence_devices_owed().await.unwrap(), Some(state(4, 2_000, true)), "a new session");
+    }
+
+    /// internal/messenger-wire.md §8, «Ключи при защите»: the form of the
+    /// key of an epoch goes with the note that won it, and an account
+    /// without the protection never writes it.
+    #[tokio::test]
+    async fn the_form_of_the_key_goes_with_the_note_that_won_the_epoch() {
+        use crate::own::{PresenceState, KEY_PRESENCE_GEN};
+        let desktop = Party::new().await;
+        let now = desktop.clock.now().secs();
+        let gen = |dm: &DmService| {
+            let dm = dm.clone();
+            async move { dm.presence_gen().await.unwrap() }
+        };
+        // Without the protection: the notes and the settings of before.
+        desktop.receive(&own_note(&desktop.keys, &Envelope::own_presence(1, 1_000, true), now)).await;
+        let moved = desktop.dm.rotate_presence_in(true, None).await.unwrap();
+        assert_eq!(desktop.dm.presence_note(&moved).await.unwrap(), moved.note(), "byte for byte");
+        assert_eq!(messenger_store::settings::get(desktop.dm.store(), KEY_PRESENCE_GEN).await.unwrap(), None);
+
+        // A holder's note that wins carries its generation here.
+        let s = desktop.dm.presence_state().await.unwrap();
+        desktop.receive(&own_note(&desktop.keys, &Envelope::own_presence(s.epoch + 1, s.since + 10, true).with("g", 3), now)).await;
+        assert_eq!(gen(&desktop.dm).await, Some(3));
+        let s = desktop.dm.presence_state().await.unwrap();
+        assert_eq!(desktop.dm.presence_note(&s).await.unwrap().fields.get("g").and_then(|v| v.as_u64()), Some(3));
+        // A note that loses, or the same again without `g`, leaves it.
+        desktop.receive(&own_note(&desktop.keys, &Envelope::own_presence(s.epoch, s.since, true), now)).await;
+        desktop.receive(&own_note(&desktop.keys, &Envelope::own_presence(s.epoch - 1, s.since + 99, true), now)).await;
+        assert_eq!(gen(&desktop.dm).await, Some(3));
+        // The same epoch begun later by a classical device: its form.
+        desktop.receive(&own_note(&desktop.keys, &Envelope::own_presence(s.epoch, s.since + 1, true), now)).await;
+        assert_eq!(gen(&desktop.dm).await, None);
+        // This device's own move writes its own.
+        let moved: PresenceState = desktop.dm.rotate_presence_in(true, Some(4)).await.unwrap();
+        assert_eq!(gen(&desktop.dm).await, Some(4));
+        assert_eq!(desktop.dm.presence_note(&moved).await.unwrap(), moved.note().with("g", 4));
     }
 
     // ─── Contact cards ──────────────────────────────────────────────────────
@@ -5726,4 +6326,6 @@ mod tests {
     mod ui_prefs;
     /// The buttons of a bot (platform-spec §9.7).
     mod keyboards;
+    /// The word of the relays before a wrap that carries words.
+    mod word;
 }

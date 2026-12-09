@@ -194,6 +194,40 @@ pub(crate) async fn use_veydan_offline(rt: &MessengerRuntime) {
     rt.servers_use_veydan().await.unwrap();
 }
 
+/// For the tests: the servers of Veydan, with a manifest that names
+/// `urls` as the relays of every region (signed by a project key of the
+/// test, newer than the embedded one).
+#[cfg(test)]
+pub(crate) async fn use_veydan_on(rt: &MessengerRuntime, urls: &[&str]) {
+    use messenger_transport::{Manifest, EMBEDDED_MANIFEST_JSON};
+    struct Serves(String);
+    #[async_trait::async_trait]
+    impl ManifestFetcher for Serves {
+        async fn fetch(&self, _: &str) -> Result<String> {
+            Ok(self.0.clone())
+        }
+    }
+    let project = nostr::key::Keys::generate();
+    let mut m = Manifest::parse_content(EMBEDDED_MANIFEST_JSON).unwrap();
+    m.serial += 1;
+    let first = m.relays[0].clone();
+    m.relays = urls
+        .iter()
+        .enumerate()
+        .map(|(i, url)| {
+            let mut r = first.clone();
+            r.id = format!("test-{i}");
+            r.url = (*url).to_string();
+            r.regions = vec![messenger_transport::manifest::REGION_ANY.to_string()];
+            r.auth = None;
+            r
+        })
+        .collect();
+    let body = m.sign(&project).unwrap();
+    rt.set_manifest_remote(ManifestRemote { fetcher: Arc::new(Serves(body)), urls: vec!["https://example.test/m.json".into()], pinned: project.public_key().to_hex() });
+    rt.servers_use_veydan().await.unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

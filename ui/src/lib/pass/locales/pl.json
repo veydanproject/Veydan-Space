@@ -74,8 +74,6 @@
     "pw_field_totp_none": "Brak",
     "pw_field_tags": "Tagi",
     "pw_btn_generate": "Generuj",
-    "pw_btn_reveal": "Pokaż",
-    "pw_btn_hide": "Ukryj",
     "pw_autohide_in": "Ukryje się za {n} s",
     "pw_delete_confirm": "Usunąć hasło „{name}”?",
     "pw_discard_confirm": "Odrzucić zmiany?",

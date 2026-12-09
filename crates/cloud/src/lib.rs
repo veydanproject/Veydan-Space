@@ -15,7 +15,8 @@
 //! shell (`veydan_shell::seams`), never through the messenger's crate or
 //! tables, and offers its client of Veydan Cloud, [`CloudApi`], the same
 //! way. It keeps no tables: the account it knows lives in the box `cloud`
-//! of the lock (`account`). The client is [`HttpCloud`] over the seams
+//! of the lock (`account`), and the course of a re-creation of the sync
+//! vault its one table (`recreate`). The client is [`HttpCloud`] over the seams
 //! `Http` and `Signer` of the messenger; a product without them gets
 //! [`Unconfigured`].
 
@@ -23,6 +24,7 @@
 mod command_futures;
 pub mod account;
 pub mod activate;
+pub mod anew;
 pub mod api;
 pub mod cancel;
 pub mod delete;
@@ -31,16 +33,21 @@ pub mod escrow;
 mod fake;
 pub mod link;
 pub mod nip98;
+pub mod overwritten;
 pub mod recovery;
+pub mod recreate;
 pub mod reissue;
 pub mod request;
 pub mod restore;
+mod second_wrap;
 pub mod social;
+pub mod statement;
 #[cfg(test)]
 mod social_tests;
 mod status;
 pub mod sync;
 pub mod trustee;
+pub mod vault;
 pub mod weblogin;
 
 pub use api::{CloudApi, HttpCloud, Unconfigured};
@@ -62,6 +69,8 @@ pub fn module() -> Module {
     Module {
         switch: Switch::Follows(FOLLOWS),
         start: Some(sync::start),
+        // The course of a re-creation of the sync vault (`recreate`).
+        schema: Some(recreate::SCHEMA),
         ..veydan_shell::module! {
             id: "cloud",
             setup: setup,
@@ -78,7 +87,17 @@ pub fn module() -> Module {
                 delete::cloud_delete_account,
                 recovery::cloud_recovery_key_show_once,
                 recovery::cloud_recovery_key_reissue,
+                recovery::cloud_recovery_key_confirm,
+                recovery::cloud_recovery_key_cancel,
                 recovery::cloud_recovery_status,
+                recovery::cloud_recovery_take_secret,
+                vault::cloud_vault_status,
+                recreate::cloud_vault_move_start,
+                recreate::cloud_vault_move_cancel,
+                recreate::cloud_vault_old_build_gone,
+                anew::cloud_vault_start_anew,
+                anew::cloud_vault_start_anew_undo,
+                anew::cloud_vault_start_anew_delete_old,
                 recovery::cloud_restore_peek,
                 recovery::cloud_restore_with_words,
                 link::cloud_link_start,
@@ -99,6 +118,7 @@ pub fn module() -> Module {
                 request::cloud_recover_poll,
                 request::cloud_recover_peek,
                 request::cloud_recover_finish,
+                request::cloud_recover_unlock,
                 request::cloud_recover_cancel,
                 cancel::cloud_recovery_alerts,
                 cancel::cloud_recovery_cancel,
@@ -129,6 +149,11 @@ fn setup(app: &mut tauri::App) -> SetupResult {
     account::start_daily(app.handle().clone());
     delete::listen_cards(app.handle().clone());
     recovery::watch(app.handle().clone());
+    // The sync vault under the passphrase v2: looked at when the binding
+    // or the secret of the account changes.
+    vault::watch(app.handle().clone());
+    // A re-creation of the vault goes on where it stood (14.3).
+    recreate::watch(app.handle().clone());
     // The vault of this device for a link: what A sends, how B enters.
     let vault: Arc<dyn link::VaultEntry> = Arc::new(recovery::AppVault::new(app.handle().clone()));
     veydan_shell::seams::provide(app.handle(), vault);
@@ -193,7 +218,17 @@ mod tests {
                 "cloud_delete_account",
                 "cloud_recovery_key_show_once",
                 "cloud_recovery_key_reissue",
+                "cloud_recovery_key_confirm",
+                "cloud_recovery_key_cancel",
                 "cloud_recovery_status",
+                "cloud_recovery_take_secret",
+                "cloud_vault_status",
+                "cloud_vault_move_start",
+                "cloud_vault_move_cancel",
+                "cloud_vault_old_build_gone",
+                "cloud_vault_start_anew",
+                "cloud_vault_start_anew_undo",
+                "cloud_vault_start_anew_delete_old",
                 "cloud_restore_peek",
                 "cloud_restore_with_words",
                 "cloud_link_start",
@@ -214,6 +249,7 @@ mod tests {
                 "cloud_recover_poll",
                 "cloud_recover_peek",
                 "cloud_recover_finish",
+                "cloud_recover_unlock",
                 "cloud_recover_cancel",
                 "cloud_recovery_alerts",
                 "cloud_recovery_cancel",
@@ -227,8 +263,10 @@ mod tests {
                 "cloud_web_sessions_revoke",
             ]
         );
-        // No tables, nothing synced; the box `cloud` is not a key user.
-        assert!(module.schema.is_none() && module.sync.is_none() && module.key_user.is_none());
+        // One table of its own, the course of a re-creation of the sync
+        // vault; nothing synced; the box `cloud` is not a key user.
+        assert_eq!(module.schema.map(|s| s.module), Some("cloud"));
+        assert!(module.sync.is_none() && module.key_user.is_none());
         assert!(module.demo.is_none() && module.backup.is_none() && module.tray.is_none());
     }
 

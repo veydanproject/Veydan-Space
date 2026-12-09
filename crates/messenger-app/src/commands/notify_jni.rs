@@ -10,7 +10,9 @@
 //! gateway, `describe` for every push about a message. They must count on
 //! nothing of the app's: not its state, not its async runtime, not its
 //! crypto provider. They open what they need themselves and close it
-//! before they return.
+//! before they return; the provider of the process, the app's own
+//! (`client_tls::install_default`: the hybrid post-quantum key exchange
+//! first), is installed unless the app, up in this process, did it.
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::jstring;
@@ -75,6 +77,8 @@ pub extern "system" fn Java_net_veydan_push_Core_unseal<'l>(
 }
 
 fn unseal(data_dir: PathBuf, bundle: &[u8], push: &str) -> String {
+    client_tls::install_default();
+    tls_checked();
     let bundle = match bundle {
         [] => None,
         bytes => match KeyBundle::from_json(bytes) {
@@ -101,11 +105,21 @@ fn unseal(data_dir: PathBuf, bundle: &[u8], push: &str) -> String {
     out
 }
 
+/// The default TLS provider of the push process, after the install: said
+/// once a process, checked in a debug build.
+fn tls_checked() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("{}", client_tls::default_line("push handler")));
+    debug_assert!(client_tls::default_is_hybrid_first(), "the default TLS provider of the process offers X25519MLKEM768 first");
+}
+
 fn error(message: impl std::fmt::Display) -> String {
     serde_json::json!({ "outcome": "error", "error": message.to_string() }).to_string()
 }
 
 fn run(data_dir: PathBuf, bundle: &[u8], push: &str) -> String {
+    client_tls::install_default();
+    tls_checked();
     // No bytes: the handler has no keys, and only the chat is looked up.
     let bundle = match bundle {
         [] => None,

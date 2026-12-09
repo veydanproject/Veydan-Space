@@ -16,6 +16,7 @@
   import { onMount } from 'svelte';
   import { t, locale } from '$lib/core/i18n';
   import { api } from '$lib/core/api';
+  import { formatError } from '$lib/core/utils';
   import { asCloudError, webApi } from '$lib/cloud/api';
   import { deleteReady, emptyDeleteForm, errorKeyOf, type DeleteForm } from '$lib/cloud/account';
   import { CABINET_HOST, originLine, webConfirmOf } from '$lib/cloud/web';
@@ -65,7 +66,8 @@
       if (refusal.code === 'not_found') error = $t('cloud_web_confirm_not_found');
       else {
         const key = errorKeyOf(refusal.code);
-        error = key ? $t(key) : refusal.message || refusal.code;
+        // The wait of the lock after wrong secrets: its message is the seconds its words are filled with.
+        error = refusal.code === 'lock_wait' ? formatError(refusal) : key ? $t(key) : refusal.message || refusal.code;
       }
     }
   }

@@ -74,8 +74,6 @@
     "pw_field_totp_none": "なし",
     "pw_field_tags": "タグ",
     "pw_btn_generate": "生成",
-    "pw_btn_reveal": "表示",
-    "pw_btn_hide": "非表示",
     "pw_autohide_in": "{n} 秒後に非表示",
     "pw_delete_confirm": "パスワード「{name}」を削除しますか？",
     "pw_discard_confirm": "変更を破棄しますか？",

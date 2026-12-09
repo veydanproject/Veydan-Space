@@ -1,0 +1,33 @@
+{
+  "note": "Golden set of the passphrase v2 of the Veydan Cloud sync vault (internal/cloud-recovery.md 14.2). Fixed inputs: the account and the secret of recovery-v2.json. k_cl is the output of the passphrase v1 (HKDF-SHA256 of the nsec, salt veydan-cloud, info sync-vault-passphrase/1), k_pq the label vault/1 of the account secret (HKDF-SHA256 of it, salt veydan-pq); okm = HKDF-SHA256(salt veydan-vault-pass/2, ikm k_pq || k_cl, info 0x02 || npub || generation (u32, big-endian) || vault id (16 bytes)); the passphrase is its base64. Changes only with a version of the construction. Recomputed by other code: python3 crates/recovery/golden/check-openssl.py",
+  "version": 2,
+  "inputs": {
+    "nsec_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "pqs_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "npub_hex": "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+    "vault_id": "000102030405060708090a0b0c0d0e0f"
+  },
+  "k_cl_hex": "0767f0ebb1dd14d253daf025909f50d7d8c5a9cd85d95de2519178b828271272",
+  "k_pq_hex": "03a5e789f9cc91d60bad4bc3aaa7ad9f08074dc2dceb023cd7c3d0342ea71d63",
+  "passphrase_v1": "B2fw67HdFNJT2vAlkJ9Q19jFqc2F2V3iUZF4uCgnEnI=",
+  "vectors": [
+    {
+      "generation": 1,
+      "info_hex": "0224653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00000001000102030405060708090a0b0c0d0e0f",
+      "okm_hex": "1d610f526e882b2abeac675fc8be48fa61ffe90715e0a2c66d4bcea17460a2bf",
+      "passphrase": "HWEPUm6IKyq+rGdfyL5I+mH/6QcV4KLGbUvOoXRgor8="
+    },
+    {
+      "generation": 2,
+      "info_hex": "0224653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00000002000102030405060708090a0b0c0d0e0f",
+      "okm_hex": "bde2665fe10a6c253c7419bb0c6de28fbf98648a3556d68834cb85269c0ae358",
+      "passphrase": "veJmX+EKbCU8dBm7DG3ij7+YZIo1VtaINMuFJpwK41g="
+    },
+    {
+      "generation": 65536,
+      "info_hex": "0224653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c00010000000102030405060708090a0b0c0d0e0f",
+      "okm_hex": "e15762431b2164a7a262152f2181b399cac2d3b6d3d63fbbbaf7e4cd995b704d",
+      "passphrase": "4VdiQxshZKeiYhUvIYGzmcrC07bT1j+7uvfkzZlbcE0="
+    }
+  ]
+}

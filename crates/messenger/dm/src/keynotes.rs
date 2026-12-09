@@ -17,14 +17,21 @@
 //! - [`deletion`]: a NIP-09 request signed by the key of the events;
 //! - [`open_wrap`]: a wrap opened with a key that is not the identity.
 //!
+//! The wraps are sealed and opened by `messenger_giftwrap`, as every wrap
+//! of the messenger is. A note to a temporary key is a NIP-44 wrap unless
+//! that key came with a one-time post-quantum key of its own
+//! ([`wrap_note_to_key_sealed`], [`open_wrap_with`]: decision D16 of
+//! internal/pq-plan.md, used by the linking of devices from task 2д-2 on);
+//! a note to my own devices is sealed to the key of my account when the
+//! caller knows one.
+//!
 //! Nothing here talks to a relay.
 
 use crate::pushtags;
 use messenger_core::envelope::{Envelope, KIND_LINK_CODE, KIND_OWN_RUMOR, KIND_PEER_NOTE_RUMOR};
 use messenger_core::outbound::WireEvent;
 use messenger_core::{EventId, MessengerError, PubKey, Result};
-use nostr::nips::nip44;
-use nostr::nips::nip59::{GiftWrapSealBuilder, UnwrappedGift};
+use messenger_giftwrap::KemPublicKey;
 use nostr::prelude::*;
 
 /// A wrap and the key that signed its outside: only that key may ask the
@@ -56,44 +63,58 @@ fn public(key: &PubKey) -> Result<PublicKey> {
 }
 
 /// The gift wrap of `rumor` to `receiver`, sealed by `keys`, its outside
-/// signed by `wrapper` at `created_at` with `outside` tags.
+/// signed by `wrapper` at `created_at` with `outside` tags; hybrid when
+/// `kem`, the post-quantum key of the receiver, is given.
 fn gift(
     keys: &Keys,
     receiver: PublicKey,
+    kem: Option<&KemPublicKey>,
     rumor: UnsignedEvent,
     wrapper: &Keys,
     created_at: i64,
     outside: Vec<Tag>,
 ) -> Result<WireEvent> {
-    let seal = GiftWrapSealBuilder::new(rumor, receiver)
-        .finalize(keys)
-        .map_err(crypto)?;
-    let content = nip44::encrypt(
-        wrapper.secret_key(),
-        &receiver,
-        seal.as_json(),
-        nip44::Version::V2,
-    )
-    .map_err(crypto)?;
+    let seal = messenger_giftwrap::seal_of(keys, &receiver, rumor).map_err(crate::wrap::sealing)?;
     let mut tags = outside;
     tags.push(Tag::public_key(receiver));
-    wire(
-        EventBuilder::new(Kind::GiftWrap, content)
-            .tags(tags)
-            .custom_created_at(at(created_at))
-            .finalize(wrapper)
-            .map_err(crypto)?,
-    )
+    wire(messenger_giftwrap::outer(wrapper, &receiver, kem, &seal, Kind::GiftWrap, tags, at(created_at)).map_err(crate::wrap::sealing)?)
 }
 
 /// A note to the key `to` (rumor kind 30079, sealed by `keys`): quiet on the
 /// outside (`silent`), no copy to myself, forgotten by the relays at
 /// `expiration` (NIP-40). The outer key is returned with the wrap. The
 /// wrap is stamped with the real time: the relay sees when it came anyway,
-/// and T is a key of one procedure.
+/// and T is a key of one procedure. A NIP-44 wrap: nothing is known of a
+/// post-quantum key of `to` (see [`wrap_note_to_key_sealed`]).
 pub fn wrap_note_to_key(
     keys: &Keys,
     to: &PubKey,
+    content: &str,
+    created_at: i64,
+    expiration: i64,
+) -> Result<KeptWrap> {
+    note_to_key(keys, to, None, content, created_at, expiration)
+}
+
+/// [`wrap_note_to_key`] under the hybrid seal: to the key `to` and to
+/// `kem`, the one-time ML-KEM-768 key its holder showed beside it (the
+/// code event of a device link, decision D16). What the note carries is
+/// then closed to whoever finds the secret of `to` alone.
+pub fn wrap_note_to_key_sealed(
+    keys: &Keys,
+    to: &PubKey,
+    kem: &KemPublicKey,
+    content: &str,
+    created_at: i64,
+    expiration: i64,
+) -> Result<KeptWrap> {
+    note_to_key(keys, to, Some(kem), content, created_at, expiration)
+}
+
+fn note_to_key(
+    keys: &Keys,
+    to: &PubKey,
+    kem: Option<&KemPublicKey>,
     content: &str,
     created_at: i64,
     expiration: i64,
@@ -106,28 +127,23 @@ pub fn wrap_note_to_key(
     rumor.ensure_id();
     let wrapper = Keys::generate();
     let outside = vec![pushtags::silent_tag()?, Tag::expiration(at(expiration))];
-    let wrap = gift(keys, receiver, rumor, &wrapper, created_at, outside)?;
+    let wrap = gift(keys, receiver, kem, rumor, &wrapper, created_at, outside)?;
     Ok(KeptWrap { wrap, wrapper })
 }
 
 /// A note to my own devices (rumor kind 30078 sealed and wrapped to my key,
 /// `silent`) whose wrap carries the real time: the device that waits for it
-/// asks the relays from a few minutes back.
-pub fn wrap_own_now(keys: &Keys, content: &str, created_at: i64) -> Result<WireEvent> {
+/// asks the relays from a few minutes back. `kem`: the post-quantum key of
+/// my account as this device knows it (`DmService::seal_to_me`), to which
+/// the wrap is sealed then; `None`: none known, a NIP-44 wrap.
+pub fn wrap_own_now(keys: &Keys, kem: Option<&KemPublicKey>, content: &str, created_at: i64) -> Result<WireEvent> {
     let me = keys.public_key();
     let mut rumor = EventBuilder::new(Kind::from(KIND_OWN_RUMOR), content)
         .tag(Tag::public_key(me))
         .custom_created_at(at(created_at))
         .finalize_unsigned(me);
     rumor.ensure_id();
-    gift(
-        keys,
-        me,
-        rumor,
-        &Keys::generate(),
-        created_at,
-        vec![pushtags::silent_tag()?],
-    )
+    gift(keys, me, kem, rumor, &Keys::generate(), created_at, vec![pushtags::silent_tag()?])
 }
 
 /// The open event of a typed link code: kind 30078 signed by T, `d` the hex
@@ -188,13 +204,20 @@ pub struct KeyNote {
 
 /// A gift wrap opened with `keys`: a note (rumor kind 30079, or 30078 sealed
 /// by `keys` itself) whose author is the signer of its seal and whose
-/// content is an envelope. Anything else is `None`.
+/// content is an envelope. Anything else is `None`, a hybrid wrap among
+/// it: see [`open_wrap_with`].
 pub fn open_wrap(keys: &Keys, event: &Event) -> Option<KeyNote> {
-    let opened = UnwrappedGift::from_gift_wrap(keys, event).ok()?;
+    open_wrap_with(keys, None, event)
+}
+
+/// [`open_wrap`] with `kem`, the post-quantum key the holder of `keys`
+/// keeps beside them: the one-time key of a device link (D16), or the keys
+/// of the account when `keys` is the identity (`messenger_giftwrap::Kems`:
+/// the key of its secret, then those of the secrets it replaced). A hybrid
+/// wrap opens with them and with nothing else; a NIP-44 wrap opens as it did.
+pub fn open_wrap_with<'a>(keys: &Keys, kem: impl Into<messenger_giftwrap::Kems<'a>>, event: &Event) -> Option<KeyNote> {
+    let opened = messenger_giftwrap::open(keys, kem, event).ok()?;
     let rumor = opened.rumor;
-    if rumor.pubkey != opened.sender {
-        return None;
-    }
     let kind = rumor.kind.as_u16();
     let own = kind == KIND_OWN_RUMOR && opened.sender == keys.public_key();
     if kind != KIND_PEER_NOTE_RUMOR && !own {
@@ -219,6 +242,7 @@ pub fn open_wrap(keys: &Keys, event: &Event) -> Option<KeyNote> {
 mod tests {
     use super::*;
     use messenger_core::envelope::{T_DEVICE_LINK, T_DEVICE_LINK_DONE};
+    use messenger_giftwrap::KemSecret;
 
     fn pk(k: &Keys) -> PubKey {
         PubKey::parse(&k.public_key().to_hex()).unwrap()
@@ -269,7 +293,7 @@ mod tests {
         let content = Envelope::new(T_DEVICE_LINK_DONE)
             .with("t_pub", "ab".repeat(32))
             .encode();
-        let w = event(&wrap_own_now(&me, &content, 1_791_000_123).unwrap());
+        let w = event(&wrap_own_now(&me, None, &content, 1_791_000_123).unwrap());
         assert_eq!(w.created_at.as_secs(), 1_791_000_123);
         assert_eq!(tag(&w, "p"), Some(me.public_key().to_hex().as_str()));
         let note = open_wrap(&me, &w).expect("mine");
@@ -285,6 +309,7 @@ mod tests {
         let forged = gift(
             &stranger,
             me.public_key(),
+            None,
             rumor,
             &Keys::generate(),
             1,
@@ -308,11 +333,11 @@ mod tests {
         };
         let honest = rumor(None).compute_id();
         let zeros = nostr::event::EventId::from_hex(&"0".repeat(64)).unwrap();
-        let forged = gift(&a, t.public_key(), rumor(Some(zeros)), &Keys::generate(), 1, vec![]).unwrap();
+        let forged = gift(&a, t.public_key(), None, rumor(Some(zeros)), &Keys::generate(), 1, vec![]).unwrap();
         assert!(open_wrap(&t, &event(&forged)).is_none(), "an id of zeros is not the hash");
         // Without an id, or with its own hash, the note opens under its hash.
         for id in [None, Some(honest)] {
-            let w = gift(&a, t.public_key(), rumor(id), &Keys::generate(), 1, vec![]).unwrap();
+            let w = gift(&a, t.public_key(), None, rumor(id), &Keys::generate(), 1, vec![]).unwrap();
             assert_eq!(open_wrap(&t, &event(&w)).expect("opens").rumor_id, honest.to_hex());
         }
     }
@@ -326,7 +351,7 @@ mod tests {
         let rumor = EventBuilder::new(Kind::PrivateDirectMessage, Envelope::text("hi").encode())
             .tag(Tag::public_key(t.public_key()))
             .finalize_unsigned(a.public_key());
-        let dm = gift(&a, t.public_key(), rumor, &Keys::generate(), 1, vec![]).unwrap();
+        let dm = gift(&a, t.public_key(), None, rumor, &Keys::generate(), 1, vec![]).unwrap();
         assert!(open_wrap(&t, &event(&dm)).is_none());
     }
 
@@ -351,5 +376,53 @@ mod tests {
         assert_eq!(tag(&del, "e"), Some(code.id.to_hex().as_str()));
         assert_eq!(tag(&del, "k"), Some("30078"));
         assert!(deletion(&t, &[], 1059, 1).is_err());
+    }
+
+    fn kem_of(byte: u8) -> KemSecret {
+        veydan_pq::AccountSecret::from_bytes([byte; 32]).kem()
+    }
+
+    /// Decision D16: a note to a temporary key that showed a one-time
+    /// post-quantum key beside it opens with the two together, and with
+    /// the temporary key alone it does not.
+    #[test]
+    fn a_note_sealed_to_a_one_time_key_opens_with_that_key_and_t_together() {
+        let (old, t) = (Keys::generate(), Keys::generate());
+        let (once, other) = (kem_of(7), kem_of(8));
+        let content = Envelope::new(T_DEVICE_LINK).with("blob", "AgID").encode();
+        let kept = wrap_note_to_key_sealed(&old, &pk(&t), once.public_key(), &content, 1_791_000_000, 1_791_000_600).unwrap();
+        let wrap = event(&kept.wrap);
+        assert!(messenger_giftwrap::is_hybrid(&wrap.content));
+        // The outside is the one of the NIP-44 note: the kept key, the
+        // real time, quiet, expiring.
+        assert_eq!((wrap.kind, wrap.pubkey), (Kind::GiftWrap, kept.wrapper.public_key()));
+        assert_eq!(wrap.created_at.as_secs(), 1_791_000_000);
+        assert_eq!(tag(&wrap, "p"), Some(t.public_key().to_hex().as_str()));
+        assert_eq!(tag(&wrap, "expiration"), Some("1791000600"));
+        assert_eq!(tag(&wrap, "silent"), Some("1"));
+
+        assert!(open_wrap(&t, &wrap).is_none(), "T alone, as the code hash would give it");
+        assert!(open_wrap_with(&t, Some(&other), &wrap).is_none(), "another one-time key");
+        assert!(open_wrap_with(&Keys::generate(), Some(&once), &wrap).is_none(), "the one-time key without T");
+        let note = open_wrap_with(&t, Some(&once), &wrap).expect("both");
+        assert_eq!((note.rumor_kind, note.from.clone()), (KIND_PEER_NOTE_RUMOR, pk(&old)));
+        assert_eq!(note.envelope.str_field("blob"), Some("AgID"));
+        // A NIP-44 note still opens, with or without a key beside T.
+        let plain = event(&wrap_note_to_key(&old, &pk(&t), &content, 1_791_000_000, 1_791_000_600).unwrap().wrap);
+        assert!(!messenger_giftwrap::is_hybrid(&plain.content));
+        assert!(open_wrap_with(&t, Some(&once), &plain).is_some() && open_wrap(&t, &plain).is_some());
+    }
+
+    #[test]
+    fn an_own_note_is_sealed_to_the_key_of_my_account_when_one_is_given() {
+        let me = Keys::generate();
+        let mine = kem_of(3);
+        let content = Envelope::new(T_DEVICE_LINK_DONE).with("t_pub", "ab".repeat(32)).encode();
+        let w = event(&wrap_own_now(&me, Some(mine.public_key()), &content, 1_791_000_123).unwrap());
+        assert!(messenger_giftwrap::is_hybrid(&w.content));
+        assert_eq!(w.created_at.as_secs(), 1_791_000_123);
+        assert!(open_wrap(&me, &w).is_none(), "a device of mine without the secret");
+        let note = open_wrap_with(&me, Some(&mine), &w).expect("a device of mine with it");
+        assert_eq!((note.rumor_kind, note.envelope.t.as_str()), (KIND_OWN_RUMOR, T_DEVICE_LINK_DONE));
     }
 }
