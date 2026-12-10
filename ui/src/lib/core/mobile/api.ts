@@ -69,7 +69,7 @@ export const api = {
     setConfig: (cfg: SyncConfig) => shared.sync.setConfig(cfg),
     probe: () => shared.sync.probe(),
     createVault: (passphrase: string) => shared.sync.createVault(passphrase),
-    joinVault: (passphrase: string) => shared.sync.joinVault(passphrase),
+    joinVault: (passphrase: string, acceptV1: string | null = null) => shared.sync.joinVault(passphrase, acceptV1),
     leave: () => shared.sync.leave(),
     changeStorage: (cfg: SyncConfig) => shared.sync.changeStorage(cfg),
     status: () => shared.sync.status(),

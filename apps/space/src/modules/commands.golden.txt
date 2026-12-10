@@ -585,6 +585,7 @@ sync_run_now shell all
 sync_set_config shell all
 sync_status shell all
 sync_trigger shell all
+sync_unsynced_counts shell all
 tor_builtin_bridges tor desktop
 tor_download tor desktop
 tor_download_cancel tor desktop

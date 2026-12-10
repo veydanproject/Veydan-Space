@@ -26,7 +26,7 @@ use messenger_runtime::pqaccount::{self, PqAdopted, PqEnabled, PqMark, PqStatus}
 use messenger_runtime::{PqKeyChange, PqState};
 use messenger_runtime::Identity;
 use serde::Serialize;
-use veydan_core::{AppError, CmdResult};
+use veydan_core::{AppError, CmdResult, Core};
 
 use super::{map_err, MessengerState};
 
@@ -63,6 +63,16 @@ pub struct PqStatusView {
     /// `MessengerRuntime::pq_pending`: hybrid wraps to me this device
     /// could not open yet.
     pub pending: u64,
+    /// What the other devices of the account say, in their cards in the
+    /// sync vault, of the copies of the secret they made: the greatest
+    /// generation the key backups they issued carried, and the one the
+    /// escrow of the twelve words they wrote carries
+    /// (`veydan_sync_host::devices::account_copies`; 0 is «without the
+    /// secret», null «none told»). A device the account was brought to
+    /// knows of the copies made before it came by these alone (F2 of the
+    /// QA of 2026-12-10).
+    pub backup_elsewhere: Option<u32>,
+    pub escrow_elsewhere: Option<u32>,
 }
 
 /// The state of this device (`off`, `ready`, `unpublished`,
@@ -81,7 +91,9 @@ pub struct PqStatusView {
 /// secret», null «none known»), whether each lacks the secret the account
 /// has now (`backup_predates`, `escrow_predates`), why the escrow is
 /// written without it on purpose (`escrow_withheld`: `shares`,
-/// `shares_unknown`), and how many wraps wait. `pq.copies`
+/// `shares_unknown`), what the other devices of the account say of the
+/// copies they made (`backup_elsewhere`, `escrow_elsewhere`), and how many
+/// wraps wait. `pq.copies`
 /// (`{backup_generation, escrow_generation}`) says that one of the two
 /// copies changed: read again. The screen reads it before
 /// a logout and before a reset of the lock: both take the secret off this
@@ -89,11 +101,20 @@ pub struct PqStatusView {
 /// afterwards is another confirmed device, the twelve words or the key
 /// backup, each only if it carries the secret of now.
 #[tauri::command]
-pub async fn messenger_pq_status(messenger: tauri::State<'_, MessengerState>) -> CmdResult<PqStatusView> {
+pub async fn messenger_pq_status(
+    messenger: tauri::State<'_, MessengerState>,
+    core: tauri::State<'_, Core>,
+) -> CmdResult<PqStatusView> {
     let rt = messenger.runtime()?;
     let status = rt.pq_status().await.map_err(map_err)?;
     let pending = rt.pq_pending().await.map_err(map_err)?;
-    Ok(PqStatusView { status, pending })
+    let elsewhere = veydan_sync_host::devices::account_copies(&core.db).await;
+    Ok(PqStatusView {
+        status,
+        pending,
+        backup_elsewhere: elsewhere.backup,
+        escrow_elsewhere: elsewhere.escrow,
+    })
 }
 
 /// The mark «protected» of the chat with `peer` (64 hex): `{protected,

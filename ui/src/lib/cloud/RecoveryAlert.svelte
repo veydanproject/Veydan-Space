@@ -17,7 +17,7 @@
   import Icon from '$lib/core/Icon.svelte';
   import { dateOf } from '$lib/cloud/account';
   import { cardsOnScreen } from '$lib/cloud/onScreen.svelte';
-  import { alertsStore, socialErrorKey } from '$lib/cloud/social.svelte';
+  import { alertsStore, foldAlerts, socialErrorKey } from '$lib/cloud/social.svelte';
 
   let stop: (() => void) | null = null;
   onMount(() => {
@@ -27,15 +27,16 @@
   onDestroy(() => stop?.());
 
   /** «Открыть восстановление»: the part of the page of the cloud; on that page already, it is scrolled to. */
-  function openRecovery(id: string) {
-    void alertsStore.dismiss(id);
+  function openRecovery(ids: string[]) {
+    void alertsStore.dismissAll(ids);
     const there = page.url.pathname === '/cloud' ? document.getElementById('recovery-key') : null;
     if (there) there.scrollIntoView({ block: 'center', behavior: 'smooth' });
     else void goto('/cloud?section=recovery-key');
   }
 
-  /** The alerts to show: one whose card is open in the chat of the bot right now is said there. */
-  const alerts = $derived(alertsStore.alerts.filter((a) => !cardsOnScreen.has(a.id, a.request_id)));
+  /** The alerts to show: one whose card is open in the chat of the bot right now is said there; a read of the escrow by this device itself is no warning here. */
+  // Identical notices are one banner (D9).
+  const alerts = $derived(foldAlerts(alertsStore.warnings.filter((a) => !cardsOnScreen.has(a.id, a.request_id))));
 
   const errorText = $derived.by(() => {
     const key = socialErrorKey(alertsStore.error);
@@ -54,7 +55,7 @@
     </div>
   </div>
 {/if}
-{#each alerts as card (card.id)}
+{#each alerts as { alert: card, ids } (ids[0])}
   <div class="banner" class:danger={card.t === 'recovery.requested'} class:warn={card.t === 'recovery.escrow_read'} class:ok={card.t === 'recovery.restored'} role="alert">
     <span class="mark"><Icon name={card.t === 'recovery.restored' ? 'check' : 'alert-triangle'} size={16} /></span>
     <div class="body">
@@ -70,11 +71,11 @@
             {$t('cloud_alert_not_me')}
           </button>
         {:else if card.t === 'recovery.escrow_read'}
-          <button class="btn btn-ghost btn-sm" type="button" onclick={() => openRecovery(card.id)}>
+          <button class="btn btn-ghost btn-sm" type="button" onclick={() => openRecovery(ids)}>
             {$t('cloud_alert_open_recovery')}
           </button>
         {/if}
-        <button class="btn btn-ghost btn-sm" type="button" onclick={() => alertsStore.dismiss(card.id)}>{$t('common_close')}</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick={() => alertsStore.dismissAll(ids)}>{$t('common_close')}</button>
       </div>
     </div>
   </div>

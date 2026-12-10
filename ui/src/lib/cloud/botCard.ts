@@ -83,6 +83,8 @@ export interface CardContext {
   account: { plan: string; until: number | null } | null;
   /** What this run did to the sign-ins and sessions of the web cabinet (`WebStore`). */
   web?: { denied: Record<string, CloudWebState>; ended: Record<string, true> };
+  /** The card tells of a read of the escrow this device made itself — a restore by the 12 words here (`AlertsStore.ownRead`). */
+  ownRead?: boolean;
 }
 
 type Tr = (key: TranslationKey, vars?: Record<string, string>) => string;
@@ -177,6 +179,8 @@ export function cardView(card: KnownCard, ctx: CardContext, t: Tr): CardView {
       return view;
     }
     case 'recovery.escrow_read':
+      // This device restored itself with the words: what happened, not a warning (QA 2026-12-10, F6).
+      if (ctx.ownRead) return { icon: 'circle-check', tone: 'ok', text: t('cloud_alert_escrow_read_own'), note: null, action: null, until: null };
       return {
         icon: 'alert-triangle', tone: 'warn', text: t('cloud_alert_escrow_read'), note: null,
         action: { id: 'recovery', label: t('cloud_alert_open_recovery') }, until: null,

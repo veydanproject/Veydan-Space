@@ -193,6 +193,10 @@ impl PqAccount for PqSeam {
         Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.backup_generation) })
     }
 
+    fn escrow_generation(&self) -> SeamFuture<'_, Option<u32>> {
+        Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.escrow_generation) })
+    }
+
     fn hold_enabling(&self) -> Box<dyn std::any::Any + Send + Sync> {
         match self.runtime() {
             Ok(rt) => Box::new(rt.pq_auto_hold()),

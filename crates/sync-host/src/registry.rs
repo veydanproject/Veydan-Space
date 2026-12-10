@@ -359,6 +359,27 @@ pub trait Handler: Send + Sync {
         Ok(())
     }
 
+    /// Another account signs on this device than the one whose data it
+    /// holds (`crate::switch`, platform-spec 9.9): every item of the
+    /// handler goes from this device — synced, changed or made here since
+    /// the last sync alike: nothing of the account before may reach the
+    /// vault of another one (the owner, 2026-12-10). An item that cannot go
+    /// now is counted in `kept`, and the switch waits for it. Runs with the
+    /// slot of the cycle held, before the leave. The default removes
+    /// nothing: a handler whose items are not on the device.
+    async fn forget(&self, _host: &Host<'_>, _core: &Core) -> CmdResult<Forgot> {
+        Ok(Forgot::default())
+    }
+
+    /// How many of its items on this device no vault holds as they stand:
+    /// made here and never synced, or changed since the last sync — what
+    /// another account signing here would take from the device and nothing
+    /// could bring back (`crate::switch::unsynced_counts`). Read only.
+    /// `None`, the default: the handler does not tell.
+    async fn unsynced(&self, _host: &Host<'_>, _core: &Core) -> CmdResult<Option<usize>> {
+        Ok(None)
+    }
+
     /// The storage lost the chunks of this device's log after `newest`
     /// (`state::forget_pushed_after`): the states of what `device` pushed
     /// after it forget the push, so the next collect publishes it again.
@@ -370,6 +391,23 @@ pub trait Handler: Send + Sync {
         _newest: Option<&Hlc>,
     ) -> CmdResult<()> {
         Ok(())
+    }
+}
+
+/// What [`Handler::forget`] or the forget of the rows did: how many items
+/// of the account before went from the device and how many could not go
+/// now (in use, refused by their owner, a failure): the switch waits for
+/// those.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Forgot {
+    pub removed: usize,
+    pub kept: usize,
+}
+
+impl std::ops::AddAssign for Forgot {
+    fn add_assign(&mut self, other: Self) {
+        self.removed += other.removed;
+        self.kept += other.kept;
     }
 }
 
@@ -525,6 +563,9 @@ pub struct Registry {
     tables: Vec<Table>,
     handlers: Vec<HandlerEntry>,
     settings: Vec<(&'static str, &'static str)>,
+    /// The setting keys of those that are a preference of the device
+    /// ([`Registry::device_setting`]).
+    device_settings: Vec<&'static str>,
     status: StatusParts,
     owner: &'static str,
     plan: Option<&'static Plan>,
@@ -538,6 +579,7 @@ impl Registry {
             tables: Vec::new(),
             handlers: Vec::new(),
             settings: Vec::new(),
+            device_settings: Vec::new(),
             status: StatusParts::default(),
             owner: SYSTEM,
             plan: None,
@@ -608,6 +650,22 @@ impl Registry {
             );
         }
         self.settings.push((key, self.owner));
+    }
+
+    /// [`Registry::setting`] of a preference of the device (the language,
+    /// the tray): at a switch of the account it stays on the device, and
+    /// the vault of the next account gets it only when it changes there
+    /// (`crate::switch`, platform-spec 9.9). Every other setting key is of
+    /// the account and goes with its data.
+    pub fn device_setting(&mut self, key: &'static str) {
+        self.setting(key);
+        self.device_settings.push(key);
+    }
+
+    /// Whether the setting `key` is a preference of the device
+    /// ([`Registry::device_setting`]).
+    pub fn is_device_setting(&self, key: &str) -> bool {
+        self.device_settings.contains(&key)
     }
 
     /// The notes in conflict, for `sync_status`.
@@ -870,6 +928,17 @@ impl Registry {
             entry.handler.successor(tx, moved).await?;
         }
         Ok(())
+    }
+
+    /// Every handler forgets the items of the account before
+    /// ([`Handler::forget`]), the last registered first: a handler comes
+    /// after those whose items it refers to.
+    pub async fn forget(&self, host: &Host<'_>, core: &Core) -> CmdResult<Forgot> {
+        let mut forgot = Forgot::default();
+        for entry in self.handlers.iter().rev() {
+            forgot += entry.handler.forget(host, core).await?;
+        }
+        Ok(forgot)
     }
 
     /// Every handler forgets what `device` pushed after `newest`.

@@ -8,6 +8,7 @@
 import type { TranslationKey } from '$lib/core/i18n';
 import { accessWordKey } from '$lib/cloud/accessWords';
 import { sentenceKey } from '$lib/cloud/vaultWords';
+import { SWITCHING, whileSwitching } from '$lib/core/sync/accountSwitch';
 import { asCloudError, cloudApi, type CloudError, type CloudRecoveryInfo, type CloudRecoveryKeyIssued, type CloudRecoveryKeyStatus } from '$lib/cloud/api';
 
 /**
@@ -30,10 +31,14 @@ export type IssueResult = { shown: CloudRecoveryKeyIssued } | { anew: CloudError
  *
  * `again`: the call shows words that wait once more (`wordsAgain` of the status the row was drawn from). It is
  * refused with `reissue_not_prepared` when they wait no more: the row was behind, and the status is read again.
+ *
+ * Another key signed in here and the sync of the device is still moving to the vault of its account: the words
+ * would name the vault of the account before, so the call waits for the sync and is made again (platform-spec 9.9).
  */
 export async function issueWords(what: 'setup' | 'reissue', current: string | null, anyway: boolean, again: string | null = null): Promise<IssueResult> {
   try {
-    return { shown: what === 'setup' ? await cloudApi.recoveryKeyShowOnce(current, anyway, again) : await cloudApi.recoveryKeyReissue(current, anyway, again) };
+    const shown = await whileSwitching(() => (what === 'setup' ? cloudApi.recoveryKeyShowOnce(current, anyway, again) : cloudApi.recoveryKeyReissue(current, anyway, again)));
+    return { shown };
   } catch (e) {
     const refusal = asCloudError(e);
     if (!anyway && asksAnew(refusal)) return { anew: refusal };
@@ -48,12 +53,13 @@ export function wordsAgain(status: CloudRecoveryKeyStatus | null): string | null
 
 /**
  * The row of the key says «issued on another device» before any call: nothing of the key is on
- * this device while vcloud says the recovery is configured (KA1-02), or the device learnt that
- * its words were replaced elsewhere.
+ * this device while vcloud says the recovery is configured (KA1-02), or another device of the
+ * account says in its card that it wrote the words (`words_elsewhere`, F2 of the QA of
+ * 2026-12-10), or the device learnt that its words were replaced elsewhere.
  */
 export function keyElsewhere(status: CloudRecoveryKeyStatus | null, recovery: CloudRecoveryInfo | null): boolean {
   if (!status) return false;
-  return (!status.issued && recovery?.configured === true) || status.replaced_elsewhere === true;
+  return (!status.issued && (recovery?.configured === true || status.words_elsewhere === true)) || status.replaced_elsewhere === true;
 }
 
 /**
@@ -175,6 +181,23 @@ export function wordsActions(way: ConfirmedWay | null, final: boolean): { cancel
   return { cancel: !final, anew: way === 'anew', show: way !== 'anew' && way !== 'unsettled', secret: way !== 'anew' && way !== 'unsettled' };
 }
 
+/** What is said of the words in force on this device: the key, and the date they were issued here when they were. */
+export interface WordsHereLine {
+  key: 'cloud_recovery_issued' | 'cloud_recovery_restored_here' | 'cloud_recovery_in_force';
+  date: number | null;
+}
+
+/**
+ * What the last step of the first start and the screen of the protection say of the words in force on this device
+ * (N3 of the second QA of 2026-12-10): when they were issued here, the date; on a device a restore by the 12 words
+ * brought the account to in this run, that it was restored by the words in force and they stay valid; else that the
+ * words in force are here and stay valid. Never «issued on this device», which words read here were not.
+ */
+export function wordsHereLine(status: CloudRecoveryKeyStatus | null, restoredHere: boolean): WordsHereLine {
+  if (status?.words_issued_at) return { key: 'cloud_recovery_issued', date: status.words_issued_at };
+  return { key: restoredHere ? 'cloud_recovery_restored_here' : 'cloud_recovery_in_force', date: null };
+}
+
 /** The words of a refusal of the module, by its code (cloud-api.md §12). */
 export function recoveryRefusal(e: CloudError, tr: (key: TranslationKey) => string): string {
   switch (e.code) {
@@ -207,6 +230,8 @@ export function recoveryRefusal(e: CloudError, tr: (key: TranslationKey) => stri
       return tr('cloud_w_pq_unsettled_words');
     case 'no_sync_vault':
       return tr('cloud_recovery_no_vault');
+    case SWITCHING:
+      return tr('cloud_recovery_switching');
     default: {
       // Every word of the module has a sentence; one nobody wrote is the module's own text, never a bare code.
       return tr(accessWordKey(e.code) ?? sentenceKey(e.code));

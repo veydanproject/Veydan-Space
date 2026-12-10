@@ -3106,4 +3106,72 @@ mod tests {
         assert!(!lock.recovery_held().await.unwrap());
         db.close().await;
     }
+
+    /// The key row of the lock, its id and its lock hash.
+    async fn row_of(db: &Pool<Sqlite>) -> Option<(String, Option<String>)> {
+        sqlx::query_as("SELECT vault_id, lock_hash FROM password_vault").fetch_optional(db).await.unwrap()
+    }
+
+    /// Another account signs on the device (platform-spec 9.9): the lock of
+    /// the account before goes without its secret, the key row gives way
+    /// to a fresh key with no lock, and what the boxes keep — the key of
+    /// the account of now among it — is read under that key. The wrong
+    /// secrets counted, the session, the second wrap and the replaced keys
+    /// go with the lock; a closed lock refuses, nothing touched, until it
+    /// is opened.
+    #[tokio::test]
+    async fn the_lock_of_an_account_that_left_goes_and_the_boxes_stay_readable() {
+        let (db, _dir) = pool().await;
+        let (_now, time) = testing::clock(1_000);
+        let lock = Lock::new(db.clone()).with_clock(time);
+        lock.open_default().await.unwrap();
+        let words = lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.unwrap();
+        assert!(words.is_some());
+        lock.secret_box("messenger").put("identity.nsec", b"the key of now").await.unwrap();
+        let (before, hash) = row_of(&db).await.unwrap();
+        assert!(hash.is_some());
+        lock.lock();
+        assert!(lock.unlock("0000").await.is_err());
+
+        assert_eq!(lock.release().await.unwrap_err(), Error::VaultLocked, "closed: nothing goes unread");
+        assert_eq!(row_of(&db).await.unwrap().0, before);
+        assert!(lock.status().await.enabled);
+
+        assert!(lock.unlock(PIN).await.unwrap());
+        let mut events = lock.subscribe();
+        assert!(lock.release().await.unwrap());
+        assert_eq!(drain(&mut events), [Event::Reset]);
+        let (after, hash) = row_of(&db).await.unwrap();
+        assert_ne!(after, before, "a fresh key: nothing of the key before is left");
+        assert_eq!(hash, None);
+        let status = lock.status().await;
+        assert!(!status.enabled && !status.locked && !status.has_recovery && !status.secrets_unread);
+        assert_eq!(status.vault, "ok");
+        assert_eq!(lock.failures(Scope::Lock).await, 0);
+        let kept = lock.secret_box("messenger").get("identity.nsec").await.unwrap().unwrap();
+        assert_eq!(kept.as_slice(), b"the key of now");
+        assert!(vault::read_setting(&db, vault::REPLACED_KEYS).await.unwrap().is_none());
+        assert!(!lock.is_locked().await, "no lock: the vault is open");
+
+        // A lock opened over the same data file after a restart reads it.
+        let again = Lock::new(db.clone());
+        again.open_default().await.unwrap();
+        assert!(!again.is_locked().await);
+        let kept = again.secret_box("messenger").get("identity.nsec").await.unwrap().unwrap();
+        assert_eq!(kept.as_slice(), b"the key of now");
+        db.close().await;
+    }
+
+    /// A device whose lock was never set and that has no key row: the
+    /// release changes nothing on disk.
+    #[tokio::test]
+    async fn a_release_without_a_key_row_writes_none() {
+        let (db, _dir) = pool().await;
+        let lock = Lock::new(db.clone());
+        lock.open_default().await.unwrap();
+        assert!(!lock.release().await.unwrap());
+        assert!(row_of(&db).await.is_none());
+        assert!(!lock.status().await.enabled);
+        db.close().await;
+    }
 }

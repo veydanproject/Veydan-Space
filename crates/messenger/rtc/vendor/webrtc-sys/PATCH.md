@@ -312,7 +312,17 @@ suite, group, role), logs one line per transport
 (`Veydan DTLS: version=0xfefc cipher=0x1301 group=0x11ec (X25519MLKEM768)
 role=client`) and records it in a table of the process by the local ICE
 ufrag of the transport (from the local description, by the mid of each
-transceiver). Every renegotiation that ends in `stable` while the
+transceiver). `connected` can reach the signaling thread before the
+transport's `Information()` has the handshake: in the task of the network
+thread that ends it, the internal transport tells the transport of SRTP
+first, whose answer posts the state of the connection, and the
+`DtlsTransport` of the API after, which only then updates what it tells.
+A transport without a TLS version at `connected` is therefore asked again
+on the network thread (a blocking call, which waits for that task to end),
+so the table has it before the connection is told `connected`; read in
+between and never again, the DTLS of that end stayed unknown for the whole
+call (the answerer, 4 of 60 tests of `tests/pq_dtls.rs` on arm64 Linux,
+2026-12-10). Every renegotiation that ends in `stable` while the
 connection is up records it again quietly: an ICE restart changes the
 ufrag, not the DTLS. The destructor of the connection takes its entries out.
 The cxx function `dtls_info_by_ice_ufrag(&str) -> DtlsInfo` (a shared

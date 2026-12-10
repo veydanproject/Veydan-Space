@@ -8,8 +8,9 @@
 // password. The commands are the module's (`cloud_link_*`); the relays,
 // the keys and both wraps stay in Rust.
 
-import { call, mockCommand } from '$lib/core/api';
-import { asCloudError, VAULT_UNREACHABLE, type CloudError } from '$lib/cloud/api';
+import { api, call, mockCommand } from '$lib/core/api';
+import { registry } from '$lib/core/registry';
+import { asCloudError, OFFLINE_CODES, VAULT_UNREACHABLE, type CloudError } from '$lib/cloud/api';
 
 /** What the new device shows (`cloud_link_start`). */
 export interface LinkStart {
@@ -22,11 +23,15 @@ export interface LinkStart {
   expires_at: number;
 }
 
-/** Where the link of the new device is (`cloud_link_poll`). */
+/** What became of what this device sent to another one (`LinkPoll.sent`): its word that it took it, or none in time. */
+export type SentState = 'waiting' | 'taken' | 'unanswered';
+
+/** Where the link of the new device is (`cloud_link_poll`); `sent`: on the device that sent, what became of it. */
 export interface LinkPoll {
   state: 'idle' | 'waiting' | 'received' | 'expired';
   expires_at: number | null;
   npub: string | null;
+  sent?: SentState;
 }
 
 /** What the old device found behind the QR code or the words (`cloud_link_resolve`). */
@@ -130,6 +135,18 @@ export class NewDeviceLink {
   needsPassword = $state(false);
   /** The storage the other device uses is out of reach, or this device has a lock or a storage of its own: going on without it is offered. */
   vaultAway = $state(false);
+  /**
+   * Veydan Cloud was not reached while the account was taken (QA 2026-12-10, F5): nothing is gone, the same
+   * link goes again once the device is online — not a new code, not «without the storage».
+   */
+  offline = $state(false);
+  /**
+   * A take failed and this device still holds what came (`cloud_link_poll` says `received`): the same link goes
+   * again — never only a new code, which would end it and leave the other device waiting (QA 2026-12-10, N1).
+   */
+  held = $state(false);
+  /** The take under way (`receive`), for a page that comes back while it runs. */
+  private running: Promise<void> | null = null;
 
   /** A new code: the earlier one of this device ends. */
   async begin(): Promise<void> {
@@ -138,6 +155,8 @@ export class NewDeviceLink {
     this.done = null;
     this.needsPassword = false;
     this.vaultAway = false;
+    this.offline = false;
+    this.held = false;
     try {
       this.shown = await linkApi.start();
       this.phase = 'waiting';
@@ -165,14 +184,57 @@ export class NewDeviceLink {
   }
 
   /**
+   * The page of the link opens without a link of its own (QA 2026-12-10, N1). What this device holds already —
+   * an account or a confirmation that came and was not taken, while the page that showed the code went with
+   * the app's page — is taken now: a new code would end it, and the other device would wait for a word that
+   * never comes. Only otherwise a new code.
+   */
+  async open(): Promise<void> {
+    let state: LinkPoll['state'] | null = null;
+    try {
+      state = (await linkApi.poll()).state;
+    } catch {
+      // Not known: a new code, as before.
+    }
+    if (state === 'received') {
+      this.phase = 'received';
+      await this.receive(null);
+    } else {
+      await this.begin();
+    }
+  }
+
+  /**
+   * The page comes back after the gate of the lock (N1). The vault that came brought the lock of the account,
+   * which closed this device in the middle of the take, and the gate asked its password and opened it: the
+   * password this link would ask is given. A take under way is waited for; one that stopped at the lock goes
+   * again at once, and the device is in — or confirmed — with what it received, the other device told.
+   */
+  async resume(): Promise<void> {
+    if (this.running) await this.running;
+    if (this.phase === 'received' && this.needsPassword) await this.receive(null);
+  }
+
+  /**
    * The account taken over, with the storage of the other device set up
    * here; a closed lock asks for its password and a storage out of reach
    * offers to go on without it (`withoutVault`): both keep the link.
    */
-  async receive(password: string | null, withoutVault = false): Promise<void> {
+  receive(password: string | null, withoutVault = false): Promise<void> {
+    const run = this.take(password, withoutVault);
+    this.running = run;
+    void run.finally(() => {
+      if (this.running === run) this.running = null;
+    });
+    return run;
+  }
+
+  private async take(password: string | null, withoutVault: boolean): Promise<void> {
     this.phase = 'signing_in';
     this.error = null;
     this.vaultAway = false;
+    this.offline = false;
+    this.held = false;
     try {
       this.done = await linkApi.receive(password, withoutVault);
       this.shown = null;
@@ -186,6 +248,8 @@ export class NewDeviceLink {
         this.error = password === null ? null : error;
       } else {
         this.vaultAway = VAULT_REFUSALS.includes(error.code);
+        this.offline = OFFLINE_CODES.includes(error.code);
+        this.held = await stillHeld();
         this.error = error;
       }
       this.phase = 'received';
@@ -201,19 +265,108 @@ export class NewDeviceLink {
     this.shown = null;
     this.needsPassword = false;
     this.vaultAway = false;
+    this.offline = false;
+    this.held = false;
     this.error = null;
     this.phase = 'idle';
+  }
+}
+
+/** Whether this device still holds what came over a link, to be taken again. */
+async function stillHeld(): Promise<boolean> {
+  try {
+    return (await linkApi.poll()).state === 'received';
+  } catch {
+    return false;
+  }
+}
+
+/** The phases in which a link of the new device is under way: the page that goes in one of them keeps it for the gate of the lock. */
+const UNDER_WAY: readonly NewPhase[] = ['starting', 'waiting', 'received', 'signing_in'];
+
+/**
+ * The link of this device while the gate of the lock has its page away. The account that comes brings its lock,
+ * which closes this device in the middle of the link (as in a restore, QA 2026-12-10, F13), and the gate takes the
+ * page away: the page that comes back after the unlock goes on with the same link, and the link is not ended
+ * because the page went.
+ */
+let kept: NewDeviceLink | null = null;
+
+/** What the page of the link shows above it: a sign-in of a new device, or the confirmation of a device already signed in. */
+export const linkScreen = $state({ confirming: false });
+
+/** The link of the page: the one kept for it across the gate of the lock (`resumed`), or a new one. */
+export function linkOfPage(): { link: NewDeviceLink; resumed: boolean } {
+  const link = kept;
+  kept = null;
+  return link ? { link, resumed: true } : { link: new NewDeviceLink(), resumed: false };
+}
+
+/**
+ * The page of the link goes. Taken away where it stands — by the gate of the lock, or by anything else that builds
+ * the page again — with a link under way: kept for the page that comes back (`inPlace`: not left by a navigation of
+ * the person; QA 2026-12-10, N1: a page built again had started a new code over the account that came). A link that
+ * is done is kept the same way: the page that comes back says the device is in or confirmed, never a new code (round
+ * 3, N1b: the app locked on that page, and the unlock built it again with a session of its own). Left by the person:
+ * a link not done ends — the code goes from the relays, T is wiped.
+ */
+export function leavePage(link: NewDeviceLink, inPlace: boolean): void {
+  if (inPlace && (UNDER_WAY.includes(link.phase) || link.phase === 'done')) {
+    kept = link;
+    return;
+  }
+  if (link.phase !== 'done') void link.cancel();
+}
+
+/**
+ * «Open the chats» after a link: the page starts anew (the messenger reads its identity then) in place of the page
+ * of the link in the history, so «Back» does not open the link again with a new code (QA 2026-12-10, F3).
+ */
+export function openChatsAfterLink(at: Pick<Location, 'replace'> = window.location): void {
+  at.replace('/messenger');
+}
+
+/** The modules whose data a storage carries; a product without them (Chat) has nothing that waits for one. */
+const STORED: readonly string[] = ['notes', 'pass'];
+
+/**
+ * Whether the done page of a link or a restore says that notes and passwords wait for the storage: only in a
+ * product that has them, when the vault did not come with the account and this device is not bound to one already
+ * (QA 2026-12-10, D5: Chat said it, with neither and bound).
+ */
+export async function storageWaits(vaultJoined: boolean, has: (id: string) => boolean = (id) => registry.has(id)): Promise<boolean> {
+  if (vaultJoined || !STORED.some(has)) return false;
+  try {
+    return !(await api.sync.status()).joined;
+  } catch {
+    return true;
   }
 }
 
 /** The phases of the old device. */
 export type OldPhase = 'input' | 'resolving' | 'compare' | 'sending' | 'sent' | 'mismatch';
 
+/**
+ * How long the sending device waits for the other one's word before it says the other did not answer: the minute
+ * its screen promises, and a minute more for a slow storage or a lock to open there (QA 2026-12-10, D8). The
+ * backend says `unanswered` only when the wrap ends, up to ten minutes after it went.
+ */
+export const ANSWER_WAIT_MS = 120_000;
+
 /** The old device: «Добавить устройство». */
 export class OldDeviceLink {
   phase = $state<OldPhase>('input');
   target = $state<LinkTarget | null>(null);
   error = $state<CloudError | null>(null);
+  /**
+   * What became of what was sent (QA 2026-12-10, D8): the other device is said to be in only on its word
+   * (`taken`); a device closed in the middle of the link gives none, and the wrap ends `unanswered`.
+   */
+  sent = $state<SentState>('waiting');
+  /** When it went (`Date.now()`): the screen's own clock of the wait. */
+  private sentAt = 0;
+  /** The backend said its last word of it (`taken`, or `unanswered` when the wrap ended): nothing more to ask. */
+  private settled = false;
 
   /** The QR code or the 8 words lead to the new device. */
   async resolve(input: string): Promise<void> {
@@ -238,11 +391,35 @@ export class OldDeviceLink {
     this.phase = 'sending';
     try {
       await linkApi.approve(password);
+      this.sent = 'waiting';
+      this.sentAt = Date.now();
+      this.settled = false;
       this.phase = 'sent';
     } catch (e) {
       this.error = asCloudError(e);
       this.phase = 'compare';
     }
+  }
+
+  /**
+   * One look at what became of what was sent, until the backend says its last word. No word within
+   * `ANSWER_WAIT_MS`: the other device is said not to have answered (D8: the screen waited past three minutes
+   * for the end of the wrap) — and is still listened for, so a late word shows it took it.
+   */
+  async watch(): Promise<void> {
+    if (this.phase !== 'sent' || this.settled) return;
+    try {
+      const poll = await linkApi.poll();
+      if (this.phase !== 'sent') return;
+      if (poll.sent === 'taken' || poll.sent === 'unanswered') {
+        this.sent = poll.sent;
+        this.settled = true;
+        return;
+      }
+    } catch {
+      // Asked again at the next look.
+    }
+    if (this.sent === 'waiting' && Date.now() - this.sentAt >= ANSWER_WAIT_MS) this.sent = 'unanswered';
   }
 
   /** «Не совпадает»: nothing goes, the link ends. */
@@ -260,6 +437,8 @@ export class OldDeviceLink {
     if (this.phase === 'sent') {
       this.target = null;
       this.error = null;
+      this.sent = 'waiting';
+      this.settled = false;
     } else {
       await this.end();
     }

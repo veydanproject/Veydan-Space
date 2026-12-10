@@ -20,7 +20,7 @@ use crate::{edits, emit_progress, gc, join, progress_pct, state, Host, RunningGu
 use crate::{SyncManager, EVENT_STATUS};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, Manager};
 use veydan_core::{settings, AppError, CmdResult, Core};
@@ -73,6 +73,10 @@ pub struct StorageDevice {
     /// (`held_fp` of the card); none from a card without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_fp: Option<String>,
+    /// The copies of the secret its card says it made (`copies` of the
+    /// card); none for the own row and from a card without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<veydan_sync::CardCopies>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +107,9 @@ pub struct SyncStatus {
     /// The device joined and has not read the vault in full yet: it sends
     /// nothing until then (`join::FRESH_BINDING`).
     pub first_read_pending: bool,
+    /// Another account signs on this device: the device left the vault of
+    /// the account before and joins the vault of this one (`switch`).
+    pub account_switch: Option<crate::switch::Pending>,
 }
 
 async fn cached_devices(
@@ -181,6 +188,7 @@ pub async fn status(core: &Core, sync: &SyncManager) -> CmdResult<SyncStatus> {
             .await
             .and_then(|v| v.parse().ok()),
         first_read_pending: join::fresh_binding(db).await.is_some(),
+        account_switch: crate::switch::pending(db).await,
     })
 }
 
@@ -248,6 +256,9 @@ async fn placed_engine(core: &Core, registry: &Registry) -> CmdResult<Engine> {
     }
     let engine = opened(core, true).await?;
     engine.verify_manifest().await.map_err(AppError::other)?;
+    // The storage the identity of now signs for holds the vault of the
+    // binding: the binding is of its account (`switch`).
+    crate::switch::record(db).await?;
     Ok(engine)
 }
 
@@ -1031,7 +1042,19 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
     let registry = sync.registry();
     let plan = registry.plan();
     let cfg = load_config(db).await;
-    let engine = placed_engine(core, registry).await?;
+    // Another account signs on this device: the vault of its own takes
+    // the place of the one before, nothing of this cycle reads that one
+    // (`switch`).
+    if let crate::switch::Before::Switched(lines) = crate::switch::before(&host, core, sync).await? {
+        return Ok(lines);
+    }
+    let engine = match placed_engine(core, registry).await {
+        Ok(engine) => engine,
+        Err(e) => match crate::switch::on_mismatch(&host, core, sync, &e).await? {
+            Some(lines) => return Ok(lines),
+            None => return Err(e),
+        },
+    };
 
     let (mut local, last_hlc) = state::load_local_state(db).await?;
     let mut clock = HlcClock::new(engine.device_id().to_string(), last_hlc.as_ref());
@@ -1199,6 +1222,20 @@ async fn steps(host: Host<'_>, core: &Core, sync: &SyncManager) -> CmdResult<Vec
         }
         unread.extend(again.errors.iter().map(|(peer, _)| peer.clone()));
         reread = Some((again.read, again.errors.is_empty()));
+    }
+    // The kinds pulled that no part of this build owns are skipped below and
+    // leave no state: noted, for the status of the vault, which then offers
+    // no re-encryption they would refuse (`state::KINDS_UNKNOWN_KEY`).
+    let owned = registry.entities();
+    let foreign: BTreeSet<&str> = pulled
+        .ops
+        .iter()
+        .map(|op| op.entity_type.as_str())
+        .filter(|kind| !owned.contains(kind))
+        .collect();
+    let owns = |kind: &str| owned.contains(&kind);
+    if let Err(e) = state::note_kinds(db, engine.vault_id(), foreign, &owns, false).await {
+        log(&host, "error", "pull", &format!("the kinds of the vault not noted: {e}"));
     }
     // A clock far ahead takes this one along (spec 9.3, a risk taken, audit
     // A2-10): said in the log of the developer, once a cycle per device.
@@ -1637,6 +1674,11 @@ pub async fn prepare(core: &Core, sync: &SyncManager) -> CmdResult<()> {
     state::check_registry(&core.db, sync.registry())
         .await
         .map_err(|e| AppError::other(format!("registry check failed: {e}")))?;
+    // A note of the kinds no part of the build owns that did not go is
+    // only a re-encryption not offered: no reason to hold the cycles.
+    if let Err(e) = state::forget_owned_kinds(&core.db, sync.registry()).await {
+        eprintln!("sync: the note of the kinds of the vault was not read again: {e}");
+    }
     sync.mark_ready();
     Ok(())
 }
@@ -1692,6 +1734,16 @@ fn start_sync_scheduler(app: AppHandle) {
             }
             let db = &core.db;
             if !due(db, &sync).await {
+                // No binding to cycle: a switch of the account may owe its
+                // end, or the join of the vault of the account of now its
+                // next try (`switch`).
+                if crate::switch::owed(db).await {
+                    match crate::switch::settle(&Host::App(&app), &core, &sync).await {
+                        Ok(lines) => lines.iter().for_each(|line| eprintln!("sync: {line}")),
+                        Err(e) => eprintln!("sync: the switch of the account: {e}"),
+                    }
+                    let _ = app.emit(EVENT_STATUS, ());
+                }
                 continue;
             }
             if running {

@@ -7,6 +7,8 @@
 // a person: the words below are the only way a refusal is shown.
 
 import type { TranslationKey } from '$lib/core/i18n';
+import { isMobile } from '$lib/core/platform';
+import { product } from '$lib/core/product';
 import { errorKeyOf } from '$lib/cloud/account';
 import { accessWordKey } from '$lib/cloud/accessWords';
 import type { CloudAnew, CloudError, CloudVaultExposed, CloudVaultMove, CloudVaultMovePause, CloudVaultStatus, CloudVaultWarning } from '$lib/cloud/api';
@@ -17,6 +19,7 @@ const WORDS = {
   vault_other_secret: 'cloud_w_vault_other_secret',
   vault_newer: 'cloud_w_vault_newer',
   vault_unreachable: 'cloud_w_vault_unreachable',
+  vault_absent: 'cloud_w_vault_absent',
   vault_read_only: 'cloud_w_vault_read_only',
   vault_started_anew: 'cloud_w_vault_started_anew',
   vault_move_anew_pending: 'cloud_w_vault_move_anew_pending',
@@ -98,10 +101,43 @@ export function sentenceKey(code: string | null | undefined): TranslationKey {
 /** Every code with a sentence of its own: what a test walks. */
 export const KNOWN_CODES: string[] = Object.keys(WORDS);
 
-/** A refusal in words; a word nobody wrote a sentence for gets the general one: neither its code nor the developer's text is shown. */
-export function refusalText(e: CloudError, tr: (key: TranslationKey) => string): string {
+/** A word of the vault as a code (`vault_downgraded`) or inside a text (`vault_downgraded: the account has …`). */
+const WORD_IN_TEXT = /(?:^|[\s:(])((?:vault|anew)_[a-z_]+): /;
+
+/**
+ * The word of the vault a refusal carries, wherever it comes from: a `CloudError` of the module (its code), an
+ * error of the core whose text is the module's (`sync_join_vault`: `other` with `vault_downgraded: …`), or the
+ * last error of the cycle. Only a word with a sentence of its own: null for anything else.
+ */
+export function vaultWordOf(e: unknown): string | null {
+  const known = (code: string | null | undefined) => (code && Object.hasOwn(WORDS, code) ? code : null);
+  if (typeof e === 'string') return known(WORD_IN_TEXT.exec(e)?.[1]);
+  if (e == null || typeof e !== 'object') return null;
+  const { code, message } = e as { code?: unknown; message?: unknown };
+  if (typeof code === 'string' && known(code)) return code;
+  return typeof message === 'string' ? known(WORD_IN_TEXT.exec(message)?.[1]) : null;
+}
+
+/**
+ * A refusal in words; a word nobody wrote a sentence for gets the general one: neither its code nor the developer's text
+ * is shown. `everyKind`: this app holds every kind of record (`holdsEveryKind`), for `vault_types_unknown`.
+ */
+export function refusalText(e: CloudError, tr: (key: TranslationKey) => string, everyKind = EVERY_KIND): string {
   // Every word of the module has a sentence; one of the words flow (`pq_unsettled`) is found through `sentenceKey`.
-  return tr(sentenceKey(e.code));
+  // A word of the vault that came inside the text of another error (a join refused by the core) is said too.
+  const word = vaultWordOf(e) ?? e.code;
+  // Kinds of records this app does not hold: the sentence is this app's (QA 2026-12-10, E1).
+  if (word === 'vault_types_unknown') return tr(typesUnknownKey(everyKind));
+  return tr(sentenceKey(word));
+}
+
+/**
+ * The manifest the person may say «this vault is mine» to: the status stands refused with `downgraded` and names
+ * the manifest it read (`refused_manifest`, the sha256 in hex) — what `accept_v1` of the join takes. Null otherwise.
+ */
+export function acceptableOf(s: CloudVaultStatus | null): string | null {
+  const m = s?.why_not === 'downgraded' ? s.refused_manifest : null;
+  return m && /^[0-9a-f]{64}$/i.test(m) ? m : null;
 }
 
 const EXPOSED = {
@@ -221,9 +257,99 @@ export function recreateConfirmKeys(s: CloudVaultStatus | null): TranslationKey[
   return ['cloud_vault_recreate_confirm', 'cloud_vault_recreate_update', ...(oldBuild(s) ? (['cloud_vault_old_build'] as const) : [])];
 }
 
-/** A re-creation of the vault may be offered: the remedy says so and none runs here. */
+/**
+ * A re-creation of the vault may be offered: the remedy says so, none runs here, a start here is not checking the
+ * vault, and no other device is re-encrypting it (QA 2026-12-10, R4-4: Chat offered the button while the computer
+ * carried the vault).
+ */
 export function canRecreate(s: CloudVaultStatus): boolean {
-  return remedyOf(s) === 'recreate' && (!s.move || s.move.stage === 'none' || s.move.stage === 'ended');
+  if (remedyOf(s) !== 'recreate' || startChecks(s)) return false;
+  return !s.move || s.move.stage === 'ended' || s.move.stage === 'deleted' || (s.move.stage === 'none' && !s.move.elsewhere);
+}
+
+/** A start of a re-encryption reads the vault on this device: no course yet (`move.step = checking`, 14.6). */
+export function startChecks(s: CloudVaultStatus | null): boolean {
+  return s?.move?.stage === 'none' && s.move.step === 'checking';
+}
+
+/**
+ * The sentence of a re-encryption of this device, by its stage and the step its pass is at (`move.step`, 14.6): each
+ * step in words, and a count of what is copied that only grows — no total, which the devices that keep writing into
+ * the old vault move (QA 2026-12-10, R4-2: «0 of 0», then «252 of 380»).
+ */
+export function moveLineKey(m: CloudVaultMove, notMovedHere = false): TranslationKey {
+  switch (m.stage) {
+    case 'made':
+      return 'cloud_vault_move_preparing';
+    case 'carrying':
+      if (m.step === 'verifying') return 'cloud_vault_move_verifying';
+      if (m.step === 'switching') return 'cloud_vault_move_switching';
+      // Between two passes, or one paused: what is copied stands, and the course goes on by itself.
+      return m.step || m.paused ? 'cloud_vault_move_carrying' : 'cloud_vault_move_waiting';
+    case 'switched':
+      return notMovedHere ? 'cloud_w_vault_moved' : 'cloud_vault_move_switched';
+    // The old copy was deleted, by this device or another one of the account (RE-2): said for a week, with its date.
+    case 'deleted':
+      return 'cloud_vault_move_deleted';
+    default:
+      return 'cloud_vault_move_deleting';
+  }
+}
+
+/**
+ * The re-encryption switched to the new vault and this device has not moved into it yet (`why_not = moved`): one
+ * sentence says both, the one of this device («…This device moves to it at its next sync», as the line of the
+ * course: `moveLineKey(m, true)`), and the state row says no other. Two said «The vault is re-encrypted» one under
+ * the other (QA 2026-12-10 round 3, RE-1). Once the device moved, the line of the course says when the old copy goes.
+ */
+export function notMovedHere(s: CloudVaultStatus | null): boolean {
+  return s?.why_not === 'moved' && s.move?.stage === 'switched';
+}
+
+/** A pass of the re-encryption works on this device now: the notice turns (a course just made goes on at once). */
+export function moveRuns(m: CloudVaultMove): boolean {
+  if (m.paused) return false;
+  return m.stage === 'made' || (m.stage === 'carrying' && !!m.step);
+}
+
+/**
+ * What the card stands on, as one word: a refusal said under one state is taken away once the status says another
+ * (QA 2026-12-10, R4-4: the red refusal of a start stayed under the course that followed it).
+ */
+export function stateKey(s: CloudVaultStatus | null): string {
+  if (!s) return '';
+  const m = s.move;
+  return [vaultKind(s), s.remedy ?? '', s.why_not ?? '', s.anew?.stage ?? '', m?.stage ?? '', m?.elsewhere ? 'elsewhere' : '', m?.paused ?? ''].join('|');
+}
+
+/**
+ * This app holds every kind of record a vault of Veydan Cloud keeps: Space on a computer, which has every module.
+ * Space on a phone has no browser and no SSH, Chat has no notes and no passwords (products.json); Notes and Pass have
+ * no Veydan Cloud.
+ */
+export function holdsEveryKind(productId: string, mobile: boolean): boolean {
+  return productId === 'space' && !mobile;
+}
+
+/** Whether this build holds every kind of record (`holdsEveryKind`). */
+export const EVERY_KIND = holdsEveryKind(product.id, isMobile);
+
+/**
+ * The sentence of a vault that keeps kinds of records this app does not hold (`types_unknown`, the refusal
+ * `vault_types_unknown`; cloud-recovery.md 14.3, «Кто начинает»): where the app holds every kind they come from a newer
+ * version, and the app is updated; elsewhere the vault is re-encrypted in Space on a computer connected to it.
+ */
+export function typesUnknownKey(everyKind: boolean): 'cloud_w_vault_types_unknown' | 'cloud_vault_types_in_space' {
+  return everyKind ? 'cloud_w_vault_types_unknown' : 'cloud_vault_types_in_space';
+}
+
+/**
+ * That sentence stands where the button of a re-encryption would: the device knows the vault keeps kinds this app
+ * does not hold, the warning has no other remedy here, and no re-encryption runs here or on another device.
+ */
+export function typesUnknownShown(s: CloudVaultStatus | null): boolean {
+  if (!s?.types_unknown?.length || remedyOf(s) !== null) return false;
+  return !s.move || s.move.stage === 'ended' || (s.move.stage === 'none' && !s.move.elsewhere);
 }
 
 /** What the screen of «delete the old vault anyway» shows, or null when the status offers no such word. */
@@ -296,7 +422,7 @@ export function shouldPoll(s: CloudVaultStatus | null, o: { visible: boolean; de
   const a = s?.anew?.stage;
   if (a === 'made' || a === 'switched' || a === 'deleting') return true;
   const m = s?.move?.stage;
-  return m === 'made' || m === 'carrying' || m === 'switched' || m === 'deleting';
+  return m === 'made' || m === 'carrying' || m === 'switched' || m === 'deleting' || startChecks(s);
 }
 
 /** The three texts of a running start anew: the old vault already being deleted (no undo), a date known, or not yet. */

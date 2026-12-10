@@ -14,6 +14,7 @@
   import Icon from '$lib/core/Icon.svelte';
   import { accountName, accountSource, loadAccount, type AccountProfile } from '$lib/core/account';
   import { api, onSyncStatus, type SyncStatus } from '$lib/core/mobile/api';
+  import { joinsByItself } from '$lib/core/sync/accountSwitch';
   import { t } from '$lib/core/mobile/i18n';
   import { cloudApi } from '$lib/cloud/api';
   import { planName } from '$lib/cloud/plans';
@@ -24,7 +25,10 @@
 
   const letter = $derived(profile ? ([...accountName(profile).trim()][0] ?? '?').toUpperCase() : '');
   const syncLabel = $derived(
-    sync?.running ? $t('settings_sync_running') : sync?.enabled && sync.joined ? $t('settings_sync_connected') : $t('settings_sync_disconnected'),
+    sync?.running ? $t('settings_sync_running')
+    : sync?.enabled && sync.joined ? $t('settings_sync_connected')
+    : joinsByItself(sync) ? $t('settings_sync_switch_joins')
+    : $t('settings_sync_disconnected'),
   );
 
   onMount(() => {

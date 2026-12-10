@@ -208,10 +208,22 @@ pub mod words {
     /// own S3, WebDAV or folder — does not answer, or is not on this device,
     /// or does not hold this vault (§7).
     pub const VAULT_UNREACHABLE: &str = "vault_unreachable";
+    /// The storage of the account on Veydan Cloud answers and does not hold
+    /// the vault the escrow or a link names: another vault stands in its
+    /// root, not one made anew from it, or none at all (`vault id
+    /// mismatch`, `no vault in this storage`). A restore and a link go on
+    /// without it, and the device joins what the storage holds as a fresh
+    /// sign-in does (§7, «Хранилища из escrow нет в облаке аккаунта»).
+    pub const VAULT_ABSENT: &str = "vault_absent";
     /// The root points to a vault made anew from the one this device is
     /// bound to, and it has not moved yet: it writes no escrow naming the
     /// vault the account left (third review, D1).
     pub const VAULT_MOVED: &str = "vault_moved";
+    /// The vault this device is bound to is not yet the one of the account
+    /// that signs now: another key came and the switch of sync is under way
+    /// (platform-spec 9.9). Nothing names the vault of the account before;
+    /// the cycle settles it by itself, and the write is asked again.
+    pub const ACCOUNT_SWITCHING: &str = veydan_sync_host::switch::WORD_SWITCHING;
     /// The account has a lock and the restore came without a secret for it
     /// (§7: asked only of an account with a lock, [`crate::restore::peek`]).
     pub const LOCK_SECRET_NEEDED: &str = "lock_secret_needed";
@@ -221,6 +233,12 @@ pub mod words {
     /// The escrow of the words typed for the secret alone is of another
     /// account than the one on this device ([`super::take_secret`]).
     pub const ESCROW_OTHER_ACCOUNT: &str = "escrow_other_account";
+    /// The Recovery Key in the box, or the escrow under it, is of another
+    /// account than the identity that signs now: the key of the account
+    /// before another key came (QA 2026-12-10, SW-1). Nothing is asked of
+    /// the storage under it and nothing written; the key is forgotten. The
+    /// word vstore answers a `PUT` at an id of another account with.
+    pub const ESCROW_TAKEN: &str = "escrow_taken";
     /// The escrow of the words typed for the secret alone carries none:
     /// the account had none when it was written, or shares of the words
     /// are out ([`super::take_secret`]).
@@ -338,6 +356,22 @@ pub struct EscrowState {
     /// from an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_fingerprint: Option<String>,
+    /// Unix seconds of the issue of the words at [`Self::address`], when
+    /// this device issued them (`reissue::finish`): what the screen calls
+    /// «issued». Every later write at the same address keeps it
+    /// ([`save_state`]); [`Self::written_at`] is the last write, by this
+    /// device, of any device's words. None where this device did not issue
+    /// them (a restore, a link, the trusted people) and in a state of a
+    /// build before it: the screen then names no date (QA 2026-12-10, D6:
+    /// a device to be confirmed wrote the escrow of words from November,
+    /// and «issued» said the day of that write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<u64>,
+    /// The vault this device left the note of [`Self::sealed_sha256`] in
+    /// ([`Notes`]): none while it left none, and the next look that finds
+    /// the object unchanged leaves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted_in: Option<String>,
 }
 
 /// What this device knows of the shares of the Recovery Key whose escrow
@@ -1205,6 +1239,76 @@ impl EscrowStore for ReadOnce<'_> {
     }
 }
 
+/// When this device itself asked Veydan Cloud for an escrow, unix seconds
+/// by its clock, for the run of the app. vstore tells every device of the
+/// account of each read (§4, the card `recovery.escrow_read`, «у кого-то
+/// есть ваши 12 слов»), the device that read it too: that one is not the
+/// one to warn (QA 2026-12-10, F6, [`read_here`]).
+static OWN_READS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// How far the time vstore wrote on the card of a read may be from the
+/// time this device asked for it, for the read to be its own: the clocks
+/// of a device and of vstore are within a minute of each other (the
+/// window of NIP-98), and the request may wait for its host.
+pub const OWN_READ_WINDOW_SECS: u64 = 10 * 60;
+
+/// The reads of this device kept for [`read_here`]: a restore reads once
+/// ([`ReadEscrows`]), a look at the words a few times a day.
+const OWN_READS_KEPT: usize = 32;
+
+/// This device asks for an escrow at `at` (unix seconds).
+pub fn note_own_read(at: u64) {
+    let mut reads = OWN_READS.lock().unwrap_or_else(|e| e.into_inner());
+    reads.push(at);
+    let over = reads.len().saturating_sub(OWN_READS_KEPT);
+    reads.drain(..over);
+}
+
+/// Whether the read of an escrow vstore stamped `at` was this device's
+/// own ([`note_own_read`], within [`OWN_READ_WINDOW_SECS`]). Another
+/// device of the account that did not read is still warned; a read by
+/// someone else this close to one of this device is warned of on those.
+pub fn read_here(at: u64) -> bool {
+    OWN_READS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|own| own.abs_diff(at) <= OWN_READ_WINDOW_SECS)
+}
+
+/// Where the reads of [`note_own_read`] are kept across a restart of the
+/// app (`app_settings`, never synced): the card of a read may come after
+/// the app was started again.
+pub const OWN_READS_KEY: &str = "cloud.escrow_reads_own";
+
+/// The reads of this run written into the data file ([`OWN_READS_KEY`]),
+/// the latest [`OWN_READS_KEPT`]; as best it goes.
+pub async fn keep_own_reads(db: &Pool<Sqlite>) {
+    let mut kept: Vec<u64> = veydan_core::settings::get_json(db, OWN_READS_KEY).await.unwrap_or_default();
+    let now: Vec<u64> = OWN_READS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for at in now {
+        if !kept.contains(&at) {
+            kept.push(at);
+        }
+    }
+    kept.sort_unstable();
+    let over = kept.len().saturating_sub(OWN_READS_KEPT);
+    kept.drain(..over);
+    if let Err(e) = veydan_core::settings::set_json(db, OWN_READS_KEY, &kept).await {
+        eprintln!("cloud: the reads of the escrow by this device are not kept: {e}");
+    }
+}
+
+/// [`read_here`], or a read kept from a run before ([`keep_own_reads`]).
+pub async fn read_here_kept(db: &Pool<Sqlite>, at: u64) -> bool {
+    read_here(at)
+        || veydan_core::settings::get_json::<Vec<u64>>(db, OWN_READS_KEY)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|own| own.abs_diff(at) <= OWN_READ_WINDOW_SECS)
+}
+
 /// Who signs a request of the store.
 enum Auth<'a> {
     Identity,
@@ -1386,6 +1490,10 @@ impl EscrowStore for HttpEscrowStore {
     fn get<'a>(&'a self, auth: &'a AuthKey) -> SeamFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let address = auth.escrow_address();
+            // Before the request: vstore may tell of it before it answers.
+            if let Ok(at) = now() {
+                note_own_read(at);
+            }
             let answer = self
                 .send("GET", &address, Vec::new(), Auth::Words(auth))
                 .await?;
@@ -1566,6 +1674,51 @@ pub async fn sync_keys(db: &Pool<Sqlite>) -> Result<Option<SyncKeys>, CloudError
     }))
 }
 
+/// The Recovery Key at `address` in the box is of another identity than
+/// the one that signs now, as the box says ([`crate::second_wrap::holder_of`]):
+/// the key of the account before another key came, kept by a build whose
+/// switch did not forget it (QA 2026-12-10, SW-1). Nothing is asked of the
+/// storage under it — no `HEAD`, no `GET` that opens the escrow of that
+/// account here and tells its devices so, no `PUT` of the escrow of this
+/// identity under those words —, and it is forgotten with everything of
+/// that account the module keeps ([`crate::delete::forget_other_account`]),
+/// as a switch forgets it now: refused with [`words::ESCROW_TAKEN`] once,
+/// and the device has no words of the account of now until it issues or
+/// restores them. A key whose owner the box does not tell goes on: the
+/// storage answers to its owner alone, and refuses an id of another
+/// account.
+async fn of_another_identity(sources: &Sources<'_>, boxed: &dyn LockBox, address: &str) -> Result<(), CloudError> {
+    let Some(holder) = crate::second_wrap::holder_of(boxed, address).await? else {
+        return Ok(());
+    };
+    if holder == sources.signer.pubkey().await? {
+        return Ok(());
+    }
+    crate::delete::forget_other_account(sources.db, sources.lock, boxed).await?;
+    eprintln!("cloud: the Recovery Key on this device was of another account: it is forgotten with what was kept of that account");
+    Err(CloudError::new(
+        words::ESCROW_TAKEN,
+        "the Recovery Key on this device is of another account: it is forgotten, and nothing is written under it",
+    ))
+}
+
+/// Whether the vault of the binding of this device may be named for the
+/// identity of `signer` in what outlives the device — an escrow, a link:
+/// not while another account's binding is here or the switch of sync is
+/// under way ([`words::ACCOUNT_SWITCHING`], platform-spec 9.9).
+pub async fn own_vault(db: &Pool<Sqlite>, signer: &dyn Signer) -> Result<(), CloudError> {
+    let account = veydan_sync_host::config::Account {
+        pubkey: signer.pubkey().await?,
+        since: signer.since().await.ok().flatten(),
+    };
+    veydan_sync_host::switch::check_own(db, &account).await.map_err(|_| {
+        CloudError::new(
+            words::ACCOUNT_SWITCHING,
+            "the sync vault of this device is not yet the one of this account",
+        )
+    })
+}
+
 /// The plaintext of the escrow as this device stands now (§4): the nsec
 /// through the seam, the vault of sync from the binding and the settings
 /// of sync, the key of the lock from the open vault (`None` while no lock
@@ -1588,6 +1741,8 @@ pub async fn gather(
             "the vault of this device was made anew and it has not moved yet",
         ));
     }
+    // Nor one naming the vault of the account before another key came.
+    own_vault(sources.db, sources.signer).await?;
     let nsec = sources.signer.export_for_escrow().await?;
     let npub = veydan_recovery::rk::npub_of(&nsec)
         .ok_or_else(|| crypto("the nsec of the identity is not a key"))?;
@@ -1891,6 +2046,187 @@ pub enum Standing {
     Read(Box<Plain>, String),
 }
 
+/// What a device of the vault says in its note of an object it wrote or
+/// knows at the address of the words (`veydan_sync::escrow_note`,
+/// internal/cloud-recovery.md 14.3, «Заметка об escrow»): the hashes a
+/// look compares with ([`fingerprint_of`], [`beside_of`], [`fingerprint`]
+/// of the fields of version 1) and when it was sealed — nothing of what it
+/// keeps. It lies in the sync vault under its key, which the escrow
+/// carries anyway; only a device of the vault writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Note {
+    v: u32,
+    address: String,
+    /// [`Plain::version`].
+    version: u8,
+    print: String,
+    beside: String,
+    base: String,
+    created_at: u64,
+}
+
+/// The version of [`Note`] this build writes and reads.
+const NOTE_VERSION: u32 = 1;
+
+impl Note {
+    fn of(address: &str, plain: &Plain) -> Note {
+        Note {
+            v: NOTE_VERSION,
+            address: address.to_string(),
+            version: plain.version(),
+            print: fingerprint_of(plain),
+            beside: beside_of(plain),
+            base: fingerprint(&plain.base),
+            created_at: plain.base.created_at,
+        }
+    }
+}
+
+/// [`fingerprint_of`] with the vault of sync and the key of the lock left
+/// out: what a look takes from an object ([`learn`]) is all in it. Two
+/// devices with the same words that differ only by those — the vault each
+/// is bound to at a move — hold the same of it.
+fn beside_of(plain: &Plain) -> String {
+    let mut beside = plain.clone();
+    beside.base.sync = SyncKeys { vault_id: String::new(), vmk: [0; 32], storage: Storage::Cloud };
+    beside.base.lock = None;
+    fingerprint_of(&beside)
+}
+
+/// An object at the address the look knows by a note, not read.
+struct Noted {
+    sha256: String,
+    note: Note,
+}
+
+impl Noted {
+    /// The object as far as the look takes from it: the draft, which the
+    /// note says holds the same but for the vault and the lock, with the
+    /// time of the object. Where they differ the note speaks for the
+    /// object ([`Self::print`], [`Self::state`]).
+    fn there(&self, draft: &Plain) -> Plain {
+        let mut there = draft.clone();
+        there.base.created_at = self.note.created_at;
+        there
+    }
+
+    /// [`fingerprint_of`] of the object.
+    fn print(&self) -> &str {
+        &self.note.print
+    }
+
+    /// The state of a look that saw it as [`Self::there`].
+    fn state(&self, address: String, there: &Plain) -> EscrowState {
+        EscrowState {
+            fingerprint: self.note.print.clone(),
+            base_fingerprint: Some(self.note.base.clone()),
+            ..state_of(address, there, self.sha256.clone())
+        }
+    }
+}
+
+/// The notes of the escrow in the vault this device is bound to: before a
+/// `GET` the look asks them what stands, and a write leaves its own (QA
+/// 2026-12-10, R4-1: at a move to a vault made anew every device with the
+/// words writes its escrow anew, and each one after the first read the
+/// one before it from the server — a card «someone has your 12 words» on
+/// every device of the owner, at each move). Best effort: none without a
+/// binding or a way to its storage, and the look then reads as it always
+/// did.
+struct Notes {
+    engine: veydan_sync::Engine,
+}
+
+impl Notes {
+    async fn of(db: &Pool<Sqlite>) -> Option<Notes> {
+        use veydan_sync_host::config;
+        let binding = config::load_binding(db).await?;
+        let vmk = veydan_sync::Vmk::from_base64(&binding.vmk_b64).ok()?;
+        let storage = config::bound_storage(db, &config::load_config(db).await).await.ok()?;
+        let device = config::device_id(db).await.ok()?;
+        Some(Notes { engine: veydan_sync::Engine::with_key(storage, &vmk, &binding.vault_id, &device) })
+    }
+
+    /// The vault the notes are in.
+    fn vault_id(&self) -> &str {
+        self.engine.vault_id()
+    }
+
+    /// The object `sha256` at `address`, when a note of the vault tells it
+    /// and what it holds is `draft` but for the vault and the lock: a
+    /// device with these words wrote it, and nothing in it is to be learnt
+    /// by a read.
+    async fn find(&self, address: &str, sha256: &str, draft: &Plain) -> Option<Noted> {
+        let bytes = match self.engine.read_escrow_note(sha256).await {
+            Ok(found) => found?,
+            Err(e) => {
+                eprintln!("cloud: the notes of the escrow were not read: {e}");
+                return None;
+            }
+        };
+        let note: Note = serde_json::from_slice(&bytes).ok()?;
+        let fits = note.v == NOTE_VERSION
+            && note.address == address
+            && note.version == draft.version()
+            && note.beside == beside_of(draft);
+        fits.then(|| Noted { sha256: sha256.to_ascii_lowercase(), note })
+    }
+
+    /// Leaves the note of this device of the object `sha256`, which holds
+    /// `plain`; whether it was left.
+    async fn leave(&self, address: &str, sha256: &str, plain: &Plain) -> bool {
+        let left = match serde_json::to_vec(&Note::of(address, plain)) {
+            Ok(bytes) => self.engine.write_escrow_note(sha256, &bytes).await,
+            Err(e) => Err(veydan_sync::SyncError::Format(e.to_string())),
+        };
+        if let Err(e) = &left {
+            eprintln!("cloud: the note of the escrow was not left: {e}");
+        }
+        left.is_ok()
+    }
+
+    /// The notes of this device but the one of `keep` go.
+    async fn settle(&self, keep: &str) {
+        if let Err(e) = self.engine.clear_escrow_notes(Some(keep)).await {
+            eprintln!("cloud: the notes of the escrow before were not cleared: {e}");
+        }
+    }
+}
+
+/// The object the state knows stands as it was: its note is left in the
+/// vault this device is bound to, once there ([`EscrowState::noted_in`]),
+/// so that a device with the same words that did not see it knows it
+/// without a read — the first to move, at the next move (the carry takes
+/// the note along). `plain` is what it holds, its print the state's.
+/// Nothing for an object owed again or gone.
+async fn note_known(sources: &Sources<'_>, boxed: &dyn LockBox, state: &EscrowState, plain: &Plain) {
+    let Some(sha256) = state.sealed_sha256.as_deref() else {
+        return;
+    };
+    if state.write_pending || state.replaced_at.is_some() || state.fingerprint != fingerprint_of(plain) {
+        return;
+    }
+    if state.noted_in.as_deref() == Some(plain.base.sync.vault_id.as_str()) {
+        return;
+    }
+    let Some(notes) = Notes::of(sources.db).await else {
+        return;
+    };
+    if notes.vault_id() != plain.base.sync.vault_id {
+        return;
+    }
+    let mut known = plain.clone();
+    known.base.created_at = state.written_at;
+    if !notes.leave(&state.address, sha256, &known).await {
+        return;
+    }
+    notes.settle(sha256).await;
+    let noted = EscrowState { noted_in: Some(notes.vault_id().to_string()), ..state.clone() };
+    if let Err(e) = save_state(boxed, &noted).await {
+        eprintln!("cloud: the state of the escrow was not kept: {e}");
+    }
+}
+
 /// Looks at what stands at the address of `rk` before a write there:
 /// `HEAD` by the identity, then a `GET` by the key of the words only when
 /// the object is not the one `state` knows by its sha256, or when `open`
@@ -1911,22 +2247,44 @@ pub async fn look(
     state: Option<&EscrowState>,
     open: bool,
 ) -> Result<Standing, CloudError> {
+    Ok(look_noted(store, rk, state, open, None).await?.0)
+}
+
+/// [`look`] that asks the notes of the vault (`with`, beside the draft of
+/// the write) before a `GET`: an object another device of the vault noted,
+/// which holds the draft but for the vault and the lock, is not read
+/// ([`Noted`]). The plaintext of the look is then the draft with the time
+/// of the object, and the note speaks for the rest.
+async fn look_noted(
+    store: &dyn EscrowStore,
+    rk: &RecoveryKey,
+    state: Option<&EscrowState>,
+    open: bool,
+    with: Option<(&Notes, &Plain)>,
+) -> Result<(Standing, Option<Noted>), CloudError> {
     let auth = rk.escrow_auth().map_err(crypto)?;
-    let Some(etag) = store.head(&auth.escrow_address()).await? else {
-        return Ok(Standing::Nothing);
+    let address = auth.escrow_address();
+    let Some(etag) = store.head(&address).await? else {
+        return Ok((Standing::Nothing, None));
     };
     let etag = etag.trim().trim_matches('"');
     let known = state.and_then(|s| s.sealed_sha256.as_deref());
     if !open && known == Some(etag) {
-        return Ok(Standing::Known);
+        return Ok((Standing::Known, None));
     }
     // The object that did not open the last time, still there.
     if !etag.is_empty() && state.and_then(|s| s.unopened_sha256.as_deref()) == Some(etag) {
-        return Ok(Standing::Unopened(etag.to_string()));
+        return Ok((Standing::Unopened(etag.to_string()), None));
+    }
+    if let (false, false, Some((notes, draft))) = (open, etag.is_empty(), with) {
+        if let Some(noted) = notes.find(&address, etag, draft).await {
+            let there = noted.there(draft);
+            return Ok((Standing::Read(Box::new(there), noted.sha256.clone()), Some(noted)));
+        }
     }
     let bytes = match store.get(&auth).await {
         Ok(bytes) => bytes,
-        Err(e) if e.is(words::NOT_FOUND) => return Ok(Standing::Nothing),
+        Err(e) if e.is(words::NOT_FOUND) => return Ok((Standing::Nothing, None)),
         Err(e) => return Err(e),
     };
     if !etag.is_empty() && !etag.eq_ignore_ascii_case(&sha256_hex(&bytes)) {
@@ -1943,10 +2301,10 @@ pub async fn look(
     }
     let sha256 = sha256_hex(&bytes);
     match open_any(rk, bytes).await {
-        Ok(plain) => Ok(Standing::Read(Box::new(plain), sha256)),
+        Ok(plain) => Ok((Standing::Read(Box::new(plain), sha256), None)),
         // Of a version this build reads, at the address of this key, and
         // the key does not open it: nobody restores from it as it is.
-        Err(e) if e.is(words::ESCROW_INVALID) => Ok(Standing::Unopened(sha256)),
+        Err(e) if e.is(words::ESCROW_INVALID) => Ok((Standing::Unopened(sha256), None)),
         Err(e) => Err(e),
     }
 }
@@ -2138,6 +2496,14 @@ async fn learn(
         Standing::Read(there, sha256) => (there, sha256),
     };
     let (there, sha256) = there;
+    // An escrow of another account teaches nothing here, and its secret
+    // is never brought to the messenger of this one (SW-1).
+    if crate::nip98::hex(&there.base.npub) != sources.signer.pubkey().await? {
+        return Err(CloudError::new(
+            words::ESCROW_TAKEN,
+            "the escrow at the address of these words is of another account: nothing of it is taken",
+        ));
+    }
     take_standing(boxed, there.base.generation).await?;
     let recovery = there.base.recovery;
     let foreign = state.and_then(|s| s.sealed_sha256.as_deref()) != Some(sha256.as_str());
@@ -2205,9 +2571,10 @@ pub async fn settle_before_issue(
         return Ok(());
     };
     let address = address_of(&rk)?;
+    of_another_identity(sources, boxed, &address).await?;
     let state = load_state(boxed).await?.filter(|s| s.address == address);
     let held = held_of(sources).await?;
-    let open = may_open(sources, state.as_ref(), &held);
+    let open = may_open(sources, state.as_ref(), &held) && !crate::link::confirming(sources.db).await;
     if open && tried_lately(store, &address, state.as_ref(), &held).await? {
         return Err(not_yet());
     }
@@ -2413,9 +2780,22 @@ pub async fn load_state(boxed: &dyn LockBox) -> Result<Option<EscrowState>, Clou
         .map_err(|e| crypto(format!("the state of the escrow in the box: {e}")))
 }
 
-/// Keeps the state of a write in the box.
+/// Keeps the state of a write in the box. A state that does not say when
+/// the words at its address were issued takes it from the one it replaces
+/// at the same address ([`EscrowState::issued_at`]): a write of the escrow
+/// is not an issue of the words.
 pub async fn save_state(boxed: &dyn LockBox, state: &EscrowState) -> Result<(), CloudError> {
-    let json = serde_json::to_vec(state).map_err(crypto)?;
+    let issued_at = match state.issued_at {
+        Some(at) => Some(at),
+        None => load_state(boxed)
+            .await
+            .ok()
+            .flatten()
+            .filter(|before| before.address == state.address)
+            .and_then(|before| before.issued_at),
+    };
+    let state = EscrowState { issued_at, ..state.clone() };
+    let json = serde_json::to_vec(&state).map_err(crypto)?;
     boxed.put(KEY_ESCROW_STATE, &json).await
 }
 
@@ -2571,6 +2951,9 @@ pub fn state_of(address: String, plain: &Plain, sealed_sha256: String) -> Escrow
         unopened_sha256: None,
         replaced_at: None,
         base_fingerprint: Some(fingerprint(&plain.base)),
+        // Kept from the state it replaces at this address ([`save_state`]).
+        issued_at: None,
+        noted_in: None,
     }
 }
 
@@ -2647,9 +3030,10 @@ async fn upload_over(
     rk: &RecoveryKey,
     plain: &Plain,
     was: Option<Was<'_>>,
+    notes: Option<&Notes>,
 ) -> Result<(), CloudError> {
     let address = address_of(rk)?;
-    upload_with(store, boxed, rk, plain, PutWords { keep: Some(&address), was, ..PutWords::default() }).await
+    upload_noted(store, boxed, rk, plain, PutWords { keep: Some(&address), was, ..PutWords::default() }, notes).await
 }
 
 /// [`upload`] with the words of [`PutWords`].
@@ -2660,8 +3044,35 @@ async fn upload_with(
     plain: &Plain,
     words: PutWords<'_>,
 ) -> Result<(), CloudError> {
+    upload_noted(store, boxed, rk, plain, words, None).await
+}
+
+/// [`upload_with`] that leaves the note of the object in the vault before
+/// the `PUT` ([`Notes`]) and clears the notes of before after it; a note
+/// that could not be left takes nothing from the write.
+async fn upload_noted(
+    store: &dyn EscrowStore,
+    boxed: &dyn LockBox,
+    rk: &RecoveryKey,
+    plain: &Plain,
+    words: PutWords<'_>,
+    notes: Option<&Notes>,
+) -> Result<(), CloudError> {
     let address = address_of(rk)?;
+    // Never the escrow of one identity at the id of another one's words,
+    // as the box tells whose they are (SW-1): the storage refuses it too,
+    // but only after the object left the device.
+    if crate::second_wrap::holder_of(boxed, &address)
+        .await?
+        .is_some_and(|holder| holder != crate::nip98::hex(&plain.base.npub))
+    {
+        return Err(CloudError::new(
+            words::ESCROW_TAKEN,
+            "the words at this address are of another account: the escrow of this one is not written under them",
+        ));
+    }
     let body = seal_plain(rk, plain).await?;
+    let sha256 = sha256_hex(&body);
     if plain.pq.is_some() {
         // Before the object leaves: whatever becomes of the `PUT`, no
         // share of this key is issued from here on (decision D25). A
@@ -2672,8 +3083,19 @@ async fn upload_with(
         // was not: the safe side.
         mark_carried(boxed, &address).await?;
     }
+    let noted = match notes {
+        Some(notes) if notes.vault_id() == plain.base.sync.vault_id => notes.leave(&address, &sha256, plain).await,
+        _ => false,
+    };
     store.put_with(&address, &body, words).await?;
-    save_state(boxed, &state_of(address, plain, sha256_hex(&body))).await
+    let noted_in = match notes {
+        Some(notes) if noted => {
+            notes.settle(&sha256).await;
+            Some(notes.vault_id().to_string())
+        }
+        _ => None,
+    };
+    save_state(boxed, &EscrowState { noted_in, ..state_of(address, plain, sha256) }).await
 }
 
 /// Whether this device learnt that its words were replaced on another
@@ -3035,6 +3457,7 @@ async fn write_look(
         return Ok(false);
     };
     let address = address_of(&rk)?;
+    of_another_identity(sources, boxed, &address).await?;
     let state = load_state(boxed).await?.filter(|s| s.address == address);
     if announce.is_some_and(|a| !a.hybrid) {
         // Decision D25, by what this device knows already: nothing is
@@ -3110,6 +3533,7 @@ async fn write_look(
     if announce.is_none() && unchanged && !owed && !(looks && comparable) && !elsewhere {
         if let (Some(state), Some(draft)) = (&state, &draft) {
             settle_word(boxed, state, draft).await?;
+            note_known(sources, boxed, state, draft).await;
         }
         note(sources, boxed).await;
         crate::vault::note_escrow(sources.db, &base.sync.vault_id).await;
@@ -3124,7 +3548,7 @@ async fn write_look(
     }
 
     // 2. What stands there.
-    let open = may_open(sources, state.as_ref(), &held);
+    let open = may_open(sources, state.as_ref(), &held) && !crate::link::confirming(sources.db).await;
     if open && tried_lately(store, &address, state.as_ref(), &held).await? {
         return Err(not_yet());
     }
@@ -3132,7 +3556,16 @@ async fn write_look(
     // once for a changed field, never for the look alone (each read is a
     // card on every device of the owner).
     let keeps = unsettled && (!unchanged || owed) && state.as_ref().is_some_and(|s| s.pq_generation > 0);
-    let standing = look(store, &rk, state.as_ref(), open || elsewhere || keeps).await?;
+    // The notes of the vault: an object another device with these words
+    // wrote, which holds the draft but for the vault and the lock, is
+    // known without a read (R4-1); a write leaves its own.
+    let notes = Notes::of(sources.db).await;
+    let wants = open || elsewhere || keeps;
+    let with = match (&notes, &draft, wants) {
+        (Some(notes), Some(draft), false) => Some((notes, draft)),
+        _ => None,
+    };
+    let (standing, noted) = look_noted(store, &rk, state.as_ref(), wants, with).await?;
     if elsewhere && matches!(standing, Standing::Nothing) {
         // Nothing under the words while the account tells of trusted
         // people: remembered before this pass writes there again.
@@ -3163,7 +3596,10 @@ async fn write_look(
                 pq_tried_record: failed.then_some(record),
                 pq_tried_times: if failed { again.map_or(1, |s| s.pq_tried_times.saturating_add(1)) } else { 0 },
                 write_pending: owed,
-                ..state_of(address.clone(), there, sha256.clone())
+                ..match &noted {
+                    Some(noted) => noted.state(address.clone(), there),
+                    None => state_of(address.clone(), there, sha256.clone()),
+                }
             })
         }
         _ => None,
@@ -3244,7 +3680,9 @@ async fn write_look(
     let put = owed || match (&standing, &state) {
         (Standing::Nothing | Standing::Unopened(_), _) | (Standing::Known, None) => true,
         (Standing::Known, Some(state)) => state.fingerprint != fingerprint_of(&plain),
-        (Standing::Read(there, _), _) => fingerprint_of(there) != fingerprint_of(&plain),
+        (Standing::Read(there, _), _) => {
+            noted.as_ref().map_or_else(|| fingerprint_of(there), |noted| noted.print().to_string()) != fingerprint_of(&plain)
+        }
     };
     // What the write is decided over: the storage makes it only while
     // that still stands (an answer of a `HEAD` without an `ETag` names
@@ -3274,7 +3712,7 @@ async fn write_look(
             true
         }
         _ if put => {
-            upload_over(store, boxed, &rk, &plain, was).await?;
+            upload_over(store, boxed, &rk, &plain, was, notes.as_ref()).await?;
             true
         }
         _ => false,
@@ -3285,11 +3723,18 @@ async fn write_look(
                 // The same fields as stand there: theirs is the write.
                 let mut seen = plain.clone();
                 seen.base.created_at = there.base.created_at;
-                save_state(boxed, &state_of(address, &seen, sha256)).await?;
+                save_state(boxed, &state_of(address.clone(), &seen, sha256.clone())).await?;
+                if noted.is_some() {
+                    // Known by its note: the vault it names is the draft's.
+                    crate::vault::note_escrow_standing(sources.db, &address, &sha256, Some(&plain.base.sync.vault_id)).await;
+                }
             }
             (Standing::Nothing, _) => {}
             (_, Some(state)) => {
                 settle_word(boxed, state, &plain).await?;
+                if let Some(now_state) = load_state(boxed).await? {
+                    note_known(sources, boxed, &now_state, &plain).await;
+                }
                 if state.replaced_at.is_some() {
                     // An escrow stands at the address again: the key is
                     // the account's after all.

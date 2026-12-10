@@ -71,6 +71,8 @@ pub(crate) fn register(reg: &mut Registry) {
     // state stay local. The lock hash rides inside `password_vault`, next to
     // the wrap it belongs to. A key no module registered is neither published
     // nor taken, such as the lock keys a dev build once pushed as settings.
+    // The language and the timeout of the lock are the device's: another
+    // account on it keeps them (`Registry::device_setting`, 9.9).
     #[cfg(desktop)]
     {
         reg.table(
@@ -80,8 +82,8 @@ pub(crate) fn register(reg: &mut Registry) {
             },
             Hooks::default(),
         );
-        reg.setting("ui_locale");
-        reg.setting(LOCK_TIMEOUT_KEY);
+        reg.device_setting("ui_locale");
+        reg.device_setting(LOCK_TIMEOUT_KEY);
     }
 }
 

@@ -464,6 +464,16 @@ pub(crate) async fn unsent(db: &Pool<Sqlite>, table: &Table) -> CmdResult<bool> 
     Ok(!rows.is_empty() || !gone.is_empty())
 }
 
+/// How many rows of `table` on this device no vault holds as they stand:
+/// made here and never synced (all of them on a device that never synced),
+/// or changed since the last sync. A row that differs by its quiet column
+/// alone is no change of the person's, and a row deleted here is no data
+/// left on the device: neither counts. It writes nothing.
+pub(crate) async fn unsynced_count(db: &Pool<Sqlite>, table: &Table) -> CmdResult<usize> {
+    let Unsynced { rows, quiet, .. } = unsynced(db, table).await?;
+    Ok(rows.iter().filter(|(id, ..)| !quiet.contains(id)).count())
+}
+
 /// Rows of `tables` whose synced columns differ from what the vault has,
 /// plus tombstones for rows that disappeared. Tables this build only
 /// mirrors publish nothing. While the vault is read again for a new

@@ -706,6 +706,9 @@ async fn save_bound(db: &Pool<Sqlite>, vault_id: &str, vmk: &Vmk) -> CmdResult<(
         },
     )
     .await?;
+    // Of the account that signs now, on Veydan Cloud; a join after a
+    // switch of the account is over (`switch`).
+    crate::switch::bound(db).await?;
     settings::set(db, "sync_enabled", "1").await
 }
 

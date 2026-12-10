@@ -41,6 +41,25 @@ if [ "$(uname -s)" = Darwin ]; then
   return 0 2>/dev/null || exit 0
 fi
 
+# The Linux image the gate of the monorepo runs in on a Mac (it sets
+# VEYDAN_IN_LINUX): its system is what the prefix below stands for —
+# WebKitGTK, GTK and every -dev package of dev_roots installed by apt, clang
+# 21 and its libclang named by the image — and the prefix is that of an
+# x86_64 host, while the image is arm64. Nothing is extracted: the
+# project-local Rust, Node and pnpm, and the libwebrtc of this architecture.
+if [ -n "${VEYDAN_IN_LINUX:-}" ]; then
+  source "$VEYDAN_ROOT/scripts/toolchain.sh"
+  source "$VEYDAN_ROOT/scripts/webrtc-toolchain.sh"
+  case "$(uname -m)" in
+    aarch64|arm64) veydan_webrtc_target=linux-arm64 ;;
+    *) veydan_webrtc_target=linux-x64 ;;
+  esac
+  webrtc_toolchain "$veydan_webrtc_target" || echo ">> webrtc: the engine of calls will not build without its archive" >&2
+  unset veydan_webrtc_target
+  cd "$VEYDAN_ROOT"
+  return 0 2>/dev/null || exit 0
+fi
+
 DEV_PREFIX="$VEYDAN_ROOT/data/dev-prefix"
 LIBDIR="$DEV_PREFIX/usr/lib/x86_64-linux-gnu"
 PKG_DIR="$LIBDIR/pkgconfig"

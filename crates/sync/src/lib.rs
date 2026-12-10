@@ -13,6 +13,8 @@
 //! devices/<device_id>/snapshot.bin       encrypted compaction of the owner's log
 //! devices/<device_id>/name.bin           encrypted display name of the device
 //! devices/<device_id>/card.bin           encrypted card of the device (`card`)
+//! devices/<device_id>/written.bin        encrypted mark of the carry (`carry::Written`)
+//! devices/<device_id>/escrow/<sha>.bin   encrypted note of an escrow it wrote (`escrow_note`)
 //! blobs/<name>                           encrypted content-addressed payloads
 //! large-files/v2/chunks/<chunk_id>       encrypted chunk of a large file (shared, immutable)
 //! large-files/v2/manifests/<manifest_id> encrypted chunk list of one large file
@@ -25,12 +27,14 @@
 pub mod card;
 pub mod engine;
 pub mod envelope;
+pub mod escrow_note;
 pub mod hlc;
 pub mod keys;
 pub mod large_files;
 pub mod carry;
 pub mod log;
 pub mod names;
+pub mod old;
 pub mod origin;
 pub mod rooted;
 pub mod storage;
@@ -38,7 +42,7 @@ pub mod storage_cloud;
 pub mod storage_s3;
 pub mod storage_webdav;
 
-pub use card::{DeviceCard, Forgot};
+pub use card::{CardCopies, DeviceCard, Forgot};
 pub use engine::{Engine, EveryLog, OwnLogStatus, Probe, PullResult};
 pub use hlc::{Hlc, HlcClock};
 pub use keys::{Manifest, Vmk};

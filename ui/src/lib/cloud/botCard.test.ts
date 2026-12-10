@@ -308,3 +308,14 @@ describe('the cards of the web cabinet', () => {
     expect(cardView({ ...card, plan: 'pro', currency: 'dollars', period_days: null }, ctx(), t).detail).toBeNull();
   });
 });
+
+describe('the card of a restore by the 12 words on the device restored (QA 2026-12-10, F6)', () => {
+  it('says what this device did, calmly and with nothing to do; every other device is warned', () => {
+    const own = cardView({ t: 'recovery.escrow_read', at: AT }, ctx({ ownRead: true }), t);
+    expect(own).toMatchObject({ tone: 'ok', text: 'cloud_alert_escrow_read_own', action: null });
+    const other = cardView({ t: 'recovery.escrow_read', at: AT }, ctx({ ownRead: false }), t);
+    expect(other).toMatchObject({ tone: 'warn', text: 'cloud_alert_escrow_read' });
+    expect(other.action).toEqual({ id: 'recovery', label: 'cloud_alert_open_recovery' });
+    expect(cardSource).toContain('ownRead: alertsStore.ownRead(');
+  });
+});

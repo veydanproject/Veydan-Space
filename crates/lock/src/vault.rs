@@ -1547,6 +1547,100 @@ impl Lock {
         }
     }
 
+    /// The account whose lock this is left the device, and another one
+    /// signs (platform-spec 9.9): the lock goes, without its secret. The
+    /// key row gives way to a fresh key wrapped by the built-in secret — no
+    /// lock — and what the boxes and the modules keep under a key at hand
+    /// moves to it: the key of the row open in memory (it stands for the
+    /// secret), the replaced keys this session holds or the built-in secret
+    /// opens. So the key of the account of now in the messenger's box stays
+    /// readable, and no key or wrap of the account before is left to reach
+    /// the vault of the next one. What none of them reads goes, with the
+    /// kept wraps of the replaced keys, the second wrap of the row, the
+    /// word of who holds its recovery, the session, the count of wrong
+    /// secrets and the lock of an earlier build. Without a key row only the
+    /// memory goes. Returns whether a key row was replaced.
+    ///
+    /// Refused with [`Error::VaultLocked`] while the key of the row is not
+    /// open in memory (the lock closed, a mismatch), nothing touched: what
+    /// is under it would go unread. The switch waits for the unlock.
+    pub async fn release(&self) -> Result<bool> {
+        if self.not_taken_over.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::other(crate::ERR_NOT_TAKEN_OVER));
+        }
+        let Some(row) = load_row(&self.db).await? else {
+            self.right(Scope::Lock).await;
+            self.right(Scope::Replaced).await;
+            self.session.clear();
+            self.vault.lock();
+            self.drop_legacy().await;
+            self.open_default().await?;
+            self.emit(Event::Changed);
+            return Ok(false);
+        };
+        let Some((key, vault_id)) = self.vault.open_key().filter(|(_, id)| *id == row.vault_id) else {
+            return Err(Error::VaultLocked);
+        };
+        let mut carried: Vec<(String, SecretKey)> = vec![(vault_id.clone(), key)];
+        for old in load_replaced(&self.db).await? {
+            if carried.iter().any(|(id, _)| *id == old.vault_id) {
+                continue;
+            }
+            let opened = match self.vault.replaced_key(&old.vault_id) {
+                Some(held) => Some(held),
+                None if !old.behind_lock => old.open(DEFAULT_SECRET).await,
+                None => None,
+            };
+            if let Some(opened) = opened {
+                carried.push((old.vault_id.clone(), opened));
+            }
+        }
+        let fresh = fresh_key(DEFAULT_SECRET).await?;
+        let mut tx = begin_write(&self.db).await?;
+        if load_row(&mut *tx).await?.map(|row| row.vault_id).as_deref() != Some(vault_id.as_str()) {
+            return Err(Error::other(ERR_KEYS_CHANGED));
+        }
+        let stored: Vec<(String, String, String)> = sqlx::query_as("SELECT box, key, value FROM lock_secrets")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(Error::db)?;
+        let mut moved: Vec<(String, String, String)> = Vec::new();
+        for (name, key, value) in stored {
+            if let Some(plain) = carry_value(&carried, &name, &key, &value) {
+                let value = encrypt_field(&fresh.key, &secrets::aad(&name, &key), secrets::FIELD, &plain)?;
+                moved.push((name, key, value));
+            }
+        }
+        for (from_id, from) in &carried {
+            for user in &self.key_users {
+                (user.rekey)(&mut tx, Rekey { from, from_id, to: &fresh.key, to_id: &fresh.vault_id }).await?;
+            }
+        }
+        sqlx::query("DELETE FROM password_vault").execute(&mut *tx).await.map_err(Error::db)?;
+        insert_row(&mut *tx, &fresh.vault_id, fresh.salt, &fresh.wrapped, None).await.map_err(Error::db)?;
+        sqlx::query("DELETE FROM lock_secrets").execute(&mut *tx).await.map_err(Error::db)?;
+        for (name, key, value) in moved {
+            sqlx::query("INSERT INTO lock_secrets (box, key, value) VALUES (?, ?, ?)")
+                .bind(name)
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(Error::db)?;
+        }
+        delete_setting(&mut *tx, REPLACED_KEYS).await?;
+        bump_replaced_gen(&mut *tx).await?;
+        tx.commit().await.map_err(Error::db)?;
+        self.right(Scope::Lock).await;
+        self.right(Scope::Replaced).await;
+        self.session.clear();
+        self.vault.lock();
+        self.drop_legacy().await;
+        self.vault.set_open(fresh.kek, fresh.key, fresh.vault_id);
+        self.emit(Event::Reset);
+        Ok(true)
+    }
+
     /// Open the vault with `password` once the lock accepted it, or stage it
     /// when there is no row yet. A wrong wrap is no error: the phase becomes mismatch.
     pub(crate) async fn open_with_password(&self, password: &str) -> Result<()> {

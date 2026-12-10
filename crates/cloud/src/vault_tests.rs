@@ -1347,8 +1347,11 @@ async fn a_v2_vault_opens_after_the_twelve_words() {
     let pointer = "c1".repeat(16);
     let (root_manifest, _) = Manifest::create_with_id(&pointer, "a passphrase thrown away").expect("pointer");
     std::fs::write(moved.path().join("manifest.json"), root_manifest.to_json().expect("json")).expect("root");
+    // A pointer to a catalogue that is not there holds no vault the device
+    // can take: the vault the escrow names is not in this storage, and the
+    // restore goes on without it (§7).
     let lost = taken(moved.path()).await.err().expect("no catalogue");
-    assert!(lost.is(VAULT_UNREACHABLE), "{lost}");
+    assert!(lost.is(VAULT_ABSENT), "{lost}");
     let catalogue = moved.path().join(catalogue_of(&pointer));
     std::fs::create_dir_all(&catalogue).expect("catalogue");
     let (successor, successor_key) = Engine::create(Box::new(LocalDir::new(&catalogue)), &v1(), "creator")
@@ -1380,8 +1383,25 @@ async fn a_v2_vault_opens_after_the_twelve_words() {
     // Nothing there.
     let empty = tempfile::tempdir().expect("root");
     let gone = taken(empty.path()).await.err().expect("no vault");
-    assert!(gone.is(VAULT_UNREACHABLE), "{gone}");
+    assert!(gone.is(VAULT_ABSENT), "{gone}");
     assert!(snapshot(empty.path()).is_empty());
+    // Another vault in the root, made with the nsec alone: not the one the
+    // escrow names, and nothing points from it to that one.
+    let other = tempfile::tempdir().expect("root");
+    Engine::create(Box::new(LocalDir::new(other.path())), &v1(), "another").await.expect("another vault");
+    let before = snapshot(other.path());
+    let elsewhere = taken(other.path()).await.err().expect("another vault");
+    assert!(elsewhere.is(VAULT_ABSENT), "{elsewhere}");
+    assert_eq!(snapshot(other.path()), before, "nothing written");
+    // A root that holds something else than a vault, and a manifest that
+    // does not read, stay out of reach: no vault is said to be absent
+    // from a storage that was not read as one.
+    for (name, bytes) in [("notes.txt", &b"not a vault"[..]), ("manifest.json", &b"not a manifest"[..])] {
+        let foreign = tempfile::tempdir().expect("root");
+        std::fs::write(foreign.path().join(name), bytes).expect("foreign");
+        let refused = taken(foreign.path()).await.err().expect("foreign");
+        assert!(refused.is(VAULT_UNREACHABLE), "{name}: {refused}");
+    }
 }
 
 /// What a vault says of itself counts only under the seal of the secret
@@ -1796,6 +1816,61 @@ async fn joined_on_silence_then_holding_a_secret_waits_for_the_word() {
     assert_eq!((status.vault.as_str(), status.opens), ("rewrapped", true), "{status:?}");
     let manifest = manifest_of(root.path()).await;
     assert_eq!(opens_with(&manifest, &v2(&K1, 1, &vault_id)), Some(vmk.0));
+}
+
+/// A holder of the secret meets a vault of the account that opens only by
+/// the passphrase of the nsec — a device restored by its twelve words whose
+/// escrow named a vault the storage does not hold, then joining what it
+/// holds (§7): `vault_downgraded` with the manifest named, and on the
+/// person's word for it the device is bound and never refused again. The
+/// vault stays as it is, waiting for a copy of the secret
+/// (`rewrap_waits_copy`), until the escrow written under the binding names
+/// it with the secret: then it is wrapped under the secret (`rewrapped`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_that_says_a_v1_vault_is_its_own_waits_for_a_copy_then_wraps_it() {
+    let root = tempfile::tempdir().expect("root");
+    let (engine, vmk) = Engine::create(Box::new(LocalDir::new(root.path())), &v1(), "before").await.expect("v1");
+    let vault_id = engine.vault_id().to_string();
+    drop(engine);
+    let before = snapshot(root.path());
+    let device = Device::new(Stand::Secret(1, K1)).await;
+    device.pq.no_copy.store(true, Ordering::SeqCst);
+
+    let refused = device.join(root.path()).await.err().expect("refused");
+    assert!(word_of(&refused).starts_with(words::DOWNGRADED), "{refused}");
+    let status = device.settle(root.path()).await;
+    let shown = crate::nip98::hex(&manifest_sha256(&manifest_of(root.path()).await));
+    assert_eq!((status.why_not.as_deref(), status.refused_manifest.as_deref()), (Some("downgraded"), Some(shown.as_str())));
+
+    // The word, with the hash the status named.
+    let accept_v1 = config::accepted_manifest(status.refused_manifest.as_deref()).expect("64 hex");
+    let joined = device.join_asking(root.path(), Ask { catalogue: false, accept_v1 }).await.expect("joined");
+    assert_eq!(joined.0, vmk.0);
+    device.bind(&vault_id, &joined).await;
+    let storage = LocalDir::new(root.path());
+    for _ in 0..2 {
+        check_bound(&device.sources(), &vault_id, Some(&storage), true).await.expect("no refusal after the word");
+        let status = device.settle(root.path()).await;
+        assert_eq!(
+            (status.vault.as_str(), status.opens, status.why_not.as_deref(), status.rewrap_waits_copy),
+            ("v1", true, None, true),
+            "{status:?}"
+        );
+        assert_eq!(status.refused_manifest, None);
+    }
+    assert_eq!(snapshot(root.path()), before, "nothing wrapped before a copy of the secret exists");
+
+    // The escrow under the words names this vault with the secret now.
+    note_escrow_secret(&device.db, &vault_id, 1, Some(mark_of(&K1))).await;
+    let status = device.settle(root.path()).await;
+    assert_eq!(
+        (status.vault.as_str(), status.opens, status.why_not.as_deref(), status.rewrap_waits_copy),
+        ("rewrapped", true, None, false),
+        "{status:?}"
+    );
+    assert_eq!(opens_with(&manifest_of(root.path()).await, &v2(&K1, 1, &vault_id)), Some(vmk.0));
+    check_bound(&device.sources(), &vault_id, Some(&storage), true).await.expect("every cycle after");
+    assert!(device.join(root.path()).await.is_ok(), "a join again needs no word");
 }
 
 /// A device joined while the relays were silent, the protection turned on
@@ -2607,4 +2682,83 @@ async fn a_flag_in_the_shape_of_a_day_is_told_anew() {
     assert_eq!((flag.address.as_str(), flag.told), ("words", None));
     settings::set(&d.db, OVER_GONE_KEY, "1").await.expect("kept");
     assert!(owed_lifts(&d.db).await.is_empty());
+}
+
+/// The network down while a restore or a link takes the vault on Veydan
+/// Cloud (QA 2026-12-10, F5): `no_host`, which passes and is tried again —
+/// not `vault_unreachable`, «the storage is out of reach from this
+/// device», which offers to go on without it. A storage that answers and
+/// refuses is still out of reach.
+#[tokio::test]
+async fn a_cloud_out_of_reach_on_the_way_is_no_host_not_a_storage_out_of_reach() {
+    /// The storage of Veydan Cloud as it fails when no host answers, or with `refusal`.
+    struct Down(Option<&'static str>);
+    impl Down {
+        fn fail(&self, what: &str) -> SyncError {
+            match self.0 {
+                Some(refusal) => SyncError::Storage(format!("{what}: {refusal}")),
+                None => SyncError::Storage(format!(
+                    "{what}: {} (https://eu-1-media.example.net/vault: tcp connect error: Network is unreachable (os error 101))",
+                    veydan_sync::storage_cloud::NO_HOST_ANSWERED
+                )),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl Storage for Down {
+        async fn list(&self, _prefix: &str) -> veydan_sync::Result<Vec<String>> {
+            Err(self.fail("list"))
+        }
+        async fn get(&self, _key: &str) -> veydan_sync::Result<Option<Vec<u8>>> {
+            Err(self.fail("get"))
+        }
+        async fn put(&self, _key: &str, _data: &[u8]) -> veydan_sync::Result<()> {
+            Err(self.fail("put"))
+        }
+        async fn delete(&self, _key: &str) -> veydan_sync::Result<()> {
+            Err(self.fail("delete"))
+        }
+    }
+    let e = take(Box::new(Down(None)), &Vmk([7; 32]), "a-vault", "restored", None).await.err().unwrap();
+    assert_eq!(e.code, code::NO_HOST, "{}", e.message);
+    let e = take(Box::new(Down(Some("403 Forbidden"))), &Vmk([7; 32]), "a-vault", "restored", None).await.err().unwrap();
+    assert_eq!(e.code, VAULT_UNREACHABLE, "{}", e.message);
+}
+
+/// ST-1 and ST-2 of the QA of 2026-12-10 on iOS: what is known without a
+/// look is no answer made under another binding or another account. A join
+/// the person accepted after a refusal showed the refusal again, its button
+/// live, while sync already ran; a device back from another account showed
+/// what was said before it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_known_follows_the_binding_and_the_account() {
+    let root = tempfile::tempdir().expect("root");
+    let a = Device::new(Stand::Secret(1, K1)).await;
+    let (vault_id, vmk) = a.create(root.path()).await;
+    let closed = a.settle(root.path()).await;
+    assert!(closed.closed, "{closed:?}");
+    assert_eq!(known_status(&a.db).await, Some(closed.clone()));
+
+    // Refused while bound to nothing, then joined by the person's word.
+    let b = Device::new(Stand::Secret(1, K1)).await;
+    settings::set(&b.db, REFUSED_KEY, "vault_downgraded").await.expect("refused");
+    let refused = b.settle(root.path()).await;
+    assert_eq!(refused.why_not.as_deref(), Some("downgraded"), "{refused:?}");
+    assert_eq!(known_status(&b.db).await, Some(refused));
+    b.bind(&vault_id, &vmk).await;
+    let known = known_status(&b.db).await.expect("known");
+    assert_eq!(
+        (known.storage.as_str(), known.vault.as_str(), known.opens, known.why_not.as_deref(), known.remedy.as_deref()),
+        ("cloud", "unknown", true, None, None),
+        "{known:?}"
+    );
+    // The look of now is what is known then.
+    let looked = b.settle(root.path()).await;
+    assert_eq!(known_status(&b.db).await, Some(looked));
+
+    // Another account noted on `a`: what was said under the one before is
+    // not said, until its own look.
+    settings::set(&a.db, ACCOUNT_KEY, "another").await.expect("account");
+    let known = known_status(&a.db).await.expect("known");
+    assert_eq!((known.vault.as_str(), known.closed), ("unknown", false), "{known:?}");
 }

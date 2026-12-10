@@ -34,7 +34,7 @@ import { sharedStore } from "./content/shared/sharedStore.svelte";
 import { netStore } from "./net/netStore.svelte";
 import { bugEvent } from './shared/bugEvent';
 import { archiveStore } from "./archive/archiveStore.svelte";
-import { pqStore } from "./pq/pqStore.svelte";
+import { CLOUD_EVENTS, cloudEventChanges, pqStore } from "./pq/pqStore.svelte";
 import { callNodesStore } from "./net/callNodesStore.svelte";
 import { usageStore } from "./shared/emoji/usageStore.svelte";
 import { uiPrefs } from "./shared/uiPrefs.svelte";
@@ -49,6 +49,8 @@ import { pushSeen } from "./push/bridge";
 import { callStore } from "./calls/callStore.svelte";
 import { groupCallStore } from "./calls/groupCallStore.svelte";
 import { callLog } from "./calls/callLog.svelte";
+import { readUntil, sessionCameUp, unlockedIn } from './session';
+import { clearOwed, isOwed, markOwed } from './identity/backupOwed';
 
 export interface FeedEntry extends MessengerUiEvent {
   at: number;
@@ -57,6 +59,9 @@ export interface FeedEntry extends MessengerUiEvent {
 const FEED_LIMIT = 50;
 /** Half the runtime's 90 s lease on "the page is seen". */
 const PRESENCE_LEASE_MS = 45_000;
+/** After an unlock the status is read until it says the store of secrets is open: so many times, so far apart. */
+const UNLOCK_READS = 10;
+const UNLOCK_GAP_MS = 300;
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -78,8 +83,13 @@ class MessengerStore {
   /** Phones contacts sent me in their own cards, by hex key, as far as asked (`contactPhone`). */
   contactPhones = $state<Record<string, string | null>>({});
   private phonesAsked = new Set<string>();
-  /** One-time encrypted backup of a freshly created key, until the user confirms it is saved. */
-  pendingBackup = $state<{ npub: string; ncryptsec: string } | null>(null);
+  /** One-time encrypted backup of a freshly created key, until the user confirms it is saved; with what the protection needs of it then. */
+  pendingBackup = $state<{ npub: string; ncryptsec: string; pubkey?: string; pqGeneration?: number | null } | null>(null);
+  /**
+   * The account whose new key's copy was shown and never said to be kept: the app closed on it (F1 of the second QA of
+   * 2026-12-10). Kept on this device (identity/backupOwed.ts) and read with the identity.
+   */
+  private owedFor = $state<string | null>(null);
   loaded = $state(false);
   loading = $state(false);
   private _promise: Promise<void> | null = null;
@@ -108,9 +118,18 @@ class MessengerStore {
     return this.status?.runtime?.servers_mode ?? null;
   }
 
-  /** Keys first, then whose servers: until both, the module shows the onboarding. */
+  /**
+   * The copy of the key of this account is owed: made with it at its first start, never said to be kept, and no longer
+   * on the screen (the app closed on it). The first start opens again at the account, where a new copy is made
+   * (`remakeBackup`), and the screen of the protection waits; the account is not whole until then.
+   */
+  get backupOwed(): boolean {
+    return !!this.identity && !this.pendingBackup && this.owedFor === this.identity.pubkey;
+  }
+
+  /** Keys first (with a copy said to be kept), then whose servers: until both, the module shows the onboarding. */
   get needsOnboarding(): boolean {
-    return !!this.status?.runtime && (!this.identity || !!this.pendingBackup || !this.serversMode);
+    return !!this.status?.runtime && (!this.identity || !!this.pendingBackup || this.backupOwed || !this.serversMode);
   }
 
   async ensureLoaded() {
@@ -123,7 +142,7 @@ class MessengerStore {
   async refresh() {
     this.loading = true;
     try {
-      this.status = await messengerApi.status();
+      this.takeStatus(await messengerApi.status());
       if (this.visible) {
         const [identity, relays, manifest, contacts, ownProfile] = await Promise.all([
           messengerApi.identity.get(),
@@ -132,6 +151,7 @@ class MessengerStore {
           messengerApi.contacts.list().catch(() => [] as MessengerContact[]),
           messengerApi.profiles.ownGet().catch(() => null),
         ]);
+        this.owedFor = identity && isOwed(identity.pubkey) ? identity.pubkey : null;
         this.identity = identity;
         this.relays = relays;
         this.manifest = manifest;
@@ -171,6 +191,7 @@ class MessengerStore {
         }
       } else {
         this.identity = null;
+        this.owedFor = null;
         this.relays = [];
         this.manifest = null;
         this.contacts = [];
@@ -217,6 +238,7 @@ class MessengerStore {
     this._statusTimer = null;
     this.status = null;
     this.identity = null;
+    this.owedFor = null;
     this.relays = [];
     this.manifest = null;
     this.contacts = [];
@@ -328,7 +350,17 @@ class MessengerStore {
       await listen('lock://locked', () => this.lockChanged(true)),
       await listen('lock://unlocked', () => this.lockChanged(false)),
     );
+    // Veydan Cloud turned on or off, the account restored by its 12 words: whether it has Cloud is read again (R1 of
+    // the second QA of 2026-12-10), so the row of the words and the words of the screen of the protection follow it.
+    for (const name of CLOUD_EVENTS) {
+      this._unlisten.push(await listen(name, (e) => {
+        if (cloudEventChanges(name, e.payload)) pqStore.readCloud().catch(() => {});
+      }));
+    }
     this._unlisten.push(this.leaseForeground(), focusLease());
+    // What came while the listeners were being set up told nobody: my own profile above all, which a device the
+    // account was just brought to hears in the first moments of its session (F15 of the QA of 2026-12-10).
+    this.refreshContacts().catch(() => {});
   }
 
   /**
@@ -344,8 +376,39 @@ class MessengerStore {
     else {
       chatStore.scheduleChatsRefresh();
       requestStore.scheduleReload();
+      void this.afterUnlock();
     }
     void sayForeground(inSight());
+  }
+
+  /**
+   * The lock opened (F14 of the QA of 2026-12-10): the status is read at once, until it says the store of secrets is
+   * open — that read starts the session too — so «unlock the app» and the buttons of the key go with the lock, not a
+   * minute later; then what was read behind it is read again: my own profile and the protection.
+   */
+  private async afterUnlock() {
+    const status = await readUntil(() => messengerApi.status(), unlockedIn, UNLOCK_READS, UNLOCK_GAP_MS);
+    if (status) this.takeStatus(status);
+    if (!this.identity) return;
+    this.refreshContacts().catch(() => {});
+    pqStore.reload().catch(() => {});
+    // Read behind the lock, whether the account has Cloud said no (R1 of the second QA of 2026-12-10).
+    pqStore.readCloud().catch(() => {});
+  }
+
+  /**
+   * Every status read goes through here. The session coming up is told by it (F15 of the QA of 2026-12-10): what needs
+   * a session answered nothing before — my own profile above all, whose name the other devices of the account showed
+   * as «no name yet» — and is read again now.
+   */
+  private takeStatus(status: MessengerStatus) {
+    const came = sessionCameUp(this.status, status);
+    this.status = status;
+    if (came && this.identity) {
+      messengerApi.profiles.ownGet().then((p) => { if (p) this.ownProfile = p; }).catch(() => {});
+      pqStore.reload().catch(() => {});
+      pqStore.readCloud().catch(() => {});
+    }
   }
 
   /**
@@ -372,14 +435,17 @@ class MessengerStore {
     if (this._statusTimer) return;
     this._statusTimer = setTimeout(() => {
       this._statusTimer = null;
-      messengerApi.status().then((s) => (this.status = s)).catch(() => {});
+      messengerApi.status().then((s) => this.takeStatus(s)).catch(() => {});
     }, 1000);
   }
 
+  /** The book and my own profile, each kept as soon as it is read: one that fails does not hold back the other (F15). */
   async refreshContacts() {
-    const [contacts, ownProfile] = await Promise.all([messengerApi.contacts.list(), messengerApi.profiles.ownGet()]);
-    this.contacts = contacts;
-    this.ownProfile = ownProfile;
+    const [contacts, ownProfile] = await Promise.allSettled([messengerApi.contacts.list(), messengerApi.profiles.ownGet()]);
+    if (contacts.status === 'fulfilled') this.contacts = contacts.value;
+    if (ownProfile.status === 'fulfilled') this.ownProfile = ownProfile.value;
+    if (contacts.status === 'rejected') throw contacts.reason;
+    if (ownProfile.status === 'rejected') throw ownProfile.reason;
   }
 
   async addContact(key: string, nickname?: string) {
@@ -528,14 +594,47 @@ class MessengerStore {
 
   async createIdentity(password: string) {
     const created = await messengerApi.identity.create(password);
-    this.pendingBackup = { npub: created.identity.npub, ncryptsec: created.ncryptsec };
+    // Owed until the person says it is kept: an app closed before that comes back to it at the next start.
+    markOwed(created.identity.pubkey);
+    this.owedFor = created.identity.pubkey;
+    this.pendingBackup = {
+      npub: created.identity.npub,
+      ncryptsec: created.ncryptsec,
+      pubkey: created.identity.pubkey,
+      pqGeneration: created.pq_generation ?? null,
+    };
     this.identity = created.identity;
     await this.refresh();
     return created;
   }
 
+  /**
+   * The person kept the backup of the new key. One that carries the protection key is the copy the screen of the
+   * protection asks for, and a new account has no other device to confirm: that screen is dealt with for it (F1 of the
+   * QA of 2026-12-10, pq-plan D38).
+   */
   ackBackup() {
+    const kept = this.pendingBackup;
     this.pendingBackup = null;
+    clearOwed(kept?.pubkey);
+    if (kept?.pubkey === this.owedFor) this.owedFor = null;
+    if (kept?.pubkey && kept.pqGeneration) pqStore.doneAt(kept.pubkey, kept.pqGeneration);
+  }
+
+  /**
+   * The copy of the key, made again where the app closed before the person said the first one was kept (F1 of the
+   * second QA of 2026-12-10): a new password, a new backup, shown as at the first start (`pendingBackup`) and kept by
+   * the same «I have saved it» (`ackBackup`). With the protection key this device holds it carries that one too, and the
+   * screen of the protection is dealt with for it as for a new account.
+   */
+  async remakeBackup(password: string) {
+    const identity = this.identity;
+    if (!identity) return;
+    const line = await messengerApi.identity.export(password);
+    await pqStore.reload().catch(() => {});
+    const pq = pqStore.status;
+    const carries = line.startsWith('vbackup1') && !!pq?.holds_secret && (pq.generation ?? 0) > 0;
+    this.pendingBackup = { npub: identity.npub, ncryptsec: line, pubkey: identity.pubkey, pqGeneration: carries ? pq?.generation : null };
   }
 
   async importIdentity(kind: IdentityImportKind, secret: string, password?: string) {
@@ -548,8 +647,12 @@ class MessengerStore {
     return messengerApi.identity.export(password);
   }
 
-  async deleteIdentity() {
-    await messengerApi.identity.delete();
+  /** `force`: removed though the last sync of the account did not end (`sync_account_unsynced`). */
+  async deleteIdentity(force = false) {
+    const gone = this.identity?.pubkey;
+    await messengerApi.identity.delete(force);
+    clearOwed(gone);
+    this.owedFor = null;
     this.identity = null;
     await this.refresh();
   }

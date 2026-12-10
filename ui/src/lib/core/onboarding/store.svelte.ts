@@ -126,6 +126,22 @@ class Onboarding {
     return true;
   }
 
+  /** The steps opened again this run because they were owed: once each, so a wizard closed there stays closed until the next start. */
+  private owedShown = new Set<string>();
+
+  /**
+   * Opens the wizard again at the first step a module says the first start left owed (`OnboardingStep.owed`: the
+   * copy of a new key the app closed on, F1 of the second QA of 2026-12-10), once a run. False when the wizard is on,
+   * or nothing is owed.
+   */
+  resumeOwed(): boolean {
+    if (this.active) return false;
+    const step = this.steps.find((s) => !this.owedShown.has(s.id) && (s.owed?.() ?? false));
+    if (!step) return false;
+    this.owedShown.add(step.id);
+    return this.resume(step.id);
+  }
+
   /** Closes the wizard where it stands; the page under it stays. */
   close() {
     this.active = false;

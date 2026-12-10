@@ -421,7 +421,7 @@ pub(crate) async fn update_note(
 }
 
 /// Hard delete: file, attachments, draft, history and every index row.
-async fn hard_delete(id: &str, core: &Core) -> Result<(), AppError> {
+pub(crate) async fn hard_delete(id: &str, core: &Core) -> Result<(), AppError> {
     let row = sqlx::query_as::<_, NoteRow>("SELECT * FROM notes WHERE id = ?")
         .bind(id)
         .fetch_optional(&core.db)

@@ -6,7 +6,9 @@
 //! (`veydan_sync_host::devices`, platform-spec 9.8, «Карточка
 //! устройства»): the standing of the post-quantum secret of the account,
 //! asked of the seam [`PqAccount`] at the moment of the write by its
-//! generation alone ([`PqAccount::held_generation`]), and the build. A
+//! generation alone ([`PqAccount::held_generation`]), the copies of the
+//! secret this device made ([`PqAccount::backup_generation`],
+//! [`PqAccount::escrow_generation`]), and the build. A
 //! product without the messenger has no such seam, and a messenger that is
 //! not up answers nothing: the device writes no card and tells every other
 //! device as «unknown».
@@ -14,10 +16,20 @@
 use crate::seams::{self, PqAccount, PqHolds};
 use tauri::{AppHandle, Runtime};
 use veydan_core::BoxFuture;
+use veydan_sync::CardCopies;
 use veydan_sync_host::{PqSource, PqStanding};
 
 pub(crate) struct SeamSource<R: Runtime> {
     pub(crate) app: AppHandle<R>,
+}
+
+/// What the seam tells of the copies this device made; a question that
+/// fails tells nothing of that copy.
+pub(crate) async fn copies_of(pq: &dyn PqAccount) -> CardCopies {
+    CardCopies {
+        backup: pq.backup_generation().await.ok().flatten(),
+        escrow: pq.escrow_generation().await.ok().flatten(),
+    }
 }
 
 /// The standing in the words of the sync host.
@@ -43,6 +55,13 @@ impl<R: Runtime> PqSource for SeamSource<R> {
         Box::pin(async move {
             let pq = seams::seam::<dyn PqAccount, _, _>(&self.app)?;
             pq.held_mark().await.ok().flatten()
+        })
+    }
+
+    fn copies(&self) -> BoxFuture<'_, Option<CardCopies>> {
+        Box::pin(async move {
+            let pq = seams::seam::<dyn PqAccount, _, _>(&self.app)?;
+            Some(copies_of(pq.as_ref()).await)
         })
     }
 
@@ -127,6 +146,20 @@ mod tests {
         fn escrow_noted<'a>(&'a self, _: u32, _: Option<&'a str>) -> SeamFuture<'a, ()> {
             refused()
         }
+        // Up: it issued a key backup of generation 3 and wrote the words
+        // without the secret.
+        fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {
+            match self.up {
+                true => Box::pin(async { Ok(Some(3)) }),
+                false => refused(),
+            }
+        }
+        fn escrow_generation(&self) -> SeamFuture<'_, Option<u32>> {
+            match self.up {
+                true => Box::pin(async { Ok(Some(0)) }),
+                false => refused(),
+            }
+        }
     }
 
     /// The standing is the seam's, by the default of `held_generation`; a
@@ -188,6 +221,28 @@ mod tests {
             let pq: Arc<dyn PqAccount> = Arc::new(Messenger { up, unsettled: false });
             seams::provide(&app, pq);
             assert_eq!(ask(&app), mark, "up {up}");
+        }
+    }
+
+    /// The card tells the copies of the secret this device made, as the
+    /// seam says them (F2 of the QA of 2026-12-10): the other devices of
+    /// the account read them from it. Nothing without the seam; a
+    /// messenger that does not answer tells none.
+    #[test]
+    fn the_copies_made_here_are_asked_of_the_seam() {
+        let ask = |app: &tauri::App<tauri::test::MockRuntime>| {
+            let source = SeamSource { app: app.handle().clone() };
+            tauri::async_runtime::block_on(source.copies())
+        };
+        assert_eq!(ask(&tauri::test::mock_app()), None, "no seam");
+        for (up, copies) in [
+            (true, CardCopies { backup: Some(3), escrow: Some(0) }),
+            (false, CardCopies::default()),
+        ] {
+            let app = tauri::test::mock_app();
+            let pq: Arc<dyn PqAccount> = Arc::new(Messenger { up, unsettled: false });
+            seams::provide(&app, pq);
+            assert_eq!(ask(&app), Some(copies), "up {up}");
         }
     }
 }

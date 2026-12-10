@@ -2455,3 +2455,31 @@ async fn what_was_replaced_is_put_back_into_an_origin_that_lost_it() {
     let again = engine.read_origin().await.unwrap().expect("the origin written again");
     assert_eq!((again.kind.as_str(), again.seal.is_some(), again.replaced), (origin::kind::BORN, true, Some(said)));
 }
+
+/// A status asked while a look holds the lane (the pass of a course, a
+/// cycle that moved the device) answers at once with what is known, and
+/// the look the person asked for follows in the background. Behind the
+/// lane it waited up to a minute after a switch, the card empty meanwhile
+/// (QA 2026-12-10, R4-5).
+#[tokio::test]
+async fn a_status_asked_behind_a_look_answers_at_once() {
+    use std::sync::atomic::Ordering;
+    let _turn = TURN.lock().await;
+    let w = World::new(Stand::Secret(1, K1)).await;
+    let known = w.a.status().await;
+    let held = vault::LANE.lock().await;
+    let answer = tokio::time::timeout(Duration::from_secs(5), vault::cloud_vault_status(w.a.handle()))
+        .await
+        .expect("no wait behind the look that runs")
+        .unwrap();
+    assert_eq!(answer, known);
+    assert!(vault::ASKED_LATER.load(Ordering::SeqCst), "the look asked for waits behind it");
+    drop(held);
+    for _ in 0..200 {
+        if !vault::ASKED_LATER.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!vault::ASKED_LATER.load(Ordering::SeqCst), "the look asked for ran once the lane was free");
+}

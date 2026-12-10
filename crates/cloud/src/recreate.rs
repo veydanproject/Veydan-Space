@@ -60,6 +60,12 @@ use crate::api::{AccountState, CloudApi, Usage};
 use crate::escrow::{EscrowStore, HttpEscrowStore};
 use crate::vault::{self, Sources, VaultStatus};
 
+#[path = "recreate_old.rs"]
+mod old;
+pub(crate) use old::{take_over, DELETED};
+#[cfg(test)]
+pub(crate) use old::take_over_at;
+
 /// The tables of the course (module `cloud`).
 pub const SCHEMA: Schema = Schema {
     module: "cloud",
@@ -253,6 +259,26 @@ pub mod stage {
     pub const DELETING: &str = "deleting";
 }
 
+/// What a pass of the course does on this device right now (`move.step`,
+/// 14.6): told while it runs, none between the passes and after the
+/// switch. The screen says each in words, so that a pass of many minutes
+/// never stands as a count that does not move (QA 2026-12-10, R4-2).
+pub mod step {
+    /// Step 0 of a start: the checks and the read of every log, before
+    /// the course has its row (`move.stage = none`).
+    pub const CHECKING: &str = "checking";
+    /// Step 2: the catalogue of the new vault is made.
+    pub const PREPARING: &str = "preparing";
+    /// Step 3 and the last round of step 5: objects and log files are
+    /// carried; `move.done` grows with every one.
+    pub const COPYING: &str = "copying";
+    /// Step 4 and the check of step 5: the new vault is read whole and
+    /// compared with the old one.
+    pub const VERIFYING: &str = "verifying";
+    /// Step 5: the table of names, the origin and the one write of the root.
+    pub const SWITCHING: &str = "switching";
+}
+
 /// The key of the box `cloud` that holds the master key of the old vault
 /// until it is deleted (step 8: only the creator keeps it).
 pub(crate) const KEY_FROM: &str = "vault_move_from";
@@ -260,6 +286,15 @@ pub(crate) const KEY_FROM: &str = "vault_move_from";
 pub(crate) const KEY_TO: &str = "vault_move_to";
 /// A catalogue of another device found in the root (`move.elsewhere`).
 const ELSEWHERE_KEY: &str = "cloud_vault_move_elsewhere";
+/// When the root was last listed for a catalogue of another device by a
+/// look of a device that offers the re-encryption ([`look_elsewhere`]),
+/// unix seconds.
+const ELSEWHERE_LOOKED_KEY: &str = "cloud_vault_move_elsewhere_looked";
+/// How often a look lists the root for such a catalogue: a listing of
+/// `v2-` names every object of every catalogue (row 154 of §11).
+const LOOK_ELSEWHERE_EVERY: u64 = 5 * 60;
+/// The word of [`step`] a pass of this device is at ([`set_step`]).
+const STEP_KEY: &str = "cloud_vault_move_step";
 /// Why the course of this device ended before its step 9 ([`ended`]),
 /// until a course starts or is cancelled.
 const ENDED_KEY: &str = "cloud_vault_move_ended";
@@ -415,7 +450,15 @@ impl Server {
 pub struct MoveStatus {
     /// A word of [`stage`].
     pub stage: String,
-    /// Objects and log files carried, and about how many there are.
+    /// What a pass does here now: a word of [`step`]; none between the
+    /// passes. With `stage = none` and no course here: `checking` while a
+    /// start reads the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// Objects and log files carried, counted from the book of the carry
+    /// as each is written (the count a cut pass left included), and about
+    /// how many the old vault held at the end of the last round — the
+    /// second is no promise: devices keep writing into the old vault.
     pub done: u64,
     pub total: u64,
     /// A word of [`paused`]; none while it goes.
@@ -533,6 +576,56 @@ pub(crate) async fn running(db: &Pool<Sqlite>) -> CmdResult<bool> {
     Ok(load(db).await?.is_some())
 }
 
+/// The pass of this device is at `word` of [`step`] now (`move.step`); the
+/// screens hear of it at once. Kept in the data file, per device: the end
+/// of the pass takes it away ([`clear_step`]), and so does the start of
+/// the app — a pass cut off by a crash runs no more.
+async fn set_step(db: &Pool<Sqlite>, word: &str) {
+    if settings::get(db, STEP_KEY).await.as_deref() != Some(word) {
+        let _ = settings::set(db, STEP_KEY, word).await;
+        progressed();
+    }
+}
+
+/// No pass runs here any more: [`set_step`] is over.
+async fn clear_step(db: &Pool<Sqlite>) {
+    if settings::get(db, STEP_KEY).await.is_some() {
+        let _ = settings::delete(db, STEP_KEY).await;
+        progressed();
+    }
+}
+
+/// The course went on (a step began, an object was carried): the screens
+/// are told what is known now, at most once a second (`vault::told`).
+fn progressed() {
+    vault::tell();
+}
+
+/// Objects and log files carried so far, as the book in the data file
+/// says: every write of the carry is kept there before the next one
+/// ([`DbLedger`]), so the count moves while a round runs and stands where
+/// a pass that was cut left it. The ids of large files are names of the
+/// book but no objects ([`carry::kind::FILE`]); a log counts the file it
+/// was carried up to.
+async fn carried_count(db: &Pool<Sqlite>) -> u64 {
+    let objects: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cloud_vault_move_names WHERE kind <> ?")
+        .bind(carry::kind::FILE)
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    let logs: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(carried), 0) FROM cloud_vault_move_logs")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    u(objects).saturating_add(u(logs))
+}
+
+/// [`carried_count`] of the book in memory.
+fn counted(book: &Book) -> u64 {
+    let objects = book.names.values().filter(|n| n.kind != carry::kind::FILE).count() as u64;
+    objects.saturating_add(book.carried.values().sum::<u64>())
+}
+
 async fn save(db: &Pool<Sqlite>, c: &Course) -> CmdResult<()> {
     sqlx::query(
         "INSERT INTO cloud_vault_move (id, stage, from_id, from_root, catalogue, to_id, manifest, generation, ancestors,
@@ -580,7 +673,7 @@ async fn drop_course(db: &Pool<Sqlite>, boxed: &dyn LockBox) -> CmdResult<()> {
             .map_err(AppError::db)?;
     }
     tx.commit().await.map_err(AppError::db)?;
-    for key in [TRIES_KEY, WHY_KEY, CLOSED_HOLDER_KEY, UNVERIFIED_KEY] {
+    for key in [TRIES_KEY, WHY_KEY, CLOSED_HOLDER_KEY, UNVERIFIED_KEY, old::TAKEN_KEY] {
         let _ = settings::delete(db, key).await;
     }
     // Removing needs no open lock.
@@ -845,6 +938,47 @@ pub(crate) async fn recheck_elsewhere(db: &Pool<Sqlite>, raw: &dyn Storage) {
     if let Ok(others) = flagged_there(db, raw, &[place.as_str()], &own_line(db, None).await).await {
         if others.is_empty() {
             let _ = settings::delete(db, ELSEWHERE_KEY).await;
+        }
+    }
+}
+
+/// Whether another device re-encrypts the vault, looked for by the look of
+/// a device that offers the re-encryption itself: its status said nothing
+/// of a course elsewhere and still offered the button while the computer
+/// carried the vault — only a start or the step of the switch listed the
+/// root (QA 2026-12-10, R4-4). Found, the flag is raised: the status says
+/// `elsewhere` and offers no button, and the look asks for the manifest of
+/// that catalogue alone from then on ([`recheck_elsewhere`]).
+///
+/// Only where the last look offered the re-encryption (`remedy =
+/// recreate`), no course runs here and the flag is down, and no oftener
+/// than [`LOOK_ELSEWHERE_EVERY`]: the listing of `v2-` names every object
+/// of every catalogue (row 154 of §11). A root that does not answer leaves
+/// what was known.
+pub(crate) async fn look_elsewhere(db: &Pool<Sqlite>, offered: bool, raw: impl FnOnce() -> Option<Box<dyn Storage>>) {
+    if !offered || settings::get(db, ELSEWHERE_KEY).await.is_some() || load(db).await.ok().flatten().is_some() {
+        return;
+    }
+    let now = vault::now();
+    let last = settings::get(db, ELSEWHERE_LOOKED_KEY).await.and_then(|at| at.parse::<u64>().ok()).unwrap_or(0);
+    if now < last.saturating_add(LOOK_ELSEWHERE_EVERY) && last <= now {
+        return;
+    }
+    let (Some(binding), Some(raw)) = (config::load_binding(db).await, raw()) else {
+        return;
+    };
+    let from_root = config::load_root(db).await;
+    let place = if from_root.is_empty() { binding.vault_id } else { from_root };
+    let _ = settings::set(db, ELSEWHERE_LOOKED_KEY, &now.to_string()).await;
+    // The line as a start reads it: a vault this one was started anew in
+    // place of is no course of another device.
+    let raw: Arc<dyn Storage> = Arc::from(raw);
+    let Ok(line) = line_now(db, &raw, None).await else {
+        return;
+    };
+    if let Ok(others) = catalogues(raw.as_ref(), &[place.as_str()], &line).await {
+        if !others.is_empty() {
+            let _ = settings::set(db, ELSEWHERE_KEY, &others.join(",")).await;
         }
     }
 }
@@ -1256,17 +1390,65 @@ pub async fn start(
     server: &Server,
     known: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> CmdResult<MoveStatus> {
-    {
-        let _lane = LANE.lock().await;
-        match begin(g, server, known).await {
-            Ok(()) => {
-                let _ = settings::delete(g.db(), ENDED_KEY).await;
-            }
-            Err(Stop::Error(e)) => return Err(e),
-            Err(Stop::Pause(word, why)) => return Err(refused(&format!("vault_{word}"), why)),
-        }
-    }
+    begin_course(g, server, known).await?;
     advance(g).await
+}
+
+/// [`start`] up to its course: steps 0 and 1, the refusal of a start that
+/// does not begin, and nothing of the carry. The command answers here and
+/// leaves the course to go on in the background ([`cloud_vault_move_start`]):
+/// it waited for the whole carry before, its button dimmed for as long
+/// (QA 2026-12-10, R4-2). `move.step` is `checking` meanwhile.
+pub async fn begin_course(
+    g: &Ground<'_>,
+    server: &Server,
+    known: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> CmdResult<()> {
+    let _lane = LANE.lock().await;
+    let begun = begin(g, server, known).await;
+    clear_step(g.db()).await;
+    let refusal = match begun {
+        Ok(()) => {
+            let _ = settings::delete(g.db(), ENDED_KEY).await;
+            None
+        }
+        Err(Stop::Error(e)) => Some(e),
+        Err(Stop::Pause(word, why)) => Some(refused(&format!("vault_{word}"), why)),
+    };
+    match refusal {
+        // The screen says it in words; the log of the device (logcat on a
+        // phone) keeps the word and the reason.
+        Some(e) => {
+            say(format!("cloud: the re-encryption of the vault did not start: {e}"));
+            Err(e)
+        }
+        None => Ok(()),
+    }
+}
+
+/// A line of the log of the device: stderr, which a phone hands to the log
+/// of the system (`veydan_shell::phone_log`: logcat, tag `veydan`). The
+/// tests read what was said.
+fn say(line: String) {
+    #[cfg(test)]
+    SAID.lock().unwrap_or_else(|e| e.into_inner()).push(line.clone());
+    eprintln!("{line}");
+}
+
+#[cfg(test)]
+pub(crate) static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The kinds of the vault `vault` this device knows of that no part of this
+/// app owns (`known`), noted by the cycles of sync and by the last start
+/// (`state::KINDS_UNKNOWN_KEY`): a start refuses them before it reads a log.
+pub(crate) async fn kinds_unknown(
+    db: &Pool<Sqlite>,
+    vault: &str,
+    known: &(dyn Fn(&str) -> bool + Sync),
+) -> Vec<String> {
+    let mut kinds = veydan_sync_host::state::kinds_unknown(db, vault).await;
+    kinds.retain(|kind| !known(kind));
+    kinds
 }
 
 async fn begin(g: &Ground<'_>, server: &Server, known: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<(), Stop> {
@@ -1275,8 +1457,23 @@ async fn begin(g: &Ground<'_>, server: &Server, known: &(dyn Fn(&str) -> bool + 
     if load(db).await?.is_some() {
         return Err(refused(words::RUNNING, "a re-creation of the vault runs on this device").into());
     }
+    // The status says the vault is being checked while this runs: the read
+    // of every log takes a minute and more.
+    set_step(db, step::CHECKING).await;
     let binding =
         config::load_binding(db).await.ok_or_else(|| refused(words::NOT_CLOUD, "this device is bound to no vault"))?;
+    // Kinds this device already knows the vault keeps and no part of this
+    // app owns: refused at once, not after the read of every log below (a
+    // minute and more on a phone). Nothing done here mends it, whatever
+    // else would refuse too.
+    let noted = kinds_unknown(db, &binding.vault_id, known).await;
+    if !noted.is_empty() {
+        return Err(refused(
+            words::TYPES_UNKNOWN,
+            format!("records of the kinds {} are not known here (noted before)", noted.join(", ")),
+        )
+        .into());
+    }
     let from_root = config::load_root(db).await;
     // The holder of the secret, by the relays' answer of now.
     let keys = vault::keys_of(g.sources).await.map_err(|e| Stop::Error(AppError::other(e)))?;
@@ -1339,15 +1536,24 @@ async fn begin(g: &Ground<'_>, server: &Server, known: &(dyn Fn(&str) -> bool + 
     let from = Engine::with_key(rooted(&raw, &from_root)?, &vmk, &binding.vault_id, &device);
     from.verify_manifest().await.map_err(of_storage)?;
     let read = from.read_every_log().await.map_err(of_storage)?;
+    // The kinds no part of this app owns are noted, whole when every log
+    // read to its end: the status offers no start they refuse, and the
+    // next start refuses them before this read.
+    let foreign: std::collections::BTreeSet<&str> =
+        read.ops.iter().map(|op| op.entity_type.as_str()).filter(|kind| !known(kind)).collect();
+    let whole = read.broken.is_empty();
+    if let Err(e) =
+        veydan_sync_host::state::note_kinds(db, &binding.vault_id, foreign.iter().copied(), known, whole).await
+    {
+        eprintln!("cloud: the kinds of the vault were not noted: {e}");
+    }
     if let Some((device, why)) = read.broken.first() {
         return Err(refused(words::LOG_BROKEN, format!("the log of {device} is broken: {why}")).into());
     }
-    if let Some(op) = read.ops.iter().find(|op| !known(&op.entity_type)) {
-        return Err(refused(
-            words::TYPES_UNKNOWN,
-            format!("records of the kind {} are not known here", op.entity_type),
-        )
-        .into());
+    if !foreign.is_empty() {
+        let kinds: Vec<&str> = foreign.into_iter().collect();
+        return Err(refused(words::TYPES_UNKNOWN, format!("records of the kinds {} are not known here", kinds.join(", ")))
+            .into());
     }
     let phrases = vault::Phrases::of(g.sources.signer, &keys).await.map_err(|e| Stop::Error(AppError::other(e)))?;
     let (ancestors, moves) =
@@ -1402,6 +1608,8 @@ pub async fn advance(g: &Ground<'_>) -> CmdResult<MoveStatus> {
         return Err(refused(words::NONE, "no re-creation of the vault runs on this device"));
     };
     let mut result = steps(g, &mut c).await;
+    // The pass is over, however it ended: no step runs here now.
+    clear_step(db).await;
     if let Err(Stop::Pause(word, why)) = &result {
         if *word == OTHER_ACCOUNT {
             // The identity was replaced in the middle of the step, and the
@@ -1441,8 +1649,9 @@ pub async fn advance(g: &Ground<'_>) -> CmdResult<MoveStatus> {
         }
         Err(Stop::Error(e)) => return Err(e),
     }
-    Ok(status_of(db, load(db).await?.as_ref()).await.unwrap_or_else(|| MoveStatus {
+    Ok(status_of(db, load(db).await?.as_ref(), false).await.unwrap_or_else(|| MoveStatus {
         stage: "done".into(),
+        step: None,
         done: c.done,
         total: c.total,
         paused: None,
@@ -1467,6 +1676,7 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
     // of the second review).
     c.paused.clear();
     if c.stage == stage::MADE {
+        set_step(db, step::PREPARING).await;
         make_catalogue(g, &raw, c).await?;
         c.stage = stage::CARRYING.into();
         save(db, c).await?;
@@ -1506,6 +1716,22 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
             return superseded(g).await;
         }
         let (from, to) = engines(g, &raw, c).await?;
+        // What any device of `N` needs to delete the old vault, should
+        // this one be gone by its day (`old.bin`, RE-2). Another device of
+        // the account deleted it on its day: the course is over here too.
+        // One began to delete it and was cut off: what is left goes at the
+        // next pass, with no check of a vault cut short.
+        match old::look(g, &to, c).await? {
+            old::Look::Gone => return Ok(()),
+            old::Look::Begun => {
+                if old::claim(g, &to).await? {
+                    c.stage = stage::DELETING.into();
+                    save(db, c).await?;
+                }
+                return Ok(());
+            }
+            old::Look::Waits => {}
+        }
         rewrap_after_reset(g, &to, c).await?;
         let now = vault::now();
         // The creator reached `N` or a vault beyond it: `N` is among the
@@ -1534,6 +1760,13 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
             };
             carry_signs(&from, &to).await?;
             escrow_moved(g, c, Some(&from), &to, bound.as_ref()).await?;
+            // On the day one device of the account carries the last tail,
+            // checks and deletes (RE-2): another one that holds the claim
+            // now does it, and this one stands aside until it is done or
+            // cut off.
+            if !old::claim(g, &to).await? {
+                return Ok(());
+            }
         } else {
             // Not a pass of step 9: the lifts go back into the origins
             // behind all the same, at every pass after the switch.
@@ -1580,6 +1813,7 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
             return Err(Stop::Pause(paused::NOT_VERIFIED, reasons(&wrong)));
         }
         let _ = settings::delete(db, UNVERIFIED_KEY).await;
+        old::begin(&to, c).await?;
         c.stage = stage::DELETING.into();
         save(db, c).await?;
     }
@@ -1615,6 +1849,12 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
             Err(Stop::Pause(word, _)) if word == paused::KEYS_LOST => None,
             Err(stop) => return Err(stop),
         };
+        // Deleted by another device meanwhile, or deleted by another now.
+        if let Some(to) = to.as_ref() {
+            if old::look(g, to, c).await? == old::Look::Gone {
+                return Ok(());
+            }
+        }
         let asked = match (to.as_ref(), bound.as_ref()) {
             (Some(to), bound) => escrow_moved(g, c, from.as_ref(), to, bound).await,
             (None, Some(bound)) => escrow_moved(g, c, from.as_ref(), bound, None).await,
@@ -1631,6 +1871,12 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
             return Err(Stop::Pause(word, why));
         }
         asked?;
+        // Another device deletes it now: this one stands aside (RE-2).
+        if let Some(to) = to.as_ref() {
+            if !old::claim(g, to).await? {
+                return Ok(());
+            }
+        }
         // The root names the old vault: back to the tail, so that what was
         // written into it meanwhile is carried and checked again before
         // anything of it goes (tenth review, 5).
@@ -1652,6 +1898,18 @@ async fn steps(g: &Ground<'_>, c: &mut Course) -> Result<(), Stop> {
                 return Err(Stop::Pause(paused::OFFLINE, format!("the old vault was not deleted: {e}")))
             }
             Err(e) => return Err(e),
+        }
+        // Every device of the account says the old vault is gone; a write
+        // that fails is a pause, and the next pass deletes again (nothing)
+        // and writes it.
+        if let Some(to) = to.as_ref() {
+            match old::tombstone(g, to, c).await {
+                Ok(()) => {}
+                Err(Stop::Error(e)) if !local(&e) => {
+                    return Err(Stop::Pause(paused::OFFLINE, format!("the deletion of the old vault was not told: {e}")))
+                }
+                Err(e) => return Err(e),
+            }
         }
         g.halted(Halt::After(9))?;
         forget(g).await?;
@@ -1786,13 +2044,7 @@ pub(crate) async fn dismissed_status(
 ) -> Result<VaultStatus, CloudError> {
     match looked {
         Ok(status) => Ok(status),
-        Err(e) => match vault::kept_status(db).await {
-            Some(mut status) => {
-                fill(db, &mut status).await;
-                Ok(status)
-            }
-            None => Err(e),
-        },
+        Err(e) => vault::known_status(db).await.ok_or(e),
     }
 }
 
@@ -1838,8 +2090,11 @@ async fn make_catalogue(g: &Ground<'_>, raw: &Arc<dyn Storage>, c: &Course) -> R
     Ok(())
 }
 
-/// One round of the carry with its ledger; progress kept in the row.
-/// `after`: past the switch, a round that only adds ([`carry::tail`]).
+/// One round of the carry with its ledger; progress kept in the row. The
+/// book in the data file hears of every write as it is made, and the
+/// status counts from it ([`carried_count`]); each write wakes the screens
+/// ([`progressed`]). `after`: past the switch, a round that only adds
+/// ([`carry::tail`]).
 async fn round(
     g: &Ground<'_>,
     from: &Engine,
@@ -1848,18 +2103,27 @@ async fn round(
     c: &mut Course,
     after: bool,
 ) -> Result<carry::Round, Stop> {
+    if !after {
+        set_step(g.db(), step::COPYING).await;
+    }
     let mut ledger = DbLedger { db: g.db(), halt: g.halt, writes: 0 };
+    // The log files carried before this round: a round counts only those
+    // past them (`carry::Round::total`).
+    let logs_before: u64 = book.carried.values().sum();
     let round = match after {
-        false => carry::round(from, to, book, &mut ledger, &mut |_| {}).await,
-        true => carry::tail(from, to, book, &mut ledger, &mut |_| {}).await,
+        false => carry::round(from, to, book, &mut ledger, &mut |_| progressed()).await,
+        true => carry::tail(from, to, book, &mut ledger, &mut |_| progressed()).await,
     }
     .map_err(of_storage)?;
     if let Some((device, why)) = round.broken.first() {
         return Err(Stop::Pause(paused::LOG_BROKEN, format!("the log of {device} is broken: {why}")));
     }
-    let carried: u64 = book.carried.values().sum();
-    c.done = book.names.len() as u64 + carried;
-    c.total = c.total.max(c.done + round.total.saturating_sub(round.written));
+    c.done = counted(book);
+    // What the old vault held as this round listed it: every object (those
+    // carried before and those looked at again among them, each once) and
+    // every log file. An object counted twice made the total grow with
+    // every round (QA 2026-12-10, R4-2: «252 of 380»).
+    c.total = c.total.max(round.total.saturating_add(logs_before)).max(c.done);
     save(g.db(), c).await?;
     Ok(round)
 }
@@ -1881,6 +2145,7 @@ async fn carry_and_switch(g: &Ground<'_>, raw: &Arc<dyn Storage>, c: &mut Course
     for _ in 0..ROUNDS {
         round(g, &from, &to, &mut book, c, false).await?;
         g.halted(Halt::After(3))?;
+        set_step(db, step::VERIFYING).await;
         wrong = carry::verify(&from, &to, &book, Compare::Same).await.map_err(of_storage)?;
         g.halted(Halt::After(4))?;
         if wrong.is_empty() {
@@ -1893,11 +2158,13 @@ async fn carry_and_switch(g: &Ground<'_>, raw: &Arc<dyn Storage>, c: &mut Course
 
     // Step 5: the last round, its check at once, then the root.
     round(g, &from, &to, &mut book, c, false).await?;
+    set_step(db, step::VERIFYING).await;
     let wrong = carry::verify(&from, &to, &book, Compare::Same).await.map_err(of_storage)?;
     if !wrong.is_empty() {
         return not_converging(db, &wrong).await;
     }
     let _ = settings::delete(db, TRIES_KEY).await;
+    set_step(db, step::SWITCHING).await;
     let place = if c.from_root.is_empty() { c.from_id.as_str() } else { c.from_root.as_str() };
     match root_names(raw.as_ref()).await?.as_deref() {
         Some(named) if named == c.catalogue => return confirm_switch(g, raw, c).await,
@@ -1950,6 +2217,13 @@ async fn carry_and_switch(g: &Ground<'_>, raw: &Arc<dyn Storage>, c: &mut Course
         origin.replaced = before.replaced;
     }
     to.write_origin(&origin).await.map_err(of_storage)?;
+    // What any device of `N` needs to delete `O` on its day, should this
+    // one be gone by then (RE-2): before the root shows `N`.
+    let now = vault::now();
+    let key = key_in_box(g.boxed, KEY_FROM).await?;
+    to.write_old(&old::record(c, &key, now, now.saturating_add(KEEP_OLD.as_secs()), &book))
+        .await
+        .map_err(of_storage)?;
 
     // The one write: the manifest of the root becomes a pointer, a manifest
     // of version 1 whose key is wrapped under a passphrase thrown away.
@@ -2124,6 +2398,11 @@ async fn cancelled_elsewhere(g: &Ground<'_>, raw: &Arc<dyn Storage>, c: &Course)
 /// manifest of `N` anew, the origin first. Not the holder: nothing, the
 /// next step asks again.
 async fn rewrap_after_reset(g: &Ground<'_>, to: &Engine, c: &mut Course) -> Result<(), Stop> {
+    // A course taken over from `old.bin`: `N` is the vault of the binding,
+    // which the look of the vault wraps.
+    if old::taken(g.db(), c).await {
+        return Ok(());
+    }
     let keys = vault::keys_of(g.sources).await.map_err(|e| Stop::Error(AppError::other(e)))?;
     let Some(key) = keys.current.as_ref().filter(|k| k.generation != c.generation) else {
         return Ok(());
@@ -2181,7 +2460,15 @@ async fn tail(g: &Ground<'_>, from: &Engine, to: &Engine, book: &mut Book, c: &m
     round(g, from, to, book, c, true).await?;
     if book.names.len() != before {
         let earlier = from.read_names().await.map_err(of_storage)?;
-        to.write_names(&book.table(earlier.as_ref())).await.map_err(of_storage)?;
+        let mut table = book.table(earlier.as_ref());
+        // A device that took the course over started from the book of the
+        // switch: what the table there says beyond it stays.
+        if let Some(there) = to.read_names().await.map_err(of_storage)? {
+            for (old, new) in there.names {
+                table.names.entry(old).or_insert(new);
+            }
+        }
+        to.write_names(&table).await.map_err(of_storage)?;
     }
     c.tail_at = vault::now();
     save(g.db(), c).await?;
@@ -2640,15 +2927,35 @@ fn stop_error(stop: Stop) -> AppError {
     }
 }
 
-async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>) -> Option<MoveStatus> {
+/// `of_old`: with no course here, what the vault this device is bound to says
+/// of the vault it was made from ([`old::known`]) — not in the answer of a
+/// pass, which tells the course of this device alone.
+async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>, of_old: bool) -> Option<MoveStatus> {
     let elsewhere = settings::get(db, ELSEWHERE_KEY).await.is_some();
     let ended = settings::get(db, ENDED_KEY).await;
     let unverified = settings::get(db, UNVERIFIED_KEY).await;
+    // What a pass does here now; told only while the course is before its
+    // switch, or a start checks the vault (no course yet).
+    let step = settings::get(db, STEP_KEY).await;
+    // The old vault of the vault this device is bound to, as the devices of
+    // the account delete it on its day (RE-2).
+    let known = match (c, of_old) {
+        (None, true) => old::known(db).await,
+        _ => None,
+    };
+    // Counted from the book as the carry writes, not from the row, which a
+    // round writes only at its end: a pass cut off in its first round
+    // showed «0 of 0» for as long as the next one ran (QA 2026-12-10, R4-2).
+    let done = match c {
+        Some(c) => carried_count(db).await.max(c.done),
+        None => 0,
+    };
     match c {
         Some(c) => Some(MoveStatus {
             stage: c.stage.clone(),
-            done: c.done,
-            total: c.total,
+            step: step.filter(|_| c.stage == stage::MADE || c.stage == stage::CARRYING),
+            done,
+            total: c.total.max(done),
             // `not_verified` stays told until a check passes, also by the
             // passes between the daily tries (fifteenth review, L2-3).
             paused: match (c.paused.is_empty(), &unverified) {
@@ -2682,8 +2989,22 @@ async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>) -> Option<MoveStatus> 
                 _ => None,
             },
         }),
+        // A start reads the vault: no course yet, and no button.
+        None if step.as_deref() == Some(step::CHECKING) => Some(MoveStatus {
+            stage: "none".into(),
+            step,
+            done: 0,
+            total: 0,
+            paused: None,
+            elsewhere,
+            delete_at: None,
+            way_out: None,
+            ended: None,
+            why: None,
+        }),
         None if ended.is_some() => Some(MoveStatus {
             stage: "ended".into(),
+            step: None,
             done: 0,
             total: 0,
             paused: None,
@@ -2693,9 +3014,11 @@ async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>) -> Option<MoveStatus> 
             ended,
             why: None,
         }),
+        None if of_old && known.is_some() => known.as_ref().map(|known| old::status(known, elsewhere)),
         None if elsewhere => {
             Some(MoveStatus {
                 stage: "none".into(),
+                step: None,
                 done: 0,
                 total: 0,
                 paused: None,
@@ -2714,8 +3037,11 @@ async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>) -> Option<MoveStatus> 
 /// `server_ready`.
 pub(crate) async fn fill(db: &Pool<Sqlite>, status: &mut VaultStatus) {
     let course = load(db).await.ok().flatten();
-    status.old_left = course.as_ref().is_some_and(|c| c.stage == stage::SWITCHED || c.stage == stage::DELETING);
-    status.course = status_of(db, course.as_ref()).await;
+    status.old_left = match course.as_ref() {
+        Some(c) => c.stage == stage::SWITCHED || c.stage == stage::DELETING,
+        None => old::known(db).await.is_some_and(|known| known.deleted_at == 0),
+    };
+    status.course = status_of(db, course.as_ref(), true).await;
     status.server_ready =
         settings::get(db, LAYOUT_KEY).await.and_then(|l| l.parse::<u32>().ok()).is_some_and(|l| l >= 2);
 }
@@ -2773,9 +3099,10 @@ pub(crate) fn sync_soon(app: &AppHandle) {
 }
 
 /// `cloud_vault_move_start`: the person's word to make the vault anew
-/// (14.3, 14.8). The checks of step 0 answer in [`words`]; once begun, the
-/// course goes on in the background and the status (`move`) tells where it
-/// stands.
+/// (14.3, 14.8). The checks of step 0 answer in [`words`]; once begun (step
+/// 1), the command answers with the status and the course goes on in the
+/// background: the status (`move`, its `step` and `done`) tells where it
+/// stands, and the screens hear it as it goes (`vault::EVENT_VAULT`).
 #[tauri::command]
 pub async fn cloud_vault_move_start(app: AppHandle) -> Result<VaultStatus, CloudError> {
     Box::pin(async move {
@@ -2790,12 +3117,18 @@ pub async fn cloud_vault_move_start(app: AppHandle) -> Result<VaultStatus, Cloud
             None => Vec::new(),
         };
         let is_known = move |entity: &str| known.iter().any(|k| k == entity);
-        let begun =
-            with_ground(&app, |g| Box::pin(async move { start(g, &server, &is_known).await.map(|_| ()) })).await;
+        let begun = with_ground(&app, |g| Box::pin(async move { begin_course(g, &server, &is_known).await })).await;
         begun.map_err(to_cloud)?;
-        sync_soon(&app);
+        // The carry is the background's: the passes of [`drive`], which
+        // tell the screens as they go.
         drive_later(app.clone());
-        vault::settle_app(&app).await
+        match app.try_state::<Core>() {
+            Some(core) => match vault::known_status(&core.db).await {
+                Some(status) => Ok(status),
+                None => vault::settle_app(&app).await,
+            },
+            None => vault::settle_app(&app).await,
+        }
     })
     .await
 }
@@ -2879,7 +3212,18 @@ async fn drive(app: &AppHandle) -> bool {
         return true;
     };
     if load(&core.db).await.ok().flatten().is_none() {
-        return true;
+        // The old vault of a re-creation another device made: told, and
+        // deleted on its day when its maker is gone (RE-2).
+        match with_ground(app, |g| Box::pin(take_over(g))).await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(e) => {
+                if !e.to_string().contains(words::NOT_CLOUD) {
+                    eprintln!("cloud: the old vault of the vault made anew was not read: {e}");
+                }
+                return true;
+            }
+        }
     }
     let boxed = crate::account::boxed(app);
     if let Ok(true) = end_if_left_in_lane(&core.db, boxed.as_ref()).await {
@@ -2955,6 +3299,11 @@ pub fn watch(app: AppHandle) {
         });
     }
     tauri::async_runtime::spawn(async move {
+        // A pass cut off when the app went down runs no more: its step is
+        // not told.
+        if let Some(core) = app.try_state::<Core>() {
+            clear_step(&core.db).await;
+        }
         // The messenger and the lock come up first.
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {

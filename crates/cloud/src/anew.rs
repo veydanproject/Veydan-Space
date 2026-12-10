@@ -185,7 +185,7 @@ pub mod stage {
 }
 
 /// The master key of the vault started anew, in the box `cloud` of the lock.
-const KEY_NEW: &str = "vault_anew_to";
+pub(crate) const KEY_NEW: &str = "vault_anew_to";
 /// The course of this device.
 const COURSE_KEY: &str = "cloud_vault_anew";
 /// What the last look found ([`Look`]).

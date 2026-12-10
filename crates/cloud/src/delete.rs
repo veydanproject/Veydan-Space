@@ -105,6 +105,120 @@ pub async fn erase_box(boxed: &dyn LockBox) -> Result<(), CloudError> {
     account::erase(boxed).await
 }
 
+/// What the box `cloud` keeps of an account besides [`RECOVERY_KEYS`] and
+/// the account itself: the highest generation dealt here, the identity
+/// found gone, the keys of a vault moved or made anew. A deletion of the
+/// account leaves them (the first on purpose, the courses end by
+/// themselves); another account takes them all ([`forget_other_account`]).
+pub(crate) const ACCOUNT_KEYS: [&str; 5] = [
+    crate::escrow::KEY_TOP,
+    crate::second_wrap::KEY_GONE,
+    crate::recreate::KEY_FROM,
+    crate::recreate::KEY_TO,
+    crate::anew::KEY_NEW,
+];
+
+/// Another account takes this device (platform-spec 9.9, D5; QA
+/// 2026-12-10, SW-1): nothing the module keeps of the account before
+/// stays to name the next one. The box `cloud` goes whole — the Recovery
+/// Key and its generations, the state of its escrow, the trusted people,
+/// the keys of a vault moved or made anew, the account of Veydan Cloud
+/// ([`RECOVERY_KEYS`], [`ACCOUNT_KEYS`]) —, and so does the box
+/// `recovery_shares`: the shares this device keeps for others were given
+/// to the account before, not to the next one. What the settings noted
+/// of its words, its escrow and its vault goes too
+/// ([`crate::vault::forget_account_before`]). Works while the lock is
+/// closed, and must come before the lock of that account goes: its
+/// release carries both boxes to the key of the account of now. `boxed`
+/// is the box `cloud` (the lock's own in the app, a test's seam).
+pub async fn forget_other_account(
+    db: &sqlx::Pool<sqlx::Sqlite>,
+    lock: &veydan_lock::Lock,
+    boxed: &dyn LockBox,
+) -> Result<(), CloudError> {
+    for key in RECOVERY_KEYS.iter().chain(ACCOUNT_KEYS.iter()) {
+        boxed.delete(key).await?;
+    }
+    account::erase(boxed).await?;
+    for name in [crate::escrow::BOX, crate::trustee::BOX_SHARES] {
+        let kept = lock.secret_box(name);
+        for key in kept.names().await.map_err(crate::restore::lock_error)? {
+            kept.delete(&key).await.map_err(crate::restore::lock_error)?;
+        }
+    }
+    crate::vault::forget_account_before(db).await;
+    Ok(())
+}
+
+/// The identity `npub` (hex) took this device by a restore or a link:
+/// [`forget_other_account`] when the Recovery Key in the box is another
+/// identity's (`second_wrap::holder`). Nothing where the box names no
+/// holder or names `npub`. Whether it forgot.
+pub(crate) async fn forget_unless_of(
+    db: &sqlx::Pool<sqlx::Sqlite>,
+    lock: &veydan_lock::Lock,
+    boxed: &dyn LockBox,
+    npub: &str,
+) -> Result<bool, CloudError> {
+    match crate::second_wrap::holder(boxed).await? {
+        Some(holder) if holder != npub => {
+            forget_other_account(db, lock, boxed).await?;
+            eprintln!("cloud: the Recovery Key on this device was of another account: it is forgotten with what was kept of that account");
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// [`forget_other_account`] in the app, step 1 of a switch of sync
+/// (`CloudCredentials::forget_account`).
+pub(crate) async fn forget_for_switch<R: Runtime>(app: &AppHandle<R>) -> Result<(), CloudError> {
+    forget_in_app(app, None).await
+}
+
+/// [`forget_unless_of`] in the app, once a link took the device for the
+/// identity `npub` (hex): a device bound to no vault had no switch to
+/// forget the account before.
+pub(crate) async fn forget_for_link<R: Runtime>(app: &AppHandle<R>, npub: &str) -> Result<(), CloudError> {
+    forget_in_app(app, Some(npub)).await
+}
+
+/// Not beside a pass that tells the lock whose its recovery is (a key it
+/// read would hold the row again); the activation shown goes with the
+/// account.
+async fn forget_in_app<R: Runtime>(app: &AppHandle<R>, unless: Option<&str>) -> Result<(), CloudError> {
+    let (Some(core), Some(lock)) = (app.try_state::<veydan_core::Core>(), app.try_state::<veydan_lock::Lock>()) else {
+        return Ok(());
+    };
+    let passes = app.try_state::<crate::second_wrap::Passes>();
+    let _alone = match &passes {
+        Some(passes) => Some(passes.alone().await),
+        None => None,
+    };
+    let boxed = account::boxed(app);
+    let forgot = match unless {
+        Some(npub) => forget_unless_of(&core.db, lock.inner(), boxed.as_ref(), npub).await?,
+        None => {
+            forget_other_account(&core.db, lock.inner(), boxed.as_ref()).await?;
+            eprintln!("cloud: another account signs on this device: the Recovery Key, the escrow and the account before are forgotten");
+            true
+        }
+    };
+    if forgot {
+        if let Some(activation) = app.try_state::<Activation>() {
+            activation.reset();
+        }
+        // The alerts of recovery live for the run of the app: those of the
+        // account before («your 12 words were read», a request to cancel)
+        // must not stay on the screens of the next (QA 2026-12-10 R4).
+        let alerts = crate::cancel::alerts_of(app);
+        if !alerts.clear().is_empty() {
+            crate::cancel::tell(app, &alerts);
+        }
+    }
+    Ok(())
+}
+
 /// Deletes the account on the server and forgets it here: the receipt of
 /// the server, then `revoke` (the shares revoked, how many), then the box
 /// erased ([`erase_box`]). `revoke` runs only once the server deleted the
@@ -636,5 +750,40 @@ mod tests {
         );
         // A card without its receipt is not the bot's word: nothing happens.
         assert!(receipt_of(&card("account.deleted", json!({}))).is_none());
+    }
+
+    /// QA 2026-12-10 R4: the alerts of recovery live for the run of the
+    /// app, and those of the account before («your 12 words were read»)
+    /// stayed on the screens of the account a link brought. The forget of
+    /// a switch, and of a link or a restore for another identity, takes
+    /// them; the same identity keeps them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_account_takes_the_alerts_of_the_account_before() {
+        use veydan_core::{db, Directory, Schema};
+        let dir = tempfile::tempdir().expect("dir");
+        let schema = Schema { module: "lock", steps: veydan_lock::SCHEMA_STEPS };
+        let pool = db::open(&dir.path().join(db::DB_FILE), &[veydan_core::SCHEMA, schema]).await.expect("db");
+        let lock = veydan_lock::Lock::new(pool.clone());
+        lock.open_default().await.expect("open");
+        lock.set(Some("4821".into()), None, Some("pin".into()), None).await.expect("set");
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        handle.manage(lock);
+        handle.manage(veydan_core::Core::new(pool.clone(), dir.path().to_owned(), Directory::default()));
+        let read = crate::cancel::alert_of(&card("recovery.escrow_read", json!({ "at": 7 }))).expect("alert");
+        let alerts = crate::cancel::alerts_of(&handle);
+
+        assert!(alerts.add(read.clone()));
+        forget_for_switch(&handle).await.expect("forget");
+        assert!(alerts.list().is_empty(), "a switch takes the alerts of the account before");
+
+        // A link for another identity than the one whose Recovery Key is
+        // here forgets, and the alerts go; for the same one nothing goes.
+        assert!(alerts.add(read.clone()));
+        crate::second_wrap::own(account::boxed(&handle).as_ref(), &"a".repeat(64), "addr").await.expect("holder");
+        forget_for_link(&handle, &"a".repeat(64)).await.expect("same");
+        assert_eq!(alerts.list().len(), 1, "the same identity keeps its alerts");
+        forget_for_link(&handle, &"b".repeat(64)).await.expect("other");
+        assert!(alerts.list().is_empty(), "another identity takes them");
     }
 }

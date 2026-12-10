@@ -5,11 +5,12 @@
 <script lang="ts">
   import { toast } from '$lib/core/ui/toast.svelte';
   import { ask } from '$lib/core/ui/confirm.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import Icon from '$lib/core/Icon.svelte';
   import { api, formatError, onSyncProgress, onSyncStatus, syncProgressText, type SyncConfig, type SyncProbe, type SyncProgress, type SyncStatus } from '$lib/core/mobile/api';
   import { t, locale } from '$lib/core/mobile/i18n';
-  import { isNoVault, joinErrorKey, storageErrorKey } from '$lib/core/join-error';
+  import { isNoVault, isVaultGone, joinErrorKey, lastErrorKey, storageAnswerKey } from '$lib/core/join-error';
+  import { joinsByItself } from '$lib/core/sync/accountSwitch';
   import { LARGE_FILE_LIMITS, largeFilePeakMib } from '$lib/core/api';
   import { registry } from '$lib/core/registry';
   import { directory } from '$lib/core/directory';
@@ -17,7 +18,9 @@
   import { storageOf } from '$lib/core/sync/storage';
   import DeviceList from '$lib/core/sync/DeviceList.svelte';
   import { CUT_OFF_HREF, deviceCount } from '$lib/core/sync/devices';
-  import { CLOUD_BACKEND, asksForProfileFiles, fullestPool, loadCloud, usageTone, type CloudView } from '$lib/core/sync/cloud';
+  import {
+    CLOUD_BACKEND, acceptCloudVault, acceptableManifest, asksForProfileFiles, fullestPool, loadCloud, usageTone, vaultWord, type CloudView,
+  } from '$lib/core/sync/cloud';
 
   let cfg = $state<SyncConfig | null>(null);
   /** The modules' parts of this form (the notes' attachment policy), saved with it. */
@@ -36,6 +39,10 @@
   /** The check or the connection under way: its button shows it turning, for it takes seconds (the key of the vault, the storage). */
   let working = $state<'probe' | 'create' | 'join' | null>(null);
   let error = $state('');
+  /** A join refused with `vault_downgraded`: the manifest the person may say is theirs. */
+  let accept = $state<string | null>(null);
+  /** The same for a joined device whose cycle stands refused so (the last error of the cycle). */
+  let standing = $state<string | null>(null);
   let saveState = $state<'idle' | 'saving' | 'saved'>('idle');
   let saveResetTimer: ReturnType<typeof setTimeout>;
   let syncBtnState = $state<'idle' | 'syncing' | 'done'>('idle');
@@ -164,6 +171,7 @@
   /** Save the form, then run `fn`; errors land in the banner. `saving` false: `fn` saves by itself. */
   async function run(fn: () => Promise<void>, saving = true) {
     error = '';
+    accept = null;
     busy = true;
     try {
       if (saving && !(await save())) return;
@@ -239,16 +247,36 @@
       status = await api.sync.status().catch(() => status);
       return;
     }
-    const key = joinErrorKey(e);
+    const key = joinErrorKey(e) ?? storageAnswerKey(e);
     error = key ? $t(key) : formatError(e);
+    accept = await acceptableManifest(e);
   }
 
-  /** The last error of the cycle, in words where the storage itself is refused. */
+  /** The last error of the cycle, always in words: the module's for its vault, else `lastErrorKey` (never the raw text). */
   function lastErrorText(message: string): string {
-    if (isNoVault(message)) return $t('settings_sync_no_vault');
-    const key = storageErrorKey(message);
-    return key ? $t(key) : message;
+    if (isVaultGone(message)) return $t('settings_sync_no_vault');
+    const word = vaultWord(message);
+    return $t(word ? word.key : lastErrorKey(message));
   }
+
+  // The cycle of a joined device stands refused with `vault_downgraded`: the status names the manifest for the word.
+  const lastError = $derived(status?.last_error ?? null);
+  $effect(() => {
+    const last = lastError;
+    untrack(() => {
+      if (!last) standing = null;
+      else void acceptableManifest(last).then((m) => (standing = lastError === last ? m : standing));
+    });
+  });
+
+  /** The person's word that the vault refused with `vault_downgraded` is theirs: the join again with `accept_v1`. */
+  const doAccept = (manifest: string) =>
+    work('join', async () => {
+      status = await acceptCloudVault(manifest);
+      await loadConfig();
+      probe = null;
+      showToast($t('settings_sync_joined'));
+    });
 
   function finishSyncBtn(lastError: string | null | undefined) {
     if (lastError) {
@@ -340,9 +368,23 @@
   <div class="m-body">
   {#if error}
     <div class="m-error">{error}</div>
+    {#if accept}
+      {@const manifest = accept}
+      <div class="m-list group">
+        <div class="m-row msg">{$t('settings_sync_accept_v1_hint')}</div>
+        <button type="button" class="m-row" onclick={() => doAccept(manifest)} disabled={busy}>
+          <span class="m-row-label">{$t('settings_sync_accept_v1')}</span>
+          <Icon name="chevron-right" size={16} />
+        </button>
+      </div>
+    {/if}
   {/if}
 
   {#if cfg && status}
+    {#if joinsByItself(status)}
+      <!-- Another account signed in here and the device joins its vault by itself once it is online (W-2). -->
+      <div class="m-list group"><div class="m-row msg">{$t('settings_sync_switch_joins_text')}</div></div>
+    {/if}
     {#if status.joined}
       <div class="m-section">{$t('settings_sync_status')}</div>
       <div class="m-list group">
@@ -381,9 +423,16 @@
         {/if}
         {#if status.last_error && !running}
           <div class="m-row msg danger">{lastErrorText(status.last_error)}</div>
-          {#if isNoVault(status.last_error)}
+          {#if isVaultGone(status.last_error)}
             <button type="button" class="m-row" onclick={doFixNoVault} disabled={busy}>
               <span class="m-row-label">{$t('settings_sync_no_vault_fix')}</span>
+              <Icon name="chevron-right" size={16} />
+            </button>
+          {:else if standing}
+            {@const manifest = standing}
+            <div class="m-row msg">{$t('settings_sync_accept_v1_hint')}</div>
+            <button type="button" class="m-row" onclick={() => doAccept(manifest)} disabled={busy}>
+              <span class="m-row-label">{$t('settings_sync_accept_v1')}</span>
               <Icon name="chevron-right" size={16} />
             </button>
           {/if}

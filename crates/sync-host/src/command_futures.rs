@@ -45,6 +45,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("sync_change_passphrase", r3(crate::commands::sync_change_passphrase)));
     v.push(("sync_status", r3(crate::commands::sync_status)));
     v.push(("sync_device_forget", r4(crate::commands::sync_device_forget)));
+    v.push(("sync_unsynced_counts", r3(crate::commands::sync_unsynced_counts)));
     v.push(("sync_debug_get", r2(crate::commands::sync_debug_get)));
     v.push(("sync_debug_set", r3(crate::commands::sync_debug_set)));
     v.push(("sync_debug_clear", r1(crate::commands::sync_debug_clear)));

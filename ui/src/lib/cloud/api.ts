@@ -186,6 +186,13 @@ export function isCloudError(e: unknown): e is CloudError {
 export const VAULT_UNREACHABLE = 'vault_unreachable';
 
 /**
+ * Veydan Cloud was not reached on the way (`no_host`, `transport`): nothing is
+ * gone and nothing was refused, the same step goes again once the device is
+ * online. Never the words of a storage out of reach (QA 2026-12-10, F5).
+ */
+export const OFFLINE_CODES: readonly string[] = ['no_host', 'transport'];
+
+/**
  * Any rejection as a `CloudError`. An error of the app that carries its
  * code alone (`AppError`: `secrets_unread`, `vault_locked`, …) keeps the
  * code, with the words the core has for it or the code itself as its
@@ -244,8 +251,14 @@ export interface CloudRecoveryKeyStatus {
   /** A key of the cloud is issued on this device and the escrow is written. */
   issued: boolean;
   generation: number;
-  /** Unix seconds of the last write of the escrow by this device. */
+  /** Unix seconds of the last write of the escrow by this device: not when the words were issued. */
   escrow_written_at: number | null;
+  /**
+   * Unix seconds of the issue of the words in force, when this device issued them: the date «issued» names. Null
+   * where it did not (a restore, a link, words of another device or of a build before it): no date is said then.
+   * Absent from an older backend.
+   */
+  words_issued_at?: number | null;
   /** The recovery wrap of the lock: 1 a code, 2 the words, null without. */
   lock_recovery_version: 1 | 2 | null;
   /**
@@ -304,6 +317,12 @@ export interface CloudRecoveryKeyStatus {
    * more, and a reissue is refused with `issued_elsewhere` unless sent `anyway`. Absent from an older backend.
    */
   replaced_elsewhere?: boolean;
+  /**
+   * No key of the words on this device, and another device of the account says in its card in the sync vault that it
+   * wrote the escrow of the twelve words: the account has words, issued on another device (F2 of the QA of
+   * 2026-12-10). Absent from an older backend.
+   */
+  words_elsewhere?: boolean;
 }
 
 /** The answer of `cloud_recovery_key_confirm`: the words shown are in force. */
@@ -319,6 +338,9 @@ export type CloudRestorePhase = 'reading' | 'opening' | 'vault' | 'key_row' | 'l
 /** The event of the progress of a restore, with `{ phase: CloudRestorePhase }`. */
 export const RESTORE_EVENT = 'cloud://restore';
 
+/** The status of the vault, told when a look of the module ends and while a re-creation goes on (`vault::EVENT_VAULT`). */
+export const VAULT_EVENT = 'cloud://vault';
+
 /** The answer of `cloud_restore_with_words` (cloud-recovery.md §7). */
 export interface CloudRestored {
   /** The owner, 64 hex. */
@@ -327,6 +349,11 @@ export interface CloudRestored {
   lock: 'kept' | 'opened' | 'reinstalled' | 'no_lock';
   /** Whether the vault of sync was joined; false when the person went on without a storage out of reach. */
   vault_joined: boolean;
+  /**
+   * The storage of the account holds another vault than the 12 words name, or none (`vault_absent`): the restore went
+   * on without it, and the device joins what the storage holds as a fresh sign-in does. Absent from an older backend.
+   */
+  vault_absent?: boolean;
   k: number;
   n: number;
   generation: number;
@@ -355,7 +382,14 @@ export interface CloudPeeked {
 export type CloudVaultExposed = 'passphrase_v1' | 'rewrapped_only' | 'escrow_shares' | 'pq_reset' | 'origin_unverified';
 
 /** Where a re-creation of the vault stands (14.5); `none` when this device runs none and another one does (`elsewhere`). */
-export type CloudVaultMoveStage = 'made' | 'carrying' | 'switched' | 'deleting' | 'ended' | 'none';
+export type CloudVaultMoveStage = 'made' | 'carrying' | 'switched' | 'deleting' | 'deleted' | 'ended' | 'none';
+
+/**
+ * What a pass of a re-creation does on this device now (14.6, `move.step`): `checking` while a start reads the vault (no
+ * course yet, `stage = none`), then `preparing`, `copying` (`done` grows with each object), `verifying` (the copy is read
+ * and compared), `switching`. None between the passes.
+ */
+export type CloudVaultMoveStep = 'checking' | 'preparing' | 'copying' | 'verifying' | 'switching';
 
 /** Why a re-creation waits; it goes on by itself, or by a new start, once the reason is gone. */
 export type CloudVaultMovePause =
@@ -403,7 +437,9 @@ export type CloudVaultWhyNot =
 /** `move` of the vault status: the re-creation this device runs, or that another one does (`elsewhere`). */
 export interface CloudVaultMove {
   stage: CloudVaultMoveStage;
-  /** Objects and log files carried, and about how many there are. */
+  /** What the pass does here now; absent between the passes. */
+  step?: CloudVaultMoveStep | null;
+  /** Objects and log files carried, counted as each is written; `total` is no promise (the old vault still grows). */
   done: number;
   total: number;
   paused: CloudVaultMovePause | null;
@@ -446,6 +482,11 @@ export interface CloudVaultStatus {
   rewrap_waits_copy?: boolean;
   /** A vault started anew (14.13): this device's start, another device's (`elsewhere`), or whether a start is offered. */
   anew?: CloudAnew | null;
+  /**
+   * Kinds of records this device knows the vault keeps and this app does not (14.3, «Кто начинает»): a re-encryption
+   * started here is refused, so none is offered (`remedy`). Absent when none is known.
+   */
+  types_unknown?: string[];
 }
 
 /** Where a start anew stands (`anew.stage`). */
@@ -815,6 +856,8 @@ export interface CloudAlert {
   created_at: number | null;
   expires_at: number | null;
   at: number;
+  /** A read of the escrow this device made itself (a restore by the 12 words here): no banner, a calm card in the chat. */
+  own?: boolean;
 }
 
 /** The answer of `cloud_recovery_cancel` (cloud-api.md 5.4). */

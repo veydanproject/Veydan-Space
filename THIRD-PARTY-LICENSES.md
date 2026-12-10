@@ -307,11 +307,11 @@ Thank you to the authors of the following Cargo crates:
 | dtor-proc-macro | 0.0.6 | Apache-2.0 OR MIT |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 |
-| ecdsa | 0.17.0 | Apache-2.0 OR MIT |
+| ecdsa | 0.17.1 | Apache-2.0 OR MIT |
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT |
 | ed25519-dalek | 3.0.0 | BSD-3-Clause |
 | either | 1.16.0 | MIT OR Apache-2.0 |
-| elliptic-curve | 0.14.1 | Apache-2.0 OR MIT |
+| elliptic-curve | 0.14.3 | Apache-2.0 OR MIT |
 | elliptic-curve-tools | 0.3.0 | Apache-2.0 OR MIT |
 | embed_plist | 1.2.2 | MIT OR Apache-2.0 * |
 | embed-resource | 3.0.11 | MIT |
@@ -595,7 +595,7 @@ Thank you to the authors of the following Cargo crates:
 | oslog | 0.2.0 | MIT * |
 | p256 | 0.14.0 | Apache-2.0 OR MIT |
 | p384 | 0.14.0 | Apache-2.0 OR MIT |
-| p521 | 0.14.0 | Apache-2.0 OR MIT |
+| p521 | 0.14.1 | Apache-2.0 OR MIT |
 | pageant | 0.2.1 | Apache-2.0 * |
 | pango | 0.18.3 | MIT |
 | pango-sys | 0.18.0 | MIT |

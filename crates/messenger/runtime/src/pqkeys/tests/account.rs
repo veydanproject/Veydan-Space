@@ -417,6 +417,34 @@ async fn a_reset_goes_above_the_record_and_closes_what_the_old_key_was_to_open()
     b.shutdown().await;
 }
 
+/// F1 of the QA of 2026-12-10: an account made on this device holds its
+/// secret from its first moment, the backup the first start shows carries
+/// it, and the status says so — made here, a key backup of generation 1:
+/// nothing is left for the screen of the protection to ask. Its record is
+/// published once the session starts, and the backup brings the account
+/// with its secret to another device.
+#[tokio::test]
+async fn a_new_account_is_protected_from_its_first_moment() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let (_dir, rt) = bare(&url).await;
+    let created = rt.identity_create("a password").await.unwrap();
+    assert!(created.ncryptsec.starts_with("vbackup1"), "the key backup v2");
+    assert_eq!(created.pq_generation, Some(1));
+    let s = rt.pq_status().await.unwrap();
+    assert_eq!((s.holds_secret, s.generation, s.origin), (true, Some(1), Some("created")));
+    assert_eq!((s.backup_generation, s.backup_predates), (Some(1), false), "the backup shown is the copy");
+    go(&rt).await;
+    until("the record of the new account published", || state_is(&rt, PqState::Ready)).await;
+    assert_eq!(record_ids(&url, &created.identity.pubkey).await.len(), 1);
+    assert!(!rt.pq_enable().await.unwrap().created, "nothing is made twice");
+
+    let (_d_dir, d) = bare(&url).await;
+    let came = d.identity_import_backup(&created.ncryptsec, "a password").await.unwrap();
+    assert_eq!(came.pq, Some(PqAdopted::Installed { generation: 1 }));
+    assert_eq!(secret_of(&d).await, secret_of(&rt).await);
+}
+
 /// Flows E and G. The key backup is one string of either kind, the device
 /// remembers what the last one it issued carried, and an account that
 /// comes from a backup takes the secret only when the record agrees.

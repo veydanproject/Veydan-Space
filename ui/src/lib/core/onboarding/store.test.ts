@@ -229,3 +229,29 @@ describe('the wizard opened again from the card «Finish setting up»', () => {
     expect(onboarding.current).toBe(WELCOME);
   });
 });
+
+// F1 of the second QA of 2026-12-10: the app closed on the copy of a new key, before «I have saved it»; the next start
+// showed no wizard, and the account looked whole.
+describe('a step the first start left owed', () => {
+  it('opens the wizard again at it, once a run: closed there, it stays closed; nothing owed, nothing opens', () => {
+    let owed = false;
+    const owing: ModuleDef = { ...messenger, onboarding: [{ ...step('account', 20), owed: () => owed }] };
+    use(notes, owing);
+    core(true);
+    modulesStore.firstRun = false;
+    expect(onboarding.resumeOwed()).toBe(false);
+    expect(onboarding.active).toBe(false);
+    owed = true;
+    expect(onboarding.resumeOwed()).toBe(true);
+    expect(onboarding.active).toBe(true);
+    expect(onboarding.current).toBe('account');
+    // Opened again as from the card: closed at that step, and no Back before it.
+    expect(onboarding.floor).toBe('account');
+    // While it is on, nothing opens it again.
+    expect(onboarding.resumeOwed()).toBe(false);
+    onboarding.close();
+    // The person closed it: not again in this run, though the step is still owed (the card «Finish setting up» stays).
+    expect(onboarding.resumeOwed()).toBe(false);
+    expect(onboarding.active).toBe(false);
+  });
+});

@@ -21,6 +21,7 @@
   import type { OnboardingStepProps } from '$lib/core/module';
   import { messengerApi, messengerError, profileLabel } from '../api';
   import { messengerStore } from '../store.svelte';
+  import BackupAgain from '../identity/BackupAgain.svelte';
   import BackupReveal from '../identity/BackupReveal.svelte';
   import IdentityOnboarding from '../identity/IdentityOnboarding.svelte';
   import { cloudOnboarding } from './cloud.svelte';
@@ -46,7 +47,9 @@
   const locked = $derived(!messengerStore.secretsUnlocked);
   const identity = $derived(messengerStore.identity);
   const backup = $derived(messengerStore.pendingBackup);
-  const ready = $derived(!!identity && !backup && !!messengerStore.serversMode);
+  /** The app closed on the copy of the new key before «I have saved it»: a new one is made before anything else (F1 of the second QA). */
+  const owed = $derived(messengerStore.backupOwed);
+  const ready = $derived(!!identity && !backup && !owed && !!messengerStore.serversMode);
   /** The account was here when the step opened: it is shown, not walked through again. */
   let wasReady = $state(false);
   const who = $derived(profileLabel(messengerStore.ownProfile) || shortNpub(identity?.npub ?? ''));
@@ -57,7 +60,7 @@
 
   onMount(async () => {
     await messengerStore.refresh().catch(() => {});
-    wasReady = !!messengerStore.identity && !messengerStore.pendingBackup && !!messengerStore.serversMode;
+    wasReady = !!messengerStore.identity && !messengerStore.pendingBackup && !messengerStore.backupOwed && !!messengerStore.serversMode;
     loaded = true;
   });
 
@@ -95,7 +98,7 @@
   // A key with no servers yet, from this step or from a screen it sent the
   // person to (another device, the 12 words): the project's are taken once.
   $effect(() => {
-    if (loaded && identity && !backup && !messengerStore.serversMode && servers === 'veydan' && !settled && !busy) void settle();
+    if (loaded && identity && !backup && !owed && !messengerStore.serversMode && servers === 'veydan' && !settled && !busy) void settle();
   });
 
   // The wizard's Back, while the step is on a screen of its own: from the form of a key to the ways in, from those and the new account to the first screen.
@@ -125,6 +128,12 @@
   <div class="ob-main">
     <div class="ob-embed">
       <BackupReveal npub={backup.npub} ncryptsec={backup.ncryptsec} onDone={() => messengerStore.ackBackup()} />
+    </div>
+  </div>
+{:else if owed}
+  <div class="ob-main">
+    <div class="ob-embed">
+      <BackupAgain />
     </div>
   </div>
 {:else if identity}

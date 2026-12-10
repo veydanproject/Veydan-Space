@@ -248,6 +248,21 @@ pub async fn sync_device_forget(
     .await
 }
 
+/// What the removal of the key may cost this device, asked before it is
+/// removed (`switch::unsynced_counts`, platform-spec 9.9): whether another
+/// key signing here takes the data of this account from the device,
+/// whether the removal syncs first, and what of it no vault holds. Reads
+/// only.
+#[tauri::command]
+pub async fn sync_unsynced_counts(
+    app: AppHandle,
+    core: tauri::State<'_, Core>,
+    sync: tauri::State<'_, SyncManager>,
+) -> CmdResult<crate::switch::UnsyncedCounts> {
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { crate::switch::unsynced_counts(&Host::App(&app), &core, sync.registry()).await }).await
+}
+
 /// Developer log: current toggle and the lines kept in memory.
 #[tauri::command]
 pub async fn sync_debug_get(

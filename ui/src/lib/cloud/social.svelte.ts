@@ -548,6 +548,31 @@ export async function forgetLockRequest(): Promise<void> {
 /** The refusals of a cancel that say the request is over anyway (cloud-api.md 5.4). */
 const OVER_CODES = ['request_closed', 'not_found'];
 
+/** A banner of the cloud: the newest of the alerts it stands for, and every one it closes. */
+export interface FoldedAlert {
+  alert: CloudAlert;
+  ids: string[];
+}
+
+/**
+ * One banner per notice: alerts of the same kind that are not of a request of their own (each request keeps its
+ * «Это не я — отменить») say the same words, and they fold into the newest of them; closing it closes them all.
+ * Three reads of the escrow stood as three identical cards over the page (QA 2026-12-10, D9).
+ */
+export function foldAlerts(alerts: CloudAlert[]): FoldedAlert[] {
+  const out: FoldedAlert[] = [];
+  for (const alert of alerts) {
+    const same = alert.request_id ? undefined : out.find((o) => !o.alert.request_id && o.alert.t === alert.t);
+    if (!same) {
+      out.push({ alert, ids: [alert.id] });
+      continue;
+    }
+    same.ids.push(alert.id);
+    if (alert.at > same.alert.at) same.alert = alert;
+  }
+  return out;
+}
+
 export class AlertsStore {
   alerts = $state<CloudAlert[]>([]);
   busy = $state(false);
@@ -565,6 +590,20 @@ export class AlertsStore {
   /** Alerts closed by hand here: their going says nothing of the request. */
   private dismissed = new Set<string>();
   private unlisten: (() => void)[] = [];
+
+  /**
+   * The alerts a banner tells of. A read of the escrow this device made itself — a restore by the 12 words here — is
+   * no warning on this device (QA 2026-12-10, F6): its card in the chat says what happened in calm words, and the
+   * other devices of the account are warned as ever.
+   */
+  get warnings(): CloudAlert[] {
+    return this.alerts.filter((a) => !a.own);
+  }
+
+  /** Whether the card `id` tells of a read of the escrow this device made itself. */
+  ownRead(id: string): boolean {
+    return this.alerts.some((a) => a.id === id && a.own === true);
+  }
 
   /** The alerts as the module has them now; one of a request that went without being closed here was cancelled elsewhere. */
   take(next: CloudAlert[]): void {
@@ -601,6 +640,11 @@ export class AlertsStore {
     } finally {
       this.busy = false;
     }
+  }
+
+  /** Closes every alert a folded banner stands for. */
+  async dismissAll(ids: string[]): Promise<void> {
+    await Promise.all(ids.map((id) => this.dismiss(id)));
   }
 
   async dismiss(id: string): Promise<void> {

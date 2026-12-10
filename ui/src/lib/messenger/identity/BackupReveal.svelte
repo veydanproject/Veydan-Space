@@ -15,13 +15,16 @@
   let { npub, ncryptsec, onDone }: Props = $props();
 
   let confirmed = $state(false);
+  // The key backup v2 of an account made with its protection key (pq-plan D38) brings back both; either kind is named
+  // as the key backup is everywhere else, never by its format (F1 and W-4 of the QA of 2026-12-10).
+  const protectedBackup = $derived(ncryptsec.startsWith('vbackup1'));
 </script>
 
 <div class="reveal">
   <div class="card-title"><Icon name="key" size={16} /> {$t('msg_id_backup_title')}</div>
-  <p class="warn">{$t('msg_id_backup_warning')}</p>
+  <p class="warn">{$t(protectedBackup ? 'msg_id_backup_warning_pq' : 'msg_id_backup_warning')}</p>
   <CopyField label={$t('msg_id_npub')} value={npub} />
-  <CopyField label={$t('msg_id_ncryptsec')} value={ncryptsec} mono />
+  <CopyField label={$t('msg_pq_step_line')} value={ncryptsec} mono />
   <label class="confirm">
     <input type="checkbox" bind:checked={confirmed} />
     <span>{$t('msg_id_backup_confirm')}</span>

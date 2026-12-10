@@ -60,6 +60,7 @@
           plans: cloudPage.plans?.plans ?? null,
           account: shownAccount(cloudPage.status),
           web: { denied: webStore.denied, ended: webStore.ended },
+          ownRead: alertsStore.ownRead(id),
         }, $t),
   );
 

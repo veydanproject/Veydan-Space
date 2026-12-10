@@ -18,10 +18,10 @@ import { incomingLinks } from '../incoming/incomingStore.svelte';
 import { shareStore } from '../share/shareStore.svelte';
 import { bugSender } from '../shared/bug';
 
-/** The key and the servers are here: the account of this device is whole. */
+/** The key, a copy of it said to be kept, and the servers are here: the account of this device is whole. */
 async function hasAccount(): Promise<boolean> {
   await messengerStore.ensureLoaded().catch(() => {});
-  return !!messengerStore.identity && !messengerStore.pendingBackup && !!messengerStore.serversMode;
+  return !!messengerStore.identity && !messengerStore.pendingBackup && !messengerStore.backupOwed && !!messengerStore.serversMode;
 }
 
 /**
@@ -60,13 +60,15 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   },
   // The first start: the account, after the modules and before sync, then its name and picture once it is there.
   onboarding: [
-    { id: 'account', title: 'msg_ob_step', order: 20, component: AccountStep },
+    // The app closed on the copy of a new key, before «I have saved it»: the first start opens again here (F1 of the
+    // second QA of 2026-12-10), where a new copy is made.
+    { id: 'account', title: 'msg_ob_step', order: 20, component: AccountStep, owed: () => messengerStore.backupOwed },
     {
       id: 'profile',
       title: 'msg_ob_profile_step',
       order: 25,
       component: ProfileStep,
-      visible: () => !!messengerStore.identity && !messengerStore.pendingBackup && !!messengerStore.serversMode,
+      visible: () => !!messengerStore.identity && !messengerStore.pendingBackup && !messengerStore.backupOwed && !!messengerStore.serversMode,
     },
   ],
   // Passed by at the first start, the account waits on the card «Finish setting up».

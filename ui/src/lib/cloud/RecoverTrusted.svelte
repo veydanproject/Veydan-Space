@@ -18,7 +18,7 @@
   import { t } from '$lib/core/i18n';
   import { appLock } from '$lib/core/lock/store.svelte';
   import RecoveryKeyCard from '$lib/core/lock/RecoveryKeyCard.svelte';
-  import { IDLE_REQUEST, NO_SECRET, VAULT_UNREACHABLE } from '$lib/cloud/api';
+  import { IDLE_REQUEST, NO_SECRET, OFFLINE_CODES, VAULT_UNREACHABLE } from '$lib/cloud/api';
   import RestoreSecret from '$lib/cloud/RestoreSecret.svelte';
   import { emptySecretState, restoreSecretOf } from '$lib/cloud/restoreSecret';
   import Actions from '$lib/cloud/Actions.svelte';
@@ -26,6 +26,7 @@
   import Notice from '$lib/core/ui/Notice.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
   import { RecoverStore, socialErrorKey } from '$lib/cloud/social.svelte';
+  import { sentenceKey, vaultWordOf } from '$lib/cloud/vaultWords';
 
   const store = new RecoverStore();
   let npub = $state('');
@@ -37,15 +38,17 @@
   const view = $derived(store.view);
   /** The storage of the account is out of reach: the restore without it is offered. */
   const vaultAway = $derived(store.error?.code === VAULT_UNREACHABLE);
+  // Plain words: never the developer's text or the addresses of servers (QA 2026-12-10, F5).
   const errorText = $derived.by(() => {
-    if (vaultAway) {
-      const detail = store.error?.message;
-      return detail ? `${$t('cloud_vault_unreachable')} (${detail})` : $t('cloud_vault_unreachable');
-    }
+    if (vaultAway) return $t('cloud_vault_unreachable');
+    // Veydan Cloud not reached on the way: nothing is gone, the same step goes again.
+    if (store.error && OFFLINE_CODES.includes(store.error.code)) return $t('cloud_err_no_host');
     if (store.error?.code === 'wrong_password') return $t('cloud_restore_wrong_old');
     if (store.error?.code === 'lock_secret_needed') return $t('cloud_restore_lock_needed');
     const key = socialErrorKey(store.error);
-    return key ? $t(key) : (store.error?.message ?? '');
+    if (key) return $t(key);
+    // Any other refusal in words: a word of the vault or of the account has its sentence, the rest the general one.
+    return store.error ? $t(sentenceKey(vaultWordOf(store.error) ?? store.error.code)) : '';
   });
   const typed = $derived(restoreSecretOf(secret));
   /** The key is together: whether the account has a lock (`null` while the copy is read). */
@@ -104,7 +107,8 @@
 {#if store.recovered}
   {#if wordsDone}
     <StateView tone="ok" title={$t('cloud_restore_done')}>
-      {#if !store.recovered.restored.vault_joined}<p>{$t('cloud_link_done_vault')}</p>{/if}
+      {#if store.recovered.restored.vault_absent}<p>{$t('cloud_w_vault_absent')}</p>
+      {:else if !store.recovered.restored.vault_joined}<p>{$t('cloud_link_done_vault')}</p>{/if}
       {#if !store.recovered.closed}<p>{$t('cloud_recover_not_closed')}</p>{/if}
       {#snippet actions()}
         <Actions><button class="btn btn-primary" type="button" onclick={() => goto('/messenger')}>{$t('common_open')}</button></Actions>

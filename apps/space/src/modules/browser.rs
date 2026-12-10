@@ -470,8 +470,9 @@ mod sync {
             registry.handler("profile files", crate::sync::profile_files::ProfileFiles);
             // The switch of the files of profiles is the same on every
             // desktop: a computer that joins takes it with the other settings
-            // (platform-spec 9.5, the owner's decision of 2026-11-07).
-            registry.setting(veydan_sync_host::config::PROFILE_FILES_KEY);
+            // (platform-spec 9.5, the owner's decision of 2026-11-07). It is
+            // the device's: another account on it keeps it (9.9).
+            registry.device_setting(veydan_sync_host::config::PROFILE_FILES_KEY);
         }
         registry.profile_conflicts(crate::sync::state::profile_conflicts);
         registry.profile_leases(crate::sync::state::profile_leases);
@@ -499,7 +500,10 @@ mod sync {
         })
     }
 
-    /// Row and directory through `remove_profile`; not while the browser runs it.
+    /// Row and directory through `remove_profile`; not while the browser runs
+    /// it. A switch of the account removes the profiles of the account
+    /// before the same way, whatever their files (platform-spec 9.9): one
+    /// that runs waits, and the switch with it.
     #[cfg(desktop)]
     fn profile_on_delete<'a>(
         host: &'a Host<'a>,

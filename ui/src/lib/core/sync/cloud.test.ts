@@ -3,9 +3,12 @@
 // Additional terms of the licence (its section 7): NOTICE.md
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { call, mockCommand, type SyncConfig } from '$lib/core/api';
+import { api, call, mockCommand, type SyncConfig } from '$lib/core/api';
+import type { TranslationKey } from '$lib/core/i18n';
 import { registry } from '$lib/core/registry';
 import {
+  acceptCloudVault,
+  acceptableManifest,
   asksForProfileFiles,
   cloudChoice,
   cloudNotReady,
@@ -17,6 +20,7 @@ import {
   planOf,
   setCloudSource,
   usageTone,
+  vaultWord,
   type CloudSource,
   type CloudStatusView,
   type CloudUsageView,
@@ -268,5 +272,58 @@ describe('the storage of an account made a moment ago', () => {
     });
     await expect(connectCloudVault('free', { retryMs: 1 })).rejects.toBe(down);
     expect(calls).toEqual(['set:cloud:false', 'probe']);
+  });
+});
+
+describe('a vault refused as downgraded (cloud-recovery.md 14.2)', () => {
+  const manifest = 'ab'.repeat(32);
+  const downgraded = {
+    code: 'other',
+    message: 'vault_downgraded: the account has a post-quantum secret and the vault in the storage opens without it: join it only if it is yours',
+  };
+  /** The module as it gives its words: only `vault_downgraded` is one here, and the status names `refused`. */
+  const module = (refused: string | null | (() => never)): CloudSource => ({
+    ...ofTheModule,
+    vaultWord: (e) => (JSON.stringify(e ?? '').includes('vault_downgraded') ? { code: 'vault_downgraded', key: 'cloud_w_vault_downgraded' as TranslationKey } : null),
+    refusedManifest: async () => (typeof refused === 'function' ? refused() : refused),
+  });
+
+  afterEach(() => setCloudSource(null));
+
+  it('is said in the words of the module, and nothing is said where the module is not', () => {
+    setCloudSource(module(manifest));
+    expect(vaultWord(downgraded)?.key).toBe('cloud_w_vault_downgraded');
+    expect(vaultWord({ code: 'other', message: 'wrong passphrase' })).toBeNull();
+    setCloudSource(null);
+    expect(vaultWord(downgraded)).toBeNull();
+  });
+
+  it('offers the person the manifest the status names, and only after that refusal', async () => {
+    setCloudSource(module(manifest));
+    expect(await acceptableManifest(downgraded)).toBe(manifest);
+    // The last error of the cycle of a joined device carries the same word.
+    expect(await acceptableManifest(downgraded.message)).toBe(manifest);
+    expect(await acceptableManifest({ code: 'other', message: 'wrong passphrase' })).toBeNull();
+  });
+
+  it('offers nothing the status does not name: no manifest, not one of 64 hex, a status that did not answer, no module', async () => {
+    setCloudSource(module(null));
+    expect(await acceptableManifest(downgraded)).toBeNull();
+    setCloudSource(module('not hex'));
+    expect(await acceptableManifest(downgraded)).toBeNull();
+    setCloudSource(module(() => {
+      throw new Error('offline');
+    }));
+    expect(await acceptableManifest(downgraded)).toBeNull();
+    setCloudSource(null);
+    expect(await acceptableManifest(downgraded)).toBeNull();
+  });
+
+  it('joins again with accept_v1 of that very manifest, and a plain join sends none', async () => {
+    const sent: unknown[] = [];
+    mockCommand('sync_join_vault', (args: unknown) => void sent.push(args));
+    await acceptCloudVault(manifest);
+    await api.sync.joinVault('');
+    expect(sent).toEqual([{ passphrase: '', acceptV1: manifest }, { passphrase: '' }]);
   });
 });

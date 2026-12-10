@@ -99,14 +99,26 @@ class PqStore {
       this.account = account;
       this.doneFlag = readFlag(account);
     }
-    const [status, cloud] = await Promise.all([
-      messengerApi.pq.status().catch(() => null),
-      messengerApi.pq.hasCloud().catch(() => false),
-    ]);
+    const [status] = await Promise.all([messengerApi.pq.status().catch(() => null), this.readCloud()]);
     this.statusFailed = !isStatus(status);
     this.take(isStatus(status) ? status : null);
-    this.cloud = cloud;
     if (this.statusFailed) this.retryStatusOnce();
+  }
+
+  /** Counts the reads of Cloud: an answer older than the last read asked is not taken. */
+  private cloudReads = 0;
+
+  /**
+   * Whether the account has Veydan Cloud, read again (R1 of the second QA of 2026-12-10): read once at the start, it
+   * said no behind the lock and before Cloud was turned on, and the row of the 12 words and the words of the screen of
+   * D30 stayed away until a restart. Read after an unlock and when the session comes up (store.svelte.ts), when Cloud
+   * is turned on or off or an account is restored by its words (`cloudEventChanges`), and where a screen that shows
+   * the words opens. The newest read wins.
+   */
+  async readCloud(): Promise<void> {
+    const read = ++this.cloudReads;
+    const has = await messengerApi.pq.hasCloud().catch(() => false);
+    if (read === this.cloudReads) this.cloud = has;
   }
 
   /**
@@ -138,6 +150,17 @@ class PqStore {
   finish() {
     this.doneFlag = { generation: this.status?.generation ?? 0 };
     writeFlag(this.account, this.doneFlag);
+  }
+
+  /**
+   * The screen is dealt with for `generation` of `account` without being shown: a new account whose backup, kept at the
+   * first start, carries its protection key (F1 of the QA of 2026-12-10, pq-plan D38) — the copy the screen asks for is
+   * made, and there is no other device to confirm.
+   */
+  doneAt(account: string, generation: number) {
+    const done = { generation };
+    writeFlag(account, done);
+    if (account === this.account) this.doneFlag = done;
   }
 
   /** The mark of the chat with a peer; asked once, told again by the events that change it, tried again once after a failure. */
@@ -262,6 +285,7 @@ class PqStore {
   reset() {
     this.status = null;
     this.cloud = false;
+    this.cloudReads++;
     this.account = '';
     this.doneFlag = null;
     this.statusFailed = false;
@@ -277,6 +301,20 @@ class PqStore {
     this.failures.clear();
     this.retrying.clear();
   }
+}
+
+/**
+ * The events of the module Cloud after which the account may have Cloud, or no longer (R1 of the second QA of
+ * 2026-12-10): an activation of the free plan, a restore by the 12 words, the account deleted. Named here as the
+ * messenger names the other commands and events of Cloud it reads (onboarding/cloud.svelte.ts): no import of the module.
+ */
+export const CLOUD_EVENTS = ['cloud://activation', 'cloud://restore', 'cloud://account-deleted'] as const;
+
+/** Whether an event of `CLOUD_EVENTS` is the end that changes whether the account has Cloud: an activation or a restore done, a deletion. */
+export function cloudEventChanges(name: string, payload: unknown): boolean {
+  const phase = (payload as { phase?: unknown } | null)?.phase;
+  if (name === 'cloud://account-deleted') return true;
+  return (name === 'cloud://activation' || name === 'cloud://restore') && phase === 'done';
 }
 
 function readFlag(account: string): PqDone | null {

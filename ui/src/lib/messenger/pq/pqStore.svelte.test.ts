@@ -66,6 +66,26 @@ describe('pqStore', () => {
     expect(again.screen).toBe('copy');
   });
 
+  // F1 of the QA of 2026-12-10: a new account whose kept backup carries the protection key has nothing to deal with.
+  it('takes the screen as dealt with for an account whose kept backup carries the key, before and after the load', async () => {
+    const created: PqStatus = { ...ready, generation: 1, record_generation: null, state: 'unpublished', backup_generation: 1, origin: 'created' };
+    status.mockResolvedValue(created);
+    const store = await fresh();
+    await store.load('new');
+    expect(store.screen).toBe('copy');
+    store.doneAt('new', 1);
+    expect(store.screen).toBeNull();
+    // Marked before the store read the account (the backup kept before the first load), and after a restart.
+    const again = await fresh();
+    again.doneAt('other', 1);
+    await again.load('other');
+    expect(again.screen).toBeNull();
+    // A later generation asks again.
+    status.mockResolvedValue({ ...created, generation: 2, record_generation: 2, state: 'ready' });
+    await again.reload();
+    expect(again.screen).toBe('copy');
+  });
+
   it('puts the confirming off for the strip, and the strip asks for it again', async () => {
     status.mockResolvedValue({ ...ready, state: 'needs_confirm', holds_secret: false });
     const store = await fresh();
@@ -370,5 +390,56 @@ describe('pqStore', () => {
     store.handleEvent({ name: 'pq.state', payload: { state: 'unpublished', enabling: null } } as never);
     expect(store.status?.enabling).toBeNull();
     expect(store.screen).toBeNull();
+  });
+
+  // R1 of the second QA of 2026-12-10: read once at the start, «has Cloud» stayed false behind the lock and before Cloud
+  // was turned on, and the row of the 12 words never came.
+  it('reads whether the account has Cloud again when asked, the newest answer winning, and a reset forgets it', async () => {
+    const store = await fresh();
+    // The start, behind the lock: the module says no account.
+    await store.load('me');
+    expect(store.cloud).toBe(false);
+    // The lock opened (or Cloud was turned on): read again.
+    hasCloud.mockResolvedValue(true);
+    await store.readCloud();
+    expect(store.cloud).toBe(true);
+    // A status read alone does not ask the module (it is a request to the server): what was read stays.
+    hasCloud.mockResolvedValue(false);
+    await store.reload();
+    expect(store.cloud).toBe(true);
+    // Two reads at once: the one asked last decides, whichever answers first.
+    let slow: (v: boolean) => void = () => {};
+    hasCloud.mockImplementationOnce(() => new Promise<boolean>((r) => (slow = r)));
+    const first = store.readCloud();
+    hasCloud.mockResolvedValueOnce(false);
+    await store.readCloud();
+    slow(true);
+    await first;
+    expect(store.cloud).toBe(false);
+    // A read that fails is no Cloud (a product without the module).
+    hasCloud.mockRejectedValueOnce(new Error('unknown command'));
+    await store.readCloud();
+    expect(store.cloud).toBe(false);
+    // An answer that comes after a reset (another account, the module stopped) is not taken.
+    hasCloud.mockImplementationOnce(() => new Promise<boolean>((r) => (slow = r)));
+    const late = store.readCloud();
+    store.reset();
+    slow(true);
+    await late;
+    expect(store.cloud).toBe(false);
+  });
+
+  it('reads whether the account has Cloud after an activation or a restore that ended, and after a deletion', async () => {
+    const { CLOUD_EVENTS, cloudEventChanges } = await import('./pqStore.svelte');
+    expect([...CLOUD_EVENTS]).toEqual(['cloud://activation', 'cloud://restore', 'cloud://account-deleted']);
+    expect(cloudEventChanges('cloud://activation', { phase: 'done' })).toBe(true);
+    expect(cloudEventChanges('cloud://restore', { phase: 'done' })).toBe(true);
+    expect(cloudEventChanges('cloud://account-deleted', { npub: 'x' })).toBe(true);
+    expect(cloudEventChanges('cloud://account-deleted', null)).toBe(true);
+    // On the way, or failed: nothing changed yet.
+    for (const phase of ['asking', 'solving', 'activating', 'failed']) expect(cloudEventChanges('cloud://activation', { phase }), phase).toBe(false);
+    for (const phase of ['reading', 'opening', 'vault', 'key_row', 'lock', 'identity']) expect(cloudEventChanges('cloud://restore', { phase }), phase).toBe(false);
+    expect(cloudEventChanges('cloud://activation', null)).toBe(false);
+    expect(cloudEventChanges('cloud://trustees', { phase: 'done' })).toBe(false);
   });
 });

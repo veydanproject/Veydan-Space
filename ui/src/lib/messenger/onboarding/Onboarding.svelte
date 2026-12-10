@@ -8,8 +8,8 @@
   import IdentityOnboarding from '../identity/IdentityOnboarding.svelte';
   import ServersStep from './ServersStep.svelte';
 
-  // The key first (with its one-time backup), then whose servers.
-  const keyStep = $derived(!messengerStore.identity || !!messengerStore.pendingBackup);
+  // The key first (with its one-time backup, made again when the app closed on it), then whose servers.
+  const keyStep = $derived(!messengerStore.identity || !!messengerStore.pendingBackup || messengerStore.backupOwed);
 </script>
 
 <div class="onboarding">

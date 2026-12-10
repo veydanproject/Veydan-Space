@@ -12,6 +12,7 @@
 //! - `state`    — persistence of log positions and per-row state
 //! - `gc`       — blob garbage collection
 //! - `edits`    — a local edit starts a cycle soon; so does the app going to the background or coming back
+//! - `switch`   — another account on the device: its vault of Veydan Cloud in place of the one before
 //! - `commands` — the `sync_*` commands; the shell routes them
 //!
 //! The crate knows no table of a module: the modules register their
@@ -33,6 +34,7 @@ pub mod join;
 mod registry;
 pub mod rows;
 pub mod state;
+pub mod switch;
 mod system;
 
 pub use config::{check_install_marker, SyncConfig};
@@ -46,8 +48,8 @@ pub use debug::{debug_on, trace, trace_skip, SyncDebugEntry, SyncDebugState};
 pub use fs_hash::HashCache;
 pub use registry::{
     AfterApply, AfterRow, Applied, BeforeUpsert, Collected, Commit, ConflictInfo, Conflicts, Cycle,
-    Delete, Deletion, Handler, Hooks, LeaseInfo, Leases, LinkSpec, Moved, OnDelete, Part, Plan,
-    PublishNew, Ref, Registry, Sanitize, StatusParts, Step, Table, TableSpec, Twin, Upsert,
+    Delete, Deletion, Forgot, Handler, Hooks, LeaseInfo, Leases, LinkSpec, Moved, OnDelete, Part,
+    Plan, PublishNew, Ref, Registry, Sanitize, StatusParts, Step, Table, TableSpec, Twin, Upsert,
 };
 pub use rows::EVENT_CHANGED;
 pub use system::{LABEL_ENTITY, SETTING_ENTITY, VAULT_KEY_ENTITY};

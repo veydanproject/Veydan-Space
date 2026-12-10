@@ -7,7 +7,7 @@ import { mockCommand } from '$lib/core/api';
 import { accessWordKey } from '$lib/cloud/accessWords';
 import { refusalText, sentenceKey } from '$lib/cloud/vaultWords';
 import type { CloudRecoveryInfo, CloudRecoveryKeyIssued, CloudRecoveryKeyStatus } from '$lib/cloud/api';
-import { WAITS_BY_ITSELF_SECS, asksAnew, confirmedWay, issueWords, keyElsewhere, peopleSilent, recoveryRefusal, waitingLine, wordsActions, wordsAgain, wordsFinal } from '$lib/cloud/recoveryKey';
+import { WAITS_BY_ITSELF_SECS, asksAnew, confirmedWay, issueWords, keyElsewhere, peopleSilent, recoveryRefusal, waitingLine, wordsActions, wordsAgain, wordsFinal, wordsHereLine } from '$lib/cloud/recoveryKey';
 
 const shown: CloudRecoveryKeyIssued = { words: 'one two three', generation: 2, token: 'ab'.repeat(32) };
 const refusal = (code: string) => ({ code, message: '', request_id: null });
@@ -250,6 +250,12 @@ describe('the row of the Recovery Key', () => {
     expect(keyElsewhere({ ...status, issued: true }, configured)).toBe(false);
     expect(keyElsewhere({ ...status, issued: true, replaced_elsewhere: true }, null)).toBe(true);
   });
+
+  // F2 of the QA of 2026-12-10: a device the account was brought to said «not issued» of words the account has.
+  it('says «issued on another device» when another device of the account says in its card that it wrote the words', () => {
+    expect(keyElsewhere({ ...status, words_elsewhere: true }, null)).toBe(true);
+    expect(keyElsewhere({ ...status, issued: true, words_elsewhere: true }, null)).toBe(false);
+  });
 });
 
 // Round 4: while the account has not settled on the protection key of this device, the words flow is refused with
@@ -316,5 +322,24 @@ describe('rate_limited, transport and storage in the words flow', () => {
     expect(of('storage')).toBe('cloud_w_words_storage');
     for (const code of ['rate_limited', 'transport', 'storage']) expect(of(code)).not.toBe('cloud_w_unknown');
     expect(of('storage')).not.toBe('cloud_err_storage');
+  });
+});
+
+describe('what is said of the words in force on this device (N3 of the second QA of 2026-12-10)', () => {
+  const status = (words_issued_at: number | null) => ({ words_issued_at }) as CloudRecoveryKeyStatus;
+
+  it('gives the date of words issued on this device', () => {
+    expect(wordsHereLine(status(1_765_000_000), false)).toEqual({ key: 'cloud_recovery_issued', date: 1_765_000_000 });
+    expect(wordsHereLine(status(1_765_000_000), true)).toEqual({ key: 'cloud_recovery_issued', date: 1_765_000_000 });
+  });
+
+  it('says a device restored by the 12 words was restored by the words in force, never that they were issued here', () => {
+    expect(wordsHereLine(status(null), true)).toEqual({ key: 'cloud_recovery_restored_here', date: null });
+    expect(wordsHereLine(null, true)).toEqual({ key: 'cloud_recovery_restored_here', date: null });
+  });
+
+  it('says only that the words in force stay valid where it knows no more (a link, an older build)', () => {
+    expect(wordsHereLine(status(null), false)).toEqual({ key: 'cloud_recovery_in_force', date: null });
+    expect(wordsHereLine(null, false)).toEqual({ key: 'cloud_recovery_in_force', date: null });
   });
 });

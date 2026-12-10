@@ -176,6 +176,12 @@ export interface OnboardingStep {
   component: Component<any>;
   /** Shown only while true. Default: always. */
   visible?: () => boolean;
+  /**
+   * The first start stopped inside this step and left it owed (the messenger: the copy of a new key the app closed on
+   * before the person said it was kept, F1 of the second QA of 2026-12-10): the wizard opens again at it when the app
+   * starts, as the card «Finish setting up» would, once a run. Default: never.
+   */
+  owed?: () => boolean;
 }
 
 /**
@@ -307,7 +313,17 @@ export interface ShareHandler {
   alt?: ShareTarget;
 }
 
-/** A component the shell mounts once, outside any page. */
+/** What the shell gives an overlay of the window. */
+export interface OverlayProps {
+  /**
+   * The first start is on (the wizard of section 12, also while one of its steps sent the person aside): an overlay that
+   * would stand over the whole app waits for its end — one thing at a time (the screen of the protection, QA of
+   * 2026-12-10, F1). The modules do not read the wizard themselves.
+   */
+  firstStart?: boolean;
+}
+
+/** A component the shell mounts once, outside any page; one of the window is given `OverlayProps` (it may take none). */
 export interface OverlayDef {
   id: string;
   component: Component;

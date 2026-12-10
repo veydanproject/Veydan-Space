@@ -21,12 +21,34 @@
   let status = $state<SyncStatus | null>(null);
   let cfg = $state<SyncConfig | null>(null);
 
-  onMount(async () => {
-    try {
-      [status, cfg] = await Promise.all([api.sync.status(), api.sync.getConfig()]);
-    } catch {
-      // A product whose sync does not answer: the row still leads to its settings.
-    }
+  onMount(() => {
+    void (async () => {
+      try {
+        [status, cfg] = await Promise.all([api.sync.status(), api.sync.getConfig()]);
+      } catch {
+        // A product whose sync does not answer: the row still leads to its settings.
+      }
+    })();
+    // Each cycle that starts or ends is told (`sync://status`): the row says «syncing» and the time of the last one as
+    // they change, not as they stood when the page opened (QA 2026-12-10, R4-4).
+    let live = true;
+    let stop: (() => void) | null = null;
+    void (async () => {
+      if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+      const { listen } = await import('@tauri-apps/api/event');
+      const un = await listen('sync://status', () => {
+        api.sync
+          .status()
+          .then((s) => (status = s))
+          .catch(() => {});
+      });
+      if (live) stop = un;
+      else un();
+    })();
+    return () => {
+      live = false;
+      stop?.();
+    };
   });
 
   const BACKENDS: Record<string, TranslationKey> = {

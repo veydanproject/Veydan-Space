@@ -1805,7 +1805,9 @@ pub async fn cloud_recover_peek(app: AppHandle) -> Result<crate::restore::Peeked
             let app = app.clone();
             async move {
                 let account = unhex32(&account).ok_or_else(|| CloudError::new(words::BAD_NPUB, "the key is not 64 hex"))?;
-                crate::recovery::restore_peek(words.to_string(), Some(account), app).await
+                // Boxed: the peek grew with the leave of a vault before (F12) and
+                // the note of an own read (F6), past the stack of the bridge thread.
+                Box::pin(crate::recovery::restore_peek(words.to_string(), Some(account), app)).await
             }
         })
         .await

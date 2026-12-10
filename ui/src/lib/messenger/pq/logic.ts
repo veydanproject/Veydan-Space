@@ -9,19 +9,126 @@ import type { MessengerMessage, PqKeyChange, PqMark, PqStatus } from '../api';
 
 /** A copy of the secret of now is kept outside this device: the backup line or the 12 words carry it. */
 export function copyKept(s: PqStatus): boolean {
-  const line = (s.backup_generation ?? 0) > 0 && !s.backup_predates;
-  const words = (s.escrow_generation ?? 0) > 0 && !s.escrow_predates;
-  return line || words;
+  return lineKept(s) || wordsKept(s);
+}
+
+/** The generation of the secret of now: the greater of the one held and the one of the record of the account. */
+function needed(s: PqStatus): number {
+  return Math.max(s.generation ?? 0, s.record_generation ?? 0);
+}
+
+/** What another device of the account says its copy carries counts when it carries the secret of now. */
+function elsewhereKept(s: PqStatus, generation: number | null | undefined): boolean {
+  return (generation ?? 0) > 0 && (generation ?? 0) >= needed(s);
+}
+
+/**
+ * A key backup carries the secret of now: one issued here (its generation known and not before the secret), or one
+ * another device of the account issued, as its card in the sync vault says (`backup_elsewhere`). Backups are strings
+ * of their own: any one that carries the secret is a copy.
+ */
+export function lineKept(s: PqStatus): boolean {
+  const here = (s.backup_generation ?? 0) > 0 && !s.backup_predates;
+  return here || elsewhereKept(s, s.backup_elsewhere);
+}
+
+/**
+ * The 12 words in force carry the secret of now: words issued before it (5.2 and earlier) do not, and are issued anew.
+ * There is one escrow of the words for the account: what this device wrote or read of it decides; a device that knows
+ * nothing of it here takes what another device of the account says it wrote (`escrow_elsewhere`, its card).
+ */
+export function wordsKept(s: PqStatus | null | undefined): boolean {
+  if (!s) return false;
+  if (s.escrow_generation != null) return s.escrow_generation > 0 && !s.escrow_predates;
+  return elsewhereKept(s, s.escrow_elsewhere);
+}
+
+/** Where a copy that carries the secret of now is known from: this device (`here`), another device of the account (`elsewhere`), or none. */
+export function keptWhere(s: PqStatus, which: 'line' | 'words'): 'here' | 'elsewhere' | null {
+  if (which === 'line') {
+    if ((s.backup_generation ?? 0) > 0 && !s.backup_predates) return 'here';
+    return elsewhereKept(s, s.backup_elsewhere) ? 'elsewhere' : null;
+  }
+  if (s.escrow_generation != null) return s.escrow_generation > 0 && !s.escrow_predates ? 'here' : null;
+  return elsewhereKept(s, s.escrow_elsewhere) ? 'elsewhere' : null;
+}
+
+/** The secret came to this device from elsewhere (another device, the 12 words, a key backup): its copies were made elsewhere, if at all. */
+export function broughtHere(s: PqStatus): boolean {
+  return s.origin === 'link' || s.origin === 'words' || s.origin === 'backup';
+}
+
+/**
+ * What the row of a copy says (row 24 of the plan): it carries the protection (`ok`, made here; `ok_elsewhere`, made on
+ * another device of the account), it was made before the secret of now (`old`), trusted people hold parts of the words
+ * (`withheld`, the words only), none is known (`none`: this device made the secret, made no copy of it, and no other
+ * device told of one yet — said as that, never «not made»: a backup of before the protection, or one another device
+ * made since its last card, may well be there, F2/D4 of the second QA of 2026-12-10), or nothing is known of it here
+ * (`unknown`: the secret was brought to this device, and no device of the account told of a copy). A generation not
+ * known is never read as «before the secret».
+ */
+export type CopyRow = 'ok' | 'ok_elsewhere' | 'old' | 'withheld' | 'none' | 'unknown';
+
+export function copyRow(s: PqStatus, which: 'line' | 'words'): CopyRow {
+  const where = keptWhere(s, which);
+  if (where) return where === 'here' ? 'ok' : 'ok_elsewhere';
+  if (which === 'words') {
+    if (s.escrow_withheld === 'shares') return 'withheld';
+    if (s.escrow_withheld) return 'old';
+    if (s.escrow_generation != null || s.escrow_elsewhere != null) return 'old';
+  } else if (s.backup_generation != null || s.backup_elsewhere != null) {
+    return 'old';
+  }
+  return broughtHere(s) ? 'unknown' : 'none';
+}
+
+/** What the row of a copy offers to do: make it again, or make one. */
+export type CopyOffer = 'msg_pq_reissue_words' | 'msg_pq_reissue_line' | 'msg_pq_save_words' | 'msg_pq_line_make';
+
+/**
+ * What the row of a copy offers (row 24; F2/D4 of the second QA of 2026-12-10): a copy known to be there without the
+ * protection key (`old`, `withheld`) is made «again»; where none is known (`none`: this device made the secret and has
+ * heard of no copy) one is made — not «again», as nothing says there was one; nothing over a copy that carries the key,
+ * nor where this device cannot know (`unknown`).
+ */
+export function copyOffer(row: CopyRow | null, which: 'line' | 'words'): CopyOffer | null {
+  if (row === 'old' || row === 'withheld') return which === 'words' ? 'msg_pq_reissue_words' : 'msg_pq_reissue_line';
+  if (row === 'none') return which === 'words' ? 'msg_pq_save_words' : 'msg_pq_line_make';
+  return null;
+}
+
+/**
+ * Whether the card of the copies says that a copy made before the protection brings back the account but not its
+ * protection, and is to be made again (F2/D4 of the second QA of 2026-12-10): only where such a copy is known (a row
+ * `old`). Over copies that carry the key, or none known, it read as a warning about nothing. `null`: a row not shown.
+ */
+export function oldCopyNote(rows: (CopyRow | null)[]): boolean {
+  return rows.includes('old');
+}
+
+/**
+ * What the screen says of 12 words written without the protection key on purpose (F18 of the QA of 2026-12-10):
+ * trusted people hold parts of them (`shares`: the key backup or another device carries the key); for the other words
+ * (`shares_unknown`: issued before it could be told that nobody holds a part, `answers`, `set_before_protection`) new
+ * words carry it, and the sentence leads to them. Nothing for words that carry it.
+ */
+export function withheldNote(s: PqStatus | null | undefined): 'msg_pq_words_withheld' | 'msg_pq_words_reissue' | null {
+  const why = s?.escrow_withheld;
+  if (!why || wordsKept(s)) return null;
+  return why === 'shares' ? 'msg_pq_words_withheld' : 'msg_pq_words_reissue';
 }
 
 /**
  * What a sign-out and a reset of the lock say of the protection key (D19, row 24): it leaves this device with the
- * key, and a copy of it is kept (`kept`: the 12 words or a key backup carry the secret of now) or not (`none`).
- * Nothing where this device holds no secret, or while the status is not read.
+ * key, and a copy of it is kept (`kept`: the 12 words or a key backup carry the secret of now, made here or on another
+ * device of the account) or not (`none`). Nothing where this device holds no secret, while the status is not read,
+ * and where nothing is known: a secret brought to this device whose copies no device of the account told of may well
+ * have them (F2 of the QA of 2026-12-10: no warning says «no copy» of an account that has one).
  */
 export function goneCopy(s: PqStatus | null | undefined): 'kept' | 'none' | null {
   if (!isStatus(s) || !s.holds_secret) return null;
-  return copyKept(s) ? 'kept' : 'none';
+  if (copyKept(s)) return 'kept';
+  return copyRow(s, 'line') === 'unknown' && copyRow(s, 'words') === 'unknown' ? null : 'none';
 }
 
 /** The device holds no secret it can read: it is to be confirmed, or what it stores does not read. */
@@ -116,8 +223,23 @@ export function enablingRelays(s: PqStatus | null | undefined): string[] {
 export function waitKey(s: PqStatus | null | undefined): { key: string; names?: string } {
   const names = enablingRelays(s);
   if (s?.enabling === 'relay_silent' && names.length) return { key: 'msg_pq_enabling_silent', names: names.join(', ') };
+  // A device without the protection that cannot ask the servers does not know yet whether the account has it: it turns
+  // it on, or is to be confirmed (an account that came by its key offline, QA 2026-12-10 round 3, W-2). Said so; the
+  // key of an `unpublished` device works here, and only its record waits.
+  if (offlineWait(s)) return { key: 'msg_pq_enabling_offline' };
   if (s?.enabling === 'relays_unreachable' || s?.enabling === 'relay_silent') return { key: 'msg_pq_enabling_relays' };
   return { key: 'msg_pq_enabling_text' };
+}
+
+/** A device without the protection waits for servers none of which answers: whether the account has it is not known. */
+function offlineWait(s: PqStatus | null | undefined): boolean {
+  if (!s || s.state !== 'off') return false;
+  return s.enabling === 'relays_unreachable' || (s.enabling === 'relay_silent' && enablingRelays(s).length === 0);
+}
+
+/** The title of the waiting screen: «Turning the protection on…» only while the servers answer (W-2). */
+export function waitTitle(s: PqStatus | null | undefined): 'msg_pq_enabling_title' | 'msg_pq_enabling_offline_title' {
+  return offlineWait(s) ? 'msg_pq_enabling_offline_title' : 'msg_pq_enabling_title';
 }
 
 /** «Later» is offered where the wait has no end in sight (or has gone on past ten seconds): nobody is trapped by it. */
@@ -148,6 +270,39 @@ export function mayExport(s: PqStatus | null | undefined): boolean {
 /** The person may close the screen: this device holds the secret, a copy of it is kept and, for a line, the person said so (`kept`). */
 export function mayFinish(s: PqStatus | null, kept = true): boolean {
   return !!s && kept && !needsConfirm(s) && s.state !== 'off' && copyKept(s);
+}
+
+/**
+ * What still holds «Done» of the screen and its badge «Saved» (F18, D3 of the QA of 2026-12-10): a key backup shown and
+ * not ticked as kept (`lineWaiting`), and 12 words on their card — but only until the status says the words in force
+ * carry the secret of now: once they do, the check of the three words is passed and the rest of the confirmation (the
+ * old words retired, the lock wrapped anew) goes on behind the screen, as the app carries it on by itself.
+ */
+export function copyWaits(s: PqStatus | null, lineWaiting: boolean, wordsWaiting: boolean): boolean {
+  return lineWaiting || (wordsWaiting && !wordsKept(s));
+}
+
+/**
+ * Whether the screen of the protection may stand over the app now (F1 of the QA of 2026-12-10): one thing at a time.
+ * Not over the first start (the wizard makes the copies of a new account itself, and a restored one goes through it
+ * first), not over the screen that unpacks the restored chats, not over the backup of a key just made, not while the copy
+ * of a new key is owed (the app closed on it before it was said to be kept: the first start is not over for that
+ * account, and no copy is «Saved» that nobody confirmed — F1 of the second QA), not over a page of Cloud it sent the
+ * person to, not in a call, not behind the lock, not without an identity.
+ */
+export interface RequiredOpenWhy {
+  wizard: boolean;
+  unpacking: boolean;
+  backupShown: boolean;
+  backupOwed: boolean;
+  away: boolean;
+  inCall: boolean;
+  identity: boolean;
+  unlocked: boolean;
+}
+
+export function requiredOpen(screen: 'wait' | 'confirm' | 'copy' | null, w: RequiredOpenWhy): boolean {
+  return !!screen && !w.wizard && !w.unpacking && !w.backupShown && !w.backupOwed && !w.away && !w.inCall && w.identity && w.unlocked;
 }
 
 /** The strip above the chats: this device is not confirmed, and the count of waiting messages only with that state. */

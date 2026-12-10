@@ -700,6 +700,7 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
         "sync_gc_lf_total",
         "sync_gc_lf_removed",
         JOIN_PENDING,
+        VAULT_ACCOUNT_KEY,
         crate::join::FRESH_BINDING,
         crate::state::REREAD_KEY,
         crate::state::REREAD_PEERS_KEY,
@@ -719,6 +720,22 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
 
 /// The value of `sync_backend` for Veydan Cloud.
 pub const CLOUD_BACKEND: &str = "cloud";
+/// The account (its public key, hex) the binding to a vault of Veydan
+/// Cloud was made for, or last found to be of: written by a create, a
+/// join and every cycle whose storage holds the vault of the binding,
+/// cleared with the binding (`crate::switch`, platform-spec 9.9).
+pub const VAULT_ACCOUNT_KEY: &str = "sync_vault_account";
+
+/// The identity that signs the requests of the backend `cloud` now, as the
+/// module tells it ([`CloudCredentials::account`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// Its public key, 64 hex.
+    pub pubkey: String,
+    /// When it was put on this device, unix seconds; none when the module
+    /// cannot tell.
+    pub since: Option<i64>,
+}
 /// The mark the module `cloud` keeps of a vault joined under the
 /// passphrase of before while the relays were silent (14.2). A join
 /// writes it before the binding; a leave and a move to the successor wipe
@@ -755,6 +772,24 @@ pub trait CloudCredentials: Send + Sync {
     /// until none, and the first goes as soon as there is none.
     fn waiting(&self) -> Option<String> {
         None
+    }
+    /// The identity that signs now: whose the storage of the backend is
+    /// (`crate::switch`). None without an identity, or from a module that
+    /// cannot tell: then no switch of the account is made.
+    fn account(&self) -> BoxFuture<'_, Option<Account>> {
+        Box::pin(async { None })
+    }
+    /// Another account takes this device (`crate::switch::forget`, step 1
+    /// of a switch, platform-spec 9.9, D5): the module forgets everything
+    /// it keeps of the account before — its Recovery Key and the state of
+    /// its escrow, its trusted people and the shares it keeps for others,
+    /// its account of Veydan Cloud — before the lock of that account goes.
+    /// Nothing of it may name the account of now: an escrow of the next
+    /// identity written under the words of the one before. An error ends
+    /// the switch as any failure of the forget does: the next cycle tries
+    /// again. The default forgets nothing.
+    fn forget_account(&self) -> BoxFuture<'_, CmdResult<()>> {
+        Box::pin(async { Ok(()) })
     }
     /// The master key of the vault whose manifest was read from `storage`
     /// (a join): the module tries every passphrase the identity gives for

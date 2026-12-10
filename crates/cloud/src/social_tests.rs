@@ -672,6 +672,7 @@ impl Restorer for Recorder {
                 npub: "restored".into(),
                 lock: LockOutcome::Kept,
                 vault_joined: vault == Vault::Join,
+                vault_absent: false,
                 k: 2,
                 n: 3,
                 generation: 1,

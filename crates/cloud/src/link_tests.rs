@@ -1134,6 +1134,8 @@ struct TestVault {
     bound: Option<SyncKeys>,
     entered: Mutex<Vec<SyncKeys>>,
     away: bool,
+    /// The storage answers and holds another vault than the one sent.
+    absent: bool,
     /// The vault is of Veydan Cloud under the passphrase v2: the nsec
     /// alone does not open it.
     v2: bool,
@@ -1160,6 +1162,9 @@ impl VaultEntry for TestVault {
             assert_eq!(**nsec, NSEC, "the vault is entered with the nsec that came");
             if self.away {
                 return fail(crate::escrow::words::VAULT_UNREACHABLE, "no such folder");
+            }
+            if self.absent {
+                return fail(crate::escrow::words::VAULT_ABSENT, "vault id mismatch");
             }
             guard(&self.entered).push(sync.clone());
             Ok(())
@@ -1366,6 +1371,37 @@ async fn a_storage_out_of_reach_keeps_the_link_until_the_person_goes_on_without_
     assert_eq!(b.poll().await.state, LinkState::Received, "the link is kept");
     let done = b.receive(None, Vault::Skip).await.expect("receive");
     assert!(!done.vault_joined && done.done_sent);
+    assert_eq!(new.me(), old.me());
+}
+
+/// The storage of the account answers and holds another vault than the
+/// one the old device sent (§7, «Хранилища из escrow нет в облаке
+/// аккаунта»): the account comes without it at once, nothing to go on
+/// without by hand, and the new device joins what the storage holds later.
+#[tokio::test]
+async fn a_vault_the_storage_does_not_hold_lets_the_account_come_without_it() {
+    let world = World::new();
+    let (old, new) = (
+        Device::new(&world, Some(NSEC), None),
+        Device::new(&world, None, None),
+    );
+    let of_a = Arc::new(TestVault {
+        bound: Some(s3_vault()),
+        ..TestVault::default()
+    });
+    let of_b = Arc::new(TestVault {
+        absent: true,
+        ..TestVault::default()
+    });
+    let a = linker_with(&old, &world, of_a);
+    let b = linker_with(&new, &world, of_b.clone());
+    let shown = b.start(LinkPurpose::Account).await.expect("start");
+    a.resolve(&shown.uri).await.expect("resolve");
+    a.approve(None).await.expect("approve");
+    until_state(&b, LinkState::Received).await;
+    let done = b.receive(None, Vault::Join).await.expect("receive");
+    assert!(!done.vault_joined && done.done_sent);
+    assert!(guard(&of_b.entered).is_empty());
     assert_eq!(new.me(), old.me());
 }
 
@@ -2095,4 +2131,50 @@ async fn a_blob_with_the_secret_is_never_built_for_a_nip44_wrap() {
     a.resolve(&code.words().join(" ")).await.expect("resolve");
     let sent = a.approve(None).await.expect("approve");
     assert_eq!((sent.pq_sent, sent.sealed), (false, false), "version 1 to an old app");
+}
+
+async fn until_sent(a: &Linker, want: SentState) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if a.poll().await.sent == Some(want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("what was sent never became {want:?}: {:?}", a.poll().await.sent);
+}
+
+/// The device that sends says the other one is in only on its word,
+/// `device.link.done` (QA 2026-12-10, D8): «waiting» while nothing came
+/// back, «taken» once the other device took it; a device closed after the
+/// words were compared leaves it «unanswered» when the wrap ends, and the
+/// sender does not say it signed in.
+#[tokio::test]
+async fn the_sender_says_the_other_device_is_in_only_on_its_word() {
+    let world = World::new();
+    let (old, new) = (
+        Device::new(&world, Some(NSEC), None),
+        Device::new(&world, None, None),
+    );
+    let (a, b) = (old.linker(), new.linker());
+    assert_eq!(a.poll().await.sent, None, "nothing was sent yet");
+    let shown = b.start(LinkPurpose::Account).await.expect("start");
+    a.resolve(&shown.uri).await.expect("resolve");
+    a.approve(None).await.expect("approve");
+    assert_eq!(a.poll().await.sent, Some(SentState::Waiting));
+    until_state(&b, LinkState::Received).await;
+    b.receive(None, Vault::Join).await.expect("receive");
+    until_sent(&a, SentState::Taken).await;
+
+    // The next device is closed once the words were compared: nothing comes back.
+    let closed = Device::new(&world, None, None);
+    let c = closed.linker();
+    let shown = c.start(LinkPurpose::Account).await.expect("start");
+    a.resolve(&shown.uri).await.expect("resolve");
+    assert_eq!(a.poll().await.sent, None, "a new code found forgets what became of the last one");
+    a.approve(None).await.expect("approve");
+    assert_eq!(a.poll().await.sent, Some(SentState::Waiting));
+    drop(c);
+    world.later(LINK_TTL_SECS + 1);
+    until_sent(&a, SentState::Unanswered).await;
 }

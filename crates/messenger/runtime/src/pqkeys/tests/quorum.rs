@@ -664,7 +664,14 @@ async fn a_dead_home_relay_is_counted_out_on_its_third_question() {
     let s = rt.pq.standings.lock().unwrap().get(&gone).map(|s| (s.misses, s.out));
     assert_eq!(s, Some((3, true)), "counted out on the third question: {seen:?}");
     assert!(!seen.contains(&Some((2, true))) && !seen.contains(&Some((1, true))), "never before the third: {seen:?}");
-    assert_eq!(rt.pq_state().await.unwrap(), PqState::Ready);
+    // A record on the relay is not yet a record held here: the device is
+    // `Ready` once its live subscription brought its own record back
+    // through the ingress (`PqKeys::apply_record`), and the debt is written
+    // when the relay's acknowledgement came. Under load the question above
+    // sees the record first (Unpublished at that moment in 10 of 40 runs
+    // side by side, Ready one look later in every one): each is waited for.
+    until("ready: my record came back from the relay that answered", || async { state_is(&rt, PqState::Ready).await }).await;
+    until("the relay counted out is owed the record", || async { !owed_of(&rt).await.is_empty() }).await;
     assert_eq!(owed_of(&rt).await, vec![gone]);
     rt.shutdown().await;
 }

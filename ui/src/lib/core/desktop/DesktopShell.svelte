@@ -24,6 +24,7 @@
   import { leavesOff, registry } from '$lib/core/registry';
   import SetupCard from '$lib/core/onboarding/SetupCard.svelte';
   import Wizard from '$lib/core/onboarding/Wizard.svelte';
+  import { onboarding } from '$lib/core/onboarding/store.svelte';
   import ConfirmHost from '$lib/core/ui/ConfirmHost.svelte';
   import ToastHost from '$lib/core/ui/ToastHost.svelte';
   import { installTooltips } from '$lib/core/ui/tooltip';
@@ -521,7 +522,7 @@
 {#if !standaloneNotes && !appLock.gated}
   <!-- Outside the frame: the modules' drawers and banners. -->
   {#each windowOverlays as overlay (overlay.key)}
-    <overlay.component />
+    <overlay.component firstStart={onboarding.active} />
   {/each}
   <!-- A link clicked outside the app, read once it is unlocked. -->
   <LinkInbox />

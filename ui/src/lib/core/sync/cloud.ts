@@ -10,7 +10,8 @@
 // of a product without it carries no name of a command it has not, and
 // they are asked only where the registry has the module switched on.
 
-import { api } from '$lib/core/api';
+import { api, type SyncStatus } from '$lib/core/api';
+import type { TranslationKey } from '$lib/core/i18n';
 import { registry } from '$lib/core/registry';
 
 /** The value of `sync_backend` for Veydan Cloud. */
@@ -70,7 +71,31 @@ export interface CloudSource {
    * the words of the module when it failed.
    */
   ensure?: () => Promise<void>;
+  /**
+   * The word of the vault a refusal carries — an error of a command, or the
+   * last error of the cycle — with the sentence the module wrote for it;
+   * null for any other error. A code never reaches a person.
+   */
+  vaultWord?: (e: unknown) => VaultWord | null;
+  /**
+   * After `vault_downgraded`: the sha256 of the manifest refused, as the
+   * status of the vault names it now (`refused_manifest`), or null.
+   */
+  refusedManifest?: () => Promise<string | null>;
 }
+
+/** A refusal of the vault of Veydan Cloud in words: its code and its sentence. */
+export interface VaultWord {
+  code: string;
+  key: TranslationKey;
+}
+
+/**
+ * The vault of Veydan Cloud opens only by the passphrase of before although
+ * the account has a key (internal/cloud-recovery.md 14.2): it is joined
+ * only on the person's word, `accept_v1` of the manifest they were shown.
+ */
+export const VAULT_DOWNGRADED = 'vault_downgraded';
 
 let source: CloudSource | null = null;
 
@@ -219,6 +244,36 @@ export async function cloudVaultExists(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** The word of the vault an error or the last error of the cycle carries, in words; null where the module is not, or for another error. */
+export function vaultWord(e: unknown): VaultWord | null {
+  return source?.vaultWord?.(e) ?? null;
+}
+
+/**
+ * What the person may say «this vault is mine» to after a refusal: only
+ * `vault_downgraded`, and only the manifest the status of the vault names
+ * (`refused_manifest`) — never one worked out here. Null when there is
+ * nothing to accept, or the status did not answer.
+ */
+export async function acceptableManifest(e: unknown): Promise<string | null> {
+  if (vaultWord(e)?.code !== VAULT_DOWNGRADED || !source?.refusedManifest) return null;
+  try {
+    const manifest = await source.refusedManifest();
+    return manifest && /^[0-9a-f]{64}$/i.test(manifest) ? manifest : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The person's word that the vault refused with `vault_downgraded` is
+ * theirs: the join again, with `accept_v1` of the manifest they were shown.
+ * A manifest laid there since is refused again with the same word.
+ */
+export function acceptCloudVault(manifest: string): Promise<SyncStatus> {
+  return api.sync.joinVault('', manifest);
 }
 
 /** The account of Veydan Cloud is there by the end; nothing where the module gives no way to make one. */

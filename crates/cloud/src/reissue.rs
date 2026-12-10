@@ -703,6 +703,11 @@ async fn finish(env: &Env<'_>, pending: &Pending) -> Result<(), CloudError> {
             unopened_sha256: None,
             replaced_at: None,
             base_fingerprint: pending.base_fingerprint.clone(),
+            // The words were issued here, with the first write of their
+            // escrow: what the screen calls «issued» from now on, whatever
+            // writes follow at this address.
+            issued_at: Some(pending.written_at),
+            noted_in: None,
         },
     )
     .await?;
@@ -4013,6 +4018,122 @@ mod tests {
         assert_eq!(carried(&device.plain_of(&next.words).await.1), Some((1, PQS)));
         assert_eq!(device.pq().last_note(), Some((1, None)));
         device.db.close().await;
+    }
+
+    /// QA 2026-12-10, D6, as the market account had it. Chat 5.2.4 issued
+    /// the 12 words in November, bound to the vault of the account and
+    /// without a lock; the phone made the post-quantum secret of the
+    /// account (generation 1) after the update and holds no words. Chat
+    /// 5.3.0 starts as a device to be confirmed («own keys are now
+    /// waits»): the change of the secret looks at the escrow whatever was
+    /// written last (`recovery::watch` → `look_later`, `force`) and writes
+    /// it again. What it writes, through the real lock, data file, binding,
+    /// signer, sealing and the rules of vstore (the messenger is the fake:
+    /// it answers what the real seam answers for such a device):
+    ///
+    /// - version 2 with `pq: null`, the form «kept out on purpose»: words
+    ///   of a build before the count of the shares (no mark, `Unknown`)
+    ///   may have shares out, so none of the account's secret goes under
+    ///   them — and none ever did: nothing was there to lose;
+    /// - every other field as before — the nsec, the vault, its key, where
+    ///   it lives, no lock, 0 of 0, generation 1 — at the same address,
+    ///   opened by the November words; only the time of the write is new;
+    /// - nothing taken or brought to the messenger, no second write.
+    ///
+    /// The words give the account and the vault back, not the protection:
+    /// as before the write. What was wrong is the date: «issued» said the
+    /// day of this write. The state knows no issue of these words (they
+    /// came from a build before the date was kept), so none is said; words
+    /// issued here keep their day through every later write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_to_be_confirmed_writes_the_words_of_5_2_again_and_loses_nothing() {
+        const NOVEMBER: u64 = 1_794_441_600;
+        let chat = Device { pq: Some(crate::escrow::testing::FakePq::default()), ..Device::new(false).await };
+        // Chat 5.2.4: the words, their v1 escrow put as that build put it,
+        // and its state as it kept it (no mark of shares, no field of
+        // 5.3.0).
+        let rk = RecoveryKey::generate().expect("rk");
+        let words = rk.words().to_string();
+        escrow::save_rk(&chat.boxed, &rk, 1).await.expect("rk");
+        let mut november =
+            escrow::gather(&chat.sources(), 1, veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 1 })
+                .await
+                .expect("gather");
+        november.created_at = NOVEMBER;
+        let body = escrow::seal(&rk, &november).await.expect("seal");
+        let address = rk.escrow_auth().expect("auth").escrow_address();
+        chat.store.put(&address, &body).await.expect("put");
+        let state_of_5_2 = serde_json::json!({
+            "address": address,
+            "fingerprint": escrow::fingerprint(&november),
+            "generation": 1,
+            "written_at": NOVEMBER,
+            "sealed_sha256": escrow::sha256_hex(&body),
+        });
+        chat.boxed.put(escrow::KEY_ESCROW_STATE, state_of_5_2.to_string().as_bytes()).await.expect("state");
+        assert_eq!(escrow::shares_of(&chat.boxed, &address).await.expect("shares"), escrow::Shares::Unknown);
+        assert_eq!(chat.plain_of(&words).await.0, 1);
+
+        // 5.3.0: the account has a secret this device does not hold.
+        chat.pq().confirm_needed(1);
+        let puts = || chat.vstore.requests.lock().expect("requests").iter().filter(|(m, _)| m == "PUT").count();
+        let before = puts();
+        assert!(crate::overwritten::refresh(&chat.sources(), &chat.store, &chat.boxed, true)
+            .await
+            .expect("the look of a change of the secret"));
+        assert_eq!(puts(), before + 1, "written again, as the Cloud page saw");
+
+        let (version, now) = chat.plain_of(&words).await;
+        assert_eq!(version, 2);
+        assert!(now.pq.is_none() && now.sealed_off && !now.by_account, "the form that keeps the secret out");
+        assert!(now.base.created_at > NOVEMBER);
+        let mut fields = now.base.clone();
+        fields.created_at = NOVEMBER;
+        assert_eq!(fields, november, "the nsec, the vault and its key, no lock, 0 of 0, generation 1");
+        assert_eq!(chat.objects(), vec![address.clone()], "the same address, nothing beside it");
+        assert!(chat.pq().brought.lock().expect("brought").is_empty(), "nothing taken or brought");
+        assert!(matches!(veydan_shell::seams::PqAccount::held(chat.pq()).await, Ok(veydan_shell::seams::PqHeld::Unconfirmed { record_generation: 1 })));
+        let taken = escrow::take_secret(chat.pq(), chat.signer.as_ref(), &chat.store, &words).await;
+        assert_eq!(taken.expect_err("no secret").code, escrow::words::ESCROW_NO_SECRET, "as before the write");
+
+        // The state: the write is of today, the issue is not known.
+        let state = chat.state().await;
+        assert!(state.written_at > NOVEMBER);
+        assert_eq!((state.issued_at, state.pq_generation, state.pq_withheld), (None, 0, None));
+        // Written once: the next look writes nothing.
+        assert!(!crate::overwritten::refresh(&chat.sources(), &chat.store, &chat.boxed, true)
+            .await
+            .expect("look again"));
+        assert_eq!(puts(), before + 1);
+
+        // A restore by the November words: the account and the vault, the
+        // device to be confirmed as before — no secret from the words.
+        let restored = chat.beside(false).await;
+        restored.pq().confirm_needed(1);
+        restored.restored(&words).await;
+        assert!(restored.pq().brought.lock().expect("brought").is_empty());
+        assert!(matches!(veydan_shell::seams::PqAccount::held(restored.pq()).await, Ok(veydan_shell::seams::PqHeld::Unconfirmed { record_generation: 1 })));
+
+        // Chat confirmed: it holds the secret, and these words still keep
+        // it out (who holds shares of them is not known). New words carry
+        // it, and their day is kept through the writes that follow.
+        chat.pq().hold(1, PQS);
+        assert!(!crate::overwritten::refresh(&chat.sources(), &chat.store, &chat.boxed, true)
+            .await
+            .expect("the holder looks"));
+        assert_eq!(chat.state().await.pq_withheld.as_deref(), Some(escrow::WITHHELD_UNKNOWN));
+        let next = reissue(&chat.env(&NoShares), PIN, false).await.expect("new words");
+        assert_eq!(carried(&chat.plain_of(&next.words).await.1), Some((1, PQS)));
+        let issued = chat.state().await;
+        assert_eq!(issued.issued_at, Some(issued.written_at), "issued with the first write of their escrow");
+        chat.lock.set(Some(PIN.into()), None, Some("pin".into()), None).await.expect("a lock now");
+        assert!(chat.refresh().await.expect("the lock is a changed field"));
+        let later = chat.state().await;
+        assert!(later.written_at >= issued.written_at);
+        assert_eq!(later.issued_at, issued.issued_at, "a write is not an issue");
+        assert_ne!(later.fingerprint, issued.fingerprint);
+        chat.db.close().await;
+        restored.db.close().await;
     }
 
     impl Device {
@@ -8362,4 +8483,96 @@ mod tests {
         c.db.close().await;
     }
 
+    /// QA 2026-12-10, SW-1: another key signs on a device whose box keeps
+    /// the Recovery Key of the account before. Nothing is written under
+    /// it, and nothing is asked of vstore for it: the key and all that
+    /// goes with it are forgotten, the shares kept for others too, and the
+    /// new account has no words until it issues its own — which works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_words_of_another_account_are_forgotten_and_never_written_under() {
+        let a = Device::new(false).await;
+        let first = first_setup(&a.env(&NoShares), "", false).await.expect("words of A");
+        let holder = crate::second_wrap::holder(&a.boxed).await.expect("box");
+        assert_eq!(holder, Some(a.signer.pubkey().await.expect("pubkey")), "the words are A's");
+        a.lock.secret_box(crate::trustee::BOX_SHARES).put("share-of-a-friend", b"given to A").await.expect("share");
+
+        // B on the same device: the storage answers B alone.
+        let b = signer([0x43; 32]);
+        *a.vstore.identity.lock().expect("identity") = Some(b.pubkey().await.expect("pubkey"));
+        let store = crate::escrow::HttpEscrowStore::new(a.vstore.clone(), b.clone());
+        let sources = Sources { signer: b.as_ref(), ..a.sources() };
+        let asked = a.vstore.requests.lock().expect("requests").len();
+        let refused = crate::overwritten::refresh(&sources, &store, &a.boxed, true).await.expect_err("never under A's words");
+        assert_eq!(refused.code, words::ESCROW_TAKEN);
+        assert_eq!(a.vstore.requests.lock().expect("requests").len(), asked, "nothing asked of vstore");
+        assert!(escrow::load_rk(&a.boxed).await.expect("box").is_none(), "A's key is forgotten");
+        assert!(escrow::load_state(&a.boxed).await.expect("box").is_none());
+        assert!(crate::second_wrap::holder(&a.boxed).await.expect("box").is_none());
+        assert!(a.lock.secret_box(crate::trustee::BOX_SHARES).names().await.expect("names").is_empty());
+        assert!(a.objects().contains(&first.token), "A's escrow stands, untouched");
+        assert!(!crate::overwritten::refresh(&sources, &store, &a.boxed, true).await.expect("no words, nothing to do"));
+
+        // B's own words: issued and written under B.
+        let env = Env { sources, store: &store, boxed: &a.boxed, shares: &NoShares };
+        let issued = first_setup(&env, "", false).await.expect("words of B");
+        assert_eq!(crate::second_wrap::holder(&a.boxed).await.expect("box"), Some(b.pubkey().await.expect("pubkey")));
+        assert!(a.objects().contains(&issued.token));
+        a.db.close().await;
+    }
+
+    /// QA 2026-12-10, AL-1: a device that waits for a confirmation by a
+    /// link reads no escrow to confirm itself — each read is a card «someone
+    /// read your 12 words» on the other devices —, nor once the link
+    /// brought the secret, nor when it joins a vault after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_confirmation_reads_no_escrow() {
+        let y = Device { pq: Some(crate::escrow::testing::FakePq::default()), ..Device::new(false).await };
+        y.pq().hold(1, PQS);
+        let issued = first_setup(&y.env(&NoShares), "", false).await.expect("first");
+
+        let x = y.beside(false).await;
+        x.restored(&issued.words).await;
+        *x.pq().secret.lock().expect("secret") = None;
+        x.pq().confirm_needed(1);
+        let until = crate::api::now().expect("now") + 600;
+        crate::link::note_confirming(&x.db, Some(until)).await;
+        let gets = y.vstore.count("GET");
+        let _ = x.refresh().await;
+        let _ = crate::overwritten::refresh(&x.sources(), &x.store, &x.boxed, true).await;
+        assert_eq!(y.vstore.count("GET"), gets, "nothing read while the link confirms");
+
+        // The link brought the secret.
+        x.pq().hold(1, PQS);
+        crate::link::note_confirming(&x.db, None).await;
+        let _ = crate::overwritten::refresh(&x.sources(), &x.store, &x.boxed, true).await;
+        assert_eq!(y.vstore.count("GET"), gets, "nothing read once confirmed");
+
+        // And a vault joined after it: the escrow names it, read for nothing.
+        save_binding(
+            &x.db,
+            &VaultBinding {
+                vault_id: "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".into(),
+                vmk_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x78; 32]),
+            },
+        )
+        .await
+        .expect("binding");
+        assert!(x.refresh().await.expect("written with the vault"));
+        assert_eq!(y.vstore.count("GET"), gets, "nothing read for the join");
+        let (_, plain) = x.plain_of(&issued.words).await;
+        assert_eq!(plain.base.sync.vault_id, "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f");
+        assert_eq!(carried(&plain), Some((1, PQS)), "the secret stays in the escrow");
+
+        // Without a link under way the same device reads to confirm itself.
+        let w = y.beside(false).await;
+        w.restored(&issued.words).await;
+        *w.pq().secret.lock().expect("secret") = None;
+        w.pq().confirm_needed(1);
+        let gets = y.vstore.count("GET");
+        let _ = w.refresh().await;
+        assert_eq!(y.vstore.count("GET"), gets + 1, "the read of a confirmation by the words");
+        y.db.close().await;
+        x.db.close().await;
+        w.db.close().await;
+    }
 }

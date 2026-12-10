@@ -1457,8 +1457,9 @@ impl Session {
     }
 
     /// What the DTLS handshake of the transport agreed on: version,
-    /// cipher suite and key-exchange group. `None` before the handshake,
-    /// and for the moment of an ICE restart between this side's new
+    /// cipher suite and key-exchange group. `None` before the handshake
+    /// (known from the moment the session is told connected on), and for
+    /// the moment of an ICE restart between this side's new
     /// description and the end of the renegotiation. RTCTransportStats of
     /// this libwebrtc has no group and the crate `libwebrtc` reaches no
     /// transport, so the vendored bridge records what each handshake

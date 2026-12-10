@@ -6,12 +6,16 @@
   The secret of the lock in a restore (cloud-recovery.md §7), shown only for
   an account that has a lock: «Помню» — its PIN or password, which stays —
   or «Задать новый», which the 12 words allow. The restore by the words and
-  the one through the trusted people both.
+  the one through the trusted people both. The lock is one for the whole
+  account: a new secret opens every device of it from then on and the old
+  one none, which the choice says before the restore is made (QA 2026-12-10,
+  N4: the other devices took the new one in silence).
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
   import LockSecretFields from '$lib/core/lock/LockSecretFields.svelte';
   import { isMobile } from '$lib/core/platform';
+  import Notice from '$lib/core/ui/Notice.svelte';
   import type { RestoreSecretState } from '$lib/cloud/restoreSecret';
 
   interface Props {
@@ -52,6 +56,7 @@
       {disabled}
     />
   {:else}
+    <Notice tone="warn">{$t('cloud_restore_lock_new_all')}</Notice>
     <LockSecretFields bind:kind={state.kind} bind:password={state.password} bind:confirm={state.confirm} bind:hint={state.hint} {disabled} />
   {/if}
 </div>

@@ -194,7 +194,12 @@ export const api = {
     setConfig: (cfg: SyncConfig) => call<void>('sync_set_config', { cfg }),
     probe: () => call<'empty' | 'vault' | 'foreign'>('sync_probe'),
     createVault: (passphrase: string) => call<SyncStatus>('sync_create_vault', { passphrase }),
-    joinVault: (passphrase: string) => call<SyncStatus>('sync_join_vault', { passphrase }),
+    /**
+     * `acceptV1`: the person's word to join a vault of Veydan Cloud refused with `vault_downgraded`, the
+     * sha256 of the manifest they were shown (`refused_manifest` of the status), in hex.
+     */
+    joinVault: (passphrase: string, acceptV1: string | null = null) =>
+      call<SyncStatus>('sync_join_vault', acceptV1 ? { passphrase, acceptV1 } : { passphrase }),
     leave: () => call<SyncStatus>('sync_leave'),
     /**
      * A joined device is pointed at the storage of `cfg`, not saved yet. `same`: its own vault at
@@ -420,6 +425,22 @@ export interface SyncStatus {
   lf_removed_last_gc: number | null;
   /** The device joined and has not read the vault in full yet: it sends nothing until then. */
   first_read_pending: boolean;
+  /** Another account signs on this device: the vault of the account before was left and the one of now is joined (platform-spec 9.9). */
+  account_switch?: AccountSwitch | null;
+}
+
+/** The switch of the sync of this device to the vault of another account (`sync_status`). */
+export interface AccountSwitch {
+  /** The account of now, hex. */
+  account: string;
+  /** When the switch was made, ms. */
+  at: number;
+  /** What went from this device (the vault before holds it) and what stayed (changed or made here since). */
+  forgot: { removed: number; kept: number };
+  /** Null while the device joins by itself; the word of why it does not (`no_vault`, `no_account`, …): the step of sync of a first start is shown. */
+  step: string | null;
+  /** The last try, ms. */
+  tried: number;
 }
 
 /**

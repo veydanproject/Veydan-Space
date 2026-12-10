@@ -124,7 +124,8 @@ html.scan-cover .shell { visibility: hidden; opacity: 0; } /* opacity: buttons w
 }
 .m-page.home {
   overflow-y: auto;
-  padding: var(--sp-3) var(--sp-4) calc(var(--sp-4) + var(--page-sab));
+  /* --zone-banners: the room of the column of the cloud's banners (cloud/Banners), so nothing stays under it. */
+  padding: var(--sp-3) var(--sp-4) calc(var(--sp-4) + var(--page-sab) + var(--zone-banners, 0px));
   background: transparent;
 }
 .m-body {
@@ -132,7 +133,7 @@ html.scan-cover .shell { visibility: hidden; opacity: 0; } /* opacity: buttons w
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: var(--sp-3) var(--sp-4) calc(var(--sp-4) + var(--page-sab));
+  padding: var(--sp-3) var(--sp-4) calc(var(--sp-4) + var(--page-sab) + var(--zone-banners, 0px));
   background: transparent;
   /* Under a head without a bar the page dissolves at its top edge. */
   -webkit-mask-image: linear-gradient(to bottom, transparent, black var(--sp-5));

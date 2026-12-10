@@ -28,6 +28,7 @@
   import { appLock } from '$lib/core/lock/store.svelte';
   import { leavesOff, registry } from '$lib/core/registry';
   import Wizard from '$lib/core/onboarding/Wizard.svelte';
+  import { onboarding } from '$lib/core/onboarding/store.svelte';
   import ConfirmHost from '$lib/core/ui/ConfirmHost.svelte';
   import ToastHost from '$lib/core/ui/ToastHost.svelte';
   import { startUpdateCheck } from '$lib/core/store/update-check.svelte';
@@ -165,7 +166,7 @@
 
 {#if !appLock.gated}
   {#each overlays as overlay (overlay.key)}
-    <overlay.component />
+    <overlay.component firstStart={onboarding.active} />
   {/each}
   <!-- A link clicked outside the app, read once it is unlocked. -->
   <LinkInbox />

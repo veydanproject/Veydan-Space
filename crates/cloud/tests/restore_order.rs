@@ -17,6 +17,7 @@
 //! leaves it in `SecretsLocked` — the failure the contract describes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -91,7 +92,11 @@ fn signer_of(headers: &HeaderMap, method: &str, url_path: &str) -> Option<String
             .find(|t| t[0] == name)
             .and_then(|t| t[1].as_str())
     };
-    if tag("method")? != method || !tag("u")?.ends_with(url_path) || event["kind"] != 27235 {
+    // A write names its words after the path (`?was=…`, `?keep=…`): the
+    // fake keeps one account and takes them all as a plain write.
+    let u = tag("u")?;
+    let path_of_u = if url_path.contains('?') { u } else { u.split('?').next()? };
+    if tag("method")? != method || !path_of_u.ends_with(url_path) || event["kind"] != 27235 {
         return None;
     }
     let serial = serde_json::json!([0, pubkey, event["created_at"], 27235, tags, ""]);
@@ -146,7 +151,11 @@ async fn escrow_head(
         return error(StatusCode::UNAUTHORIZED, "auth_invalid");
     }
     match objects.escrow.lock().unwrap().get(&id) {
-        Some(body) => (StatusCode::OK, [("etag", format!("\"{}\"", body.len()))]).into_response(),
+        // The sha256 of the object, as vstore names it (vstore.md §8).
+        Some(body) => {
+            let sha: String = Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
+            (StatusCode::OK, [("etag", format!("\"{sha}\""))]).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -421,7 +430,62 @@ struct Device {
     /// The messenger's seam of the post-quantum secret, in a product
     /// that has one.
     pq: Option<Arc<TestPq>>,
+    /// The network is gone: the storage of the vault this device opened
+    /// answers nothing, as Veydan Cloud with no host reached.
+    cut: Arc<AtomicBool>,
     _dir: tempfile::TempDir,
+}
+
+/// The storage of the vault as a device reaches it: once `cut`, every
+/// request fails on the way as the client of Veydan Cloud says it when no
+/// host answered (`storage_cloud::send`).
+struct Reached {
+    inner: LocalDir,
+    cut: Arc<AtomicBool>,
+}
+
+impl Reached {
+    fn way(&self, what: &str) -> veydan_sync::Result<()> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(veydan_sync::SyncError::Storage(format!(
+                "{what}: {} (https://eu-1.example/vault: transport: error sending request)",
+                veydan_sync::storage_cloud::NO_HOST_ANSWERED
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl veydan_sync::Storage for Reached {
+    async fn list(&self, prefix: &str) -> veydan_sync::Result<Vec<String>> {
+        self.way(&format!("list {prefix}"))?;
+        self.inner.list(prefix).await
+    }
+    async fn list_dated(&self, prefix: &str) -> veydan_sync::Result<Option<Vec<(String, u64)>>> {
+        self.way(&format!("list {prefix}"))?;
+        self.inner.list_dated(prefix).await
+    }
+    async fn get(&self, key: &str) -> veydan_sync::Result<Option<Vec<u8>>> {
+        self.way(&format!("get {key}"))?;
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &str, data: &[u8]) -> veydan_sync::Result<()> {
+        self.way(&format!("put {key}"))?;
+        self.inner.put(key, data).await
+    }
+    async fn delete(&self, key: &str) -> veydan_sync::Result<()> {
+        self.way(&format!("delete {key}"))?;
+        self.inner.delete(key).await
+    }
+    async fn exists(&self, key: &str) -> veydan_sync::Result<bool> {
+        self.way(&format!("head {key}"))?;
+        self.inner.exists(key).await
+    }
+    async fn put_if_absent(&self, key: &str, data: &[u8]) -> veydan_sync::Result<bool> {
+        self.way(&format!("put {key}"))?;
+        self.inner.put_if_absent(key, data).await
+    }
 }
 
 /// The messenger's side of the post-quantum secret, in memory: what this
@@ -546,6 +610,7 @@ impl Device {
             identity,
             vault_dir: vault_dir.to_owned(),
             pq: None,
+            cut: Arc::new(AtomicBool::new(false)),
             _dir: dir,
         }
     }
@@ -609,7 +674,7 @@ impl RestoreEnv for Device {
                     key: veydan_recovery::rk::vault_key(&pq.secret),
                 });
                 let carried = key.as_ref().map(|key| (signer.as_ref(), key));
-                let storage = Box::new(LocalDir::new(&self.vault_dir));
+                let storage = Box::new(Reached { inner: LocalDir::new(&self.vault_dir), cut: self.cut.clone() });
                 let took = veydan_cloud::vault::take(storage, &Vmk(sync.vmk), &sync.vault_id, "device-b", carried).await?;
                 return Ok(Taken {
                     engine: took.engine,
@@ -619,7 +684,7 @@ impl RestoreEnv for Device {
                 });
             };
             let engine = Engine::with_key(
-                Box::new(LocalDir::new(path)),
+                Box::new(Reached { inner: LocalDir::new(path), cut: self.cut.clone() }),
                 &Vmk(sync.vmk),
                 &sync.vault_id,
                 "device-b",
@@ -662,6 +727,17 @@ impl RestoreEnv for Device {
     }
     fn pq(&self) -> Option<Arc<dyn PqAccount>> {
         self.pq.clone().map(|pq| pq as Arc<dyn PqAccount>)
+    }
+    fn identity_key(&self) -> BoxFuture<'_, Result<Option<String>, CloudError>> {
+        Box::pin(async move { Ok(self.identity.get()) })
+    }
+    fn leave_vault<'a>(&'a self, account: &'a str, keep: bool) -> BoxFuture<'a, Result<(), CloudError>> {
+        Box::pin(async move {
+            veydan_sync_host::switch::leave_for(&self.host(), &self.core, &self.registry, account, keep)
+                .await
+                .map(drop)
+                .map_err(restore::app_error)
+        })
     }
 }
 
@@ -1390,6 +1466,109 @@ async fn an_account_without_a_lock_restored_without_its_vault_has_no_lock() {
     b.core.db.close().await;
 }
 
+/// Every object of a storage on disk with its bytes.
+fn files_of(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else {
+                out.insert(path.strip_prefix(root).unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// §7, «Хранилища из escrow нет в облаке аккаунта»: the storage of the
+/// account on Veydan Cloud answers and holds another vault than the escrow
+/// names — the escrow was written on a device bound elsewhere — or none.
+/// The restore does not stop and asks nothing: the identity and the lock
+/// around the key of the escrow come back, nothing is written into the
+/// storage, and the device is bound to nothing. It joins what the storage
+/// holds as a fresh sign-in does; the binding writes the escrow again under
+/// the same words, naming the vault joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vault_the_storage_does_not_hold_leaves_the_account_restored_to_join_what_it_holds() {
+    let (account, rk) = account_under_the_words_of_a().await;
+    let other = tempfile::tempdir().unwrap();
+    const THERE: &str = "the passphrase of the vault there";
+    let (engine, other_vmk) = Engine::create(Box::new(LocalDir::new(other.path())), THERE, "device-c").await.unwrap();
+    let other_id = engine.vault_id().to_string();
+    drop(engine);
+    let empty = tempfile::tempdir().unwrap();
+    let address = rk.escrow_auth().unwrap().escrow_address();
+    let escrow_before = account.objects.escrow.lock().unwrap().get(&address).cloned();
+
+    // The empty storage first: the join in the other writes the escrow anew.
+    for cloud in [empty.path(), other.path()] {
+        let before = files_of(cloud);
+        let b = Device::new(cloud).await;
+        let boxed = MemoryBox::default();
+        let phases = Mutex::new(Vec::new());
+        let progress = |phase: Phase| phases.lock().unwrap().push(phase);
+
+        let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &progress)
+            .await
+            .expect("the restore goes on");
+
+        assert!(restored.vault_absent && !restored.vault_joined, "{cloud:?}");
+        assert_eq!(restored.lock, LockOutcome::Reinstalled);
+        assert_eq!(
+            *phases.lock().unwrap(),
+            [Phase::Reading, Phase::Opening, Phase::Vault, Phase::Lock, Phase::Identity, Phase::Done]
+        );
+        assert_eq!(b.identity.load_keys().await.expect("not SecretsLocked"), NSEC);
+        // The lock of the account, as the escrow says: its key, the new PIN, the words.
+        assert_eq!(b.key_row().await.unwrap()["vault_id"], account.row_vault_id);
+        b.lock().lock();
+        assert!(b.lock().unlock(NEW_PIN).await.unwrap());
+        b.lock().recovery_check(&rk.words()).await.unwrap();
+        assert_eq!(escrow::load_rk(&boxed).await.unwrap().unwrap(), rk);
+        // Bound to nothing, nothing left pending, the storage as it was.
+        assert!(veydan_sync_host::config::load_binding(&b.core.db).await.is_none());
+        assert!(veydan_core::settings::get(&b.core.db, restore::RESTORE_PENDING).await.is_none());
+        assert!(!veydan_sync_host::config::load_config(&b.core.db).await.enabled);
+        assert_eq!(files_of(cloud), before, "nothing written into the storage");
+        assert_eq!(account.objects.escrow.lock().unwrap().get(&address).cloned(), escrow_before, "the escrow as it was");
+        // A restore again is refused as on any device with an identity.
+        let again = restore::restore(&b, account.store.as_ref(), &MemoryBox::default(), &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(again.code, code::IDENTITY_EXISTS);
+        if cloud != other.path() {
+            b.core.db.close().await;
+            continue;
+        }
+
+        // The vault the storage holds, joined as a fresh sign-in joins it
+        // (here a folder and its passphrase stand for Veydan Cloud and the
+        // identity): the key row of this device stays, the device is bound.
+        let mut cfg = veydan_sync_host::config::load_config(&b.core.db).await;
+        cfg.backend = "folder".into();
+        cfg.folder_path = other.path().to_string_lossy().into_owned();
+        cfg.enabled = true;
+        veydan_sync_host::config::save_config(&b.core.db, &cfg).await.unwrap();
+        let opener = veydan_sync_host::config::VaultOpener::Typed(Zeroizing::new(THERE.into()));
+        veydan_sync_host::join::join_with(&b.host(), &b.core, &b.registry, &opener).await.expect("joined");
+        assert_eq!(veydan_sync_host::config::load_binding(&b.core.db).await.unwrap().vault_id, other_id);
+
+        // The binding writes the escrow again (`watch`): under the same
+        // words, naming the vault joined, its key and where it lives.
+        let signer = MemorySigner::new(Zeroizing::new(NSEC)).unwrap();
+        let sources = escrow::Sources { lock: b.lock(), db: &b.core.db, signer: &signer, pq: None, api: None };
+        assert!(escrow::refresh(&sources, account.store.as_ref(), &boxed, false).await.expect("written"));
+        let written = escrow::open(&rk, account.store.get(&rk.escrow_auth().unwrap()).await.unwrap()).await.unwrap();
+        assert_eq!((written.sync.vault_id.as_str(), written.sync.vmk), (other_id.as_str(), other_vmk.0));
+        assert_eq!(written.lock.as_ref().map(|l| l.vault_id.as_str()), Some(account.row_vault_id.as_str()));
+        b.core.db.close().await;
+    }
+}
+
 /// §6, step 4: a linked device enters the vault the old one sent along in
 /// the order of §7 — storage set up, key row adopted, lock opened with the
 /// secret of the old device — and only then takes the identity. A wrong
@@ -1452,6 +1631,272 @@ async fn a_linked_device_that_cannot_reach_the_storage_is_left_clean() {
     assert!(b.key_row().await.is_none());
     assert!(veydan_sync_host::config::load_binding(&b.core.db).await.is_none());
     b.core.db.close().await;
+}
+
+// ── A device whose key was removed (platform-spec 9.9, QA 2026-12-10) ──────
+
+/// The vault of the account before on such a device.
+const BEFORE: &str = "0b7e1f2a-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
+/// The account before, whose key was removed here.
+const OTHER: &str = "aa00000000000000000000000000000000000000000000000000000000000000";
+
+/// The state a removal of the key leaves on Veydan Cloud: no identity, the
+/// device bound to the vault of the account before, its record `record`;
+/// a label synced with that vault and one made here since.
+async fn bound_before(d: &Device, vmk: &Vmk, record: Option<&str>) {
+    let db = &d.core.db;
+    let mut cfg = veydan_sync_host::config::load_config(db).await;
+    cfg.backend = veydan_sync_host::config::CLOUD_BACKEND.into();
+    cfg.enabled = true;
+    veydan_sync_host::config::save_config(db, &cfg).await.unwrap();
+    veydan_sync_host::config::save_binding(
+        db,
+        &veydan_sync_host::config::VaultBinding { vault_id: BEFORE.into(), vmk_b64: vmk.to_base64() },
+    )
+    .await
+    .unwrap();
+    if let Some(record) = record {
+        veydan_core::settings::set(db, veydan_sync_host::config::VAULT_ACCOUNT_KEY, record).await.unwrap();
+    }
+    for id in ["synced", "since"] {
+        sqlx::query("INSERT INTO labels (key, kind, id, name) VALUES (?, 'tag', ?, ?)")
+            .bind(format!("tag:{id}"))
+            .bind(id)
+            .bind(id)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let table = d.registry.table_of("label").unwrap();
+    let rows = veydan_sync_host::rows::read_rows(db, table).await.unwrap();
+    let (id, payload) = rows.iter().find(|(id, _)| id.ends_with("synced")).unwrap();
+    veydan_sync_host::state::save_row_state(
+        db,
+        &veydan_sync_host::state::RowSyncState {
+            entity: "label".into(),
+            id: id.clone(),
+            head_hlc: None,
+            synced_hash: veydan_sync::sha256_hex(payload.to_string().as_bytes()),
+            deleted: false,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// The labels on a device, by their ids.
+async fn labels(d: &Device) -> Vec<String> {
+    let mut ids: Vec<String> = sqlx::query_scalar("SELECT id FROM labels WHERE kind = 'tag'").fetch_all(&d.core.db).await.unwrap();
+    ids.sort();
+    ids
+}
+
+/// The words of another account on a device whose key was removed: the
+/// vault of the account before is left as a switch leaves it — everything
+/// of it goes from the device, what was made here since too (the owner,
+/// 2026-12-10) — and the restore enters the vault of the words; not «not
+/// clean» (F12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_words_of_another_account_restore_a_device_whose_key_was_removed() {
+    let (account, rk, _escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    bound_before(&b, &account.vmk, Some(OTHER)).await;
+    let boxed = MemoryBox::default();
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("restored");
+    assert!(restored.vault_joined);
+    assert_eq!(veydan_sync_host::config::load_binding(&b.core.db).await.unwrap().vault_id, account.vault_id);
+    assert_eq!(b.identity.load_keys().await.unwrap(), NSEC);
+    assert!(labels(&b).await.is_empty());
+    // The read of the escrow was this device's: the card vstore sends of
+    // it warns the other devices, not this one (F6).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let card = veydan_shell::seams::Card {
+        id: "card-read".into(),
+        t: veydan_cloud::cancel::CARD_ESCROW_READ.into(),
+        fields: serde_json::json!({ "at": now + 60 }).as_object().cloned().unwrap(),
+        at: now + 60,
+    };
+    assert!(veydan_cloud::cancel::alert_of(&card).unwrap().own);
+    assert!(veydan_core::settings::get(&b.core.db, veydan_sync_host::switch::SWITCH_KEY).await.is_none());
+    b.core.db.close().await;
+
+    // No record of whose the binding is (a build before it): the device
+    // cannot tell, and everything goes as at a switch; the binding recorded
+    // as this very account's keeps everything.
+    let own = veydan_cloud::nip98::hex(&veydan_recovery::rk::npub_of(&NSEC).unwrap());
+    for (record, kept) in [(None, false), (Some(own.as_str()), true)] {
+        let c = Device::new(account.vault_dir.path()).await;
+        bound_before(&c, &account.vmk, record).await;
+        restore::restore(&c, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+            .await
+            .expect("restored");
+        assert_eq!(veydan_sync_host::config::load_binding(&c.core.db).await.unwrap().vault_id, account.vault_id);
+        assert_eq!(labels(&c).await.len(), if kept { 2 } else { 0 }, "record {record:?}");
+        c.core.db.close().await;
+    }
+
+    // The lock of the account before in place (C-1): closed, the restore
+    // says `locked` and nothing is touched — the person unlocks and tries
+    // again —; open, it goes with the vault and the restore goes on.
+    let d = Device::new(account.vault_dir.path()).await;
+    bound_before(&d, &account.vmk, Some(OTHER)).await;
+    d.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    let row_before = d.key_row().await.unwrap();
+    d.lock().lock();
+    let e = restore::restore(&d, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, code::LOCKED, "{}", e.message);
+    assert_eq!(veydan_sync_host::config::load_binding(&d.core.db).await.unwrap().vault_id, BEFORE);
+    assert_eq!(labels(&d).await, ["since", "synced"]);
+    assert_eq!(d.key_row().await.unwrap(), row_before);
+    assert!(veydan_core::settings::get(&d.core.db, veydan_sync_host::switch::SWITCH_KEY).await.is_none());
+    assert!(d.lock().unlock("1234").await.unwrap());
+    restore::restore(&d, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("restored once unlocked");
+    assert_eq!(veydan_sync_host::config::load_binding(&d.core.db).await.unwrap().vault_id, account.vault_id);
+    assert!(labels(&d).await.is_empty());
+    assert_ne!(d.key_row().await.unwrap()["vault_id"], row_before["vault_id"], "the key row of the lock before is gone");
+    assert!(!d.lock().enabled().await, "the account of the words has no lock, and the lock before is gone");
+    assert_eq!(d.identity.load_keys().await.unwrap(), NSEC);
+    d.core.db.close().await;
+
+    // No record of whose the binding is: the device cannot tell, and the
+    // lock goes as at a switch; without a lock and without its words alike.
+    let f = Device::new(account.vault_dir.path()).await;
+    bound_before(&f, &account.vmk, None).await;
+    f.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    restore::restore(&f, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Skip, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("restored without the vault");
+    assert!(veydan_sync_host::config::load_binding(&f.core.db).await.is_none());
+    assert!(labels(&f).await.is_empty());
+    assert!(!f.lock().enabled().await);
+    f.core.db.close().await;
+
+    // The lock of the very account of the words, kept with what it holds:
+    // not clean, as before; and so is a storage of the person's own.
+    let g = Device::new(account.vault_dir.path()).await;
+    bound_before(&g, &account.vmk, Some(own.as_str())).await;
+    g.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    let e = restore::restore(&g, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, escrow::words::NOT_CLEAN);
+    assert_eq!(labels(&g).await, ["since", "synced"]);
+    assert!(g.lock().enabled().await);
+    g.core.db.close().await;
+    let h = Device::new(account.vault_dir.path()).await;
+    bound_before(&h, &account.vmk, Some(OTHER)).await;
+    veydan_core::settings::set(&h.core.db, "sync_backend", "folder").await.unwrap();
+    h.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    let e = restore::restore(&h, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, escrow::words::NOT_CLEAN);
+    assert_eq!(veydan_sync_host::config::load_binding(&h.core.db).await.unwrap().vault_id, BEFORE);
+    assert_eq!(labels(&h).await, ["since", "synced"]);
+    h.core.db.close().await;
+}
+
+/// The key of the box `cloud` that says whose its Recovery Key is.
+const HOLDER: &str = "lock.holder";
+
+/// The Recovery Key of another account kept in the box `cloud` of a device
+/// (a device bound to no vault, which no switch went through): the restore
+/// takes it and all of that account the box keeps before the words of the
+/// account that comes are written (D5; QA 2026-12-10, SW-1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_forgets_the_recovery_key_of_another_account() {
+    let (account, rk, _escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let theirs = RecoveryKey::generate().unwrap();
+    escrow::save_rk(&boxed, &theirs, 7).await.unwrap();
+    // Whose the key is, as the box keeps it (`second_wrap::KEY_HOLDER`).
+    let holder = serde_json::json!({ "npub": OTHER, "address": theirs.escrow_auth().unwrap().escrow_address() });
+    boxed.put(HOLDER, holder.to_string().as_bytes()).await.unwrap();
+    escrow::note_top(&boxed, 9).await.unwrap();
+    b.lock().secret_box(veydan_cloud::trustee::BOX_SHARES).put("share-of-a-friend", b"given to the account before").await.unwrap();
+    restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), secret(), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("restored");
+    assert_eq!(escrow::load_rk(&boxed).await.unwrap().unwrap().words(), rk.words());
+    let own = veydan_cloud::nip98::hex(&veydan_recovery::rk::npub_of(&NSEC).unwrap());
+    let held: Value = serde_json::from_slice(&boxed.get(HOLDER).await.unwrap().unwrap()).unwrap();
+    assert_eq!(held["npub"], own.as_str());
+    assert_eq!(boxed.get(escrow::KEY_TOP).await.unwrap().unwrap().as_slice(), b"1", "the generation dealt is the escrow's, not the account before's");
+    assert!(b.lock().secret_box(veydan_cloud::trustee::BOX_SHARES).names().await.unwrap().is_empty());
+    b.core.db.close().await;
+}
+
+/// The same on a link: the account that comes enters its vault on a device
+/// whose key was removed (F12), in place of «could not link the devices».
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_of_another_account_enters_on_a_device_whose_key_was_removed() {
+    let (account, _rk, _escrow) = account(false).await;
+    let b = Device::new(account.vault_dir.path()).await;
+    bound_before(&b, &account.vmk, Some(OTHER)).await;
+    let sync = SyncKeys::cloud(account.vault_id.clone(), account.vmk.0);
+    restore::enter(&b, &Zeroizing::new(NSEC), &sync, None, None).await.expect("entered");
+    assert_eq!(veydan_sync_host::config::load_binding(&b.core.db).await.unwrap().vault_id, account.vault_id);
+    assert!(labels(&b).await.is_empty(), "nothing of the account before, what was made since included");
+    b.core.db.close().await;
+
+    // With the lock of the account before (C-1): closed, `locked` and
+    // nothing touched; open, it goes with the vault and the link enters.
+    let c = Device::new(account.vault_dir.path()).await;
+    bound_before(&c, &account.vmk, Some(OTHER)).await;
+    c.lock().set(Some("1234".into()), None, Some("pin".into()), None).await.unwrap();
+    c.lock().lock();
+    let e = restore::enter(&c, &Zeroizing::new(NSEC), &sync, None, None).await.err().unwrap();
+    assert_eq!(e.code, code::LOCKED, "{}", e.message);
+    assert_eq!(veydan_sync_host::config::load_binding(&c.core.db).await.unwrap().vault_id, BEFORE);
+    assert_eq!(labels(&c).await, ["since", "synced"]);
+    assert!(c.lock().unlock("1234").await.unwrap());
+    restore::enter(&c, &Zeroizing::new(NSEC), &sync, None, None).await.expect("entered once unlocked");
+    assert_eq!(veydan_sync_host::config::load_binding(&c.core.db).await.unwrap().vault_id, account.vault_id);
+    assert!(labels(&c).await.is_empty());
+    assert!(!c.lock().enabled().await);
+    c.core.db.close().await;
+}
+
+/// A key typed, then confirmed by a link (F16): the identity on the device
+/// is the one that comes, and the vault sent is entered as on a new device
+/// — the lock of the account with it, opened by its secret, and the
+/// identity readable after. Another identity keeps the device as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_with_the_key_of_the_link_enters_the_vault_it_sent() {
+    let (account, _rk, _escrow) = account(true).await;
+    let nsec = Zeroizing::new(NSEC);
+    let sync = SyncKeys::cloud(account.vault_id.clone(), account.vmk.0);
+    let hex: String = NSEC.iter().map(|b| format!("{b:02x}")).collect();
+
+    let b = Device::new(account.vault_dir.path()).await;
+    b.identity.import_nsec(&hex).await.unwrap();
+    let e = restore::enter(&b, &nsec, &sync, None, None).await.err().unwrap();
+    assert_eq!(e.code, code::WRONG_PASSWORD, "the lock of the account came with the vault");
+    assert_eq!(veydan_sync_host::config::load_binding(&b.core.db).await.unwrap().vault_id, account.vault_id);
+    restore::enter(&b, &nsec, &sync, None, Some(FORGOTTEN)).await.expect("entered");
+    assert_eq!(b.key_row().await.unwrap()["vault_id"], account.row_vault_id);
+    assert_eq!(b.identity.load_keys().await.expect("not SecretsLocked"), NSEC);
+    b.core.db.close().await;
+
+    // Another identity: `identity_exists`, nothing touched.
+    let c = Device::new(account.vault_dir.path()).await;
+    c.identity.import_nsec(&"07".repeat(32)).await.unwrap();
+    let own = c.key_row().await.unwrap();
+    let e = restore::enter(&c, &nsec, &sync, None, Some(FORGOTTEN)).await.err().unwrap();
+    assert_eq!(e.code, code::IDENTITY_EXISTS);
+    assert!(veydan_sync_host::config::load_binding(&c.core.db).await.is_none());
+    assert_eq!(c.key_row().await.unwrap(), own);
+    c.core.db.close().await;
 }
 
 /// No secret, an old one, or a new one: the secret of the lock as the
@@ -1543,6 +1988,41 @@ async fn the_secret_remembered_opens_the_lock_and_a_wrong_one_is_tried_again() {
         .err()
         .unwrap();
     assert_eq!(e.code, code::IDENTITY_EXISTS);
+    b.core.db.close().await;
+}
+
+/// QA 2026-12-10, N2: the network goes while the key row is taken from the
+/// vault («Забираем замок из хранилища…»), the secret remembered right.
+/// The restore says Veydan Cloud was not reached — never a storage that
+/// refused, which the screen read as «enter the PIN before and try
+/// again» — and the same words and secret, online again, restore it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_network_gone_while_the_key_row_is_taken_is_said_as_such_and_the_same_try_goes_again() {
+    let (account, rk) = account_under_the_words_of_a().await;
+    let b = Device::new(account.vault_dir.path()).await;
+    let boxed = MemoryBox::default();
+    let cut = b.cut.clone();
+    let on_the_way = move |phase: Phase| {
+        if phase == Phase::KeyRow {
+            cut.store(true, Ordering::SeqCst);
+        }
+    };
+    let e = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &on_the_way)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, code::NO_HOST, "{e:?}");
+    assert!(b.identity.get().is_none(), "nothing of the identity");
+
+    b.cut.store(false, Ordering::SeqCst);
+    let restored = restore::restore(&b, account.store.as_ref(), &boxed, &rk.words(), given(FORGOTTEN, true), Vault::Join, &escrow::ClassicalAnswers::default(), &|_| {})
+        .await
+        .expect("the same try, online");
+    assert_eq!(restored.lock, LockOutcome::Opened);
+    assert!(restored.vault_joined);
+    assert_eq!(b.identity.load_keys().await.unwrap(), NSEC);
+    b.lock().lock();
+    assert!(b.lock().unlock(FORGOTTEN).await.unwrap(), "the secret remembered stays");
     b.core.db.close().await;
 }
 
@@ -1767,6 +2247,28 @@ async fn the_twelve_words_bring_the_secret_an_escrow_of_version_2_carries() {
     assert_eq!(c.identity.load_keys().await.unwrap(), NSEC);
     b.core.db.close().await;
     c.core.db.close().await;
+}
+
+/// The storage of the account holds another vault than the escrow names:
+/// the secret the escrow carries comes all the same, and the device is a
+/// holder when it joins what the storage holds (§7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_secret_comes_when_the_storage_holds_another_vault() {
+    let (account, rk, base) = account(false).await;
+    reseal_with_secret(&account, &rk, &base, (1, PQS)).await;
+    let other = tempfile::tempdir().unwrap();
+    Engine::create(Box::new(LocalDir::new(other.path())), "the passphrase of the vault there", "device-c").await.unwrap();
+    let pq = TestPq::of_account(Some((1, PQS)));
+    let b = Device::with_pq(other.path(), &pq).await;
+
+    let restored = restore_on(&b, &account, &rk, &MemoryBox::default()).await;
+
+    assert!(restored.vault_absent && !restored.vault_joined);
+    assert_eq!((restored.pq_installed, restored.pq_refused.clone(), restored.unconfirmed), (true, None, None));
+    assert_eq!(restored.lock, LockOutcome::NoLock);
+    assert_eq!(*pq.secret.lock().unwrap(), Some((1, PQS)));
+    assert_eq!(b.identity.load_keys().await.unwrap(), NSEC);
+    b.core.db.close().await;
 }
 
 /// A restore that does not bring the secret the account has says so, and

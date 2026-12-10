@@ -889,6 +889,9 @@ async fn a_none_older_than_its_hour_is_no_word_while_the_relays_are_silent() {
     let again = a.dm_send_text(peer.as_hex(), "and once more", None).await.unwrap();
     assert_eq!(again.seal.as_deref(), Some("classical"));
     until("both wraps on the relay", || async { wraps_on(&direct, &peer).await.len() >= 2 }).await;
+    // Their rows leave the outbox at the relay's OK, which may come after
+    // the wraps are seen there: the cut must not leave one of them due.
+    until("nothing before the night waits to leave", || async { !waits_for(&a, &peer).await }).await;
 
     // The link falls; bob turns the protection on; more than an hour
     // passes, for the word of this session and for the word kept.

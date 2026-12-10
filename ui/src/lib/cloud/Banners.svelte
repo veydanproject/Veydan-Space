@@ -10,8 +10,8 @@
   import { zone } from '$lib/core/ui/zone';
 </script>
 
-<!-- On a computer the toast stands over this column (--zone-cloud), not on its buttons; the column leaves the toast its room (--zone-toast), so the toast's top stays in the window. -->
-<div class="banners" class:m={isMobile} use:zone={isMobile ? null : '--zone-cloud'}>
+<!-- On a computer the toast stands over this column (--zone-cloud), not on its buttons; the column leaves the toast its room (--zone-toast), so the toast's top stays in the window. On a phone the page leaves the column its room at its foot (--zone-banners, mobile.css): what the column covers scrolls out from under it (D9). -->
+<div class="banners" class:m={isMobile} use:zone={isMobile ? '--zone-banners' : '--zone-cloud'}>
   <RecoveryAlert />
   <QuotaBanner />
 </div>
@@ -31,4 +31,6 @@
   .banners > :global(*) { pointer-events: auto; }
   /* The scanner takes the whole screen and shows the camera through it: nothing of the app lies over that. */
   :global(html.scan-cover) .banners { visibility: hidden; opacity: 0; }
+  /* The wizard of a phone takes the whole screen: nothing lies on its buttons (core/onboarding/cover.ts). */
+  :global(html.ob-cover) .banners { visibility: hidden; opacity: 0; }
 </style>

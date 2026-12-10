@@ -3,7 +3,7 @@
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import Pill from '$lib/core/ui/Pill.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { t, locale } from '$lib/core/i18n';
@@ -11,7 +11,8 @@
   import type { SyncConfig, SyncStatus } from '$lib/core/api';
   import { syncStore } from '$lib/core/store/sync.svelte';
   import { formatBytes, formatDateTime, formatError } from '$lib/core/utils';
-  import { isNoVault, joinErrorKey, storageErrorKey } from '$lib/core/join-error';
+  import { isNoVault, isVaultGone, joinErrorKey, lastErrorKey, storageAnswerKey } from '$lib/core/join-error';
+  import { joinsByItself } from '$lib/core/sync/accountSwitch';
   import CustomSelect from '$lib/core/ui/CustomSelect.svelte';
   import Icon from '$lib/core/Icon.svelte';
   import { directory } from '$lib/core/directory';
@@ -22,7 +23,9 @@
   import { storageOf } from '$lib/core/sync/storage';
   import DeviceList from '$lib/core/sync/DeviceList.svelte';
   import { CUT_OFF_HREF, deviceCount } from '$lib/core/sync/devices';
-  import { CLOUD_BACKEND, asksForProfileFiles, filesLimit, fullestPool, loadCloud, usageTone, type CloudView } from '$lib/core/sync/cloud';
+  import {
+    CLOUD_BACKEND, acceptCloudVault, acceptableManifest, asksForProfileFiles, filesLimit, fullestPool, loadCloud, usageTone, vaultWord, type CloudView,
+  } from '$lib/core/sync/cloud';
 
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -49,6 +52,10 @@
   let busy = $state(false);
   let error = $state('');
   let info = $state('');
+  /** A join refused with `vault_downgraded`: the manifest the person may say is theirs. */
+  let accept = $state<string | null>(null);
+  /** The same for a joined device whose cycle stands refused so (the last error of the cycle). */
+  let standing = $state<string | null>(null);
   let confirmLeave = $state(false);
   let unlisten: (() => void) | null = null;
 
@@ -160,12 +167,22 @@
   /** Large-file transfer applies where a module syncs files (notes' attachments, profile files). */
   const syncsFiles = registry.modules.some((m) => m.syncsFiles);
 
-  /** The last error of the cycle, in words where the storage itself is refused. */
+  /** The last error of the cycle, always in words: the module's for its vault, else `lastErrorKey` (never the raw text). */
   function lastErrorText(message: string): string {
-    if (isNoVault(message)) return $t('settings_sync_no_vault');
-    const key = storageErrorKey(message);
-    return key ? $t(key) : message;
+    if (isVaultGone(message)) return $t('settings_sync_no_vault');
+    const word = vaultWord(message);
+    return $t(word ? word.key : lastErrorKey(message));
   }
+
+  // The cycle of a joined device stands refused with `vault_downgraded`: the status names the manifest for the word.
+  const lastError = $derived(status?.last_error ?? null);
+  $effect(() => {
+    const last = lastError;
+    untrack(() => {
+      if (!last) standing = null;
+      else void acceptableManifest(last).then((m) => (standing = lastError === last ? m : standing));
+    });
+  });
 
   async function refreshStatus() {
     try {
@@ -185,13 +202,15 @@
     busy = true;
     error = '';
     info = '';
+    accept = null;
     try {
       await task();
     } catch (e) {
       // A joined device whose storage holds no vault: the banner of the status says it, once, with the way out.
       if (!(status?.joined && isNoVault(e))) {
-        const key = joinErrorKey(e);
+        const key = joinErrorKey(e) ?? storageAnswerKey(e);
         error = key ? $t(key) : formatError(e);
+        accept = await acceptableManifest(e);
       }
     } finally {
       busy = false;
@@ -281,6 +300,14 @@
       status = await api.sync.joinVault(passphrase);
       await loadConfig();
       passphrase = '';
+      info = $t('settings_sync_joined');
+    });
+
+  /** The person's word that the vault refused with `vault_downgraded` is theirs: the join again with `accept_v1`. */
+  const acceptVault = (manifest: string) =>
+    run(async () => {
+      status = await acceptCloudVault(manifest);
+      await loadConfig();
       info = $t('settings_sync_joined');
     });
 
@@ -376,11 +403,19 @@
           {/snippet}
         </Notice>
       {/if}
-      {#if status.last_error && isNoVault(status.last_error)}
+      {#if status.last_error && isVaultGone(status.last_error)}
         <Notice tone="danger">
           {lastErrorText(status.last_error)}
           {#snippet action()}
             <button type="button" class="btn btn-ghost btn-sm" disabled={busy || !!status?.running} onclick={fixNoVault}>{$t('settings_sync_no_vault_fix')}</button>
+          {/snippet}
+        </Notice>
+      {:else if status.last_error && standing}
+        {@const manifest = standing}
+        <Notice tone="danger"><b>{$t('settings_sync_last_error')}</b> · {lastErrorText(status.last_error)}
+          <span class="late">{$t('settings_sync_accept_v1_hint')}</span>
+          {#snippet action()}
+            <button type="button" class="btn btn-ghost btn-sm" disabled={busy || !!status?.running} onclick={() => acceptVault(manifest)}>{$t('settings_sync_accept_v1')}</button>
           {/snippet}
         </Notice>
       {:else if status.last_error}
@@ -462,6 +497,8 @@
       <div class="status-head">
         <span class="state"><span class="state-title">{$t('settings_sync_status')}</span><Pill text={$t('settings_sync_status_not_joined')} /></span>
       </div>
+      <!-- Another account signed in here and the device joins its vault by itself once it is online (W-2). -->
+      {#if joinsByItself(status)}<Notice tone="info">{$t('settings_sync_switch_joins_text')}</Notice>{/if}
     </div>
   {/if}
 
@@ -634,7 +671,15 @@
   {/if}
 
   {#if info}<Notice tone="ok" role="status">{info}</Notice>{/if}
-  {#if error}<Notice tone="danger">{error}</Notice>{/if}
+  {#if error && accept}
+    {@const manifest = accept}
+    <Notice tone="danger">{error}
+      <span class="late">{$t('settings_sync_accept_v1_hint')}</span>
+      {#snippet action()}
+        <button type="button" class="btn btn-ghost btn-sm" disabled={busy} onclick={() => acceptVault(manifest)}>{$t('settings_sync_accept_v1')}</button>
+      {/snippet}
+    </Notice>
+  {:else if error}<Notice tone="danger">{error}</Notice>{/if}
 
   <div class="foot">
     {#if !status?.joined}

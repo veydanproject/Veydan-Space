@@ -25,7 +25,21 @@
 //! The scenario is a clean install (§7): a device that has an identity, a
 //! binding to a vault or a lock is refused before any request
 //! ([`ensure_clean`]) — steps 3 to 5 would otherwise replace its key row
-//! and leave its boxes unreadable on a live account.
+//! and leave its boxes unreadable on a live account. One binding is no
+//! refusal: a device with no identity that is still bound to a vault on
+//! Veydan Cloud — the vault of the account whose key was removed here
+//! (platform-spec 9.9) — leaves it as a switch to the account of the words
+//! does, once nothing else is left to refuse, and then is a clean device
+//! ([`RestoreEnv::leave_vault`], QA 2026-12-10 F12); the words of that very
+//! account carry on at step 5 instead. So does a device with no identity
+//! bound to no vault whose records owe the switch away from the account
+//! whose key left (`switch::unfinished`): taken for clean, it kept them,
+//! and the first cycle under the account of the words switched over what
+//! the restore put in place — its lock with the new secret too (QA
+//! 2026-12-10, R4). The lock of an account before that
+//! is not the one of the words goes with its vault, opened first (`locked`
+//! while it is closed, C-1); a lock kept for the account of the words is
+//! not clean.
 //!
 //! The vault is the one the escrow names, where it lives (§4): Veydan
 //! Cloud, or the user's own S3, WebDAV or folder, set up on this device as
@@ -33,10 +47,17 @@
 //! or is not here (a folder of another computer, any folder on a phone) is
 //! [`words::VAULT_UNREACHABLE`]; the person may then restore without it
 //! ([`Vault::Skip`]): the identity and the lock come back, the vault is
-//! joined from the settings of sync.
+//! joined from the settings of sync. A storage of Veydan Cloud that answers
+//! and holds another vault than the escrow names, or none
+//! ([`words::VAULT_ABSENT`]), is no storage to wait for: the restore goes
+//! on the same way by itself ([`Restored::vault_absent`]), and the device
+//! joins the vault the storage holds as a fresh sign-in does.
 //!
 //! A linked device (§6) enters the same way with the secret of the lock in
-//! place of the words: [`enter`].
+//! place of the words: [`enter`]. It leaves the vault of an account whose
+//! key was removed here as a restore does, and a device signed in already
+//! with the very key that comes (a key typed, then confirmed by the link)
+//! enters the vault sent where it is bound to none and has no lock.
 
 use std::sync::Arc;
 
@@ -195,6 +216,13 @@ pub struct Restored {
     pub lock: LockOutcome,
     /// Whether the vault of sync was joined; false after [`Vault::Skip`].
     pub vault_joined: bool,
+    /// The storage of the account holds another vault than the escrow
+    /// names, or none ([`words::VAULT_ABSENT`]): the restore went on
+    /// without it, and the device joins what the storage holds as a fresh
+    /// sign-in does (`sync_join_vault`, the first start). The escrow names
+    /// the vault before until the device is bound; the binding writes it
+    /// again under the same words.
+    pub vault_absent: bool,
     /// The trusted people of the account, as the escrow knew them.
     pub k: u8,
     pub n: u8,
@@ -273,7 +301,7 @@ pub async fn peek_for(
     of_the_account(&escrow, account)?;
     // A try that stopped at step 5 left the row of the vault: its lock
     // counts, whatever an escrow fallen behind says.
-    let resumed = resume_of(env, &start, &escrow.sync.vault_id).await?;
+    let resumed = resume_of(env, &start, &escrow.sync.vault_id, &nip98::hex(&escrow.npub)).await? == Resume::AtLock;
     Ok(Peeked { lock: escrow.lock.is_some() || (resumed && env.lock().enabled().await) })
 }
 
@@ -356,6 +384,83 @@ pub trait RestoreEnv: Send + Sync {
     fn pq(&self) -> Option<Arc<dyn PqAccount>> {
         None
     }
+    /// The key of the identity on this device, 64 hex, `None` without one.
+    /// An env that cannot tell answers `None`: an identity whose key is not
+    /// known is never taken for the one that comes ([`enter`]).
+    fn identity_key(&self) -> BoxFuture<'_, Result<Option<String>, CloudError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Platform-spec 9.9 for a restore or a link: a device with no
+    /// identity is bound to a vault on Veydan Cloud that is not the one
+    /// coming — the vault of the account whose key was removed here —, or
+    /// bound to none with the switch the records of that key owe
+    /// (`switch::unfinished`). Steps 1 and 2 of a switch to `account` (64
+    /// hex): everything of the account before goes from the device, its
+    /// lock too (none with `keep`), the device leaves the vault, and no
+    /// record of the switch is left to make it again; then the restore or
+    /// the link enters its own vault as on a clean device. Refused as a
+    /// device that is not clean where the env has no sync to switch.
+    fn leave_vault<'a>(&'a self, account: &'a str, keep: bool) -> BoxFuture<'a, Result<(), CloudError>> {
+        let _ = (account, keep);
+        Box::pin(async { Err(bound_elsewhere()) })
+    }
+}
+
+fn bound_elsewhere() -> CloudError {
+    CloudError::new(words::NOT_CLEAN, "this device is bound to a sync vault; a restore needs a clean install")
+}
+
+/// Whether the vault of the binding may be left with what it holds kept
+/// (`keep`): not when the record of the binding names another account
+/// than `account` (platform-spec 9.9, the record of `sync_vault_account`).
+/// The switch keeps it only when the device knows it is this account's
+/// (`switch::leave_for`: the key that left, or the record); what it cannot
+/// tell goes from the device and nothing of it reaches the vault entered
+/// next (the owner, 2026-12-10).
+async fn keeps_on_leaving(db: &Pool<Sqlite>, account: &str) -> bool {
+    !settings::get(db, config::VAULT_ACCOUNT_KEY).await.is_some_and(|recorded| recorded != account)
+}
+
+/// Whether the device leaves the vault before for `account` keeping what
+/// it holds: the caller's word ([`keeps_on_leaving`]) and the device's
+/// (`switch::known_own`: the key that left was `account`'s, or the record
+/// names it), as `switch::leave_for` takes them. Not kept — another
+/// account, or one the device cannot tell (no record at all, a build
+/// before them) —: everything of the account before goes, its lock too.
+async fn kept_on_leaving(db: &Pool<Sqlite>, account: &str) -> bool {
+    keeps_on_leaving(db, account).await && veydan_sync_host::switch::known_own(db, account).await
+}
+
+/// The lock of the account before goes with its vault (`switch::leave_for`
+/// → `Lock::release`): only with the key of its row open in memory, the
+/// app unlocked. Closed — or a row the lock does not open — is
+/// [`code::LOCKED`] before anything is written: the person unlocks with
+/// the secret of that lock and tries again, never «not clean» (QA
+/// 2026-12-10, C-1). What no key at hand reads goes with the lock (D5):
+/// nothing of the account before is kept for the next one.
+async fn release_ready(env: &dyn RestoreEnv) -> Result<(), CloudError> {
+    let Some(row) = veydan_lock::key_id(env.db()).await.map_err(lock_error)? else {
+        return Ok(());
+    };
+    match env.lock().require_open() {
+        Ok((_, open)) if open == row => Ok(()),
+        Ok(_) => Err(CloudError::new(code::LOCKED, "the lock of the account before is not open")),
+        Err(e) => Err(lock_error(e)),
+    }
+}
+
+/// What the device does with the lock in place before it leaves the vault
+/// of the account before for `account`, and whether what it holds stays:
+/// kept ([`kept_on_leaving`]), the lock stays too, so it must be no lock
+/// ([`ensure_no_lock`]); not kept, the lock goes with the rest and must be
+/// open ([`release_ready`]).
+async fn ready_to_leave(env: &dyn RestoreEnv, account: &str) -> Result<bool, CloudError> {
+    let keep = kept_on_leaving(env.db(), account).await;
+    match keep {
+        true => ensure_no_lock(env).await?,
+        false => release_ready(env).await?,
+    }
+    Ok(keep)
 }
 
 /// After step 6: the post-quantum secret the escrow carried is handed to
@@ -424,9 +529,25 @@ pub fn lock_error(e: veydan_lock::Error) -> CloudError {
     }
 }
 
-/// An error of sync-host in the words of the seams.
+/// An error of sync-host in the words of the seams. Veydan Cloud not
+/// reached on the way ([`veydan_sync::storage_cloud::NO_HOST_ANSWERED`]) is
+/// [`code::NO_HOST`]: nothing was refused, the same step goes again once
+/// the device is online (QA 2026-12-10, N2: a network gone while the key
+/// row was taken read as a storage not ready, «enter the PIN before and
+/// try again», with the PIN right). Every other error is
+/// [`code::STORAGE`].
 pub fn app_error(e: AppError) -> CloudError {
-    CloudError::new(code::STORAGE, e.to_string())
+    let text = e.to_string();
+    if text.contains(veydan_sync::storage_cloud::NO_HOST_ANSWERED) {
+        return CloudError::new(code::NO_HOST, text);
+    }
+    // A leave of the vault before that waits for its lock (closed since
+    // [`release_ready`] looked): unlock and try again.
+    let waits = veydan_sync_host::switch::WORD_SWITCH_WAITS;
+    if text.contains(&format!("{waits}: {}", veydan_sync_host::switch::WAITS_LOCKED)) {
+        return CloudError::new(code::LOCKED, text);
+    }
+    CloudError::new(code::STORAGE, text)
 }
 
 /// §7, «чистая установка»: nothing of another account may be on the
@@ -442,11 +563,16 @@ pub async fn ensure_clean(env: &dyn RestoreEnv) -> Result<(), CloudError> {
         ));
     }
     if config::load_binding(env.db()).await.is_some() {
-        return Err(CloudError::new(
-            words::NOT_CLEAN,
-            "this device is bound to a sync vault; a restore needs a clean install",
-        ));
+        return Err(bound_elsewhere());
     }
+    ensure_no_lock(env).await
+}
+
+/// [`ensure_clean`] without the identity and the binding: no lock in
+/// place, and no secret kept under an earlier key that was never read.
+/// The vault of the account before is left after these pass, never
+/// before ([`RestoreEnv::leave_vault`]).
+async fn ensure_no_lock(env: &dyn RestoreEnv) -> Result<(), CloudError> {
     let lock = env.lock();
     if veydan_lock::key_id(env.db()).await.map_err(lock_error)?.is_some() && lock.enabled().await {
         return Err(CloudError::new(
@@ -484,39 +610,82 @@ pub async fn ensure_clean(env: &dyn RestoreEnv) -> Result<(), CloudError> {
 /// with no identity, and the next try with the same words carries on.
 pub const RESTORE_PENDING: &str = "cloud.restore_pending";
 
-/// Where a device stands for a restore: clean, or bound to a vault by a
+/// Where a device stands for a restore: clean; bound to a vault by a
 /// restore of these words that stopped at step 5 (a wrong secret of the
 /// lock, or none where the account has a lock), carried on from there when
-/// the vault is the one the escrow names (`resume_of`). Anything else is
+/// the vault is the one the escrow names (`resume_of`); or, with no
+/// identity, holding what the account whose key was removed here left —
+/// bound to its vault on Veydan Cloud by anything else, or bound to none
+/// with the switch its records owe (`switch::unfinished`: the key that
+/// left, QA 2026-12-10 R4) —, left for the account of the words
+/// (platform-spec 9.9, QA 2026-12-10 F12), its lock judged once the escrow
+/// says whose the words are (`resume_of`, C-1). Anything else is
 /// [`ensure_clean`]'s, before any request.
 enum Start {
     Clean,
     Bound(String),
+    /// The vault of the account before, none where the device is bound to
+    /// no vault.
+    Before(Option<String>),
 }
 
 async fn start_of(env: &dyn RestoreEnv, address: &str) -> Result<Start, CloudError> {
     if !env.has_identity().await? {
-        let pending = veydan_core::settings::get(env.db(), RESTORE_PENDING).await;
-        if let (Some(binding), Some(pending)) = (config::load_binding(env.db()).await, pending) {
-            if pending == address {
-                return Ok(Start::Bound(binding.vault_id));
+        match config::load_binding(env.db()).await {
+            Some(binding) => {
+                let pending = veydan_core::settings::get(env.db(), RESTORE_PENDING).await;
+                if pending.as_deref() == Some(address) {
+                    return Ok(Start::Bound(binding.vault_id));
+                }
+                if config::on_cloud(env.db()).await {
+                    return Ok(Start::Before(Some(binding.vault_id)));
+                }
             }
+            // Taken for clean, the device kept the record of the key that
+            // left, and the first cycle under the account of the words
+            // switched over what the restore put in place: the vault it
+            // joined left, its lock released, and the join after it brought
+            // back the lock with the secret of before — the new one lost
+            // (QA 2026-12-10, R4).
+            None if veydan_sync_host::switch::unfinished(env.db()).await => return Ok(Start::Before(None)),
+            None => {}
         }
     }
     ensure_clean(env).await.map(|_| Start::Clean)
 }
 
-/// Whether the restore carries on from step 5: the device is bound to the
-/// very vault of the escrow (steps 2 to 4 were done by a try before); a
-/// device bound to another vault is not clean.
-async fn resume_of(env: &dyn RestoreEnv, start: &Start, escrow_vault: &str) -> Result<bool, CloudError> {
+/// Where the restore goes on once the escrow is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    /// Step 2, on a clean device.
+    Fresh,
+    /// Step 5: the device is bound to the very vault of the escrow (steps
+    /// 2 to 4 were done by a try before, or the key of this account was
+    /// removed here and its words came back).
+    AtLock,
+    /// The vault of the account before is left first
+    /// ([`RestoreEnv::leave_vault`], `keep` as [`kept_on_leaving`]),
+    /// then step 2 as on a clean device.
+    Leave { keep: bool },
+}
+
+/// [`Resume`] of a device that stands at `start` for the escrow of
+/// `account` (64 hex) and its vault: a device bound by a try before to
+/// another vault is not clean. A device whose key was removed keeps its
+/// lock only for the account it holds: bound to the very vault of the
+/// escrow, or leaving its vault with what it holds kept, it must have no
+/// lock ([`ensure_no_lock`]); leaving it for another account, the lock goes
+/// with the rest and must be open ([`ready_to_leave`], C-1).
+async fn resume_of(env: &dyn RestoreEnv, start: &Start, escrow_vault: &str, account: &str) -> Result<Resume, CloudError> {
     match start {
-        Start::Clean => Ok(false),
-        Start::Bound(vault_id) if bound_to(env.db(), vault_id, escrow_vault).await => Ok(true),
-        Start::Bound(_) => Err(CloudError::new(
-            words::NOT_CLEAN,
-            "this device is bound to a sync vault; a restore needs a clean install",
-        )),
+        Start::Clean => Ok(Resume::Fresh),
+        Start::Bound(vault_id) if bound_to(env.db(), vault_id, escrow_vault).await => Ok(Resume::AtLock),
+        Start::Bound(_) => Err(bound_elsewhere()),
+        Start::Before(Some(vault_id)) if bound_to(env.db(), vault_id, escrow_vault).await => {
+            ensure_no_lock(env).await?;
+            Ok(Resume::AtLock)
+        }
+        Start::Before(_) => Ok(Resume::Leave { keep: ready_to_leave(env, account).await? }),
     }
 }
 
@@ -764,6 +933,21 @@ async fn lock_without_vault(
 /// with `password`, the one of the old device (the row is the same). A
 /// wrong secret is `wrong_password` and leaves the vault joined: the next
 /// call goes straight to the lock.
+///
+/// A device with no identity bound to a vault on Veydan Cloud that is not
+/// the one sent — the vault of the account whose key was removed here —,
+/// or bound to none with the switch the records of that key owe
+/// (`switch::unfinished`, QA 2026-12-10 R4), leaves it first, as a switch
+/// to the account that comes does (platform-spec 9.9,
+/// [`RestoreEnv::leave_vault`]); the lock in place goes
+/// with it when the account before is another one, and must be open then
+/// (`locked` otherwise), and a lock of the account that comes kept with
+/// what it holds is not clean ([`ready_to_leave`], C-1). A device whose identity is already the one that comes
+/// (a key typed, then confirmed by a link) and that is bound to no vault
+/// and has no lock enters the vault sent as a new device does (QA
+/// 2026-12-10, F16), the switch its records still owe ended first; any
+/// other identity is `identity_exists`, and the device keeps its vault as
+/// it is.
 pub async fn enter(
     env: &dyn RestoreEnv,
     nsec: &Zeroizing<[u8; 32]>,
@@ -771,20 +955,51 @@ pub async fn enter(
     pq: Option<&PqCarried>,
     password: Option<&str>,
 ) -> Result<(), CloudError> {
+    let account = veydan_recovery::rk::npub_of(nsec)
+        .map(|npub| nip98::hex(&npub))
+        .ok_or_else(|| CloudError::new(code::CRYPTO, "the key that came is not a key"))?;
+    let owed = veydan_sync_host::switch::unfinished(env.db()).await;
     match config::load_binding(env.db()).await {
         // An earlier try got as far as the lock.
         Some(bound) if bound_to(env.db(), &bound.vault_id, &sync.vault_id).await => {}
+        Some(_) if !env.has_identity().await? && config::on_cloud(env.db()).await => {
+            let keep = ready_to_leave(env, &account).await?;
+            env.leave_vault(&account, keep).await?;
+            take_vault(env, nsec, sync, pq).await?;
+        }
         Some(_) => {
             return Err(CloudError::new(
                 words::NOT_CLEAN,
                 "this device is bound to another sync vault",
             ))
         }
+        // Bound to no vault, with the switch the records of the key that
+        // left owe: finished before the vault sent is entered, as a
+        // restore does, or the first cycle under the account that comes
+        // makes it over what the link put in place (QA 2026-12-10, R4).
+        None if owed && !env.has_identity().await? => {
+            let keep = ready_to_leave(env, &account).await?;
+            env.leave_vault(&account, keep).await?;
+            take_vault(env, nsec, sync, pq).await?;
+        }
         None => {
-            ensure_clean(env).await?;
-            let signer: Arc<dyn Signer> = Arc::new(MemorySigner::new(nsec.clone())?);
-            let taken = env.open_vault(signer, sync, pq).await?;
-            adopt_taken(env, &taken, sync).await?;
+            match ensure_clean(env).await {
+                Ok(()) => {}
+                Err(e) if e.is(code::IDENTITY_EXISTS) => {
+                    let own = env.identity_key().await?;
+                    if own.as_deref() != Some(account.as_str()) || ensure_no_lock(env).await.is_err() {
+                        return Err(e);
+                    }
+                    // The key typed here before the link, its switch not
+                    // over yet (it waits, or the cycle has not come): it
+                    // ends now, so that none comes after the vault sent.
+                    if owed {
+                        env.leave_vault(&account, ready_to_leave(env, &account).await?).await?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            take_vault(env, nsec, sync, pq).await?;
         }
     }
     let lock = env.lock();
@@ -803,6 +1018,19 @@ pub async fn enter(
         }
     }
     Ok(())
+}
+
+/// Steps 2 to 4 of a link: the vault sent opened with a signer of the
+/// nsec in memory, its key row adopted, the device bound.
+async fn take_vault(
+    env: &dyn RestoreEnv,
+    nsec: &Zeroizing<[u8; 32]>,
+    sync: &SyncKeys,
+    pq: Option<&PqCarried>,
+) -> Result<(), CloudError> {
+    let signer: Arc<dyn Signer> = Arc::new(MemorySigner::new(nsec.clone())?);
+    let taken = env.open_vault(signer, sync, pq).await?;
+    adopt_taken(env, &taken, sync).await.map(drop)
 }
 
 /// The restore, in the order of §7. `boxed` is the box `cloud` of the lock,
@@ -865,12 +1093,21 @@ pub async fn restore_for(
     if escrow.lock.is_some() && secret.password.is_empty() {
         return Err(lock_secret_needed());
     }
-    let resumed = resume_of(env, &start, &escrow.sync.vault_id).await?;
+    let account = nip98::hex(&escrow.npub);
+    let resume = resume_of(env, &start, &escrow.sync.vault_id, &account).await?;
+    let resumed = resume == Resume::AtLock;
     let pq = plain.pq.as_ref().map(|pq| PqCarried { generation: pq.generation(), secret: Zeroizing::new(*pq.secret()) });
+    // The vault of the account before goes first, once nothing is left to
+    // refuse: the restore then is the one of a clean device (9.9).
+    if let Resume::Leave { keep } = resume {
+        env.leave_vault(&account, keep).await?;
+    }
 
     // The second wrap of a lock opened with the secret remembered, made
     // at step 5 and stored after step 6 ([`lock_under_the_words`]).
     let mut heal = None;
+    // The vault the escrow names is not in the storage of the account.
+    let mut absent = false;
     let lock = match vault {
         // Steps 2 to 4 were done by the try that stopped at step 5.
         Vault::Join | Vault::Skip if resumed => {
@@ -882,17 +1119,32 @@ pub async fn restore_for(
             // Step 2 and 3.
             let signer: Arc<dyn Signer> =
                 Arc::new(MemorySigner::new(Zeroizing::new(escrow.nsec))?);
-            let taken = env.open_vault(signer, &escrow.sync, pq.as_ref()).await?;
+            match env.open_vault(signer, &escrow.sync, pq.as_ref()).await {
+                Ok(taken) => {
+                    progress(Phase::KeyRow);
+                    // Step 4.
+                    // The first write: a try that stops after it carries on (`start_of`).
+                    veydan_core::settings::set(env.db(), RESTORE_PENDING, &auth.escrow_address()).await.map_err(app_error)?;
+                    adopt_taken(env, &taken, &escrow.sync).await?;
 
-            progress(Phase::KeyRow);
-            // Step 4.
-            // The first write: a try that stops after it carries on (`start_of`).
-            veydan_core::settings::set(env.db(), RESTORE_PENDING, &auth.escrow_address()).await.map_err(app_error)?;
-            adopt_taken(env, &taken, &escrow.sync).await?;
-
-            progress(Phase::Lock);
-            // Step 5.
-            settle_lock(env.lock(), &rk, &rk_words, escrow.lock.as_ref(), &secret, &mut heal).await?
+                    progress(Phase::Lock);
+                    // Step 5.
+                    settle_lock(env.lock(), &rk, &rk_words, escrow.lock.as_ref(), &secret, &mut heal).await?
+                }
+                // The storage of the account answers and holds another
+                // vault, or none (§7, «Хранилища из escrow нет в облаке
+                // аккаунта»): the vault the escrow names is not the
+                // account's any more, and there is nothing to wait for or
+                // to ask the person. The restore goes on as without the
+                // vault — nothing is written into the storage — and the
+                // device joins what it holds as a fresh sign-in does.
+                Err(e) if e.is(words::VAULT_ABSENT) => {
+                    absent = true;
+                    progress(Phase::Lock);
+                    lock_without_vault(env.lock(), &rk, escrow.lock.as_ref(), &secret).await?
+                }
+                Err(e) => return Err(e),
+            }
         }
         Vault::Skip => {
             progress(Phase::Lock);
@@ -912,6 +1164,12 @@ pub async fn restore_for(
     crate::vault::signer_changed();
     veydan_core::settings::delete(env.db(), RESTORE_PENDING).await.map_err(app_error)?;
 
+    // What the box `cloud` keeps of another account — its Recovery Key and
+    // all that goes with it — goes before the words of this one are
+    // written: nothing of it may name or reach this account (D5; QA
+    // 2026-12-10, SW-1). A switch took it already where the device was
+    // bound; a device without a binding comes here with it.
+    crate::delete::forget_unless_of(env.db(), env.lock(), boxed, &account).await?;
     escrow::save_rk(boxed, &rk, escrow.generation).await?;
     // Whose the key in the box is: the identity its escrow restored. And
     // the row of the lock is told that its recovery is the account's — a
@@ -947,7 +1205,8 @@ pub async fn restore_for(
     Ok(Restored {
         npub: nip98::hex(&escrow.npub),
         lock,
-        vault_joined: resumed || vault == Vault::Join,
+        vault_joined: resumed || (vault == Vault::Join && !absent),
+        vault_absent: absent,
         k: escrow.recovery.k,
         n: escrow.recovery.n,
         generation: escrow.generation,
@@ -1005,5 +1264,19 @@ mod tests {
         assert!(lock_error(veydan_lock::Error::other(veydan_lock::ERR_CURRENT)).is(code::WRONG_PASSWORD));
         let phase = serde_json::to_value(Phase::KeyRow).expect("json");
         assert_eq!(phase, "key_row");
+    }
+
+    /// QA 2026-12-10, N2: the network gone while the key row was taken read
+    /// as «the storage is not ready, enter the PIN before», with the PIN right.
+    #[test]
+    fn veydan_cloud_not_reached_is_said_apart_from_a_storage_that_refused() {
+        let offline = AppError::other(veydan_sync::SyncError::Storage(format!(
+            "list devices/: {} (https://eu-1.example/vault: transport: error sending request)",
+            veydan_sync::storage_cloud::NO_HOST_ANSWERED
+        )));
+        assert!(app_error(offline).is(code::NO_HOST));
+        assert!(app_error(AppError::other("storage: put: 403 Forbidden read_only: the plan ran out")).is(code::STORAGE));
+        assert!(app_error(AppError::other(join::ERR_SYNC_RUNNING)).is(code::STORAGE));
+        assert!(app_error(AppError::db("disk full")).is(code::STORAGE));
     }
 }

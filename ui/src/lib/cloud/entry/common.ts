@@ -16,7 +16,9 @@ import type { ModuleDef, SetupItem } from '$lib/core/module';
 import { call } from '$lib/core/api';
 import { setCloudSource, type CloudStatusView, type CloudUsageView } from '$lib/core/sync/cloud';
 import { cloudApi } from '$lib/cloud/api';
+import { acceptableOf, sentenceKey, vaultWordOf } from '$lib/cloud/vaultWords';
 import { dropBotCards, takeBotCards } from '$lib/cloud/botCards';
+import { dropPqWords, takePqWords } from '$lib/cloud/pqWordsSeam';
 import { ensureAccount } from '$lib/cloud/ensure';
 import RecoveryStep from '$lib/cloud/RecoveryStep.svelte';
 import LockTrusted from '$lib/cloud/LockTrusted.svelte';
@@ -25,11 +27,19 @@ import { forgetLockRequest, lockRequestRunning } from '$lib/cloud/social.svelte'
 // The sync settings of the core ask the module of the account and its room
 // (vcloud-plan.md 4.5, 4.7), and the first start has it make the account
 // before it turns sync on. The commands are named here, in the module: a
-// product without it (Notes, Pass) carries no name of them.
+// product without it (Notes, Pass) carries no name of them. A refusal of
+// the vault met there (a join, the last error of the cycle) is said in the
+// module's words, and `vault_downgraded` offers the person's word on the
+// manifest the status names (cloud-recovery.md 14.2).
 setCloudSource({
   status: () => call<CloudStatusView>('cloud_status'),
   usage: () => call<CloudUsageView>('cloud_usage'),
   ensure: () => ensureAccount(),
+  vaultWord: (e) => {
+    const code = vaultWordOf(e);
+    return code ? { code, key: sentenceKey(code) } : null;
+  },
+  refusedManifest: async () => acceptableOf(await cloudApi.vaultStatus()),
 });
 
 /** The Recovery Key on the page «Account»: where it is issued. */
@@ -50,7 +60,12 @@ const recoveryWords: SetupItem = {
   href: () => RECOVERY_HREF,
   step: 'recovery',
   visible: async () => (await cloudApi.limits()).plan !== null,
-  done: async () => (await cloudApi.recoveryStatus()).issued,
+  // Words of the account count wherever they were issued: a device the account was brought to holds no key of them,
+  // and its card asked the person to write down words the account has (F2 of the QA of 2026-12-10).
+  done: async () => {
+    const status = await cloudApi.recoveryStatus();
+    return status.issued || status.words_elsewhere === true;
+  },
 };
 
 export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
@@ -61,9 +76,16 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   service: true,
   // The messenger signs and sends for the cloud (products.json `requires`).
   requires: ['messenger'],
-  // The cards of the bot in its chat are worded and acted on by this module (the messenger's seam, cloud-recovery.md §10).
-  start: takeBotCards,
-  stop: dropBotCards,
+  // The cards of the bot in its chat are worded and acted on by this module (the messenger's seam, cloud-recovery.md §10),
+  // and so are the 12 words on the mandatory screen of the protection (seams/words, pq-plan.md D30).
+  start: async () => {
+    await takeBotCards();
+    takePqWords();
+  },
+  stop: () => {
+    dropBotCards();
+    dropPqWords();
+  },
   // The last step of the first start: the Recovery Key, issued in the wizard itself.
   onboarding: [{ id: 'recovery', title: 'ob_step_protect', order: 40, component: RecoveryStep }],
   setup: [recoveryWords],

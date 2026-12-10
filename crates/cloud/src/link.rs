@@ -247,6 +247,21 @@ pub enum LinkState {
     Expired,
 }
 
+/// What became of what A sent (QA 2026-12-10, D8): B says
+/// `device.link.done` once it took it; the ten minutes of the wrap may
+/// pass without that word — a device closed in the middle of the link —
+/// and then A does not say the other device is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SentState {
+    /// Sent; the other device has not said it took it yet.
+    Waiting,
+    /// The other device said `device.link.done`.
+    Taken,
+    /// The wrap ended without that word.
+    Unanswered,
+}
+
 /// The answer of `cloud_link_poll`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LinkPoll {
@@ -266,6 +281,10 @@ pub struct LinkPoll {
     /// taken (`link_kind`, `link_other_account`, `pq_unsealed`): the
     /// device goes on waiting, the page may say what the other one sent.
     pub refused: Option<String>,
+    /// A: what became of the last thing this device sent to another one,
+    /// since it was sent; none before (and after a new code was found).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentState>,
 }
 
 /// What A found behind the QR or the words.
@@ -423,6 +442,8 @@ pub struct Sessions {
     /// `poll` says `expired` until a new start. Locked after `new_side`
     /// when both are.
     expired: Mutex<Option<u64>>,
+    /// A: T of the last thing sent and what became of it ([`SentState`]).
+    sent: Mutex<Option<(String, SentState)>>,
 }
 
 fn guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -693,6 +714,7 @@ impl Linker {
     /// deleted).
     pub async fn poll(&self) -> LinkPoll {
         self.expire(None).await;
+        let sent = guard(&self.sessions.sent).as_ref().map(|(_, state)| *state);
         let side = guard(&self.sessions.new_side);
         match side.as_ref() {
             None => {
@@ -708,6 +730,7 @@ impl Linker {
                     purpose: None,
                     carries_pq: false,
                     refused: None,
+                    sent,
                 }
             }
             Some(s) => match &s.received {
@@ -718,6 +741,7 @@ impl Linker {
                     purpose: Some(s.purpose),
                     carries_pq: r.carries_pq(),
                     refused: None,
+                    sent,
                 },
                 None => LinkPoll {
                     state: LinkState::Waiting,
@@ -726,6 +750,7 @@ impl Linker {
                     purpose: Some(s.purpose),
                     carries_pq: false,
                     refused: s.refused.map(str::to_string),
+                    sent,
                 },
             },
         }
@@ -817,6 +842,11 @@ impl Linker {
                             // A device that has an identity keeps its vault as it
                             // is; `take_over` says whether the identity is this one.
                             Err(e) if e.is(code::IDENTITY_EXISTS) => false,
+                            // The storage of the account holds another vault
+                            // than the one sent, or none: the account comes
+                            // without it, as a restore does, and the device
+                            // joins what the storage holds (§7).
+                            Err(e) if e.is(crate::escrow::words::VAULT_ABSENT) => false,
                             Err(e) => return Err(e),
                         }
                     }
@@ -930,6 +960,7 @@ impl Linker {
             _ => (None, LinkCode::parse(&input).map_err(code_error)?),
         };
         *guard(&self.sessions.old_side) = None;
+        *guard(&self.sessions.sent) = None;
         let not_found =
             || CloudError::new(link_code::LINK_NOT_FOUND, "no live code under these words");
         let found = self
@@ -1076,13 +1107,21 @@ impl Linker {
         if let Some(s) = guard(&self.sessions.old_side).as_mut() {
             s.sent = true;
         }
+        *guard(&self.sessions.sent) = Some((to.clone(), SentState::Waiting));
         let link = self.link.clone();
+        let sessions = self.sessions.clone();
         let until = expires_at;
         let t_hex = to.clone();
         tokio::spawn(async move {
             // Done or not, the wrap with the nsec goes when it served.
-            let _ = link.await_done(&t_hex, until).await;
+            let taken = link.await_done(&t_hex, until).await.unwrap_or(false);
             let _ = link.withdraw(&t_hex).await;
+            // The screen says the other device is in on its word alone (D8).
+            if let Some((t, state)) = guard(&sessions.sent).as_mut() {
+                if *t == t_hex {
+                    *state = if taken { SentState::Taken } else { SentState::Unanswered };
+                }
+            }
         });
         Ok(LinkSent {
             t_pub: to,
@@ -1150,6 +1189,47 @@ impl Linker {
     }
 }
 
+/// A confirmation of this device by a link is under way: until when, unix
+/// seconds (`app_settings`, never synced) — the end of the code and of
+/// what comes to it. Set when B starts a confirmation and cleared when it
+/// is taken or cancelled. Its looks at the escrow of the twelve words do
+/// not read the escrow for the secret the link brings
+/// ([`crate::escrow`], `may_open`): every read is a card «someone has your
+/// 12 words» on every other device of the owner (QA 2026-12-10, AL-1).
+pub(crate) const CONFIRMING_KEY: &str = "cloud_link_confirming";
+
+/// Whether a confirmation by a link is under way on the device of `db`
+/// ([`CONFIRMING_KEY`]).
+pub(crate) async fn confirming(db: &sqlx::Pool<sqlx::Sqlite>) -> bool {
+    veydan_core::settings::get(db, CONFIRMING_KEY)
+        .await
+        .and_then(|until| until.parse::<u64>().ok())
+        .is_some_and(|until| system_now() < until)
+}
+
+/// A confirmation by a link starts on the device of `db` and lasts until
+/// `until` (unix seconds); `None`: it ended. As best it goes: a flag not
+/// written only lets a look read the escrow as before.
+pub(crate) async fn note_confirming(db: &sqlx::Pool<sqlx::Sqlite>, until: Option<u64>) {
+    let done = match until {
+        Some(until) => veydan_core::settings::set(db, CONFIRMING_KEY, &until.to_string()).await,
+        None if veydan_core::settings::get(db, CONFIRMING_KEY).await.is_some() => {
+            veydan_core::settings::delete(db, CONFIRMING_KEY).await
+        }
+        None => Ok(()),
+    };
+    if let Err(e) = done {
+        eprintln!("cloud link: the confirmation under way is not noted: {e}");
+    }
+}
+
+/// [`note_confirming`] on the data file of the app.
+async fn confirming_in<R: Runtime>(app: &AppHandle<R>, until: Option<u64>) {
+    if let Some(core) = app.try_state::<veydan_core::Core>() {
+        note_confirming(&core.db, until).await;
+    }
+}
+
 // ── Commands ─────────────────────────────────────────────────────────────
 
 /// The linker of the app: the messenger's seams, the module's sessions.
@@ -1187,7 +1267,13 @@ pub async fn cloud_link_start<R: Runtime>(
             return Err(CloudError::new(code::BAD_REQUEST, format!("a link is for an account or a confirmation, not {other:?}")))
         }
     };
-    linker(&app)?.start(purpose).await
+    let started = linker(&app)?.start(purpose).await?;
+    // While B waits for the secret the link brings, its looks at the
+    // escrow do not read it for that secret (AL-1); any other start ends
+    // a confirmation that was under way.
+    let until = (purpose == LinkPurpose::Confirm).then_some(started.expires_at + LINK_TTL_SECS);
+    confirming_in(&app, until).await;
+    Ok(started)
 }
 
 /// B: where the link is.
@@ -1208,12 +1294,21 @@ pub async fn cloud_link_receive<R: Runtime>(
     without_vault: Option<bool>,
 ) -> Result<LinkDone, CloudError> {
     let password = password.map(Zeroizing::new);
-    linker(&app)?
+    let done = linker(&app)?
         .receive(
             password.as_deref().map(String::as_str),
             Vault::of(without_vault),
         )
-        .await
+        .await?;
+    confirming_in(&app, None).await;
+    // The Recovery Key of another account kept here goes with all of that
+    // account the module keeps (D5; QA 2026-12-10, SW-1): the account is
+    // in place, so a failure is only said, and the guard of the escrow
+    // forgets it at its next look.
+    if let Err(e) = crate::delete::forget_for_link(&app, &done.npub).await {
+        eprintln!("cloud link: what the module kept of the account before was not forgotten: {e}");
+    }
+    Ok(done)
 }
 
 /// A: T behind a scanned link or 8 typed words, what the other device
@@ -1244,6 +1339,7 @@ pub async fn cloud_link_approve<R: Runtime>(
 /// Either side: the link ends («Не совпадает», «Отмена»).
 #[tauri::command]
 pub async fn cloud_link_cancel<R: Runtime>(app: AppHandle<R>) -> Result<(), CloudError> {
+    confirming_in(&app, None).await;
     linker(&app)?.cancel().await
 }
 

@@ -309,6 +309,27 @@ impl<R: Runtime> CloudCredentials for Credentials<R> {
         }
     }
 
+    /// The identity that signs now, and since when it is on this device:
+    /// what sync-host tells a binding of another account by (platform-spec
+    /// 9.9). None while the messenger has not started or has no identity.
+    fn account(&self) -> BoxFuture<'_, Option<sync_config::Account>> {
+        Box::pin(async move {
+            let signer = self.signer_seam()?;
+            signer.ready().ok()?;
+            let pubkey = signer.pubkey().await.ok()?;
+            let since = signer.since().await.ok().flatten();
+            Some(sync_config::Account { pubkey, since })
+        })
+    }
+
+    /// Another account takes this device: the Recovery Key, the escrow,
+    /// the trusted people and the account before go before its lock does
+    /// (`delete::forget_for_switch`, platform-spec 9.9; QA 2026-12-10,
+    /// SW-1).
+    fn forget_account(&self) -> BoxFuture<'_, CmdResult<()>> {
+        Box::pin(async move { crate::delete::forget_for_switch(&self.app).await.map_err(app_error) })
+    }
+
     fn why_no_host(&self) -> Option<String> {
         WHY_NO_HOST
             .lock()

@@ -7,10 +7,13 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
 import { mockCommand } from '$lib/core/api';
 import { locale, t } from '$lib/core/i18n';
-import type { CloudAnew, CloudVaultStatus } from '$lib/cloud/api';
+import { product } from '$lib/core/product';
+import type { CloudAnew, CloudVaultMove, CloudVaultMoveStep, CloudVaultStatus } from '$lib/cloud/api';
 import { deleteOldAnyway } from '$lib/cloud/anewActions';
 import {
+  acceptableOf, vaultWordOf, EVERY_KIND, holdsEveryKind, typesUnknownKey, typesUnknownShown,
   anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, isStale, KNOWN_CODES, elsewhereKey, markLabel, oldBuild, pauseKey, pauseOffersWords, readOnShow, recreateConfirmKeys, refusalText, runningKey, sentenceKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
+  moveLineKey, moveRuns, notMovedHere, startChecks, stateKey,
 } from '$lib/cloud/vaultWords';
 
 const status = (over: Partial<CloudVaultStatus> = {}): CloudVaultStatus => ({
@@ -124,6 +127,62 @@ describe('the card of the vault', () => {
     expect(canRecreate(status({ warning: 'vault_v1', remedy: 'recreate' }))).toBe(true);
     expect(canRecreate(status({ warning: 'vault_v1', remedy: 'reissue_words' }))).toBe(false);
     expect(canRecreate(status({ warning: 'vault_v1', remedy: 'recreate', move: { stage: 'carrying', done: 1, total: 4, paused: null, elsewhere: false, delete_at: null } }))).toBe(false);
+  });
+});
+
+describe('a vault that keeps kinds of records this app does not hold (QA 2026-12-10, E1 and E2)', () => {
+  const warned = (over: Partial<CloudVaultStatus> = {}) =>
+    status({ vault: 'rewrapped', closed: false, exposed: ['rewrapped_only'], warning: 'vault_rewrapped', ...over });
+  const move = { done: 0, total: 0, paused: null, delete_at: null };
+  const tr = (k: string) => `[${k}]`;
+
+  it('holds every kind only in Space on a computer: Space on a phone, Chat do not', () => {
+    expect(holdsEveryKind('space', false)).toBe(true);
+    expect(holdsEveryKind('space', true)).toBe(false);
+    expect(holdsEveryKind('chat', false)).toBe(false);
+    expect(holdsEveryKind('chat', true)).toBe(false);
+    // The tests run on a computer, as the product the launcher names.
+    expect(EVERY_KIND).toBe(product.id === 'space');
+  });
+
+  it('sends the person to Space on a computer, and says «update» only to Space on a computer', () => {
+    expect(typesUnknownKey(false)).toBe('cloud_vault_types_in_space');
+    expect(typesUnknownKey(true)).toBe('cloud_w_vault_types_unknown');
+    const refused = refusal('vault_types_unknown');
+    expect(refusalText(refused, tr, false)).toBe('[cloud_vault_types_in_space]');
+    expect(refusalText(refused, tr, true)).toBe('[cloud_w_vault_types_unknown]');
+    expect(refusalText(refused, tr)).toBe(`[${typesUnknownKey(EVERY_KIND)}]`);
+    // The word inside the text of another error too.
+    const inside = { code: 'other', message: 'vault_types_unknown: records of the kinds password are not known here', request_id: null };
+    expect(refusalText(inside, tr, false)).toBe('[cloud_vault_types_in_space]');
+    // Other refusals keep their sentences.
+    expect(refusalText(refusal('vault_not_holder'), tr, false)).toBe('[cloud_w_vault_not_holder]');
+    const say = get(t) as (key: string) => string;
+    for (const lang of ['en', 'ru'] as const) {
+      locale.set(lang);
+      expect(say('cloud_vault_types_in_space'), lang).toContain('Veydan Space');
+      expect(say('cloud_vault_recreate_checking'), lang).toContain('…');
+    }
+    locale.set('en');
+    expect(say('cloud_vault_types_in_space')).not.toMatch(/update/i);
+  });
+
+  it('stands where the button was once the status knows the kinds, and nowhere else', () => {
+    const known = warned({ types_unknown: ['password', 'workspace'], remedy: null });
+    expect(canRecreate(known)).toBe(false);
+    expect(typesUnknownShown(known)).toBe(true);
+    // Not known yet: the button, and no sentence; the start says it once it read the vault.
+    const offered = warned({ remedy: 'recreate' });
+    expect(canRecreate(offered)).toBe(true);
+    expect(typesUnknownShown(offered)).toBe(false);
+    expect(typesUnknownShown(warned({ types_unknown: [], remedy: null }))).toBe(false);
+    // Another remedy comes first: new words, or a device to confirm.
+    expect(typesUnknownShown(warned({ types_unknown: ['password'], remedy: 'reissue_words' }))).toBe(false);
+    expect(typesUnknownShown(warned({ types_unknown: ['password'], remedy: 'confirm_device' }))).toBe(false);
+    // Another device re-encrypts the vault: its own words; one that ended says nothing.
+    expect(typesUnknownShown(warned({ types_unknown: ['password'], move: { ...move, stage: 'none', elsewhere: true } }))).toBe(false);
+    expect(typesUnknownShown(warned({ types_unknown: ['password'], move: { ...move, stage: 'ended', elsewhere: false } }))).toBe(true);
+    expect(typesUnknownShown(null)).toBe(false);
   });
 });
 
@@ -257,6 +316,98 @@ describe('delete the old vault anyway', () => {
   });
 });
 
+describe('a re-encryption as the card says it (QA 2026-12-10, R4-2, R4-4)', () => {
+  const move = (over: Partial<CloudVaultMove> = {}): CloudVaultMove => ({ stage: 'carrying', done: 0, total: 0, paused: null, elsewhere: false, delete_at: null, ...over });
+  const say = (key: string, params?: Record<string, string>) => (get(t) as (k: string, p?: Record<string, string>) => string)(key, params);
+
+  it('names every step the backend tells, and no other', () => {
+    const recreate = readFileSync(new URL('../../../../crates/cloud/src/recreate.rs', import.meta.url), 'utf8');
+    const block = recreate.slice(recreate.indexOf('pub mod step {'));
+    const steps = [...block.slice(0, block.indexOf('\n}\n')).matchAll(/pub const [A-Z_]+: &str = "([a-z_]+)";/g)].map((m) => m[1]);
+    const known: CloudVaultMoveStep[] = ['checking', 'preparing', 'copying', 'verifying', 'switching'];
+    expect(steps.sort()).toEqual([...known].sort());
+  });
+
+  it('says each step in words, and a count of what is copied without a total that moves', () => {
+    expect(moveLineKey(move({ stage: 'made' }))).toBe('cloud_vault_move_preparing');
+    expect(moveLineKey(move({ stage: 'made', step: 'preparing' }))).toBe('cloud_vault_move_preparing');
+    expect(moveLineKey(move({ step: 'copying', done: 12, total: 9 }))).toBe('cloud_vault_move_carrying');
+    expect(moveLineKey(move({ step: 'verifying' }))).toBe('cloud_vault_move_verifying');
+    expect(moveLineKey(move({ step: 'switching' }))).toBe('cloud_vault_move_switching');
+    // Between two passes: what is copied stands, and it goes on by itself; a pause says its own line under it.
+    expect(moveLineKey(move({ done: 40 }))).toBe('cloud_vault_move_waiting');
+    expect(moveLineKey(move({ done: 40, paused: 'offline' }))).toBe('cloud_vault_move_carrying');
+    expect(moveLineKey(move({ stage: 'switched', delete_at: 5 }))).toBe('cloud_vault_move_switched');
+    expect(moveLineKey(move({ stage: 'deleting' }))).toBe('cloud_vault_move_deleting');
+    expect(moveLineKey(move({ stage: 'deleted', delete_at: 5 }))).toBe('cloud_vault_move_deleted');
+    for (const lang of ['en', 'ru'] as const) {
+      locale.set(lang);
+      const line = say('cloud_vault_move_carrying', { done: '252' });
+      expect(line, lang).toContain('252');
+      expect(line, lang).not.toContain('{total}');
+      expect(say('cloud_vault_move_waiting', { done: '7' }), lang).toContain('7');
+      for (const key of ['cloud_vault_move_preparing', 'cloud_vault_move_verifying', 'cloud_vault_move_switching']) {
+        expect(say(key), `${lang} ${key}`).not.toBe(key);
+      }
+    }
+    locale.set('en');
+  });
+
+  // RE-1 of the third QA of 2026-12-10: «The vault is re-encrypted.» twice, the line of this device and the line of
+  // the course one under the other.
+  it('says once that the vault is re-encrypted, in the sentence of where this device stands', () => {
+    const switched = move({ stage: 'switched', delete_at: 5 });
+    expect(notMovedHere(status({ why_not: 'moved', move: switched }))).toBe(true);
+    expect(moveLineKey(switched, true)).toBe('cloud_w_vault_moved');
+    // Moved here already: the course says when the old copy goes.
+    expect(notMovedHere(status({ why_not: null, move: switched }))).toBe(false);
+    expect(moveLineKey(switched, false)).toBe('cloud_vault_move_switched');
+    // Another word of this device, or a course not switched yet, keeps its own two lines.
+    expect(notMovedHere(status({ why_not: 'unreachable', move: switched }))).toBe(false);
+    expect(notMovedHere(status({ why_not: 'moved', move: move({ step: 'copying' }) }))).toBe(false);
+    expect(notMovedHere(null)).toBe(false);
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain("{#if status?.why_not && kind === 'blocked' && !movesNext}");
+    expect(card).toContain('moveLineKey(move, movesNext)');
+  });
+
+  it('turns while a pass works here, never while it is paused or waits for the next pass', () => {
+    expect(moveRuns(move({ stage: 'made' }))).toBe(true);
+    expect(moveRuns(move({ step: 'copying' }))).toBe(true);
+    expect(moveRuns(move({ step: 'verifying' }))).toBe(true);
+    expect(moveRuns(move())).toBe(false);
+    expect(moveRuns(move({ step: 'copying', paused: 'quota' }))).toBe(false);
+    expect(moveRuns(move({ stage: 'switched' }))).toBe(false);
+  });
+
+  it('offers no start while a start checks the vault here or another device re-encrypts it', () => {
+    const offered = (m: CloudVaultMove | null) => status({ warning: 'vault_v1', remedy: 'recreate', move: m });
+    expect(canRecreate(offered(null))).toBe(true);
+    expect(canRecreate(offered(move({ stage: 'none' })))).toBe(true);
+    expect(canRecreate(offered(move({ stage: 'ended' })))).toBe(true);
+    expect(canRecreate(offered(move({ stage: 'none', elsewhere: true })))).toBe(false);
+    expect(canRecreate(offered(move({ stage: 'none', step: 'checking' })))).toBe(false);
+    expect(startChecks(offered(move({ stage: 'none', step: 'checking' })))).toBe(true);
+    expect(startChecks(offered(move({ stage: 'none' })))).toBe(false);
+    expect(startChecks(offered(move({ step: 'copying' })))).toBe(false);
+    expect(startChecks(null)).toBe(false);
+    // A start that checks is followed: the card looks again until the course has its row.
+    expect(shouldPoll(offered(move({ stage: 'none', step: 'checking' })), { visible: true, deleteOpen: false })).toBe(true);
+  });
+
+  it('keeps a refusal only under the state it was said under', () => {
+    const offered = status({ warning: 'vault_v1', remedy: 'recreate' });
+    const running = status({ warning: 'vault_v1', remedy: null, move: move({ stage: 'made' }) });
+    expect(stateKey(offered)).toBe(stateKey(status({ warning: 'vault_v1', remedy: 'recreate' })));
+    expect(stateKey(offered)).not.toBe(stateKey(running));
+    // The count of the carry and its step do not take a refusal away; a stage, a pause or a course elsewhere do.
+    expect(stateKey(status({ move: move({ done: 1, step: 'copying' }) }))).toBe(stateKey(status({ move: move({ done: 9, step: 'verifying' }) })));
+    expect(stateKey(status({ move: move() }))).not.toBe(stateKey(status({ move: move({ paused: 'quota' }) })));
+    expect(stateKey(status({ move: move({ stage: 'none' }) }))).not.toBe(stateKey(status({ move: move({ stage: 'none', elsewhere: true }) })));
+    expect(stateKey(null)).toBe('');
+  });
+});
+
 describe('the card looks again only while something goes on and the tab is seen', () => {
   const st = (over: Partial<CloudVaultStatus>) => ({ ...(over as object) }) as CloudVaultStatus;
   it('reads once when nothing runs', () => {
@@ -314,5 +465,73 @@ describe('a code nobody wrote a sentence for, on any screen', () => {
     expect(sentenceKey('brand_new_code')).toBe('cloud_w_unknown');
     expect(sentenceKey(undefined)).toBe('cloud_w_unknown');
     expect(sentenceKey('vault_no_room')).toBe('cloud_w_vault_no_room');
+  });
+});
+
+describe('a word of the vault met outside the page of the cloud', () => {
+  const downgraded = 'vault_downgraded: the account has a post-quantum secret and the vault in the storage opens without it: join it only if it is yours';
+
+  it('is found in a code, in the text of a join the core refused, and in the last error of the cycle', () => {
+    expect(vaultWordOf(refusal('vault_downgraded'))).toBe('vault_downgraded');
+    expect(vaultWordOf({ code: 'other', message: downgraded })).toBe('vault_downgraded');
+    expect(vaultWordOf(`storage: ${downgraded}`)).toBe('vault_downgraded');
+    expect(vaultWordOf('vault_needs_confirm: the account has a key record')).toBe('vault_needs_confirm');
+  });
+
+  it('is only a word with a sentence: the words of the engine and unknown codes are not', () => {
+    expect(vaultWordOf({ code: 'other', message: 'vault id mismatch' })).toBeNull();
+    expect(vaultWordOf({ code: 'other', message: 'vault_never_heard_of: raw' })).toBeNull();
+    expect(vaultWordOf('wrong passphrase')).toBeNull();
+    expect(vaultWordOf(null)).toBeNull();
+    expect(vaultWordOf(42)).toBeNull();
+  });
+
+  it('is said in words when it came inside the text of another error', () => {
+    const tr = (k: string) => `[${k}]`;
+    expect(refusalText({ code: 'other', message: downgraded, request_id: null }, tr)).toBe('[cloud_w_vault_downgraded]');
+  });
+
+  it('downgraded offers the person the manifest the status names, and nothing else does', () => {
+    const m = 'ab'.repeat(32);
+    expect(acceptableOf(status({ opens: false, why_not: 'downgraded', vault: 'v1', refused_manifest: m }))).toBe(m);
+    expect(acceptableOf(status({ opens: false, why_not: 'needs_confirm', refused_manifest: m }))).toBeNull();
+    expect(acceptableOf(status({ opens: false, why_not: 'downgraded', refused_manifest: null }))).toBeNull();
+    expect(acceptableOf(status({ opens: false, why_not: 'downgraded', refused_manifest: 'zz' }))).toBeNull();
+    expect(acceptableOf(null)).toBeNull();
+  });
+
+  it('vault_absent of a restore has its sentence, and the backend names it so', () => {
+    const escrow = readFileSync(new URL('../../../../crates/cloud/src/escrow.rs', import.meta.url), 'utf8');
+    expect(escrow).toContain('pub const VAULT_ABSENT: &str = "vault_absent";');
+    expect(wordKey('vault_absent')).toBe('cloud_w_vault_absent');
+    const restore = readFileSync(new URL('../../../../crates/cloud/src/restore.rs', import.meta.url), 'utf8');
+    expect(restore).toContain('pub vault_absent: bool,');
+  });
+});
+
+describe('the old copy of a re-encryption on every device of the account (RE-2)', () => {
+  const told = (stage: 'switched' | 'deleted') =>
+    status({ storage: 'cloud', vault: 'v2', opens: true, closed: true, move: { stage, done: 0, total: 0, paused: null, elsewhere: false, delete_at: 1_800_000_000 } });
+
+  it('says when it goes, or that it is gone, and offers no cancel and no new start while it waits', () => {
+    expect(moveLineKey(told('switched').move!)).toBe('cloud_vault_move_switched');
+    expect(moveLineKey(told('deleted').move!)).toBe('cloud_vault_move_deleted');
+    expect(moveRuns(told('deleted').move!)).toBe(false);
+    expect(canRecreate({ ...told('switched'), warning: 'vault_v1', remedy: 'recreate' })).toBe(false);
+    expect(canRecreate({ ...told('deleted'), warning: 'vault_v1', remedy: 'recreate' })).toBe(true);
+  });
+
+  it('is not looked at again and again once it is gone', () => {
+    expect(shouldPoll(told('deleted'), { visible: true, deleteOpen: false })).toBe(false);
+  });
+
+  it('has its sentence with the date in both languages', () => {
+    for (const lang of ['en', 'ru'] as const) {
+      locale.set(lang);
+      const line = (get(t) as (k: string, p?: Record<string, string>) => string)('cloud_vault_move_deleted', { date: '17 Dec' });
+      expect(line, lang).toContain('17 Dec');
+    }
+    locale.set('ru');
+    expect((get(t) as (k: string) => string)('cloud_vault_move_deleted')).toContain('Сейф');
   });
 });

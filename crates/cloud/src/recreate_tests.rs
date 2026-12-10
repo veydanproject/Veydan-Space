@@ -151,7 +151,12 @@ impl Storage for Walled {
         folder.put(key, data).await
     }
     async fn delete(&self, key: &str) -> veydan_sync::Result<()> {
-        self.signed("DELETE", key).await?.delete(key).await
+        let folder = self.signed("DELETE", key).await?;
+        // The connection cut in the middle of a deletion (RE-2).
+        if *self.wall.lock().unwrap() == Some("cut") {
+            return Err(SyncError::Storage("the connection was cut".into()));
+        }
+        folder.delete(key).await
     }
     async fn exists(&self, key: &str) -> veydan_sync::Result<bool> {
         self.signed("HEAD", key).await?.exists(key).await
@@ -269,11 +274,23 @@ struct Device {
 
 impl Device {
     async fn new(folder: &Path) -> Device {
+        Device::of(folder, true).await
+    }
+
+    /// A device of a product without the module of the things (Chat beside
+    /// Space): `thing` is no kind of its registry.
+    async fn without_things(folder: &Path) -> Device {
+        Device::of(folder, false).await
+    }
+
+    async fn of(folder: &Path, with_things: bool) -> Device {
         let dir = tempfile::tempdir().unwrap();
         let schemas = [veydan_core::SCHEMA, LOCK, veydan_sync_host::SCHEMA, SCHEMA, THINGS];
         let pool = db::open(&dir.path().join(db::DB_FILE), &schemas).await.unwrap();
         let mut registry = Registry::new();
-        registry.add("things", things);
+        if with_things {
+            registry.add("things", things);
+        }
         let registry = registry.finish(&PLAN).unwrap();
         let core = Core::new(pool, dir.path().to_owned(), Directory::default());
         let cfg = SyncConfig {
@@ -496,6 +513,27 @@ impl World {
         out
     }
 
+    /// A pass of a device with no course of its own over the old vault of
+    /// the vault it is bound to, as at `now` (RE-2).
+    async fn take_over(&self, d: &Device, now: u64) -> CmdResult<bool> {
+        let sources = d.sources();
+        let open = self.opener(d);
+        let g = Ground { sources: &sources, boxed: &d.boxed, open: &open, halt: None, escrow: None, store: None, refresh: None };
+        d.on(config::CLOUD_BACKEND).await;
+        let out = take_over_at(&g, now).await;
+        d.on("folder").await;
+        out
+    }
+
+    /// The vault `d` is bound to, read from the folder with the key of `d`.
+    async fn bound_engine(&self, d: &Device) -> Engine {
+        let binding = config::load_binding(d.db()).await.unwrap();
+        let vmk = Vmk::from_base64(&binding.vmk_b64).unwrap();
+        let root = config::load_root(d.db()).await;
+        let storage = config::rooted(Box::new(LocalDir::new(self.folder.path())), &root).unwrap();
+        Engine::with_key(storage, &vmk, &binding.vault_id, "reader")
+    }
+
     async fn cancel(&self, d: &Device, elsewhere: bool) -> CmdResult<()> {
         let sources = d.sources();
         let open = self.opener(d);
@@ -691,7 +729,11 @@ async fn a_vault_made_anew_keeps_every_record_and_the_old_one_until_the_last_ste
     assert_eq!(w.root_names().await, course.catalogue, "the pointer stays");
     assert_eq!(w.a.boxed.get(KEY_FROM).await.unwrap(), None, "the key of the old vault is gone");
     let status = w.settle(&w.a).await;
-    assert!(status.closed && !status.old_left && status.course.is_none(), "{status:?}");
+    assert!(status.closed && !status.old_left, "{status:?}");
+    // The status says the old copy is gone (RE-2), on its date.
+    let gone = status.course.clone().expect("told");
+    assert_eq!(gone.stage, DELETED, "{status:?}");
+    assert!(gone.delete_at.is_some_and(|at| at >= course.started_at), "{status:?}");
     // Everything goes on in the new vault.
     w.b.run("UPDATE things SET name = 'three, by b' WHERE id = 't-3'").await;
     w.b.sync().await;
@@ -1269,7 +1311,7 @@ async fn an_ended_course_is_dismissed_off_the_cloud() {
     let kept = crate::vault::kept_status(w.a.db()).await.expect("kept");
     assert_eq!(kept.course.and_then(|m| m.ended).as_deref(), Some(ended::NOT_CLOUD));
     assert!(dismiss_ended(w.a.db()).await.unwrap(), "there was one");
-    assert_eq!(status_of(w.a.db(), None).await, None);
+    assert_eq!(status_of(w.a.db(), None, true).await, None);
     assert!(!dismiss_ended(w.a.db()).await.unwrap());
     // The look after it fails: the kept answer comes back with its course
     // read now, the word gone (ninth review, H; tenth review, 10).
@@ -1802,6 +1844,72 @@ async fn no_vault_made_anew_is_offered_while_a_course_runs() {
     let there = w.settle(&w.b).await;
     assert_eq!(there.course, None, "{there:?}");
     assert_eq!(there.remedy.as_deref(), Some(crate::vault::remedy::RECREATE), "{there:?}");
+}
+
+/// The QA of 2026-12-10 (E1, E2): Chat and Space on a phone offered to
+/// re-encrypt a vault that keeps records of Space on a computer, read every
+/// log for a minute and refused with no line in the log. A device that
+/// knows the vault keeps kinds no part of it owns — its cycles of sync met
+/// them, or a start of it read them — says so in the status
+/// (`types_unknown`), offers no re-encryption, and a start of it is refused
+/// before any log is read; every refusal of a start is a line of the log.
+/// A build that owns the kinds offers it again.
+#[tokio::test]
+async fn a_vault_with_kinds_no_part_owns_is_not_offered_and_refused_at_once() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let binding = config::load_binding(w.a.db()).await.unwrap();
+    let vmk = Vmk::from_base64(&binding.vmk_b64).unwrap();
+    // Two devices of a product without the things: `chat` syncs, `phone`
+    // was only bound and has pulled nothing yet.
+    let (chat, phone) = (Device::without_things(w.folder.path()).await, Device::without_things(w.folder.path()).await);
+    for d in [&chat, &phone] {
+        veydan_sync_host::join::bind(d.db(), d.sync.registry(), &w.old, &vmk).await.unwrap();
+    }
+    // What lifts the warning is a re-encryption (as in the test above).
+    for d in [&w.a, &chat, &phone] {
+        crate::vault::note_exposed(d.db(), &w.old, crate::vault::exposed::ESCROW_SHARES).await;
+        crate::vault::note_shares(d.db(), "the address of the words", false).await;
+    }
+    let no_things = |kind: &str| kind != "thing";
+
+    // The cycles of `chat` pulled the things of `a`: noted, not offered.
+    chat.sync().await;
+    assert_eq!(veydan_sync_host::state::kinds_unknown(chat.db(), &w.old).await, ["thing"]);
+    let status = w.settle(&chat).await;
+    assert!(status.warning.is_some(), "{status:?}");
+    assert_eq!((status.types_unknown.as_slice(), status.remedy.as_deref()), (&["thing".to_string()][..], None));
+    // A start of it is refused before any log is read, and said in the log.
+    SAID.lock().unwrap().clear();
+    let refused = w.start_on(&chat, &ready(), &no_things, None).await.map_err(word).unwrap_err();
+    assert!(refused.contains(words::TYPES_UNKNOWN) && refused.contains("noted before"), "{refused}");
+    let said = SAID.lock().unwrap().clone();
+    assert!(
+        said.iter().any(|line| line.contains(words::TYPES_UNKNOWN) && line.contains("thing")),
+        "the refusal is a line of the log with its reason: {said:?}"
+    );
+    assert!(chat.course().await.is_none());
+
+    // Space on the computer owns them: offered there.
+    let space = w.settle(&w.a).await;
+    assert_eq!((space.types_unknown.len(), space.remedy.as_deref()), (0, Some(crate::vault::remedy::RECREATE)));
+
+    // `phone` pulled nothing: it cannot tell, so it offers; its start reads
+    // every log, refuses, notes the kind, and the next look offers no more.
+    let before = w.settle(&phone).await;
+    assert_eq!((before.types_unknown.len(), before.remedy.as_deref()), (0, Some(crate::vault::remedy::RECREATE)));
+    let refused = w.start_on(&phone, &ready(), &no_things, None).await.map_err(word).unwrap_err();
+    assert!(refused.contains(words::TYPES_UNKNOWN) && !refused.contains("noted before"), "{refused}");
+    let after = w.settle(&phone).await;
+    assert_eq!((after.types_unknown.as_slice(), after.remedy.as_deref()), (&["thing".to_string()][..], None));
+    let again = w.start_on(&phone, &ready(), &no_things, None).await.map_err(word).unwrap_err();
+    assert!(again.contains("noted before"), "{again}");
+
+    // An update that brings the module of the things: at its start the note
+    // goes, and the re-encryption is offered again.
+    veydan_sync_host::state::forget_owned_kinds(phone.db(), w.a.sync.registry()).await.unwrap();
+    let updated = w.settle(&phone).await;
+    assert_eq!((updated.types_unknown.len(), updated.remedy.as_deref()), (0, Some(crate::vault::remedy::RECREATE)));
 }
 
 /// The time of the escrow in the origin of the vault made anew is put by
@@ -2627,7 +2735,10 @@ async fn an_identity_replaced_inside_the_deletion_deletes_nothing_of_the_other_a
     let status = w.advance(&w.a, None).await.expect("an end, not a failure");
     assert!(w.a.who.other.load(Ordering::SeqCst), "the deletion was reached");
     assert_eq!(tree(other.path()), before.1, "nothing of the other account's storage is deleted");
-    assert_eq!(w.objects(), before.0, "nothing of the account's storage went under the other key");
+    // The claim of the deletion was put before, under the account (RE-2).
+    let unclaimed =
+        |objects: BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Vec<u8>> { objects.into_iter().filter(|(k, _)| !k.ends_with(veydan_sync::old::CLAIM_KEY)).collect() };
+    assert_eq!(unclaimed(w.objects()), unclaimed(before.0), "nothing of the account's storage went under the other key");
     assert_eq!((status.stage.as_str(), status.ended.as_deref()), ("ended", Some(ended::LEFT)), "{status:?}");
 }
 
@@ -3449,6 +3560,80 @@ async fn an_escrow_written_again_by_a_device_that_moved_does_not_hide_the_older_
     assert_eq!(status.stage, "done", "{status:?}");
     assert!(w.old_objects().is_empty());
     assert!(!w.settle(&w.a).await.escrow_old_build);
+}
+
+/// R4-1 of the QA of 2026-12-10: after a move every device with the twelve
+/// words writes its escrow anew, naming the vault made anew, and each one
+/// after the first read the one before it from the server — every read
+/// is a card «someone has your 12 words» on every device of the owner
+/// (vstore tells `escrow.read`; the reading device alone knows it was its
+/// own). Now a write leaves a note of what it wrote in the vault, and a
+/// device with the same words knows that object by it without a read:
+/// whichever moves first — the creator, or a device restored by the
+/// words, also one that did not see the last write before the move (the
+/// carry took its note along) — and the follow of the other, the daily
+/// looks and the day of the deletion read no escrow.
+#[tokio::test]
+async fn a_move_reads_no_escrow_on_the_devices_with_the_words() {
+    use crate::escrow::EscrowStore as _;
+    let _turn = TURN.lock().await;
+    let reads = |fake: &crate::fake::Fake| fake.log().iter().filter(|l| l.starts_with("GET /vault/v1/escrow/")).count();
+    for (creator_first, stale) in [(true, false), (false, false), (false, true)] {
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let w = World::new().await;
+        // A keeps the words and wrote its escrow.
+        let a = EscrowOf::holding(&w.a, &fake).await;
+        assert!(a.refresh(false).await.unwrap());
+        // B was restored by them: the restore read the escrow, once.
+        let b = EscrowOf::with_the_words_of(&w.b, &fake, &w.a).await;
+        let rk = crate::escrow::load_rk(&w.b.boxed).await.unwrap().unwrap();
+        let bytes = b.store.get(&rk.escrow_auth().unwrap()).await.unwrap();
+        let plain = crate::escrow::open_any(&rk, bytes.clone()).await.unwrap();
+        let address = crate::escrow::address_of_key(&rk).unwrap();
+        let answers = crate::escrow::ClassicalAnswers::default();
+        crate::escrow::note_restored(&w.b.boxed, &address, &plain, crate::escrow::sha256_hex(&bytes), &answers)
+            .await
+            .unwrap();
+        assert!(!b.refresh(false).await.unwrap(), "the escrow it read is the one it would write");
+        if stale {
+            // A writes the same again: B knows the object before it.
+            crate::escrow::write_once_more(&w.a.boxed, &address).await.unwrap();
+            assert!(a.refresh(false).await.unwrap());
+        }
+        let before = reads(&fake);
+        assert_eq!(before, 1, "the read of the restore");
+
+        w.start(&w.a, None).await.unwrap();
+        let c = w.a.course().await.unwrap();
+        // Each device moves and writes its escrow anew, as the listener of
+        // its binding does.
+        let (first, second) = match creator_first {
+            true => ((&w.a, &a), (&w.b, &b)),
+            false => ((&w.b, &b), (&w.a, &a)),
+        };
+        first.0.sync().await;
+        assert_eq!(first.0.bound().await, c.to_id);
+        assert!(first.1.refresh(false).await.unwrap(), "the first names the vault made anew");
+        second.0.sync().await;
+        assert_eq!(second.0.bound().await, c.to_id);
+        assert!(!second.1.refresh(false).await.unwrap(), "the second finds it written ({creator_first}, {stale})");
+        for e in [&a, &b] {
+            assert!(!e.refresh(false).await.unwrap());
+            assert!(!e.refresh(true).await.unwrap(), "the daily look");
+        }
+        let standing = b.store.head(&address).await.unwrap().map(|etag| etag.trim_matches('"').to_string());
+        for d in [&w.a, &w.b] {
+            let known = crate::escrow::load_state(&d.boxed).await.unwrap().unwrap().sealed_sha256;
+            assert_eq!(known, standing, "both know the escrow that stands");
+        }
+        w.a.sync().await;
+        w.b.sync().await;
+        w.day_of_deletion(&w.a).await;
+        assert_eq!(w.advance_refreshing(&w.a, &fake, &a).await.unwrap().stage, "done");
+        assert_eq!(reads(&fake), before, "no escrow was read since the restore ({creator_first}, {stale})");
+        assert_eq!(a.names().await, c.to_id);
+    }
 }
 
 impl World {
@@ -4569,4 +4754,391 @@ async fn the_flag_of_an_escrow_written_over_is_of_its_words() {
     w.switch_identity(other.path()).await;
     assert!(!w.settle_as_now(&w.a).await.escrow_old_build);
     assert!(vault::escrow_overwritten(db, None).await.is_none());
+}
+
+/// Another key came on a device bound on Veydan Cloud (platform-spec 9.9):
+/// while its binding is another account's, or the switch of sync is under
+/// way, no escrow names the vault of the account before; the escrow of the
+/// account the binding is recorded for is written as ever.
+#[tokio::test]
+async fn no_escrow_names_the_vault_of_the_account_before() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let db = w.b.db();
+    w.b.on(config::CLOUD_BACKEND).await;
+    let lock = veydan_lock::Lock::new(db.clone());
+    let sources = crate::escrow::Sources { lock: &lock, db, signer: &TestSigner, pq: None, api: None };
+    let params = veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 0 };
+    let switching = |e: &CloudError| e.is(crate::escrow::words::ACCOUNT_SWITCHING);
+    settings::set(db, config::VAULT_ACCOUNT_KEY, &"cd".repeat(32)).await.unwrap();
+    let refused = crate::escrow::gather(&sources, 1, params).await.expect_err("another account's vault");
+    assert!(switching(&refused), "{refused}");
+    let ours = TestSigner.pubkey().await.unwrap();
+    settings::set(db, config::VAULT_ACCOUNT_KEY, &ours).await.unwrap();
+    assert!(!crate::escrow::gather(&sources, 1, params).await.is_err_and(|e| switching(&e)), "its own");
+    settings::set(db, veydan_sync_host::switch::PENDING_KEY, r#"{"account":"x","at":1}"#).await.unwrap();
+    assert!(crate::escrow::gather(&sources, 1, params).await.is_err_and(|e| switching(&e)), "a join owed beside a binding");
+    settings::delete(db, veydan_sync_host::switch::PENDING_KEY).await.unwrap();
+    settings::set(db, veydan_sync_host::switch::SWITCH_KEY, r#"{"from":"v","account":"x","at":1}"#).await.unwrap();
+    assert!(crate::escrow::gather(&sources, 1, params).await.is_err_and(|e| switching(&e)), "a switch begun, the binding not left yet");
+    w.b.on("folder").await;
+    assert!(!crate::escrow::gather(&sources, 1, params).await.is_err_and(|e| switching(&e)), "a folder is of no account");
+    // The binding left and a join owed waits for the person (no vault in the
+    // storage, the step skipped): no vault to name, so the switch holds
+    // nothing; the escrow says what it lacks, as on any device with no vault.
+    w.b.on(config::CLOUD_BACKEND).await;
+    veydan_sync_host::join::leave(db, w.b.sync.registry()).await.unwrap();
+    settings::set(db, veydan_sync_host::switch::PENDING_KEY, r#"{"account":"x","at":1,"step":"no_vault"}"#).await.unwrap();
+    let no_vault = crate::escrow::gather(&sources, 1, params).await.expect_err("no vault");
+    assert!(no_vault.is(crate::escrow::words::NO_SYNC_VAULT), "no binding: no vault to name, not a switch: {no_vault}");
+}
+
+/// What the status of the device that re-encrypts said at one point of a
+/// pass: the stage, the step, the count, and the count of the row.
+#[derive(Debug, Clone)]
+struct Seen {
+    at: Halt,
+    stage: String,
+    step: Option<String>,
+    done: u64,
+    row: u64,
+}
+
+/// The status says what the pass does now and counts the objects as they
+/// are carried, not at the end of a round: a pass cut off in its first
+/// round said «0 of 0» for as long as the next one ran, and a total that
+/// counted again every object a round looked at grew with every round. The
+/// step goes once the pass ends (QA 2026-12-10, R4-2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_tells_each_step_and_counts_while_it_carries() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    // Blobs, which every round lists again, and more files in the logs.
+    let binding = config::load_binding(w.a.db()).await.unwrap();
+    let vmk = Vmk::from_base64(&binding.vmk_b64).unwrap();
+    let old = Engine::with_key(Box::new(LocalDir::new(w.root())), &vmk, &w.old, "device-blobs");
+    for n in 0..6 {
+        old.put_blob(format!("a blob of the old vault, {n}").as_bytes()).await.unwrap();
+    }
+    for n in 5..=9 {
+        w.b.run(&format!("INSERT INTO things (id, name) VALUES ('t-{n}', 'thing {n}')")).await;
+        w.b.sync().await;
+    }
+    w.a.sync().await;
+
+    let (handle, db) = (tokio::runtime::Handle::current(), w.a.db());
+    let seen: Mutex<Vec<Seen>> = Mutex::default();
+    let look = |at: Halt| -> bool {
+        let (status, row) = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                let c = load(db).await.unwrap();
+                (status_of(db, c.as_ref(), true).await, c.map(|c| c.done).unwrap_or(0))
+            })
+        });
+        if let Some(m) = status {
+            seen.lock().unwrap().push(Seen { at, stage: m.stage, step: m.step, done: m.done, row });
+        }
+        false
+    };
+    let status = w.start(&w.a, Some(&look)).await.unwrap();
+    assert_eq!(status.stage, stage::SWITCHED, "{status:?}");
+    let seen = seen.into_inner().unwrap();
+    let step_at = |point: Halt| {
+        seen.iter().filter(|s| s.at == point).map(|s| s.step.clone().unwrap_or_default()).collect::<Vec<_>>()
+    };
+    assert_eq!(step_at(Halt::After(2)), [step::PREPARING], "{seen:#?}");
+    assert!(step_at(Halt::After(3)).iter().all(|s| s == step::COPYING), "{seen:#?}");
+    assert!(step_at(Halt::After(4)).iter().all(|s| s == step::VERIFYING), "{seen:#?}");
+    assert_eq!(step_at(Halt::After(5)), [step::SWITCHING], "{seen:#?}");
+    // Every write of the carry is told as copying, and the count moves
+    // with them before the first round has saved anything in its row.
+    let writes: Vec<&Seen> = seen.iter().filter(|s| matches!(s.at, Halt::Write(_))).collect();
+    assert!(writes.len() > 10, "{seen:#?}");
+    assert!(writes.iter().all(|s| s.stage == stage::CARRYING && s.step.as_deref() == Some(step::COPYING)), "{seen:#?}");
+    let first: Vec<u64> = seen.iter().take_while(|s| s.at != Halt::After(3)).filter(|s| matches!(s.at, Halt::Write(_))).map(|s| s.done).collect();
+    assert!(first.windows(2).all(|p| p[0] <= p[1]), "the count never goes back: {first:?}");
+    assert!(first.last().is_some_and(|last| *last >= 8), "{first:?}");
+    assert!(seen.iter().filter(|s| matches!(s.at, Halt::Write(_))).take(first.len()).all(|s| s.row == 0), "the row waits for the end of the round");
+    // Each object once: what the old vault holds is what was carried.
+    assert_eq!(status.total, status.done, "{status:?}");
+    // The pass is over: no step is told.
+    assert_eq!(status.step, None, "{status:?}");
+    assert!(settings::get(db, STEP_KEY).await.is_none());
+}
+
+/// A pass cut off in the middle of its first round: the status counts
+/// what the book holds, though the row of the course says nothing yet.
+#[tokio::test]
+async fn a_round_cut_off_counts_what_it_carried() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    for n in 5..=9 {
+        w.b.run(&format!("INSERT INTO things (id, name) VALUES ('t-{n}', 'thing {n}')")).await;
+        w.b.sync().await;
+    }
+    w.a.sync().await;
+    let halt = |at: Halt| at == Halt::Write(6);
+    let died = w.start(&w.a, Some(&halt)).await.map_err(word).unwrap_err();
+    assert!(died.contains("halted"), "{died}");
+    let course = w.a.course().await.unwrap();
+    assert_eq!((course.stage.as_str(), course.done), (stage::CARRYING, 0));
+    let status = status_of(w.a.db(), Some(&course), true).await.unwrap();
+    // Five writes reached the book before the sixth died: the count holds
+    // them, a log by the file it was carried up to.
+    assert!(status.done >= 5 && status.step.is_none(), "{status:?}");
+}
+
+/// The start answers once the course has its row (steps 0 and 1): the
+/// carry is the background's, the server is not written yet, and no step
+/// is told between the two.
+#[tokio::test]
+async fn a_start_answers_once_the_course_has_its_row() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let sources = w.a.sources();
+    let open = w.opener(&w.a);
+    let g = Ground { sources: &sources, boxed: &w.a.boxed, open: &open, halt: None, escrow: None, store: None, refresh: None };
+    w.a.on(config::CLOUD_BACKEND).await;
+    begin_course(&g, &ready(), &every_kind).await.unwrap();
+    w.a.on("folder").await;
+    let course = w.a.course().await.unwrap();
+    assert_eq!(course.stage, stage::MADE);
+    assert!(w.catalogues().is_empty(), "nothing is written before the course goes on");
+    let status = status_of(w.a.db(), Some(&course), true).await.unwrap();
+    assert_eq!((status.stage.as_str(), status.step.as_deref()), (stage::MADE, None), "{status:?}");
+    assert_eq!(w.advance(&w.a, None).await.unwrap().stage, stage::SWITCHED);
+}
+
+/// Another device of the vault that offers the re-encryption hears that
+/// one runs on the computer: its look lists the root now and then and the
+/// status says `elsewhere`, with no button. Before, only a start or the
+/// step of the switch listed it, and Chat offered the button with `move`
+/// none (QA 2026-12-10, R4-4).
+#[tokio::test]
+async fn a_device_that_offers_the_re_encryption_hears_of_one_elsewhere() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let halt = |at: Halt| at == Halt::After(2);
+    assert!(w.start(&w.a, Some(&halt)).await.is_err(), "the course of a stands in its catalogue");
+    let db = w.b.db();
+    let raw = || Some(Box::new(LocalDir::new(w.root())) as Box<dyn Storage>);
+    // A device that offers nothing does not list the root.
+    look_elsewhere(db, false, raw).await;
+    assert!(!elsewhere_flagged(db).await);
+    look_elsewhere(db, true, raw).await;
+    assert!(elsewhere_flagged(db).await);
+    let status = status_of(db, None, true).await.unwrap();
+    assert_eq!((status.stage.as_str(), status.elsewhere), ("none", true), "{status:?}");
+    // Not oftener than every few minutes.
+    settings::delete(db, ELSEWHERE_KEY).await.unwrap();
+    look_elsewhere(db, true, raw).await;
+    assert!(!elsewhere_flagged(db).await, "listed a moment ago");
+    settings::set(db, ELSEWHERE_LOOKED_KEY, &(vault::now() - LOOK_ELSEWHERE_EVERY - 1).to_string()).await.unwrap();
+    look_elsewhere(db, true, raw).await;
+    assert!(elsewhere_flagged(db).await);
+
+    // Through the look of the status: the last answer offered the button,
+    // this one says the course runs elsewhere and offers none.
+    settings::delete(db, ELSEWHERE_KEY).await.unwrap();
+    settings::delete(db, ELSEWHERE_LOOKED_KEY).await.unwrap();
+    let mut kept = w.settle(&w.b).await;
+    assert!(kept.course.is_none(), "{kept:?}");
+    kept.remedy = Some(vault::remedy::RECREATE.into());
+    settings::set_json(db, "cloud_vault_status", &kept).await.unwrap();
+    let status = w.settle(&w.b).await;
+    assert!(status.course.as_ref().is_some_and(|m| m.elsewhere && m.stage == "none"), "{status:?}");
+    assert_eq!(status.remedy, None);
+    // What is known without a look says the same.
+    let known = vault::known_status(db).await.unwrap();
+    assert!(known.course.as_ref().is_some_and(|m| m.elsewhere), "{known:?}");
+
+    // The course of the creator ends: the flag goes at the next look.
+    w.cancel(&w.a, false).await.unwrap();
+    let status = w.settle(&w.b).await;
+    assert!(status.course.is_none(), "{status:?}");
+}
+
+/// What is known without a look: the last answer with the course read
+/// now; a course that runs here offers no start (R4-5).
+#[tokio::test]
+async fn the_known_status_reads_the_course_now() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    for n in 5..=8 {
+        w.b.run(&format!("INSERT INTO things (id, name) VALUES ('t-{n}', 'thing {n}')")).await;
+        w.b.sync().await;
+    }
+    w.a.sync().await;
+    let db = w.a.db();
+    let mut kept = w.settle(&w.a).await;
+    kept.remedy = Some(vault::remedy::RECREATE.into());
+    settings::set_json(db, "cloud_vault_status", &kept).await.unwrap();
+    assert_eq!(vault::known_status(db).await.unwrap().remedy.as_deref(), Some(vault::remedy::RECREATE));
+    let halt = |at: Halt| at == Halt::Write(3);
+    assert!(w.start(&w.a, Some(&halt)).await.is_err());
+    let known = vault::known_status(db).await.unwrap();
+    let course = known.course.clone().expect("the course");
+    assert_eq!(course.stage, stage::CARRYING, "{known:?}");
+    assert!(course.done >= 2, "what the book holds: {known:?}");
+    assert_eq!(known.remedy, None);
+}
+
+// ── RE-2: the old vault, deleted by any device of the account ──────────────
+
+/// The course of `a` switched, both devices moved to `N`, and `a` signed
+/// in with another account: its course ended `left`, its keys gone.
+async fn mover_gone(w: &World, other: &Path) -> Course {
+    assert_eq!(w.start(&w.a, None).await.unwrap().stage, stage::SWITCHED);
+    let c = w.a.course().await.unwrap();
+    w.a.sync().await;
+    w.b.sync().await;
+    w.a.sync().await;
+    assert_eq!(w.b.bound().await, c.to_id, "b moved to the vault made anew");
+    w.switch_identity(other).await;
+    let status = w.advance(&w.a, None).await.unwrap();
+    assert_eq!((status.stage.as_str(), status.ended.as_deref()), ("ended", Some(ended::LEFT)), "{status:?}");
+    c
+}
+
+/// Far past any day of a deletion.
+const LATER: u64 = u64::MAX / 2;
+
+/// RE-2 of the QA of 2026-12-10 on iOS: the device that made the vault
+/// anew signed in with another account after the switch, and the old
+/// vault stayed for good — no other device knew its key or where it lay.
+/// Now the record in `N` tells every device of the account; on its day `b`
+/// takes the course over: the last tail, the check, the deletion.
+#[tokio::test]
+async fn the_mover_switches_away_and_another_device_deletes_the_old_vault_on_its_day() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let other = tempfile::tempdir().unwrap();
+    let c = mover_gone(&w, other.path()).await;
+    // Before its day: told, nothing taken.
+    assert!(!w.take_over(&w.b, vault::now()).await.unwrap());
+    assert!(w.b.course().await.is_none());
+    let status = w.settle(&w.b).await;
+    let shown = status.course.clone().expect("the old vault is told");
+    assert_eq!(shown.stage, stage::SWITCHED, "{status:?}");
+    assert!(shown.delete_at.is_some_and(|at| at >= c.started_at), "{status:?}");
+    assert!(status.old_left, "{status:?}");
+    assert!(!w.old_objects().is_empty(), "the old vault waits for its day");
+    // On its day: taken over and deleted.
+    assert!(w.take_over(&w.b, LATER).await.unwrap(), "the course is taken over");
+    let taken = w.b.course().await.unwrap();
+    assert_eq!((taken.from_id.as_str(), taken.to_id.as_str()), (c.from_id.as_str(), c.to_id.as_str()));
+    w.day_of_deletion(&w.b).await;
+    let status = w.advance(&w.b, None).await.unwrap();
+    assert_eq!(status.stage, "done", "{status:?}");
+    assert!(w.b.course().await.is_none());
+    assert!(w.old_objects().is_empty(), "the old vault is gone: {:?}", w.old_objects().keys().collect::<Vec<_>>());
+    let old = w.bound_engine(&w.b).await.read_old().await.unwrap().unwrap();
+    assert!(old.deleted() && old.key.is_none(), "{old:?}");
+    assert_eq!(w.in_the_vault(&w.b).await.len(), 4, "every record is in the vault made anew");
+    // Every device of the account says it is gone.
+    let status = w.settle(&w.b).await;
+    assert_eq!(status.course.as_ref().map(|m| m.stage.as_str()), Some(DELETED), "{status:?}");
+    assert!(!status.old_left);
+}
+
+/// RE-2: two devices on the day of the deletion. The one that claims it
+/// deletes; the other stands aside and, once the record says it is done,
+/// forgets its course: each object of the old vault is deleted once.
+#[tokio::test]
+async fn two_devices_at_once_delete_the_old_vault_once() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    assert_eq!(w.start(&w.a, None).await.unwrap().stage, stage::SWITCHED);
+    let c = w.a.course().await.unwrap();
+    w.a.sync().await;
+    w.b.sync().await;
+    w.a.sync().await;
+    // The creator is still there; `b` comes to the day as well.
+    w.day_of_deletion(&w.a).await;
+    assert!(w.take_over(&w.b, LATER).await.unwrap());
+    w.day_of_deletion(&w.b).await;
+    // `b` claims the deletion and is cut after its tail, before the check.
+    let halt = |at: Halt| at == Halt::After(8);
+    assert!(w.advance(&w.b, Some(&halt)).await.is_err());
+    let olds = w.old_objects();
+    let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = deletes.clone();
+    let names: std::collections::BTreeSet<String> = olds.keys().cloned().collect();
+    *w.before.lock().unwrap() = Some(Arc::new(move |method: &str, key: &str| {
+        if method == "DELETE" && names.contains(key) {
+            seen.lock().unwrap().push(key.to_string());
+        }
+    }));
+    // The creator stands aside while the claim of `b` stands.
+    w.advance(&w.a, None).await.unwrap();
+    assert_eq!(w.old_objects(), olds, "nothing of the old vault goes by the creator");
+    assert_eq!(w.a.course().await.unwrap().stage, stage::SWITCHED);
+    // `b` deletes: its next tail is due on the day again.
+    w.day_of_deletion(&w.b).await;
+    assert_eq!(w.advance(&w.b, None).await.unwrap().stage, "done");
+    assert!(w.old_objects().is_empty());
+    // The creator hears it is done and forgets its course.
+    w.advance(&w.a, None).await.unwrap();
+    assert!(w.a.course().await.is_none());
+    let mut once = deletes.lock().unwrap().clone();
+    let all = once.len();
+    once.dedup();
+    assert_eq!((all, once.len()), (olds.len(), olds.len()), "each object deleted once: {once:?}");
+    let status = w.settle(&w.a).await;
+    assert_eq!(status.course.as_ref().map(|m| m.stage.as_str()), Some(DELETED), "{status:?}");
+    assert_eq!(w.root_names().await, c.catalogue);
+}
+
+/// RE-2: a deletion cut off goes on. `b` began to delete and the
+/// connection was cut; its claim was not renewed within the lease. The
+/// creator comes back with the same key: its card says the old copy is
+/// deleted by the devices of the account on its day, not that it stays;
+/// it takes the deletion over and deletes what is left, with no check of
+/// a vault cut short. `b` then forgets its course.
+#[tokio::test]
+async fn a_deletion_cut_off_is_finished_by_another_device() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let other = tempfile::tempdir().unwrap();
+    let c = mover_gone(&w, other.path()).await;
+    // The same key back on `a`: the course is not its own any more, the
+    // old vault is told as the devices of the account delete it.
+    w.a.who.other.store(false, Ordering::SeqCst);
+    assert!(!w.take_over(&w.a, vault::now()).await.unwrap());
+    let status = w.settle(&w.a).await;
+    let shown = status.course.clone().expect("the old vault is told");
+    assert_eq!((shown.stage.as_str(), shown.ended.as_deref()), (stage::SWITCHED, None), "{status:?}");
+    assert!(shown.delete_at.is_some(), "{status:?}");
+    // `b` begins to delete on its day and is cut after one object.
+    assert!(w.take_over(&w.b, LATER).await.unwrap());
+    w.day_of_deletion(&w.b).await;
+    let (wall, count) = (w.wall.clone(), Arc::new(Mutex::new(0u32)));
+    *w.before.lock().unwrap() = Some(Arc::new(move |method: &str, key: &str| {
+        if method == "DELETE" && key.starts_with("devices/") {
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            if *count == 2 {
+                *wall.lock().unwrap() = Some("cut");
+            }
+        }
+    }));
+    let status = w.advance(&w.b, None).await.unwrap();
+    assert_eq!((status.stage.as_str(), status.paused.as_deref()), (stage::DELETING, Some(paused::OFFLINE)), "{status:?}");
+    *w.before.lock().unwrap() = None;
+    *w.wall.lock().unwrap() = None;
+    assert!(!w.old_objects().is_empty(), "cut short");
+    // The claim of `b` stands: `a` takes nothing.
+    assert!(!w.take_over(&w.a, LATER).await.unwrap());
+    // Not renewed within its lease: `a` takes the deletion over.
+    let device = config::device_id(w.b.db()).await.unwrap();
+    assert!(w.bound_engine(&w.b).await.claim_old(&device, 1, old::CLAIM_LEASE).await.unwrap());
+    assert!(w.take_over(&w.a, LATER).await.unwrap());
+    assert_eq!(w.a.course().await.unwrap().stage, stage::DELETING, "goes on deleting");
+    assert_eq!(w.advance(&w.a, None).await.unwrap().stage, "done");
+    assert!(w.old_objects().is_empty(), "{:?}", w.old_objects().keys().collect::<Vec<_>>());
+    // `b` hears it is done.
+    assert_eq!(w.advance(&w.b, None).await.unwrap().stage, "done");
+    assert!(w.b.course().await.is_none());
+    assert_eq!(w.in_the_vault(&w.a).await.len(), 4);
+    assert_eq!(w.root_names().await, c.catalogue);
 }

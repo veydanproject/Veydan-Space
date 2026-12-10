@@ -964,10 +964,16 @@ pub async fn messenger_identity_create(
     Box::pin(async move {
         backup_password(&password)?;
         let rt = messenger.runtime()?;
-        let created = rt.identity().create(&password).await.map_err(map_err)?;
+        // Protected from its first moment (F1 of the QA of 2026-12-10,
+        // pq-plan D38): the backup shown at the first start is the key
+        // backup v2 that carries the secret.
+        let created = rt.identity_create(&password).await.map_err(map_err)?;
         if rt.refresh_signer().await.map_err(map_err)? {
             messenger.signer_changed();
         }
+        // A sync bound to the vault of another account switches at once
+        // (platform-spec 9.9).
+        veydan_sync_host::switch::identity_changed(&messenger.app);
         Ok(created)
     })
     .await
@@ -1001,6 +1007,9 @@ pub async fn messenger_identity_import(
         if signer {
             messenger.signer_changed();
         }
+        // A sync bound to the vault of another account switches at once
+        // (platform-spec 9.9).
+        veydan_sync_host::switch::identity_changed(&messenger.app);
         Ok(identity)
     })
     .await
@@ -1047,11 +1056,28 @@ pub async fn messenger_identity_export(
 }
 
 #[tauri::command]
-pub async fn messenger_identity_delete(messenger: tauri::State<'_, MessengerState>) -> CmdResult<()> {
+pub async fn messenger_identity_delete(
+    force: Option<bool>,
+    messenger: tauri::State<'_, MessengerState>,
+) -> CmdResult<()> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         let rt = messenger.runtime()?;
+        // What was changed here reaches the vault of the account while its
+        // key is still here; a sync that cannot finish is told
+        // (`sync_account_unsynced`) and the person chooses: wait, or remove
+        // with `force` (platform-spec 9.9).
+        if !force.unwrap_or(false) {
+            veydan_sync_host::switch::final_sync(&messenger.app).await?;
+        }
+        let leaving = rt.identity().get().await.ok().flatten().map(|id| id.pubkey.as_hex().to_string());
         drop_identity(&rt).await?;
+        // The device remembers whose key left it: another key that comes
+        // takes the data of this account from the device, whatever the
+        // storage answers; this key coming back finds it (platform-spec 9.9).
+        if let Some(account) = leaving {
+            veydan_sync_host::switch::key_left(&messenger.app, &account).await;
+        }
         messenger.signer_changed();
         Ok(())
     })

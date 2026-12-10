@@ -12,7 +12,7 @@
   first screen of the messenger (/cloud/restore).
 -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import Actions from '$lib/cloud/Actions.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
@@ -23,46 +23,43 @@
   import RestoreSecret from '$lib/cloud/RestoreSecret.svelte';
   import { sentenceKey } from '$lib/cloud/vaultWords';
   import { holdArchiveGate } from '$lib/core/ui/archiveGate';
-  import { emptySecretState, restoreSecretOf } from '$lib/cloud/restoreSecret';
-  import {
-    asCloudError,
-    cloudApi,
-    NO_SECRET,
-    RESTORE_EVENT,
-    VAULT_UNREACHABLE,
-    type CloudError,
-    type CloudRestored,
-    type CloudRestorePhase,
-  } from '$lib/cloud/api';
+  import { restoreSecretOf } from '$lib/cloud/restoreSecret';
+  import { wordsRestore as flow } from '$lib/cloud/restoreFlow.svelte';
+  import { storageWaits } from '$lib/cloud/link.svelte';
+  import { OFFLINE_CODES, RESTORE_EVENT, VAULT_UNREACHABLE, type CloudError, type CloudRestorePhase } from '$lib/cloud/api';
 
-  let words = $state('');
-  /** The account has a lock: its secret is asked (after the look at the copy). */
-  let needsSecret = $state(false);
-  let secret = $state(emptySecretState());
-  let busy = $state(false);
-  let phase = $state<CloudRestorePhase | null>(null);
-  let error = $state('');
-  /** The last refusal was `vault_unreachable`: the restore without the storage is offered. */
-  let vaultAway = $state(false);
-  let restored = $state<CloudRestored | null>(null);
-
-  const wordsOk = $derived(looksLikeWords(words));
-  const wordCount = $derived(words.trim().split(/\s+/).filter(Boolean).length);
-  const typed = $derived(restoreSecretOf(secret));
-  const ready = $derived(wordsOk && (!needsSecret || typed !== null));
+  const wordsOk = $derived(looksLikeWords(flow.words));
+  const wordCount = $derived(flow.words.trim().split(/\s+/).filter(Boolean).length);
+  const typed = $derived(restoreSecretOf(flow.secret));
+  const ready = $derived(wordsOk && (!flow.needsSecret || typed !== null));
+  const error = $derived(flow.refusal ? refusalText(flow.refusal, (key) => $t(key)) : '');
+  /** The notes and passwords of this product wait for the storage: said on the done page, only where it is so. */
+  let waits = $state(false);
+  $effect(() => {
+    const restored = flow.restored;
+    waits = false;
+    if (!restored || restored.vault_absent) return;
+    let live = true;
+    void storageWaits(restored.vault_joined).then((w) => { if (live) waits = w; });
+    return () => { live = false; };
+  });
 
   onMount(() => {
     let stop: (() => void) | null = null;
     void (async () => {
       if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
       const { listen } = await import('@tauri-apps/api/event');
-      stop = await listen<{ phase: CloudRestorePhase }>(RESTORE_EVENT, (e) => (phase = e.payload.phase));
+      stop = await listen<{ phase: CloudRestorePhase }>(RESTORE_EVENT, (e) => (flow.phase = e.payload.phase));
     })();
     return () => stop?.();
   });
 
-  /** The words of a refusal of the restore, by its code. */
+  // The lock that closes for a moment during a restore takes the screen away: the restore waits for it here.
+  onDestroy(() => flow.left(appLock.gated));
+
+  /** The words of a refusal of the restore, by its code: never the developer's text or the addresses of servers. */
   function refusalText(e: CloudError, tr: (key: TranslationKey) => string): string {
+    if (OFFLINE_CODES.includes(e.code)) return tr('cloud_err_no_host');
     switch (e.code) {
       case 'not_found':
         return tr('cloud_restore_not_found');
@@ -74,8 +71,11 @@
         return tr('cloud_restore_identity_exists');
       case 'not_clean':
         return tr('cloud_restore_not_clean');
+      // The lock of the account whose key was removed here goes with it only while it is open (C-1).
+      case 'locked':
+        return tr('cloud_err_locked');
       case VAULT_UNREACHABLE:
-        return e.message ? `${tr('cloud_vault_unreachable')} (${e.message})` : tr('cloud_vault_unreachable');
+        return tr('cloud_vault_unreachable');
       case 'wrong_password':
         return tr('cloud_restore_wrong_old');
       case 'lock_secret_needed':
@@ -89,75 +89,18 @@
   }
 
   const phaseKey = (p: CloudRestorePhase) => `cloud_restore_phase_${p}` as const;
-
-  /**
-   * «Далее» / «Восстановить»: the words alone first — the copy is read and
-   * says whether the account has a lock; without one the restore goes on
-   * at once, with one its secret is asked. Then the restore.
-   */
-  async function next(withoutVault = false) {
-    error = '';
-    vaultAway = false;
-    if (!needsSecret) {
-      busy = true;
-      phase = 'reading';
-      try {
-        needsSecret = (await cloudApi.restorePeek(words.trim())).lock;
-      } catch (e) {
-        fail(e);
-        return;
-      } finally {
-        busy = false;
-      }
-      phase = null;
-      if (needsSecret) return;
-    }
-    await restore(withoutVault);
-  }
-
-  async function restore(withoutVault: boolean) {
-    const given = needsSecret ? typed : NO_SECRET;
-    if (!given) return;
-    busy = true;
-    phase = 'reading';
-    try {
-      restored = await cloudApi.restoreWithWords(words.trim(), given, withoutVault);
-      words = '';
-      secret = emptySecretState();
-      await appLock.refresh();
-    } catch (e) {
-      fail(e);
-    } finally {
-      busy = false;
-    }
-  }
-
-  function fail(e: unknown) {
-    const refusal = asCloudError(e);
-    vaultAway = refusal.code === VAULT_UNREACHABLE;
-    // The copy fell behind a change of the lock: the secret is asked now.
-    if (refusal.code === 'lock_secret_needed') needsSecret = true;
-    error = refusalText(refusal, (key) => $t(key));
-    phase = null;
-  }
-
-  /** Back to the words: what was typed of the secret goes. */
-  function back() {
-    needsSecret = false;
-    secret = emptySecretState();
-    error = '';
-    vaultAway = false;
-  }
 </script>
 
-{#if restored}
+{#if flow.restored}
+  {@const restored = flow.restored}
   <StateView tone="ok" title={$t('cloud_restore_done')}>
     <p>
       {#if restored.lock === 'kept'}{$t('cloud_restore_lock_kept')}{:else if restored.lock === 'opened'}{$t('cloud_restore_lock_opened')}{:else if restored.lock === 'reinstalled'}{$t('cloud_restore_lock_reinstalled')}{:else}{$t('cloud_restore_lock_none')}{/if}
     </p>
     {#snippet actions()}
-      {#if restored && !restored.vault_joined}<p>{$t('cloud_link_done_vault')}</p>{/if}
-      {#if restored?.escrow_refreshed === false}
+      {#if restored.vault_absent}<p>{$t('cloud_w_vault_absent')}</p>
+      {:else if waits}<p>{$t('cloud_link_done_vault')}</p>{/if}
+      {#if restored.escrow_refreshed === false}
         <Notice tone="warn" role="alert">{$t('cloud_restore_escrow_stale')}</Notice>
       {/if}
       <!-- The chats come back from the archive: the first screen of the messenger waits for the newest months, from the moment it opens. -->
@@ -174,25 +117,25 @@
       <label for="cloud-restore-words">{$t('cloud_restore_words_label')}</label>
       <span class="count" class:ok={wordsOk}>{$t('cloud_restore_words_count', { n: String(wordCount) })}</span>
     </div>
-    <textarea id="cloud-restore-words" class="mono" rows="3" bind:value={words} spellcheck="false" autocapitalize="off" autocomplete="off" disabled={busy || needsSecret}></textarea>
+    <textarea id="cloud-restore-words" class="mono" rows="3" bind:value={flow.words} spellcheck="false" autocapitalize="off" autocomplete="off" disabled={flow.busy || flow.needsSecret}></textarea>
   </div>
-  {#if needsSecret}
-    <RestoreSecret bind:state={secret} disabled={busy} />
+  {#if flow.needsSecret}
+    <RestoreSecret bind:state={flow.secret} disabled={flow.busy} />
   {/if}
-  {#if busy && phase}
-    <p class="wait"><span class="spinner" aria-hidden="true"></span>{$t(phaseKey(phase))}</p>
+  {#if flow.busy && flow.phase}
+    <p class="wait"><span class="spinner" aria-hidden="true"></span>{$t(phaseKey(flow.phase))}</p>
   {/if}
   {#if error}<Notice tone="danger">{error}</Notice>{/if}
   <Actions>
-    {#if needsSecret}
-      <button class="btn btn-ghost" type="button" disabled={busy} onclick={back}>{$t('common_back')}</button>
+    {#if flow.needsSecret}
+      <button class="btn btn-ghost" type="button" disabled={flow.busy} onclick={() => flow.back()}>{$t('common_back')}</button>
     {:else}
       <a class="btn btn-ghost" href="/messenger">{$t('common_back')}</a>
     {/if}
-    {#if vaultAway}
-      <button class="btn btn-ghost" type="button" disabled={busy || !ready} onclick={() => next(true)}>{$t('cloud_vault_skip')}</button>
+    {#if flow.vaultAway}
+      <button class="btn btn-ghost" type="button" disabled={flow.busy || !ready} onclick={() => flow.next(true)}>{$t('cloud_vault_skip')}</button>
     {/if}
-    <button class="btn btn-primary" type="button" disabled={busy || !ready} onclick={() => next()}>{needsSecret ? $t('common_restore') : $t('cloud_restore_next')}</button>
+    <button class="btn btn-primary" type="button" disabled={flow.busy || !ready} onclick={() => flow.next()}>{flow.needsSecret ? $t('common_restore') : $t('cloud_restore_next')}</button>
   </Actions>
 {/if}
 

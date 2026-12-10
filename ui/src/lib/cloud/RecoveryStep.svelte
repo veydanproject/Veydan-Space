@@ -19,17 +19,18 @@
   import { onMount } from 'svelte';
   import Icon from '$lib/core/Icon.svelte';
   import { t, locale } from '$lib/core/i18n';
-  import { joinErrorKey } from '$lib/core/join-error';
   import { appLock } from '$lib/core/lock/store.svelte';
   import RecoveryKeyCard from '$lib/core/lock/RecoveryKeyCard.svelte';
   import type { OnboardingStepProps } from '$lib/core/module';
   import { SYNC_HREF } from '$lib/core/onboarding/setup';
-  import { asCloudError, cloudApi, type CloudRecoveryKeyStatus } from '$lib/cloud/api';
+  import { cloudApi } from '$lib/cloud/api';
   import { dateOf } from '$lib/cloud/account';
   import { ensureAccount } from '$lib/cloud/ensure';
-  import { noteStale } from '$lib/cloud/social.svelte';
-  import { confirmedWay, issueWords, peopleSilent, recoveryRefusal, waitingLine, wordsAgain, wordsFinal } from '$lib/cloud/recoveryKey';
-  import { connectCloudVault, loadVaultState, type VaultState } from '$lib/cloud/vault';
+  import { peopleSilent, waitingLine, wordsHereLine } from '$lib/cloud/recoveryKey';
+  import { wordsRestore } from '$lib/cloud/restoreFlow.svelte';
+  import { WordsFlow } from '$lib/cloud/wordsFlow.svelte';
+  import { JoinFirst } from '$lib/cloud/joinFirst.svelte';
+  import { CONFIRM_THIS_HREF } from '$lib/core/sync/devices';
   import Notice from '$lib/core/ui/Notice.svelte';
 
   let { next, detour }: OnboardingStepProps = $props();
@@ -37,27 +38,25 @@
   let ready = $state(false);
   /** The free plan is still being activated: the step waits for the account. */
   let activating = $state(false);
-  let status = $state<CloudRecoveryKeyStatus | null>(null);
-  let plan = $state<string | null>(null);
-  /** The vault of sync of this device, as the copy for recovery needs it. */
-  let vault = $state<VaultState>('joined');
-  let secret = $state('');
-  let busy = $state(false);
-  /** The storage does not know a new account yet: the step waits for it and says so. */
-  let preparing = $state(false);
-  let error = $state('');
-  let words = $state<string | null>(null);
-  /** Names the words of the card: «Done» confirms these alone. */
-  let token = $state<string | null>(null);
-  /** The call was refused as «issued on another device»: the form says so and its button is «Issue anew», the person's word the next call carries. */
-  let anew = $state(false);
+  /** The words, issued and put in force here (the flow the mandatory screen of the protection shares). */
+  const flow = new WordsFlow();
+  /** The vault of the account is there and this device is not in it: it joins first (F9). */
+  const first = new JoinFirst();
+  /**
+   * The three words were checked and the words are being put in force (seconds: the escrow, the old words, the lock):
+   * the card gives way to a line that says so, as on the screen of the protection, and the wizard goes on once they
+   * are (QA 2026-12-10 round 3, F18b: the card stood still with its «Done» for about seven seconds).
+   */
+  let saving = $state(false);
 
   const lockOn = $derived(appLock.status.enabled);
+  const status = $derived(flow.status);
   const issued = $derived(status?.issued === true);
-  /** Words the person confirmed that are not in force yet: the app finishes by itself (`wait`), or it needs the person (`retry`, `anew`). None: `null`. */
-  const way = $derived(confirmedWay(status, Date.now() / 1000));
-  /** They took the place of the others in the storage: nothing is given up from here. */
-  const final = $derived(wordsFinal(status));
+  const vault = $derived(flow.vault);
+  const way = $derived(flow.way);
+  const final = $derived(flow.final);
+  /** What is said of words in force here: issued here (the date), or the ones a restore of this run came by (N3). */
+  const here = $derived(wordsHereLine(status, wordsRestore.restoredHere));
 
   onMount(async () => {
     try {
@@ -72,8 +71,9 @@
         activating = false;
         if (!cloud.account) return next();
       }
-      plan = cloud.account.plan;
-      [status, vault] = await Promise.all([cloudApi.recoveryStatus(), loadVaultState()]);
+      flow.plan = cloud.account.plan;
+      await flow.load();
+      await first.look(flow.vault);
       await appLock.refresh();
       ready = true;
     } catch {
@@ -82,80 +82,22 @@
     }
   });
 
-  async function issue() {
-    if (busy) return;
-    busy = true;
-    error = '';
-    try {
-      if (vault === 'none') {
-        await connectCloudVault(plan, { onWait: () => (preparing = true) });
-        vault = 'joined';
-        preparing = false;
-      }
-      if (way === 'anew') {
-        // Words confirmed that cannot be put in force beside what the storage holds of another device: given up, and issued anew on the person's word.
-        await cloudApi.recoveryKeyCancel(null);
-        status = await cloudApi.recoveryStatus();
-        anew = true;
-      }
-      // Words that wait are asked for by their token: a form that is behind the app never gets other words in their place.
-      const again = wordsAgain(status);
-      const result = await issueWords('setup', lockOn ? secret : null, anew, again).catch(async (e) => {
-        if (!again || asCloudError(e).code !== 'reissue_not_prepared') throw e;
-        // They wait no more (put in force meanwhile, or given up): the form says how the words stand now.
-        status = await cloudApi.recoveryStatus();
-        return null;
-      });
-      if (!result) {
-        secret = '';
-        return;
-      }
-      if ('anew' in result) {
-        anew = true;
-        error = recoveryRefusal(result.anew, (key) => $t(key));
-        return;
-      }
-      words = result.shown.words;
-      token = result.shown.token;
-      noteStale(result.shown.trustees_stale, (key) => $t(key));
-      anew = false;
-      secret = '';
-    } catch (e) {
-      // The vault of the account was not joined: the words of the settings of sync.
-      const joinKey = joinErrorKey(e);
-      error = joinKey ? $t(joinKey) : recoveryRefusal(asCloudError(e), (key) => $t(key));
-    } finally {
-      busy = false;
-      preparing = false;
-    }
-  }
-
   /**
-   * «Done» of the card: the words are written down and checked. Only now they are in force
-   * (`cloud_recovery_key_confirm`, for the words of this card alone); a refusal leaves the card,
-   * and «Later» lets the wizard go on — the words wait and are shown again on the page «Account».
-   * Words that are not the ones waiting any more, or a lock that changed since they were shown:
-   * back to the form, which shows what waits again. A confirmation that could not end yet stays
-   * the person's word: the form says how the words stand, as the page «Account» does.
+   * «Done» of the card: the words are written down and checked, and in force now (`WordsFlow.confirmWords`):
+   * the wizard goes on. A refusal leaves the card, and «Later» lets the wizard go on — the words wait
+   * and are shown again on the page «Account».
    */
   async function confirm() {
-    if (busy || !token) return;
-    busy = true;
-    error = '';
-    try {
-      noteStale((await cloudApi.recoveryKeyConfirm(token))?.trustees_stale, (key) => $t(key));
-      next();
-    } catch (e) {
-      const refusal = asCloudError(e);
-      status = await cloudApi.recoveryStatus().catch(() => status);
-      if (refusal.code === 'reissue_secret_needed' || refusal.code === 'reissue_not_prepared' || status?.words_confirmed || status?.words_prepared === false) {
-        words = null;
-        token = null;
-      }
-      error = refusal.code === 'reissue_secret_needed' || status?.words_confirmed ? '' : recoveryRefusal(refusal, (key) => $t(key));
-    } finally {
-      busy = false;
-    }
+    if (saving) return;
+    saving = true;
+    // In force: the wizard goes on, the line stays until it does. Refused: the card comes back with its words.
+    if (await flow.confirmWords()) next();
+    else saving = false;
+  }
+
+  /** «Connect this device»: into the vault of the account, then the words are offered as on any device in it. */
+  async function join() {
+    if (await first.join(flow.plan, (key) => $t(key))) flow.vault = 'joined';
   }
 </script>
 
@@ -164,29 +106,51 @@
     <span class="spinner" aria-hidden="true"></span>
     {#if activating}<p class="ob-text activating">{$t('cloud_activating')}</p>{/if}
   </div>
-{:else if words}
-  <div class="ob-main">
-    <RecoveryKeyCard code={words} ondone={confirm} />
-    {#if error}<p class="ob-error" role="alert">{error}</p>{/if}
+{:else if saving}
+  <div class="ob-main center" role="status">
+    <span class="spinner" aria-hidden="true"></span>
+    <p class="ob-text activating">{$t('cloud_pq_words_saving')}</p>
   </div>
-  {#if error}
+{:else if flow.words}
+  <div class="ob-main">
+    <RecoveryKeyCard code={flow.words} ondone={confirm} />
+    {#if flow.error}<p class="ob-error" role="alert">{flow.error}</p>{/if}
+  </div>
+  {#if flow.error}
     <div class="ob-foot">
-      <button type="button" class="ob-skip" disabled={busy} onclick={next}>{$t('common_later')}</button>
+      <button type="button" class="ob-skip" disabled={flow.busy} onclick={next}>{$t('common_later')}</button>
     </div>
   {/if}
 {:else if issued}
   <div class="ob-main">
     <span class="ob-tile"><Icon name="check" size={28} /></span>
     <h1 class="ob-title">{$t('cloud_recovery_key')}</h1>
-    <p class="ob-text">
-      {status?.escrow_written_at ? $t('cloud_recovery_issued', { date: dateOf(status.escrow_written_at, $locale) }) : $t('cloud_recovery_already')}
-    </p>
+    <p class="ob-text">{here.date ? $t(here.key, { date: dateOf(here.date, $locale) }) : $t(here.key)}</p>
   </div>
   <div class="ob-foot">
     <button type="button" class="btn btn-primary" onclick={next}>{$t('common_done')}</button>
   </div>
+{:else if first.needed}
+  <!-- The vault of the account is there: this device joins it before any words; one to be confirmed is confirmed first (F9). -->
+  <div class="ob-main">
+    <span class="ob-tile"><Icon name="key" size={28} /></span>
+    <h1 class="ob-title">{$t('cloud_setup_words')}</h1>
+    <p class="ob-text">{$t('cloud_recovery_how_text')}</p>
+    <Notice tone="info">{$t('cloud_recovery_vault_found')}</Notice>
+    {#if first.busy}<p class="ob-wait wait" role="status"><span class="spinner" aria-hidden="true"></span>{$t('ob_sync_preparing')}</p>{/if}
+    {#if first.error}<p class="ob-error" role="alert">{first.error}</p>{/if}
+  </div>
+  <div class="ob-foot">
+    {#if first.unconfirmed}
+      <button type="button" class="btn btn-primary" onclick={() => detour(CONFIRM_THIS_HREF)}>{$t('cloud_link_confirm_title')}</button>
+    {:else}
+      <button type="button" class="btn btn-primary" disabled={first.busy} onclick={join}>{$t('ob_sync_connect')}</button>
+    {/if}
+    <button type="button" class="ob-skip" disabled={first.busy} onclick={next}>{$t('common_later')}</button>
+  </div>
 {:else}
-  <form class="ob-main" id="cloud-ob-recovery" onsubmit={(e) => { e.preventDefault(); void issue(); }}>
+  <!-- A vault locked the old way is the person's to accept here (QA 2026-12-10, D1): «It's my vault — connect», then the words. -->
+  <form class="ob-main" id="cloud-ob-recovery" onsubmit={(e) => { e.preventDefault(); void (flow.downgraded ? flow.accept() : flow.issue('setup')); }}>
     <span class="ob-tile"><Icon name="key" size={28} /></span>
     <h1 class="ob-title">{$t('cloud_setup_words')}</h1>
     <p class="ob-text">{$t('cloud_recovery_how_text')}</p>
@@ -198,22 +162,25 @@
     {#if lockOn && vault !== 'own'}
       <label class="field">
         <span>{$t('cloud_recovery_lock_secret')}</span>
-        <input type="password" bind:value={secret} autocomplete="current-password" disabled={busy} />
+        <input type="password" bind:value={flow.secret} autocomplete="current-password" disabled={flow.busy} />
       </label>
     {/if}
-    {#if preparing}<p class="ob-wait wait" role="status"><span class="spinner" aria-hidden="true"></span>{$t('ob_sync_preparing')}</p>{/if}
+    {#if flow.preparing}<p class="ob-wait wait" role="status"><span class="spinner" aria-hidden="true"></span>{$t('ob_sync_preparing')}</p>{/if}
     <!-- Words confirmed that are not in force yet: whether the app finishes by itself or the person is needed, as on the page «Account». -->
     {#if way}<Notice tone={way === 'wait' ? 'info' : way === 'unsettled' ? 'warn' : 'danger'}>{$t(waitingLine(way, final, peopleSilent(status), status?.words_confirmed_stuck ?? null))}</Notice>{/if}
-    {#if error}<p class="ob-error" role="alert">{error}</p>{/if}
-    {#if anew}<Notice tone="warn">{$t('cloud_recovery_elsewhere_hint')}</Notice>{/if}
+    {#if flow.downgraded}
+      <Notice tone="info">{flow.error}</Notice>
+      <Notice tone="info">{$t('settings_sync_accept_v1_hint')}</Notice>
+    {:else if flow.error}<p class="ob-error" role="alert">{flow.error}</p>{/if}
+    {#if flow.anew}<Notice tone="warn">{$t('cloud_recovery_elsewhere_hint')}</Notice>{/if}
   </form>
   <div class="ob-foot">
     {#if vault === 'own'}
       <button type="button" class="btn btn-primary" onclick={() => detour(SYNC_HREF)}>{$t('ob_sync_setup')}</button>
     {:else}
-      <button type="submit" form="cloud-ob-recovery" class="btn btn-primary" disabled={busy || way === 'unsettled' || (lockOn && !secret)}>{anew || way === 'anew' ? $t('cloud_recovery_elsewhere_anew') : $t('cloud_recovery_show_words')}</button>
+      <button type="submit" form="cloud-ob-recovery" class="btn btn-primary" disabled={flow.busy || way === 'unsettled' || (lockOn && !flow.secret)}>{flow.downgraded ? $t('settings_sync_accept_v1') : flow.anew || way === 'anew' ? $t('cloud_recovery_elsewhere_anew') : $t('cloud_recovery_show_words')}</button>
     {/if}
-    <button type="button" class="ob-skip" disabled={busy} onclick={next}>{$t('common_later')}</button>
+    <button type="button" class="ob-skip" disabled={flow.busy} onclick={next}>{$t('common_later')}</button>
   </div>
 {/if}
 

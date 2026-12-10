@@ -60,22 +60,15 @@ async fn connect(ea: &Engine, eb: &Engine) -> (Side, Side, Dtls, Dtls) {
     (sa, sb, da, db)
 }
 
-/// What the DTLS of `side` agreed on. The state of the connection and the
-/// stats of its transport come by two ways of libwebrtc: the end that sees
-/// itself connected may not yet have the TLS version in the stats of its
-/// transport (`Session::dtls` is `None` until then; the answerer under a
-/// loaded CI host, 2026-12-09). Asked again until it is there, `WAIT` at most.
+/// What the DTLS of `side` agreed on, known the moment it is connected: the
+/// bridge records it before it tells the connection `connected`
+/// (vendor/webrtc-sys/PATCH.md, section 5). It once read the transport too
+/// early and never again, and the end stayed unknown for the whole call
+/// (the answerer, in the PR Gate on 2026-12-09 and in 4 of 60 tests on
+/// arm64): asked once, no second chance.
 async fn dtls_of(side: &Side, name: &str) -> Dtls {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        if let Some(dtls) = side.session.dtls().await.unwrap_or_else(|e| panic!("stats {name}: {e}")) {
-            return dtls;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("the DTLS of {name} is not known {WAIT:?} after it connected");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let dtls = side.session.dtls().await.unwrap_or_else(|e| panic!("stats {name}: {e}"));
+    dtls.unwrap_or_else(|| panic!("the DTLS of {name} is not known once it is connected"))
 }
 
 /// The tone crosses both ways, so the keys of the handshake are those

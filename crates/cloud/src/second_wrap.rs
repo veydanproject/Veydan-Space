@@ -133,6 +133,19 @@ pub(crate) async fn own(boxed: &dyn LockBox, npub: &str, address: &str) -> Resul
     save_json(boxed, KEY_HOLDER, &holder).await
 }
 
+/// Whose the Recovery Key at `address` is, when the box says so
+/// ([`Holder`]): the identity, hex. `None`: the box names no owner of a
+/// key at that address (a key from before the record, or none).
+pub(crate) async fn holder_of(boxed: &dyn LockBox, address: &str) -> Result<Option<String>, CloudError> {
+    Ok(load_json::<Holder>(boxed, KEY_HOLDER).await?.filter(|h| h.address == address).map(|h| h.npub))
+}
+
+/// Whose the Recovery Key in the box is ([`Holder`]), whatever its
+/// address: the identity, hex.
+pub(crate) async fn holder(boxed: &dyn LockBox) -> Result<Option<String>, CloudError> {
+    Ok(load_json::<Holder>(boxed, KEY_HOLDER).await?.map(|h| h.npub))
+}
+
 /// What the passes of this module keep in memory for the status: one
 /// pass at a time ([`settle`], [`follow`]), and why the last put-back
 /// stopped at the account ([`lock_words`]).

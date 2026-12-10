@@ -27,6 +27,8 @@
   let words = $state('');
   let token = $state('');
   let busy = $state(false);
+  /** The three words were checked and the words are being put in force: the card gives way to a line (F18b). */
+  let saving = $state(false);
   let error = $state('');
   /** The refusal that only the person's word gets past (the words stand on another device). */
   let elsewhere = $state<CloudError | null>(null);
@@ -58,6 +60,7 @@
   async function confirm() {
     if (busy) return;
     busy = true;
+    saving = true;
     error = '';
     try {
       noteStale((await cloudApi.recoveryKeyConfirm(token))?.trustees_stale, (key) => $t(key));
@@ -70,6 +73,7 @@
       step = 'explain';
     } finally {
       busy = false;
+      saving = false;
     }
   }
 
@@ -84,7 +88,10 @@
   }
 </script>
 
-{#if step === 'words'}
+{#if step === 'words' && saving}
+  <!-- Checked: the card goes at once, and the words are said to be put in force until that ends (F18b). -->
+  <Notice tone="info" wait>{$t('cloud_pq_words_saving')}</Notice>
+{:else if step === 'words'}
   <Notice tone="warn">{$t('cloud_shares_reissue_warn')}</Notice>
   <RecoveryKeyCard code={words} ondone={confirm} />
   {#if error}<Notice tone="danger">{error}</Notice>{/if}

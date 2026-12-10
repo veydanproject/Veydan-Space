@@ -705,8 +705,15 @@ export interface PqStatus {
   backup_predates: boolean;
   escrow_generation: number | null;
   escrow_predates: boolean;
-  /** Why the 12 words are written without the secret on purpose (`shares`, `shares_unknown`). */
+  /** Why the 12 words are written without the secret on purpose (`shares`, `shares_unknown`, `answers`, `set_before_protection`). */
   escrow_withheld: string | null;
+  /**
+   * What another device of the account says, in its card in the sync vault, of the copies it made: the generation the
+   * last key backup it issued carried (`backup_elsewhere`) and the one the escrow of the 12 words it wrote carries
+   * (`escrow_elsewhere`), the greatest any device told; 0 is «without the secret», absent or null «none told».
+   */
+  backup_elsewhere?: number | null;
+  escrow_elsewhere?: number | null;
   /** Messages that wait for the secret this device does not hold yet. */
   pending: number;
   /** Wraps of a key that this device replaced: somebody still seals to it. */
@@ -1006,8 +1013,13 @@ export interface MessengerIdentity {
 
 export interface MessengerCreatedIdentity {
   identity: MessengerIdentity;
-  /** NIP-49 backup string; shown once, never stored by the UI. */
+  /**
+   * The backup string, shown once and never stored by the UI: the key backup v2 (`vbackup1…`) of an account made with
+   * its protection key (pq-plan D38), or the NIP-49 `ncryptsec1…` of a build before it.
+   */
   ncryptsec: string;
+  /** The generation of the protection key the backup carries; absent for an `ncryptsec`. */
+  pq_generation?: number | null;
 }
 
 /** Where the sound of a call goes on a phone (the call plugin's words). */
@@ -2498,6 +2510,18 @@ export interface ReportResult {
   blocked: boolean;
 }
 
+/**
+ * What the removal of the key may cost this device (`sync_unsynced_counts`, platform-spec 9.9): whether another key
+ * signing here takes the data of this account from the device (`erases`: the backend `cloud`, sync on or off), whether
+ * the removal syncs first (`last_sync`: bound, sync on), and by entity how many items no vault holds as they stand
+ * (made here and never synced, or changed since the last sync); an entity with none is left out.
+ */
+export interface UnsyncedCounts {
+  erases: boolean;
+  last_sync: boolean;
+  items: Record<string, number>;
+}
+
 export const messengerApi = {
   async status(): Promise<MessengerStatus> {
     try {
@@ -3191,7 +3215,13 @@ export const messengerApi = {
     import: (kind: IdentityImportKind, secret: string, password?: string) =>
       invoke<MessengerIdentity>('messenger_identity_import', { kind, secret, password: password ?? null }),
     export: (password: string) => invoke<string>('messenger_identity_export', { password }),
-    delete: () => invoke<void>('messenger_identity_delete'),
+    /** After the last sync of the account; `force`: without it (platform-spec 9.9). */
+    delete: (force = false) => invoke<void>('messenger_identity_delete', { force }),
+    /**
+     * What the removal may cost this device, asked before it (`sync_unsynced_counts` of crates/sync-host, routed by
+     * the shell; platform-spec 9.9): reads only. Undefined in the browser demo.
+     */
+    unsynced: () => invoke<UnsyncedCounts | undefined>('sync_unsynced_counts'),
   },
 };
 export const isTauriHost = isTauri;

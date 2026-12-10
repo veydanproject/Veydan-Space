@@ -144,7 +144,7 @@
     </button>
     <div class="titles">
       <h3>{$t('lock_recover_title')}</h3>
-      {#if !other && !appLock.keyKept}
+      {#if !other && !appLock.keyKept && step <= steps}
         <span class="step">
           {steps === 2 ? $t('lock_recover_step_of_2', { n: String(step) }) : $t('lock_recover_step', { n: String(step) })}
         </span>

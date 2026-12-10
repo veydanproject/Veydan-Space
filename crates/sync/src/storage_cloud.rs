@@ -36,6 +36,11 @@ const KEY_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// The words of the error when every host failed on the way (the network,
+/// DNS, TLS, a host down): the request may go through later. A caller that
+/// shows the person what happened tells it from a refusal by these words.
+pub const NO_HOST_ANSWERED: &str = "no host of Veydan Cloud answered";
+
 /// Transport retries on one host, as `send_retry` does them.
 const TRANSPORT_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 
@@ -422,7 +427,7 @@ impl CloudStorage {
             }
         }
         Err(SyncError::Storage(format!(
-            "{}: no host of Veydan Cloud answered ({})",
+            "{}: {NO_HOST_ANSWERED} ({})",
             req.what,
             failures.join("; ")
         )))

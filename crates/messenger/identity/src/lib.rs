@@ -145,7 +145,14 @@ pub struct Identity {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreatedIdentity {
     pub identity: Identity,
+    /// The backup string: `ncryptsec1…`, or the key backup v2
+    /// (`vbackup1…`) of an account made with its post-quantum secret
+    /// ([`IdentityService::create_protected`]).
     pub ncryptsec: String,
+    /// The generation of the post-quantum secret the backup carries;
+    /// absent for an `ncryptsec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_generation: Option<u32>,
 }
 
 /// What a device stores as the post-quantum secret of its account
@@ -240,7 +247,43 @@ impl IdentityService {
         // Asked again: the backup took its seconds.
         self.ensure_absent().await?;
         let identity = self.persist(&keys).await?;
-        Ok(CreatedIdentity { identity, ncryptsec })
+        Ok(CreatedIdentity { identity, ncryptsec, pq_generation: None })
+    }
+
+    /// [`Self::create`] for an account protected from its first moment
+    /// (internal/pq-plan.md D27, D38): beside the key a fresh post-quantum
+    /// secret of generation 1 is made and stored, and the backup is the
+    /// key backup v2 that carries it (`vbackup1…`, decision D7) — the copy
+    /// the person keeps at the first start carries the protection, and so
+    /// does every copy made after it. A key made here this moment has no
+    /// record anywhere, so nobody is asked whether the account has one.
+    /// `log_n`: the cost of the backup ([`keys::BACKUP_LOG_N`] for a real
+    /// one). The secret is returned for the caller's marks of it.
+    pub async fn create_protected(&self, password: &str, log_n: u8) -> Result<(CreatedIdentity, PqIdentity)> {
+        self.ensure_absent().await?;
+        let keys = keys::generate();
+        let pq = PqIdentity { secret: fresh_pq()?, generation: 1 };
+        let backup = {
+            let (keys, secret, password) = (keys.clone(), pq.secret.to_bytes(), Zeroizing::new(password.to_string()));
+            tokio::task::spawn_blocking(move || keys::encrypt_backup_with(&keys, Some((&*secret, 1)), &password, log_n))
+                .await
+                .map_err(|e| MessengerError::Other(e.to_string()))??
+        };
+        let _key = self.key_turn().await;
+        // Asked again: the backup took its seconds.
+        self.ensure_absent().await?;
+        let identity = self.persist(&keys).await?;
+        {
+            let _one = self.pq_lock.lock().await;
+            if let Err(e) = self.write_pq(&pq).await {
+                // No account without the secret its backup carries: the
+                // key goes as it came, and the person makes it again.
+                let _ = self.secrets.delete(SECRET_KEY_REF).await;
+                let _ = repo::delete(&self.store).await;
+                return Err(e);
+            }
+        }
+        Ok((CreatedIdentity { identity, ncryptsec: backup, pq_generation: Some(pq.generation) }, pq))
     }
 
     /// The key becomes the identity of this device. With an identity here
@@ -790,6 +833,29 @@ mod tests {
 
         let keys = svc.load_keys().await.unwrap();
         assert_eq!(keys.public_key().to_hex(), created.identity.pubkey.as_hex());
+    }
+
+    /// F1 of the QA of 2026-12-10: a new account got its secret only after
+    /// the first start, so the backup shown there did not carry it and the
+    /// screen of the protection came over the wizard to ask for another.
+    /// Made protected, the account holds generation 1 from its first moment
+    /// and the backup is the v2 that carries that very secret.
+    #[tokio::test]
+    async fn an_account_made_protected_holds_its_secret_and_its_backup_carries_it() {
+        let (svc, _) = service(false).await;
+        let (created, pq) = svc.create_protected("backup-pw", 4).await.unwrap();
+        assert!(created.ncryptsec.starts_with("vbackup1"), "the key backup v2");
+        assert_eq!((created.pq_generation, pq.generation), (Some(1), 1));
+        let held = svc.pq().await.unwrap().expect("the secret is stored with the key");
+        assert_eq!((held.generation, *held.secret.to_bytes()), (1, *pq.secret.to_bytes()));
+        let (keys, carried) = keys::decrypt_backup(&created.ncryptsec, "backup-pw").unwrap();
+        assert_eq!(keys.public_key().to_hex(), created.identity.pubkey.as_hex());
+        let (secret, generation) = carried.expect("the backup carries the secret");
+        assert_eq!((*secret, generation), (*pq.secret.to_bytes(), 1));
+        // One identity as always: a second is refused, and so is a locked store.
+        assert!(matches!(svc.create_protected("x", 4).await, Err(MessengerError::Invalid(_))));
+        let (locked, _) = service(true).await;
+        assert!(matches!(locked.create_protected("x", 4).await, Err(MessengerError::SecretsLocked)));
     }
 
     #[tokio::test]

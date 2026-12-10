@@ -291,6 +291,12 @@ pub trait Signer: Send + Sync {
     }
     /// The public key of the identity.
     fn pubkey(&self) -> SeamFuture<'_, String>;
+    /// When the identity was put on this device (made or brought), unix
+    /// seconds: what tells a sync binding older than the key from one made
+    /// for it (platform-spec 9.9). `None`: not known.
+    fn since(&self) -> SeamFuture<'_, Option<i64>> {
+        Box::pin(async { Ok(None) })
+    }
     /// An event of kind 27235 with the tags `u` (exactly `url`), `method`
     /// and, when the body is not empty, `payload` (its sha256), signed by
     /// the identity now. Only for what [`nip98_signs`] takes.
@@ -1193,6 +1199,15 @@ pub trait PqAccount: Send + Sync {
     /// device carried; `None`: none was issued here (or none with a
     /// secret). A copy of the secret outside this device.
     fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The generation of the secret the last escrow of the twelve words
+    /// this device wrote (or restored the account from) carried, as the
+    /// module told it ([`Self::escrow_noted`]); `None`: none known here.
+    /// With [`Self::backup_generation`], what the card of this device in
+    /// the sync vault says of the copies it made, so that the other
+    /// devices of the account know of them (platform-spec 9.8).
+    fn escrow_generation(&self) -> SeamFuture<'_, Option<u32>> {
         Box::pin(async { Ok(None) })
     }
     /// While the answer lives the messenger does not turn the protection

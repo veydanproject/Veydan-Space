@@ -307,7 +307,7 @@ fn retire(
 /// Attachment names in a directory (sanitizer-safe, no staging files). A
 /// folder that cannot be listed is an error, not an empty folder; an entry
 /// whose type cannot be read is listed, and its read reports it.
-fn dir_names(dir: &Path) -> std::io::Result<Vec<String>> {
+pub(super) fn dir_names(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;

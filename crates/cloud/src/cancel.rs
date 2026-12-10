@@ -42,6 +42,11 @@ pub struct Alert {
     pub expires_at: Option<u64>,
     /// When the card was written, unix seconds.
     pub at: u64,
+    /// A read of the escrow this device made itself (a restore by the 12
+    /// words here, [`crate::escrow::read_here`]): no banner, and the card
+    /// in the chat says what happened in calm words. The other devices of
+    /// the account are warned as ever.
+    pub own: bool,
 }
 
 /// The alerts of this device, for the run of the app.
@@ -65,6 +70,13 @@ impl Alerts {
         }
         alerts.push(alert);
         true
+    }
+
+    /// Removes every alert: another account took this device, and what
+    /// the cards told the account before is not the next one's (QA
+    /// 2026-12-10 R4). Their ids.
+    pub fn clear(&self) -> Vec<String> {
+        guard(&self.0).drain(..).map(|a| a.id).collect()
     }
 
     /// Removes the alerts of card `id` or of `request_id`; their ids.
@@ -99,11 +111,12 @@ pub fn alert_of(card: &Card) -> Option<Alert> {
         created_at: card.fields.get("created_at").and_then(Value::as_u64),
         expires_at: card.fields.get("expires_at").and_then(Value::as_u64),
         at,
+        own: card.t == CARD_ESCROW_READ && crate::escrow::read_here(at),
     })
 }
 
 /// The alerts of the app, made at the first use.
-fn alerts_of<R: Runtime>(app: &AppHandle<R>) -> Arc<Alerts> {
+pub(crate) fn alerts_of<R: Runtime>(app: &AppHandle<R>) -> Arc<Alerts> {
     if let Some(alerts) = app.try_state::<Arc<Alerts>>() {
         return alerts.inner().clone();
     }
@@ -114,7 +127,7 @@ fn alerts_of<R: Runtime>(app: &AppHandle<R>) -> Arc<Alerts> {
         .unwrap_or(alerts)
 }
 
-fn tell<R: Runtime>(app: &AppHandle<R>, alerts: &Alerts) {
+pub(crate) fn tell<R: Runtime>(app: &AppHandle<R>, alerts: &Alerts) {
     let _ = app.emit(EVENT_ALERTS, alerts.list());
 }
 
@@ -122,9 +135,15 @@ fn tell<R: Runtime>(app: &AppHandle<R>, alerts: &Alerts) {
 /// screens are told; it is dismissed when the alert is closed. Whether the
 /// card was one of ours.
 pub async fn take_card<R: Runtime>(app: &AppHandle<R>, _cards: &dyn BotCards, card: &Card) -> bool {
-    let Some(alert) = alert_of(card) else {
+    let Some(mut alert) = alert_of(card) else {
         return false;
     };
+    // The read of a run before (a restore, then a restart of the app).
+    if alert.t == CARD_ESCROW_READ && !alert.own {
+        if let Some(core) = app.try_state::<veydan_core::Core>() {
+            alert.own = crate::escrow::read_here_kept(&core.db, alert.at).await;
+        }
+    }
     let alerts = alerts_of(app);
     if alerts.add(alert) {
         tell(app, &alerts);
@@ -257,6 +276,22 @@ mod tests {
         assert_eq!(alerts.remove(None, Some("9c")), vec![requested.id.clone()]);
         assert_eq!(alerts.remove(Some(&read.id), None), vec![read.id]);
         assert!(alerts.list().is_empty());
+    }
+
+    /// The device that read the escrow itself — a restore by the 12 words
+    /// here — is not told that someone has its words (QA 2026-12-10, F6);
+    /// a read further from its own is warned of as ever.
+    #[test]
+    fn a_read_of_the_escrow_this_device_made_is_its_own() {
+        // Far from now: the reads of other tests are of today.
+        crate::escrow::note_own_read(1_000_000_000);
+        let own = alert_of(&card(CARD_ESCROW_READ, json!({ "at": 1_000_000_090 }))).expect("alert");
+        assert!(own.own);
+        let away = 1_000_000_000 + crate::escrow::OWN_READ_WINDOW_SECS + 1;
+        let other = alert_of(&card(CARD_ESCROW_READ, json!({ "at": away }))).expect("alert");
+        assert!(!other.own);
+        let requested = alert_of(&card(CARD_REQUESTED, json!({ "request_id": "9c", "at": 1_000_000_090 }))).expect("alert");
+        assert!(!requested.own, "a request is never this device's own read");
     }
 
     #[tokio::test]

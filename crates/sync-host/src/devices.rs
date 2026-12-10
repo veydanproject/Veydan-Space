@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use veydan_core::{settings, AppError, BoxFuture, CmdResult, Core};
-use veydan_sync::card::{card_key, trim_forgot, DeviceCard, Forgot};
-use veydan_sync::carry::CARRIED_PREFIX;
+use veydan_sync::card::{card_key, trim_forgot, CardCopies, DeviceCard, Forgot};
+use veydan_sync::carry::{last_writes, written_key, CARRIED_PREFIX};
 use veydan_sync::engine::is_broken;
 use veydan_sync::log::seq_from_key;
 use veydan_sync::{device_from_key, Engine, SyncError};
@@ -86,6 +86,12 @@ pub trait PqSource: Send + Sync {
     /// the card): asked when the standing is [`PqStanding::Holds`]; none
     /// when the product cannot tell.
     fn held_mark(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    /// The copies of the secret this device made (`copies` of the card):
+    /// asked when the standing is [`PqStanding::Holds`]; none when the
+    /// product cannot tell.
+    fn copies(&self) -> BoxFuture<'_, Option<CardCopies>> {
         Box::pin(async { None })
     }
     /// The product and its version.
@@ -167,9 +173,9 @@ pub async fn load_forgot(db: &sqlx::SqlitePool) -> Vec<Forgot> {
 /// (`join::move_to_successor`): kept, so that a re-creation does not bring
 /// back the devices the person forgot. The seq of each log and the card of
 /// each device are the same there (the carry keeps the numbers of the
-/// files and copies no card), but the times the server gave the old vault
-/// mean nothing in the new one: they are dropped, and the forget there is
-/// told by the seq and the card alone.
+/// files and copies each card with its own `at`), but the times the server
+/// gave the old vault are not the times of the new one: they are dropped,
+/// and the forget there is told by the seq and the card alone.
 pub fn rebased_forgot(forgot: Vec<Forgot>) -> Vec<Forgot> {
     forgot
         .into_iter()
@@ -212,7 +218,15 @@ pub async fn publish_card(
         (Some(source), Some(_)) => source.held_mark().await,
         _ => None,
     };
-    let card = DeviceCard::new(held, record, now, &build, load_forgot(db).await).with_held_fp(held_fp);
+    // And the copies of it this device made: the other devices tell by
+    // them that the account has one.
+    let copies = match (&source, held) {
+        (Some(source), Some(_)) => source.copies().await,
+        _ => None,
+    };
+    let card = DeviceCard::new(held, record, now, &build, load_forgot(db).await)
+        .with_held_fp(held_fp)
+        .with_copies(copies);
     let fresh = last.as_ref().is_some_and(|w| {
         here(w)
             && w.card.same_as(&card)
@@ -307,6 +321,12 @@ struct Read {
     card: CardRead,
     #[serde(default)]
     card_time: Option<u64>,
+    /// What the mark of the carry says (`Written::at`), none when there is
+    /// none or it does not open; read again when the storage dates it anew.
+    #[serde(default)]
+    written: Option<u64>,
+    #[serde(default)]
+    written_time: Option<u64>,
 }
 
 /// [`READS_KEY`].
@@ -374,13 +394,6 @@ pub(crate) async fn survey(
             BTreeMap::new(),
         ),
     };
-    let mut last_write: BTreeMap<String, u64> = BTreeMap::new();
-    for (key, at) in &times {
-        if let Some(id) = device_from_key(key) {
-            let entry = last_write.entry(id.to_string()).or_insert(0);
-            *entry = (*entry).max(*at);
-        }
-    }
     let mut seqs: BTreeMap<String, u64> = BTreeMap::new();
     for key in keys.iter().filter(|k| k.contains("/log/")) {
         if let (Some(id), Some(seq)) = (device_from_key(key), seq_from_key(key)) {
@@ -424,6 +437,7 @@ pub(crate) async fn survey(
     };
     let mut cards: BTreeMap<String, CardRead> = BTreeMap::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
+    let mut marks: BTreeMap<String, u64> = BTreeMap::new();
     for id in &ids {
         let cached = before.as_ref().and_then(|r| r.devices.get(id));
         let name_key = format!("devices/{id}/name.bin");
@@ -466,6 +480,22 @@ pub(crate) async fn survey(
                 }
             },
         };
+        // The mark of the carry, where the storage dates it: what it says
+        // stands for the objects the carry wrote ([`last_writes`]).
+        let mark_time = times.get(&written_key(id)).copied();
+        let (written, written_time) = match (mark_time, cached) {
+            (None, _) => (None, None),
+            (Some(time), Some(c)) if c.written_time == Some(time) => (c.written, Some(time)),
+            (Some(time), _) => match engine.read_written(id).await {
+                Ok(mark) => (mark.map(|m| m.at), Some(time)),
+                Err(e) if is_broken(&e) => (None, Some(time)),
+                // Read again next time.
+                Err(_) => (None, None),
+            },
+        };
+        if let Some(at) = written {
+            marks.insert(id.clone(), at);
+        }
         if stored {
             reads.devices.insert(
                 id.clone(),
@@ -475,6 +505,8 @@ pub(crate) async fn survey(
                     name_time,
                     card: card.clone(),
                     card_time,
+                    written,
+                    written_time,
                 },
             );
         }
@@ -484,6 +516,10 @@ pub(crate) async fn survey(
     settings::set_json(db, READS_KEY, &reads)
         .await
         .map_err(|e| SyncError::Storage(e.to_string()))?;
+    // When each device last wrote, by the server: its newest object, or
+    // what the carry said of it in the vault it was carried from
+    // (platform-spec 9.8, QA 2026-12-10, R4-3).
+    let last_write = last_writes(&times, &marks);
 
     // Every forget: of this device's own list and of every card. A device
     // is hidden while one of them stands.
@@ -552,6 +588,7 @@ pub(crate) async fn survey(
                 // hidden, whoever forgot it.
                 forgotten: !is_own && key != DeviceKey::Confirmed && standing_forget,
                 held_fp: card.filter(|c| !is_own && c.held.is_some()).and_then(|c| c.held_fp.clone()),
+                copies: card.filter(|_| !is_own).and_then(|c| c.copies),
             }
         })
         .collect();
@@ -578,6 +615,22 @@ pub async fn refresh(
     let json = serde_json::to_string(&survey.devices).map_err(AppError::other)?;
     settings::set(db, "sync_devices", &json).await?;
     Ok(survey.devices)
+}
+
+/// What the other devices of the vault say, in their cards, of the copies
+/// of the secret they made: the greatest generation of each
+/// ([`CardCopies`]), from the list the last cycle kept (`sync_devices`).
+/// A copy is a string the person keeps (a key backup) or the one escrow of
+/// the account (the twelve words): it lives on when the device that made
+/// it is forgotten, so every card counts but the log a re-creation made
+/// up. Nothing without a joined vault, or before a list was kept.
+pub async fn account_copies(db: &sqlx::SqlitePool) -> CardCopies {
+    let devices: Vec<StorageDevice> = settings::get_json(db, "sync_devices").await.unwrap_or_default();
+    devices
+        .iter()
+        .filter(|d| !d.own && !d.carried)
+        .filter_map(|d| d.copies)
+        .fold(CardCopies::default(), CardCopies::max)
 }
 
 /// How long a forget waits for a running cycle to end.
@@ -700,8 +753,9 @@ mod tests {
 
     const HOUR: u64 = 60 * 60;
 
-    /// The messenger of a test: the standing it is set to.
-    struct Messenger(Mutex<Option<PqStanding>>, Mutex<Option<String>>);
+    /// The messenger of a test: the standing it is set to, the mark of
+    /// its key, the copies it says it made.
+    struct Messenger(Mutex<Option<PqStanding>>, Mutex<Option<String>>, Mutex<Option<CardCopies>>);
 
     impl Messenger {
         fn set(&self, standing: Option<PqStanding>) {
@@ -710,6 +764,10 @@ mod tests {
         /// The mark of the key of the secret it holds.
         fn mark(&self, mark: Option<&str>) {
             *self.1.lock().unwrap() = mark.map(str::to_string);
+        }
+        /// The copies of the secret it made.
+        fn made(&self, copies: Option<CardCopies>) {
+            *self.2.lock().unwrap() = copies;
         }
     }
 
@@ -721,6 +779,10 @@ mod tests {
         fn held_mark(&self) -> BoxFuture<'_, Option<String>> {
             let mark = self.1.lock().unwrap().clone();
             Box::pin(async move { mark })
+        }
+        fn copies(&self) -> BoxFuture<'_, Option<CardCopies>> {
+            let copies = *self.2.lock().unwrap();
+            Box::pin(async move { copies })
         }
         fn build(&self) -> String {
             "space 5.3.0".into()
@@ -848,7 +910,7 @@ mod tests {
         crate::join::bind(&core.db, sync.registry(), VAULT, &Vmk([7; 32]))
             .await
             .unwrap();
-        let pq = Arc::new(Messenger(Mutex::new(standing), Mutex::new(None)));
+        let pq = Arc::new(Messenger(Mutex::new(standing), Mutex::new(None), Mutex::new(None)));
         sync.set_pq_source(pq.clone());
         let id = config::device_id(&core.db).await.unwrap();
         let engine = other(folder, &id);
@@ -1006,6 +1068,52 @@ mod tests {
         // And the date of the card, by which it counts as a copy of the
         // secret for 30 days and no longer (round 4 of pq/enable, D2).
         assert_eq!(named["card_at"], at);
+    }
+
+    /// F2 of the QA of 2026-12-10: a device the account was brought to
+    /// (a link, a confirmation) knew nothing of the key backup and the
+    /// twelve words made on the device before it, and said «none». The
+    /// card of the device that made them says so; the others read it into
+    /// the list and take the greatest of each (`account_copies`), and the
+    /// copies of a device of their own never count.
+    #[tokio::test]
+    async fn the_copies_one_device_made_are_known_to_the_others() {
+        let folder = tempfile::tempdir().unwrap();
+        let me = device(folder.path(), Some(PqStanding::Holds(1))).await;
+        let db = &me.core.db;
+        let publish = |standing, at| publish_card(&me.engine, db, &me.sync, standing, at, false);
+        assert!(publish(Some(PqStanding::Holds(1)), 1_000).await.unwrap());
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().copies, None, "none made yet");
+        // This device writes the words: a new card says so.
+        me.pq.made(Some(CardCopies { backup: None, escrow: Some(1) }));
+        assert!(publish(Some(PqStanding::Holds(1)), 1_001).await.unwrap(), "a copy made is told");
+        let mine = me.engine.read_device_card(me.id()).await.unwrap().unwrap();
+        assert_eq!(mine.copies, Some(CardCopies { backup: None, escrow: Some(1) }));
+        // To be confirmed: no copy told.
+        assert!(publish(Some(PqStanding::Unconfirmed { record: 1 }), 1_002).await.unwrap());
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().copies, None);
+        assert!(publish(Some(PqStanding::Holds(1)), 1_003).await.unwrap());
+
+        // Two others: the phone made a key backup of generation 1 and the
+        // words without the secret, the laptop the words with it.
+        let at = now();
+        let with = |backup, escrow| DeviceCard::new(Some(1), 1, at, "space 5.3.0", Vec::new()).with_copies(Some(CardCopies { backup, escrow }));
+        other(folder.path(), "phone").write_device_card(&with(Some(1), Some(0))).await.unwrap();
+        other(folder.path(), "laptop").write_device_card(&with(None, Some(1))).await.unwrap();
+        card(&other(folder.path(), "old-build"), Some(1), 1, at).await;
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        let list = me.listed().await;
+        assert_eq!(list["phone"].copies, Some(CardCopies { backup: Some(1), escrow: Some(0) }));
+        assert_eq!(list["old-build"].copies, None);
+        assert_eq!(list[me.id()].copies, None, "the own row tells by the messenger itself");
+        assert_eq!(account_copies(db).await, CardCopies { backup: Some(1), escrow: Some(1) });
+
+        // A device alone in its vault: nothing known of the others.
+        let alone = tempfile::tempdir().unwrap();
+        let single = device(alone.path(), Some(PqStanding::Holds(1))).await;
+        single.pq.made(Some(CardCopies { backup: Some(1), escrow: Some(1) }));
+        assert_eq!(single.housekeeping().await, Vec::<String>::new());
+        assert_eq!(account_copies(&single.core.db).await, CardCopies::default(), "its own copies are not another's");
     }
 
     /// The card of this device is written by the end of a cycle and reads
@@ -1341,9 +1449,10 @@ mod tests {
     }
 
     /// The forgets kept on a move to the successor: the carry gives the
-    /// logs new times of the server and the same seqs, and copies no card.
-    /// Rebased, a forget there holds; with the times of before, every
-    /// forgotten device would come back.
+    /// logs new times of the server and the same seqs (a card, when there
+    /// is one, goes with its own `at`; here there is none). Rebased, a
+    /// forget there holds; with the times of before, every forgotten
+    /// device would come back.
     #[tokio::test]
     async fn a_forget_holds_in_the_successor_once_rebased() {
         let folder = tempfile::tempdir().unwrap();
@@ -1378,6 +1487,58 @@ mod tests {
             me.listed().await["dead"].forgotten,
             "rebased, the forget holds"
         );
+    }
+
+    /// A device carried into a vault made anew lists there as it did in
+    /// the vault before (QA 2026-12-10, R4-3): its last write is when it
+    /// last wrote in the old vault, not when the carry wrote its objects,
+    /// and its card is there with its own `at`, so its key is told. Once
+    /// it moves and writes there itself, its own write is its last.
+    #[tokio::test]
+    async fn a_device_carried_into_a_vault_made_anew_keeps_its_last_write_and_its_card() {
+        let (old_folder, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (was, server) = (Arc::new(Server::default()), Arc::new(Server::default()));
+        let old_storage = |id: &str| {
+            let storage = Served {
+                inner: LocalDir::new(old_folder.path()),
+                dated: true,
+                server: was.clone(),
+            };
+            Engine::with_key(Box::new(storage), &Vmk([9; 32]), "vault-before", id)
+        };
+        // The vault before: a phone that wrote long ago, its log, its name
+        // and its card.
+        let phone = old_storage("phone");
+        one_op(&phone, &mut LocalState::default(), "t-1").await;
+        phone.publish_device_name("Phone").await.unwrap();
+        card(&phone, Some(2), 2, 10).await;
+        let last = *was.times.lock().unwrap().values().max().unwrap();
+
+        // The carry, much later by the server.
+        let mut me = device(folder.path(), Some(PqStanding::Holds(2))).await;
+        me.engine = served(folder.path(), me.id(), &server, true);
+        server.clock.store(1_000_000, Ordering::SeqCst);
+        let to = served(folder.path(), "carry", &server, true);
+        let mut book = veydan_sync::carry::Book::default();
+        veydan_sync::carry::round(&old_storage("carry"), &to, &mut book, &mut veydan_sync::carry::NoLedger, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(server.times.lock().unwrap()["devices/phone/log/00000001.bin"] > 1_000_000);
+        me.cycle_end().await;
+        let listed = me.listed().await;
+        assert_eq!(listed["phone"].last_write_at, Some(last), "when it last wrote, not when it was carried");
+        assert_eq!(listed["phone"].card_at, Some(10));
+        assert_eq!(listed["phone"].key, DeviceKey::Confirmed);
+        assert_eq!(listed["phone"].name, "Phone");
+
+        // It moves and writes there itself.
+        let moved = served(folder.path(), "phone", &server, true);
+        card(&moved, Some(2), 2, 20).await;
+        let own = server.times.lock().unwrap()["devices/phone/card.bin"];
+        me.cycle_end().await;
+        let listed = me.listed().await;
+        assert_eq!(listed["phone"].last_write_at, Some(own));
+        assert_eq!(listed["phone"].card_at, Some(20));
     }
 
     /// What this device judges to hold the key is never hidden, whoever

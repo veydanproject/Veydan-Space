@@ -20,6 +20,7 @@
   import { t, type TranslationKey } from '$lib/core/i18n';
   import type { OnboardingStep } from '$lib/core/module';
   import { isMobile } from '$lib/core/platform';
+  import { coverScreens } from './cover';
   import { portal } from '$lib/core/portal';
   import { product } from '$lib/core/product';
   import { registry } from '$lib/core/registry';
@@ -28,6 +29,9 @@
   import SyncStep from './SyncStep.svelte';
   import WelcomeStep from './WelcomeStep.svelte';
   import { MODULES, WELCOME, onboarding } from './store.svelte';
+  import { onMount } from 'svelte';
+  import { syncStore } from '$lib/core/store/sync.svelte';
+  import { SHOWN_KEY, stepOwed, switchId } from '$lib/core/sync/accountSwitch';
 
   const core: OnboardingStep[] = [
     { id: WELCOME, title: 'ob_step_welcome', order: 0, component: WelcomeStep },
@@ -50,7 +54,50 @@
     onboarding.at(page.url.pathname);
   });
 
+  // Another account signs on this device and the vault of its account does not join by itself — none yet, no account
+  // of Veydan Cloud, a lock of its own, a vault that asks for a confirmation: the step of sync of a first start, the
+  // same words, once for the switch (platform-spec 9.9).
+  onMount(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    let off: (() => void) | null = null;
+    let gone = false;
+    void syncStore.refresh();
+    void syncStore.listen().then((fn) => (gone ? fn() : (off = fn)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  });
+  const shownSwitch = (): string | null => {
+    try {
+      return localStorage.getItem(SHOWN_KEY);
+    } catch {
+      return null;
+    }
+  };
+  $effect(() => {
+    const sw = syncStore.status?.account_switch;
+    if (onboarding.active || !stepOwed(sw, shownSwitch())) return;
+    if (!onboarding.resume('sync')) return;
+    try {
+      localStorage.setItem(SHOWN_KEY, switchId(sw));
+    } catch {
+      // No storage: shown again at the next start of the app.
+    }
+  });
+
+  // A step the first start stopped inside and left owed (the copy of a new key the app closed on before it was said to be
+  // kept, F1 of the second QA of 2026-12-10): the wizard opens again at it, once a run.
+  $effect(() => {
+    onboarding.resumeOwed();
+  });
+
   const step = $derived(onboarding.step);
+  // The wizard of a phone covers the screen: what floats over the app steps aside from its buttons (F7).
+  $effect(() => {
+    coverScreens(isMobile && onboarding.active && !onboarding.hidden && !!step);
+    return () => coverScreens(false);
+  });
   const steps = $derived(onboarding.steps);
   const counted = $derived(onboarding.counted);
   const position = $derived(onboarding.position);

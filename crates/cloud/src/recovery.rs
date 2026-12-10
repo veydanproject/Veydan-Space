@@ -95,6 +95,12 @@ pub struct RecoveryKeyStatus {
     pub generation: u32,
     /// Unix seconds of the last write of the escrow by this device.
     pub escrow_written_at: Option<u64>,
+    /// Unix seconds of the issue of the words in force, when this device
+    /// issued them ([`escrow::EscrowState::issued_at`]): what «issued» on
+    /// the screen names. None when it did not (a restore, a link, words of
+    /// another device) or does not know (words of a build before it): no
+    /// date is said then — never that of a later write (QA 2026-12-10, D6).
+    pub words_issued_at: Option<u64>,
     /// The second wrap of the lock: `1` a code, `2` the words, none without.
     pub lock_recovery_version: Option<u8>,
     /// Whether the words of the account open the lock of this device
@@ -232,6 +238,13 @@ pub struct RecoveryKeyStatus {
     /// the new words, reissue on the other device, or issue anew here.
     #[serde(default)]
     pub replaced_elsewhere: bool,
+    /// No key of the words on this device, and another device of the
+    /// account says in its card in the sync vault that it wrote the escrow
+    /// of the twelve words (`veydan_sync_host::devices::account_copies`):
+    /// the account has words, issued on another device (F2 of the QA of
+    /// 2026-12-10). The screens say so in place of «not made yet».
+    #[serde(default)]
+    pub words_elsewhere: bool,
 }
 
 /// What `cloud_recovery_key_confirm` answers: the new words are in force.
@@ -670,6 +683,13 @@ pub async fn cloud_recovery_status<R: Runtime>(
         issued: rk.is_some(),
         generation: escrow::load_generation(boxed.as_ref()).await?,
         escrow_written_at: state.as_ref().map(|s| s.written_at),
+        words_issued_at: match &rk {
+            Some(rk) => {
+                let address = escrow::address_of_key(rk)?;
+                state.as_ref().filter(|s| s.address == address).and_then(|s| s.issued_at)
+            }
+            None => None,
+        },
         lock_recovery_version,
         lock_words,
         lock_words_wait,
@@ -699,7 +719,17 @@ pub async fn cloud_recovery_status<R: Runtime>(
         words_confirmed_people_last: pending.as_ref().filter(|p| p.confirmed()).and_then(|p| p.people_last),
         words_final: pending.as_ref().is_some_and(|p| p.confirmed() && p.replaces()),
         replaced_elsewhere: rk.is_some() && state.as_ref().is_some_and(|s| s.replaced_at.is_some()),
+        words_elsewhere: rk.is_none() && words_elsewhere(&app).await,
     })
+}
+
+/// Another device of the account told, in its card, of the escrow of the
+/// twelve words it wrote ([`RecoveryKeyStatus::words_elsewhere`]).
+async fn words_elsewhere<R: Runtime>(app: &AppHandle<R>) -> bool {
+    match app.try_state::<Core>() {
+        Some(core) => veydan_sync_host::devices::account_copies(&core.db).await.escrow.is_some(),
+        None => false,
+    }
 }
 
 /// [`RequestSigner`] of the backend of the vault over a [`Signer`]: the
@@ -765,7 +795,17 @@ impl AppVault {
 
 impl VaultEntry for AppVault {
     fn keys(&self) -> SeamFuture<'_, Option<SyncKeys>> {
-        Box::pin(async move { escrow::sync_keys(&core_of(&self.app)?.db).await })
+        Box::pin(async move {
+            let db = &core_of(&self.app)?.db;
+            // The vault of another account is never sent: the device linked
+            // joins by the identity, as a first sign-in (platform-spec 9.9).
+            if let Some(signer) = veydan_shell::seam::<dyn Signer, _, _>(&self.app) {
+                if escrow::own_vault(db, signer.as_ref()).await.is_err() {
+                    return Ok(None);
+                }
+            }
+            escrow::sync_keys(db).await
+        })
     }
 
     fn opens_by_nsec(&self) -> SeamFuture<'_, bool> {
@@ -902,6 +942,40 @@ impl RestoreEnv for AppRestoreEnv {
     fn pq(&self) -> Option<Arc<dyn PqAccount>> {
         pq_of(&self.app)
     }
+
+    fn identity_key(&self) -> BoxFuture<'_, Result<Option<String>, CloudError>> {
+        Box::pin(async move {
+            match seam::<dyn Signer, _>(&self.app, "signer")?.pubkey().await {
+                Ok(key) => Ok(Some(key)),
+                Err(e) if e.is(code::NO_IDENTITY) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    fn leave_vault<'a>(&'a self, account: &'a str, keep: bool) -> BoxFuture<'a, Result<(), CloudError>> {
+        Box::pin(async move {
+            let core = core_of(&self.app)?;
+            let manager = self.app.try_state::<SyncManager>().ok_or_else(|| {
+                CloudError::new(code::STORAGE, "the sync of the product is not in place")
+            })?;
+            // As a switch: no cycle runs while the device leaves its vault.
+            let slot = manager
+                .pause(veydan_sync_host::join::SLOT_WAIT)
+                .await
+                .ok_or_else(|| CloudError::new(code::STORAGE, veydan_sync_host::join::ERR_SYNC_RUNNING))?;
+            let left = veydan_sync_host::switch::leave_for(&Host::App(&self.app), &core, manager.registry(), account, keep)
+                .await
+                .map_err(restore::app_error);
+            drop(slot);
+            let forgot = left?;
+            eprintln!(
+                "cloud restore: the vault of the account before is left for the account that comes; {} items of it went from this device, {} stay",
+                forgot.removed, forgot.kept
+            );
+            Ok(())
+        })
+    }
 }
 
 /// Scenario 3 (§7), before anything is written: the 12 words checked, the
@@ -909,7 +983,7 @@ impl RestoreEnv for AppRestoreEnv {
 /// has a lock, so that the screen asks a secret of it only then.
 #[tauri::command]
 pub async fn cloud_restore_peek(words: String, app: AppHandle) -> Result<restore::Peeked, CloudError> {
-    restore_peek(words, None, app).await
+    Box::pin(restore_peek(words, None, app)).await
 }
 
 /// [`cloud_restore_peek`]; `account`: the key of a request through the
@@ -927,6 +1001,10 @@ pub(crate) async fn restore_peek(
     let lane = take_lane(&app).await;
     let peeked = restore::peek_for(&env, &store, &words, account.as_ref()).await;
     drop(lane);
+    // The card vstore sends of this read is not a warning here (F6).
+    if let Ok(core) = core_of(&app) {
+        escrow::keep_own_reads(&core.db).await;
+    }
     peeked
 }
 
@@ -982,7 +1060,7 @@ pub(crate) async fn restore_with_words(
             }
         };
         let lane = take_lane(&app).await;
-        let mut restored = restore::restore_for(
+        let restored = restore::restore_for(
             &env,
             &store,
             boxed.as_ref(),
@@ -998,7 +1076,12 @@ pub(crate) async fn restore_with_words(
             account.as_ref(),
             &progress,
         )
-        .await?;
+        .await;
+        // The card vstore sends of this read is not a warning here (F6).
+        if let Ok(core) = core_of(&app) {
+            escrow::keep_own_reads(&core.db).await;
+        }
+        let mut restored = restored?;
         read.forget();
         drop(lane);
         // Without the vault there is no binding to write of: the escrow in
@@ -1015,6 +1098,14 @@ pub(crate) async fn restore_with_words(
                     false
                 }
             });
+        }
+        // A device bound to the vault syncs at once, as after a join in the
+        // settings (`start_first_cycle`): it waited for its interval, or
+        // for «Open» of the done screen, minutes with nothing pulled (QA
+        // 2026-12-10, R4-7).
+        if restored.vault_joined {
+            let _ = app.emit(veydan_sync_host::EVENT_STATUS, ());
+            crate::recreate::sync_soon(&app);
         }
         Ok(restored)
     })
@@ -1186,6 +1277,8 @@ fn routine(e: &CloudError) -> bool {
         code::NO_HOST,
         escrow::words::NO_SYNC_VAULT,
         escrow::words::VAULT_MOVED,
+        // Another key came; the switch of sync settles it by itself.
+        escrow::words::ACCOUNT_SWITCHING,
         // The escrow holds a secret this device can neither take nor
         // call dead, and is left alone: its status says so.
         pq_code::NEEDS_CONFIRM,
@@ -1404,6 +1497,18 @@ mod tests {
         };
         let objects = || vstore.objects.lock().expect("objects").len();
 
+        // F2 of the QA of 2026-12-10: no words here, and another device of
+        // the account says in its card that it wrote the escrow — the
+        // account has words, issued there.
+        assert!(!cloud_recovery_status(handle.clone()).await.expect("status").words_elsewhere);
+        let others = serde_json::json!([
+            { "id": "phone", "name": "Phone", "own": false, "copies": { "escrow": 1 } },
+            { "id": "this", "name": "This", "own": true },
+        ]);
+        veydan_core::settings::set(&pool, "sync_devices", &others.to_string()).await.expect("list");
+        let status = cloud_recovery_status(handle.clone()).await.expect("status");
+        assert!(status.words_elsewhere && !status.issued, "words of the account, issued on another device");
+
         // The first issue: shown, then confirmed.
         let first = cloud_recovery_key_show_once(Some(PIN.into()), None, None, None, handle.clone()).await.expect("shown");
         let status = cloud_recovery_status(handle.clone()).await.expect("status");
@@ -1411,6 +1516,7 @@ mod tests {
         cloud_recovery_key_confirm(first.token.clone(), None, handle.clone()).await.expect("confirmed");
         let status = cloud_recovery_status(handle.clone()).await.expect("status");
         assert!(status.issued && !status.words_prepared && !status.words_confirmed);
+        assert!(!status.words_elsewhere, "the words in force are this device's");
         assert!(opens(first.words.clone()).await);
 
         // A reissue whose answer is lost: the old words are in force.

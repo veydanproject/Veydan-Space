@@ -9,21 +9,32 @@
   re-creation, and «start the vault anew» where nothing opens it, with taking it back and «delete the old vault
   anyway» (D36). Every word of the module has a sentence here; a code is never shown.
 -->
+<script module lang="ts">
+  import type { CloudVaultStatus as Known } from '$lib/cloud/api';
+  /**
+   * The status the card last drew, for as long as the app runs: a card opened again shows it at once while the look
+   * of the vault runs, never an empty space (QA 2026-12-10, R4-5).
+   */
+  let lastKnown: Known | null = null;
+</script>
+
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import NavRow from '$lib/core/ui/NavRow.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { ask } from '$lib/core/ui/confirm.svelte';
   import { t, locale } from '$lib/core/i18n';
   import { isMobile } from '$lib/core/platform';
   import { SYNC_HREF } from '$lib/core/onboarding/setup';
-  import { asCloudError, cloudApi, type CloudError, type CloudVaultStatus } from '$lib/cloud/api';
+  import { acceptCloudVault } from '$lib/core/sync/cloud';
+  import { asCloudError, cloudApi, VAULT_EVENT, type CloudError, type CloudVaultStatus } from '$lib/cloud/api';
   import { dateOf } from '$lib/cloud/account';
   import Actions from '$lib/cloud/Actions.svelte';
   import RowList from '$lib/cloud/RowList.svelte';
   import DeleteOldDialog from '$lib/cloud/DeleteOldDialog.svelte';
   import {
-    anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, oldBuild, pauseKey, pauseOffersWords, recreateConfirmKeys, refusalText, elsewhereKey, readOnShow, remedyOf, runningKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
+    acceptableOf, anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, oldBuild, pauseKey, pauseOffersWords, recreateConfirmKeys, refusalText, elsewhereKey, readOnShow, remedyOf, runningKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
+    EVERY_KIND, moveLineKey, moveRuns, notMovedHere, startChecks, stateKey, typesUnknownKey, typesUnknownShown, vaultWordOf,
   } from '$lib/cloud/vaultWords';
 
   let {
@@ -36,12 +47,16 @@
   }: { onwords?: () => void; initial?: CloudVaultStatus | null; visible?: boolean } = $props();
 
   // svelte-ignore state_referenced_locally
-  let status = $state<CloudVaultStatus | null>(initial);
-  let error = $state('');
+  let status = $state<CloudVaultStatus | null>(initial ?? lastKnown);
+  /** A refusal, and the state it was said under: it goes once the status stands elsewhere (R4-4). */
+  let said = $state<{ text: string; at: string } | null>(null);
+  const error = $derived(said && said.at === stateKey(status) ? said.text : '');
   let busy = $state(false);
   let noOther = $state(false);
   let wordsLost = $state(false);
   let deleteOpen = $state(false);
+  /** The start of a re-encryption reads the whole vault before it answers: a minute and more on a phone. */
+  let checking = $state(false);
 
   const kind = $derived(vaultKind(status));
   const anew = $derived(status?.anew ?? null);
@@ -49,6 +64,8 @@
   const exposed = $derived(exposedKeys(status?.exposed ?? []));
   const remedy = $derived(status ? remedyOf(status) : null);
   const move = $derived(status?.move && status.move.stage !== 'none' && status.move.stage !== 'ended' ? status.move : null);
+  /** The course switched and this device moves at its next sync: the line of the course says it, once (RE-1). */
+  const movesNext = $derived(!!move && notMovedHere(status));
   const start = $derived(startArgs(anew, { noOtherDevice: noOther, wordsLost }));
   const delView = $derived(deleteOldView(status));
   /** An older build on another device still writes the copy under the words (row 117): said whatever the state row is. */
@@ -56,6 +73,28 @@
   /** The panel under the state row holds something; a closed vault of the account has nothing to add. */
   const hasPanel = $derived(kind === 'warning' || kind === 'waits' || waitsCopy(status) || kind === 'blocked' || old || !!move || !!status?.move?.elsewhere || phase !== null || error !== '');
   const date = (s: number | null | undefined) => (s ? dateOf(s, $locale) : '');
+  $effect(() => {
+    if (status) lastKnown = status;
+  });
+  // The module tells the status itself as a look ends and while a re-encryption goes on (`cloud://vault`, 14.6):
+  // the count of the carry, its steps, a course of another device, the remedy gone after a switch (R4-2, R4-4).
+  onMount(() => {
+    let live = true;
+    let stop: (() => void) | null = null;
+    void (async () => {
+      if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+      const { listen } = await import('@tauri-apps/api/event');
+      const un = await listen<CloudVaultStatus | null>(VAULT_EVENT, (e) => {
+        if (e.payload) status = e.payload;
+      });
+      if (live) stop = un;
+      else un();
+    })();
+    return () => {
+      live = false;
+      stop?.();
+    };
+  });
 
   async function load() {
     try {
@@ -85,13 +124,14 @@
   /** One action: its answer is the new status; a refusal is said in its own words. */
   async function run(task: () => Promise<CloudVaultStatus>) {
     busy = true;
-    error = '';
+    said = null;
     try {
       status = await task();
     } catch (e) {
       const refusal = asCloudError(e);
-      error = refusalText(refusal, (k) => $t(k));
+      const text = refusalText(refusal, (k) => $t(k));
       await load();
+      said = { text, at: stateKey(status) };
       return refusal;
     } finally {
       busy = false;
@@ -102,7 +142,10 @@
   async function recreate() {
     const message = recreateConfirmKeys(status).map((key) => $t(key)).join('\n\n');
     if (!(await ask({ title: $t('cloud_vault_recreate_go'), message, confirmLabel: $t('cloud_vault_recreate_go'), variant: 'primary' }))) return;
-    await run(() => cloudApi.vaultMoveStart());
+    checking = true;
+    const refusal = await run(() => cloudApi.vaultMoveStart()).finally(() => (checking = false));
+    // The kinds of the vault refused it: the status read again says so where the button was, once.
+    if (refusal && vaultWordOf(refusal) === 'vault_types_unknown' && typesUnknownShown(status)) said = null;
   }
 
   /** The person's word that the device of the older build is updated or gone: the copy under the words stops holding the old vault. */
@@ -112,6 +155,16 @@
   }
 
   const cancelMove = (elsewhere = false) => run(() => cloudApi.vaultMoveCancel(elsewhere));
+
+  /**
+   * The person's word that the vault refused with `vault_downgraded` is theirs: the join again with `accept_v1` of the
+   * manifest the status named (cloud-recovery.md 14.2). A manifest laid there since is refused again with the same word.
+   */
+  const acceptVault = (manifest: string) =>
+    run(async () => {
+      await acceptCloudVault(manifest);
+      return cloudApi.vaultStatus();
+    });
 
   async function startAnew() {
     const args = start;
@@ -128,7 +181,7 @@
     if (refusal && asksDropNew(refusal)) {
       // Another device wrote into the new vault: only the person's second word drops what it wrote there alone.
       if (await ask({ title: $t('cloud_anew_undo'), message: $t('cloud_w_anew_joined'), confirmLabel: $t('cloud_anew_undo_drop') })) {
-        error = '';
+        said = null;
         await run(() => cloudApi.vaultStartAnewUndo(true));
       }
     }
@@ -168,8 +221,14 @@
             {#snippet action()}{#if onwords}<button class="btn btn-ghost btn-sm" type="button" onclick={onwords}>{$t('cloud_vault_remedy_reissue_go')}</button>{/if}{/snippet}
           </Notice>
         {/if}
-        {#if status && canRecreate(status)}
+        {#if checking || startChecks(status)}
+          <!-- A start reads the whole vault before the course has its row: a minute and more on a phone. -->
+          <Notice tone="info" wait>{$t('cloud_vault_recreate_checking')}</Notice>
+        {:else if status && canRecreate(status)}
           <Actions><button class="btn btn-primary" type="button" disabled={busy} onclick={recreate}>{$t('cloud_vault_recreate_go')}</button></Actions>
+        {:else if typesUnknownShown(status)}
+          <!-- The vault keeps kinds of records this app does not hold: a start here is refused (14.3, «Кто начинает»). -->
+          <Notice tone="info">{$t(typesUnknownKey(EVERY_KIND))}</Notice>
         {/if}
       {/if}
 
@@ -189,16 +248,21 @@
           {#snippet action()}{#if onwords}<button class="btn btn-ghost btn-sm" type="button" onclick={onwords}>{$t('cloud_vault_rewrap_go')}</button>{/if}{/snippet}
         </Notice>
       {/if}
-      {#if status?.why_not && kind === 'blocked'}
+      {#if status?.why_not && kind === 'blocked' && !movesNext}
         {@const key = wordKey(status.why_not)}
-        {#if key}<Notice tone="warn">{$t(key)}</Notice>{/if}
+        {@const manifest = acceptableOf(status)}
+        {#if key && manifest}
+          <Notice tone="warn">{$t(key)}
+            <span class="line">{$t('settings_sync_accept_v1_hint')}</span>
+            {#snippet action()}<button class="btn btn-ghost btn-sm" type="button" disabled={busy} onclick={() => acceptVault(manifest)}>{$t('settings_sync_accept_v1')}</button>{/snippet}
+          </Notice>
+        {:else if key}<Notice tone="warn">{$t(key)}</Notice>{/if}
       {/if}
 
       {#if move && status?.move}
-        <Notice tone="info" wait={move.stage === 'carrying' && !move.paused}>
-          {#if move.stage === 'carrying' || move.stage === 'made'}{$t('cloud_vault_move_carrying', { done: String(move.done), total: String(move.total) })}
-          {:else if move.stage === 'switched'}{$t('cloud_vault_move_switched', { date: date(move.delete_at) })}
-          {:else}{$t('cloud_vault_move_deleting')}{/if}
+        <!-- Each step of the pass in words, and a count of what is copied that only grows (R4-2). -->
+        <Notice tone="info" wait={moveRuns(move)}>
+          {$t(moveLineKey(move, movesNext), { done: String(move.done), date: date(move.delete_at) })}
           {#if move.paused}<span class="line">{$t(pauseKey(move.paused) ?? 'cloud_vault_paused_wait')}</span>{/if}
           {#snippet action()}
             {#if move.stage === 'made' || move.stage === 'carrying' || move.paused === 'not_converging' || move.paused === 'keys_lost'}

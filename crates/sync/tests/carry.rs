@@ -715,18 +715,22 @@ async fn the_rows_left_go_when_what_they_name_never_opened() {
     assert_eq!(latest[&("note".to_string(), "y2".to_string())].2, json!({ "blob": cut, "parents": [] }), "{carrier}");
 }
 
-/// The card of a device (`card.bin`, platform-spec 9.8) stays where its
-/// device wrote it: a carry does not copy it, so a card in a successor
-/// says that its device opened that vault. The engines read nothing of it:
-/// a device whose only object is a card is a device with no log.
+/// The card of a device (`card.bin`, platform-spec 9.8) goes into the new
+/// vault as it is, with its own `at` (QA 2026-12-10, R4-3: a device not
+/// seen since the move was «unknown» there). A round again writes nothing;
+/// after the switch a card the device wrote there itself stays, and a
+/// later one of the old vault goes over an earlier one. The engines read
+/// nothing of it: a device whose only object is a card is a device with
+/// no log.
 #[tokio::test]
-async fn a_carry_does_not_copy_the_card_of_a_device_and_the_engines_skip_it() {
+async fn a_carry_copies_the_card_of_a_device_as_it_is_and_the_engines_skip_it() {
     let old = Old::new().await;
     let from = old.engine("a");
     let card = veydan_sync::DeviceCard::new(Some(2), 2, 100, "space 5.3.0", Vec::new());
     from.write_device_card(&card).await.unwrap();
-    old.engine("c").write_device_card(&veydan_sync::DeviceCard::new(None, 2, 100, "", Vec::new())).await.unwrap();
-    assert_eq!(from.read_device_card("a").await.unwrap(), Some(card));
+    let lone = veydan_sync::DeviceCard::new(None, 2, 100, "", Vec::new());
+    old.engine("c").write_device_card(&lone).await.unwrap();
+    assert_eq!(from.read_device_card("a").await.unwrap(), Some(card.clone()));
     let read = from.read_every_log().await.unwrap();
     assert!(read.broken.is_empty(), "{:?}", read.broken);
     assert_eq!(read.ops.len(), 8, "a card is no op");
@@ -738,10 +742,183 @@ async fn a_carry_does_not_copy_the_card_of_a_device_and_the_engines_skip_it() {
     let to = new.at(dir.path()).await;
     let mut book = Book::default();
     no_tick(&from, &to, &mut book).await;
-    carry::tail(&from, &to, &mut book, &mut NoLedger, &mut |_| {}).await.unwrap();
-    let cards: Vec<String> =
-        to.storage().list("devices/").await.unwrap().into_iter().filter(|k| veydan_sync::card::is_card_key(k)).collect();
-    assert_eq!(cards, Vec::<String>::new(), "no card is carried");
-    assert_eq!(to.read_device_card("a").await.unwrap(), None);
+    let cards = || async {
+        let mut cards =
+            to.storage().list("devices/").await.unwrap().into_iter().filter(|k| veydan_sync::card::is_card_key(k)).collect::<Vec<_>>();
+        cards.sort();
+        cards
+    };
+    assert_eq!(cards().await, ["devices/a/card.bin", "devices/c/card.bin"], "every card is carried");
+    assert_eq!(to.read_device_card("a").await.unwrap(), Some(card.clone()), "as it was, its `at` too");
+    assert_eq!(to.read_device_card("c").await.unwrap(), Some(lone.clone()));
+    let sealed = to.storage().get("devices/a/card.bin").await.unwrap();
+    no_tick(&from, &to, &mut book).await;
+    assert_eq!(to.storage().get("devices/a/card.bin").await.unwrap(), sealed, "a round again writes nothing");
     assert_eq!(carry::verify(&from, &to, &book, Compare::Same).await.unwrap(), Vec::<String>::new());
+
+    // After the switch: `a` moved and wrote its card there; `c` wrote a
+    // later one into the old vault before it moved.
+    let moved = Engine::with_key(storage(dir.path()), &new.vmk, &new.vault_id, "a");
+    let own = veydan_sync::DeviceCard::new(Some(3), 3, 200, "space 5.3.1", Vec::new());
+    moved.write_device_card(&own).await.unwrap();
+    from.write_device_card(&veydan_sync::DeviceCard::new(Some(2), 2, 150, "space 5.3.0", Vec::new())).await.unwrap();
+    let later = veydan_sync::DeviceCard::new(Some(2), 2, 300, "", Vec::new());
+    old.engine("c").write_device_card(&later).await.unwrap();
+    carry::tail(&from, &to, &mut book, &mut NoLedger, &mut |_| {}).await.unwrap();
+    assert_eq!(to.read_device_card("a").await.unwrap(), Some(own), "the card of a device that moved stays");
+    assert_eq!(to.read_device_card("c").await.unwrap(), Some(later), "a later card of the old vault goes over");
+}
+
+/// The notes of the escrows a device left (`devices/<id>/escrow/<sha>.bin`)
+/// go into the new vault as they are, so that a device that moves before
+/// the others knows there what another device with the same words wrote
+/// before the switch (QA 2026-12-10, R4-1). Before the switch the new
+/// vault holds the notes the old one holds, no more; after it a note is
+/// only added, and one the device wrote there itself stays.
+#[tokio::test]
+async fn a_carry_copies_the_notes_of_the_escrows_as_they_are() {
+    const ONE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const TWO: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const THREE: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    let old = Old::new().await;
+    let from = old.engine("a");
+    from.write_escrow_note(ONE, b"the first").await.unwrap();
+    let (new, dir) = (New::made(), tempfile::tempdir().unwrap());
+    let to = new.at(dir.path()).await;
+    let mut book = Book::default();
+    no_tick(&from, &to, &mut book).await;
+    let reader = Engine::with_key(storage(dir.path()), &new.vmk, &new.vault_id, "b");
+    assert_eq!(reader.read_escrow_note(ONE).await.unwrap().as_deref(), Some(&b"the first"[..]), "sealed for the new vault");
+    let sealed = to.storage().get(&veydan_sync::escrow_note::escrow_note_key("a", ONE)).await.unwrap();
+    no_tick(&from, &to, &mut book).await;
+    assert_eq!(to.storage().get(&veydan_sync::escrow_note::escrow_note_key("a", ONE)).await.unwrap(), sealed, "a round again writes nothing");
+    // The device writes again before the switch and keeps one note.
+    from.write_escrow_note(TWO, b"the second").await.unwrap();
+    from.clear_escrow_notes(Some(TWO)).await.unwrap();
+    no_tick(&from, &to, &mut book).await;
+    assert_eq!(reader.read_escrow_note(ONE).await.unwrap(), None);
+    assert_eq!(reader.read_escrow_note(TWO).await.unwrap().as_deref(), Some(&b"the second"[..]));
+    assert_eq!(carry::verify(&from, &to, &book, Compare::Same).await.unwrap(), Vec::<String>::new());
+
+    // After the switch: the device moved and wrote its own note there; the
+    // old vault still shows another of before.
+    let moved = Engine::with_key(storage(dir.path()), &new.vmk, &new.vault_id, "a");
+    moved.write_escrow_note(THREE, b"in the new vault").await.unwrap();
+    from.write_escrow_note(ONE, b"the first again").await.unwrap();
+    carry::tail(&from, &to, &mut book, &mut NoLedger, &mut |_| {}).await.unwrap();
+    assert_eq!(reader.read_escrow_note(THREE).await.unwrap().as_deref(), Some(&b"in the new vault"[..]), "its own stays");
+    assert_eq!(reader.read_escrow_note(ONE).await.unwrap().as_deref(), Some(&b"the first again"[..]), "added");
+}
+
+/// A storage whose server dates every write by its clock, as Veydan Cloud
+/// does (`list_dated`); the clock is shared by the old vault and the new.
+struct Dated {
+    inner: LocalDir,
+    times: Arc<Mutex<BTreeMap<String, u64>>>,
+    clock: Arc<AtomicI64>,
+}
+
+impl Dated {
+    fn at(&self, key: &str) -> u64 {
+        self.times.lock().unwrap()[key]
+    }
+}
+
+#[async_trait]
+impl Storage for Dated {
+    async fn list(&self, prefix: &str) -> veydan_sync::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn list_dated(&self, prefix: &str) -> veydan_sync::Result<Option<Vec<(String, u64)>>> {
+        let times = self.times.lock().unwrap().clone();
+        let keys = self.inner.list(prefix).await?;
+        Ok(Some(keys.into_iter().map(|k| { let at = times[&k]; (k, at) }).collect()))
+    }
+    async fn get(&self, key: &str) -> veydan_sync::Result<Option<Vec<u8>>> {
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &str, data: &[u8]) -> veydan_sync::Result<()> {
+        let at = self.clock.fetch_add(1, Ordering::SeqCst) as u64;
+        self.times.lock().unwrap().insert(key.to_string(), at);
+        self.inner.put(key, data).await
+    }
+    async fn delete(&self, key: &str) -> veydan_sync::Result<()> {
+        self.times.lock().unwrap().remove(key);
+        self.inner.delete(key).await
+    }
+}
+
+/// The carry writes every object of a device anew, and a storage dates
+/// each by the carry: the new vault said every device last wrote at the
+/// move (QA 2026-12-10, R4-3). The mark of the carry keeps when each
+/// device last wrote in the old vault, a round again or a tail with
+/// nothing of a device does not move it, a device that wrote in the old
+/// vault since goes over with its new time, and a device that moved and
+/// writes there itself has its own time.
+#[tokio::test]
+async fn a_carry_keeps_when_each_device_last_wrote_and_its_card() {
+    let clock = Arc::new(AtomicI64::new(1_000));
+    let dated = |dir: &Path, times: &Arc<Mutex<BTreeMap<String, u64>>>| -> Box<dyn Storage> {
+        Box::new(Dated { inner: LocalDir::new(dir), times: times.clone(), clock: clock.clone() })
+    };
+    let (old_dir, new_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (old_times, new_times) = (Arc::new(Mutex::new(BTreeMap::new())), Arc::new(Mutex::new(BTreeMap::new())));
+    let (a, vmk) = Engine::create(dated(old_dir.path(), &old_times), PASS, "a").await.unwrap();
+    let old = |device: &str| Engine::with_key(dated(old_dir.path(), &old_times), &vmk, a.vault_id(), device);
+    // An old phone: its log, its name, its card, and then nothing for long.
+    let phone = old("phone");
+    let mut sp = LocalState::default();
+    phone.push(&mut sp, vec![put("note", "p1", 10, "phone", json!({ "v": 1 }))]).await.unwrap();
+    phone.publish_device_name("Old phone").await.unwrap();
+    let card = veydan_sync::DeviceCard::new(None, 2, 100, "space 5.2.0", Vec::new());
+    phone.write_device_card(&card).await.unwrap();
+    let phone_last = old_times.lock().unwrap().iter().filter(|(k, _)| k.starts_with("devices/phone/")).map(|(_, at)| *at).max().unwrap();
+    // A laptop that writes on.
+    clock.store(5_000, Ordering::SeqCst);
+    let mut sa = LocalState::default();
+    a.push(&mut sa, vec![put("note", "a1", 20, "a", json!({ "v": 1 }))]).await.unwrap();
+    a.publish_device_name("Laptop").await.unwrap();
+    let laptop_last = clock.load(Ordering::SeqCst) as u64 - 1;
+
+    // The carry, much later.
+    clock.store(100_000, Ordering::SeqCst);
+    let new = New::made();
+    let manifest = dated(new_dir.path(), &new_times);
+    manifest.put(MANIFEST_KEY, &new.manifest).await.unwrap();
+    let to = new.over(dated(new_dir.path(), &new_times));
+    let mut book = Book::default();
+    no_tick(&a, &to, &mut book).await;
+    assert!(new_times.lock().unwrap()["devices/phone/log/00000001.bin"] >= 100_000, "the carry wrote it now");
+    let expected = BTreeMap::from([("a".to_string(), laptop_last), ("phone".to_string(), phone_last)]);
+    assert_eq!(carry::written_in(&to).await.unwrap(), Some(expected.clone()), "as in the old vault");
+    assert_eq!(carry::written_in(&a).await.unwrap(), Some(expected.clone()));
+    assert_eq!(to.read_device_card("phone").await.unwrap(), Some(card.clone()), "and its card");
+    assert_eq!(to.read_device_name("phone").await.unwrap().as_deref(), Some("Old phone"));
+    // A round again writes no mark.
+    let mark = Dated { inner: LocalDir::new(new_dir.path()), times: new_times.clone(), clock: clock.clone() };
+    let marked = mark.at("devices/phone/written.bin");
+    no_tick(&a, &to, &mut book).await;
+    assert_eq!(mark.at("devices/phone/written.bin"), marked);
+    assert_eq!(carry::written_in(&to).await.unwrap(), Some(expected));
+
+    // The switch. The laptop moves and writes there itself; the phone
+    // wakes up in the old vault and writes once more before it moves.
+    clock.store(200_000, Ordering::SeqCst);
+    let moved = Engine::with_key(dated(new_dir.path(), &new_times), &new.vmk, &new.vault_id, "a");
+    let status = moved.own_log_status(0, "").await.unwrap();
+    let mut there = LocalState { own_seq: status.seq, own_head_hash: status.head_hash, ..LocalState::default() };
+    moved.push(&mut there, vec![put("note", "a1", 30, "a", json!({ "v": 2 }))]).await.unwrap();
+    let laptop_now = mark.at(&format!("devices/a/log/{:08}.bin", there.own_seq));
+    clock.store(300_000, Ordering::SeqCst);
+    phone.push(&mut sp, vec![put("note", "p1", 40, "phone", json!({ "v": 2 }))]).await.unwrap();
+    let phone_now = old_times.lock().unwrap()["devices/phone/log/00000002.bin"];
+    clock.store(400_000, Ordering::SeqCst);
+    carry::tail(&a, &to, &mut book, &mut NoLedger, &mut |_| {}).await.unwrap();
+    let last = carry::written_in(&to).await.unwrap().unwrap();
+    assert_eq!(last["a"], laptop_now, "its own write in the new vault");
+    assert_eq!(last["phone"], phone_now, "its last write in the old vault, carried by the tail");
+    assert!(mark.at("devices/phone/written.bin") >= 400_000);
+    // Without the marks every device of the new vault wrote at the carry.
+    let plain = to.storage().list_dated("devices/").await.unwrap().unwrap();
+    assert!(plain.iter().filter(|(k, _)| k.starts_with("devices/phone/")).all(|(_, at)| *at >= 100_000));
 }

@@ -65,11 +65,12 @@ pub(crate) const SECONDARY: &[&str] = &[
     "update_required_busy",
 ];
 
-/// The settings of the tray are shared between desktops.
+/// The settings of the tray are shared between desktops; they are the
+/// device's, and another account on it keeps them (platform-spec 9.9).
 #[cfg(desktop)]
 fn sync(registry: &mut veydan_sync_host::Registry) {
     for key in crate::services::TRAY_KEYS {
-        registry.setting(key);
+        registry.device_setting(key);
     }
 }
 
@@ -152,6 +153,7 @@ fn commands() -> Module {
             veydan_sync_host::commands::sync_change_passphrase,
             veydan_sync_host::commands::sync_status,
             veydan_sync_host::commands::sync_device_forget,
+            veydan_sync_host::commands::sync_unsynced_counts,
             veydan_sync_host::commands::sync_debug_get,
             veydan_sync_host::commands::sync_debug_set,
             veydan_sync_host::commands::sync_debug_clear,

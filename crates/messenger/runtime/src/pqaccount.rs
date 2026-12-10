@@ -1383,6 +1383,30 @@ impl MessengerRuntime {
         Ok(ImportedBackup { identity, pq, state })
     }
 
+    /// A new account on this device, protected from its first moment (F1
+    /// of the QA of 2026-12-10, decision D38 of internal/pq-plan.md): the
+    /// key, the post-quantum secret of generation 1, and the key backup v2
+    /// that carries both (`IdentityService::create_protected`), which the
+    /// first start shows the person to keep. A key made this moment has no
+    /// record anywhere, so no relay is asked: the loop of the session
+    /// publishes the record as for a secret turned on (D27). The status
+    /// says `origin: created` and a key backup of generation 1 — the
+    /// backup the person is shown is the copy of the secret, and the screen
+    /// of D30 has nothing to ask of this account. No session is started
+    /// here: the caller starts it.
+    pub async fn identity_create(&self, password: &str) -> Result<messenger_identity::CreatedIdentity> {
+        let (created, pq) = self.identity().create_protected(password, BACKUP_LOG_N).await?;
+        self.pq_origin_noted(&pq, Some(PqOrigin::Created)).await;
+        // A mark that is not written only makes the status ask for a
+        // backup again.
+        if let Err(e) = self.pq_backup_noted(pq.generation).await {
+            eprintln!("messenger pq: the backup of a new account not noted: {e}");
+        }
+        self.pq.own_seen(&created.identity.pubkey).await;
+        self.pq.wake();
+        Ok(created)
+    }
+
     /// The secret of the account from its key backup, on a device that has
     /// the account already — signed in by the key alone, or left to be
     /// confirmed — without a logout: the string is opened with its

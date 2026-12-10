@@ -237,7 +237,7 @@ class CloudPageState {
     let wipeFailed: CloudError | null = null;
     if (form.wipeDevice) {
       try {
-        await call<void>('messenger_identity_delete');
+        await call<void>('messenger_identity_delete', { force: true });
       } catch (e) {
         wipeFailed = asCloudError(e);
       }

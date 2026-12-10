@@ -40,7 +40,7 @@ use tauri::{AppHandle, Emitter};
 use veydan_core::{settings, Core};
 use veydan_core::{AppError, CmdResult};
 use veydan_sync::{sha256_hex, Engine, Hlc, HlcClock, LocalState, Op};
-use veydan_sync_host::{Applied, Collected, Cycle, Handler, Registry};
+use veydan_sync_host::{Applied, Collected, Cycle, Forgot, Handler, Host, Registry};
 
 pub const ENTITY: &str = "note";
 
@@ -1150,6 +1150,67 @@ async fn reindex(core: &Core, notes: &NotesState, outcome: &ApplyOutcome) -> Cmd
     Ok(())
 }
 
+/// Another account signs on this device (platform-spec 9.9): every note of
+/// the account before goes, with its file, its attachments and its draft —
+/// synced, edited since, made since, in conflict or in the trash —; nothing
+/// of it reaches the vault of the account of now (the owner, 2026-12-10).
+/// The folder of the notes is read first, so a note file put there since
+/// the last read is one of them. A note that does not go now is counted
+/// kept: the switch waits for it. Returns the count and the notes gone.
+pub(crate) async fn forget_all(core: &Core, notes: Option<&NotesState>) -> CmdResult<(Forgot, Vec<String>)> {
+    let db = &core.db;
+    if let Some(notes) = notes {
+        let custom = notes.custom_dir.read().ok().and_then(|g| g.clone());
+        sync_notes_index(core, custom.as_ref()).await?;
+    }
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM notes").fetch_all(db).await.map_err(AppError::db)?;
+    let mut forgot = Forgot::default();
+    let mut gone = Vec::new();
+    for id in ids {
+        match crate::crud::hard_delete(&id, core).await {
+            Ok(()) => {
+                forgot.removed += 1;
+                gone.push(id);
+            }
+            Err(e) => {
+                eprintln!("notes: the note {id} of the account before cannot go now: {e}");
+                forgot.kept += 1;
+            }
+        }
+    }
+    Ok((forgot, gone))
+}
+
+/// How many notes on this device no vault holds as they stand (platform-spec
+/// 9.9; F-2 of the third QA of 2026-12-10): a note not in the trash whose text
+/// never synced (every one on a device that never synced), changed since the
+/// last sync, in conflict, or with a draft not saved yet. A note in the trash
+/// is no note the person keeps. Reads only: the index, the states, the files.
+pub(crate) async fn count_unsynced(core: &Core) -> CmdResult<usize> {
+    let db = &core.db;
+    let rows: Vec<NoteHead> = sqlx::query_as("SELECT id, title, file_path, format, deleted FROM notes")
+        .fetch_all(db)
+        .await
+        .map_err(AppError::db)?;
+    let states = super::state::load_note_states(db).await?;
+    let mut count = 0;
+    for row in rows.iter().filter(|row| row.deleted == 0) {
+        let drafted = crate::files::draft_file_path(&core.app_data_dir, &row.id).is_some_and(|draft| draft.exists());
+        let synced = match states.get(&row.id) {
+            Some(st) if !st.deleted && !st.conflict => {
+                let path = resolve_note_abs_path(&core.app_data_dir, &row.file_path);
+                // A file that does not read is nothing this device could lose.
+                std::fs::read(&path).map_or(true, |raw| sha256_hex(&raw) == st.synced_hash)
+            }
+            _ => false,
+        };
+        if drafted || !synced {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// Note files as an entity of sync, with a handler of their own.
 pub(crate) struct Notes;
 
@@ -1186,6 +1247,27 @@ impl Handler for Notes {
             })),
             ..Collected::default()
         })
+    }
+
+    /// [`count_unsynced`].
+    async fn unsynced(&self, _host: &Host<'_>, core: &Core) -> CmdResult<Option<usize>> {
+        count_unsynced(core).await.map(Some)
+    }
+
+    /// [`forget_all`]; the manifest is written again, as after a delete,
+    /// and the pages are told of the notes gone.
+    async fn forget(&self, host: &Host<'_>, core: &Core) -> CmdResult<Forgot> {
+        let (forgot, gone) = forget_all(core, host.state::<NotesState>()).await?;
+        if gone.is_empty() {
+            return Ok(forgot);
+        }
+        crate::rebuild_manifest(&core.db, &core.app_data_dir).await?;
+        if let Some(app) = host.app() {
+            for id in &gone {
+                let _ = app.emit("notes://external-change", id);
+            }
+        }
+        Ok(forgot)
     }
 
     async fn apply(&self, cx: &mut Cycle<'_>, ops: &[Op]) -> CmdResult<Applied> {
@@ -2714,5 +2796,140 @@ mod apply_tests {
         assert!(device.next_push().await.is_empty());
 
         device.close(vault).await;
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::*;
+    use crate::crud::{insert_note, trash_note, NewNote};
+    use crate::sync::state::{save_attachment_state, AttachmentSyncState};
+
+    async fn note(st: &crate::testing::States, id: &str) -> PathBuf {
+        let now = Utc::now().to_rfc3339();
+        let new = NewNote {
+            id: id.into(),
+            title: id.into(),
+            format: "md".into(),
+            bindings: Vec::new(),
+            tags: Vec::new(),
+            content: format!("the body of {id}"),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        insert_note(new, &st.core, &st.notes).await.unwrap();
+        let file: String = sqlx::query_scalar("SELECT file_path FROM notes WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.core.db)
+            .await
+            .unwrap();
+        resolve_note_abs_path(&st.core.app_data_dir, &file)
+    }
+
+    /// The state of a note synced as its file stands now.
+    async fn synced(st: &crate::testing::States, id: &str, path: &Path, deleted: bool) {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let state = NoteSyncState {
+            note_id: id.into(),
+            head_blob: format!("blob-{id}"),
+            synced_hash: sha256_hex(&bytes),
+            deleted,
+            ..Default::default()
+        };
+        save_note_state(&st.core.db, &state).await.unwrap();
+    }
+
+    async fn ids(st: &crate::testing::States) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM notes ORDER BY id").fetch_all(&st.core.db).await.unwrap()
+    }
+
+    /// Every note of the account before goes from the device, whatever the
+    /// vault left holds of it: synced, with its attachments, edited since,
+    /// never synced, an attachment added since, in conflict, with a draft,
+    /// in the trash synced or not, and a note file put into the folder
+    /// since its last read (platform-spec 9.9, the owner 2026-12-10).
+    #[tokio::test]
+    async fn every_note_of_the_account_before_goes() {
+        let st = crate::testing::States::new().await;
+        let one = note(&st, "n-1").await;
+        synced(&st, "n-1", &one, false).await;
+        let with_files = note(&st, "n-2").await;
+        synced(&st, "n-2", &with_files, false).await;
+        let files = crate::attachments::attachments_dir_for(&with_files, "n-2");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.png"), "png").unwrap();
+        let attachment = AttachmentSyncState {
+            note_id: "n-2".into(),
+            name: "a.png".into(),
+            head_blob: "b".into(),
+            synced_hash: sha256_hex(b"png"),
+            ..Default::default()
+        };
+        save_attachment_state(&st.core.db, &attachment).await.unwrap();
+        let edited = note(&st, "n-3").await;
+        synced(&st, "n-3", &edited, false).await;
+        std::fs::write(&edited, "edited here").unwrap();
+        let never = note(&st, "n-4").await;
+        let added = note(&st, "n-5").await;
+        synced(&st, "n-5", &added, false).await;
+        let files5 = crate::attachments::attachments_dir_for(&added, "n-5");
+        std::fs::create_dir_all(&files5).unwrap();
+        std::fs::write(files5.join("new.png"), "new").unwrap();
+        let conflict = note(&st, "n-6").await;
+        let state = NoteSyncState { note_id: "n-6".into(), conflict: true, ..Default::default() };
+        save_note_state(&st.core.db, &state).await.unwrap();
+        let drafted = note(&st, "n-7").await;
+        synced(&st, "n-7", &drafted, false).await;
+        let draft = crate::files::draft_file_path(&st.core.app_data_dir, "n-7").unwrap();
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(&draft, "unsaved").unwrap();
+        let trashed = note(&st, "n-8").await;
+        synced(&st, "n-8", &trashed, true).await;
+        trash_note("n-8", &st.core).await.unwrap();
+        let unsent = note(&st, "n-9").await;
+        synced(&st, "n-9", &unsent, false).await;
+        trash_note("n-9", &st.core).await.unwrap();
+        let stray = one.with_file_name("n-10.md");
+        std::fs::write(&stray, "---\nid: n-10\ntitle: put here\n---\nbody").unwrap();
+
+        let (forgot, gone) = forget_all(&st.core, Some(&st.notes)).await.unwrap();
+        assert_eq!(forgot, Forgot { removed: 10, kept: 0 });
+        assert_eq!(gone.len(), 10, "{gone:?}");
+        assert!(ids(&st).await.is_empty());
+        for file in [&one, &with_files, &edited, &never, &added, &conflict, &drafted, &stray] {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        assert!(!files.exists() && !files5.exists() && !draft.exists());
+        let (forgot, gone) = forget_all(&st.core, Some(&st.notes)).await.unwrap();
+        assert_eq!((forgot, gone.len()), (Forgot::default(), 0));
+    }
+
+    /// What the removal of the key is told before it goes (F-2 of the third
+    /// QA of 2026-12-10): the notes no vault holds as they stand — never
+    /// synced, edited since, in conflict, with a draft —, not those synced
+    /// as they stand and not those in the trash.
+    #[tokio::test]
+    async fn the_notes_no_vault_holds_are_counted() {
+        let st = crate::testing::States::new().await;
+        let one = note(&st, "n-1").await;
+        synced(&st, "n-1", &one, false).await;
+        assert_eq!(count_unsynced(&st.core).await.unwrap(), 0);
+        let edited = note(&st, "n-2").await;
+        synced(&st, "n-2", &edited, false).await;
+        std::fs::write(&edited, "edited here").unwrap();
+        note(&st, "n-3").await;
+        note(&st, "n-4").await;
+        let state = NoteSyncState { note_id: "n-4".into(), conflict: true, ..Default::default() };
+        save_note_state(&st.core.db, &state).await.unwrap();
+        let drafted = note(&st, "n-5").await;
+        synced(&st, "n-5", &drafted, false).await;
+        let draft = crate::files::draft_file_path(&st.core.app_data_dir, "n-5").unwrap();
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(&draft, "unsaved").unwrap();
+        note(&st, "n-6").await;
+        trash_note("n-6", &st.core).await.unwrap();
+        assert_eq!(count_unsynced(&st.core).await.unwrap(), 4, "n-2, n-3, n-4, n-5");
+        // Nothing was written: the same count again.
+        assert_eq!(count_unsynced(&st.core).await.unwrap(), 4);
     }
 }

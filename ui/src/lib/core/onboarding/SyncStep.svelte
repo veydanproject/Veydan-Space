@@ -11,6 +11,10 @@
   in the settings of sync, where its form is: the wizard steps aside and
   comes back. Without an account, or on the person's own servers, the own
   storage is the only way, with a word of what an account would give.
+  A refusal of the vault is said in words; `vault_downgraded` (a vault that
+  opens only by the passphrase of before, cloud-recovery.md 14.2) offers
+  the person's word that it is theirs: the join again with `accept_v1` of
+  the manifest the status named.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -19,10 +23,11 @@
   import { accountSource, loadAccount } from '$lib/core/account';
   import Icon from '$lib/core/Icon.svelte';
   import { t } from '$lib/core/i18n';
-  import { joinErrorKey } from '$lib/core/join-error';
+  import { joinFailureKey } from '$lib/core/join-error';
   import { isMobile } from '$lib/core/platform';
-  import { cloudVaultExists, connectCloudVault, loadCloud, type CloudView, type VaultStage } from '$lib/core/sync/cloud';
-  import { formatError } from '$lib/core/utils';
+  import { acceptCloudVault, acceptableManifest, cloudVaultExists, connectCloudVault, loadCloud, type CloudView, type VaultStage } from '$lib/core/sync/cloud';
+  import { CONFIRM_THIS_HREF } from '$lib/core/sync/devices';
+  import { joinNeedsConfirm } from './setup';
   import { SYNC_HREF } from './setup';
   import { onboarding } from './store.svelte';
 
@@ -44,6 +49,10 @@
   ];
   const at = $derived(STAGES.findIndex((x) => x.id === stage));
   let error = $state('');
+  /** The manifest of a vault refused with `vault_downgraded`, which the person may say is theirs. */
+  let accept = $state<string | null>(null);
+  /** The join was refused because this device is to be confirmed: the button leads to the confirmation (F8). */
+  let confirm = $state(false);
 
   const offered = $derived(cloud.choice !== 'none');
 
@@ -61,24 +70,52 @@
     ready = true;
   });
 
-  async function enable() {
+  async function connect(how: () => Promise<unknown>) {
     if (busy) return;
     busy = true;
-    stage = 'account';
     error = '';
+    accept = null;
+    confirm = false;
     try {
-      await connectCloudVault(cloud.plan, { onStage: (now) => (stage = now) });
+      await how();
       await onboarding.next();
     } catch (e) {
-      const key = joinErrorKey(e);
-      error = key ? $t(key) : formatError(e);
+      // In words, never the text of the error: offline it named the hosts of Veydan Cloud (R2).
+      error = $t(joinFailureKey(e));
+      confirm = joinNeedsConfirm(e);
+      accept = await acceptableManifest(e);
     } finally {
       busy = false;
     }
   }
 
+  function enable() {
+    stage = 'account';
+    return connect(() => connectCloudVault(cloud.plan, { onStage: (now) => (stage = now) }));
+  }
+
+  /** «It's my vault»: the join again with the word of the manifest the person was shown. */
+  function acceptVault() {
+    const manifest = accept;
+    if (!manifest) return;
+    stage = 'device';
+    return connect(() => acceptCloudVault(manifest));
+  }
+
   const own = () => onboarding.detour(SYNC_HREF);
+  /** «Confirm this device»: by another device of the account (the link), then the wizard comes back to this step. */
+  const confirmThis = () => onboarding.detour(CONFIRM_THIS_HREF);
 </script>
+
+<!-- When the person may say the vault refused is theirs: what that word means, before the button that says it. -->
+{#snippet acceptHint()}
+  {#if accept}
+    <div class="ob-note">
+      <Icon name="info" size={18} />
+      <span class="ob-note-b"><small>{$t('settings_sync_accept_v1_hint')}</small></span>
+    </div>
+  {/if}
+{/snippet}
 
 {#if !ready}
   <div class="ob-main center"><span class="spinner" aria-hidden="true"></span></div>
@@ -115,9 +152,16 @@
     <h1 class="ob-title">{$t('ob_sync_found_title')}</h1>
     <p class="ob-text">{$t('ob_sync_found_text')}</p>
     {#if error}<p class="ob-error" role="alert">{error}</p>{/if}
+    {@render acceptHint()}
   </div>
   <div class="ob-foot">
-    <button type="button" class="btn btn-primary" disabled={busy} onclick={enable}>{$t('ob_sync_connect')}</button>
+    {#if accept}
+      <button type="button" class="btn btn-primary" disabled={busy} onclick={acceptVault}>{$t('settings_sync_accept_v1')}</button>
+    {:else if confirm}
+      <button type="button" class="btn btn-primary" onclick={confirmThis}>{$t('ob_sync_confirm')}</button>
+    {:else}
+      <button type="button" class="btn btn-primary" disabled={busy} onclick={enable}>{$t('ob_sync_connect')}</button>
+    {/if}
     <button type="button" class="ob-skip" disabled={busy} onclick={() => onboarding.next()}>{$t('common_later')}</button>
   </div>
 {:else if offered}
@@ -144,9 +188,14 @@
       </button>
     </div>
     {#if error}<p class="ob-error" role="alert">{error}</p>{/if}
+    {#if pick === 'cloud'}{@render acceptHint()}{/if}
   </div>
   <div class="ob-foot">
-    {#if pick === 'cloud'}
+    {#if pick === 'cloud' && accept}
+      <button type="button" class="btn btn-primary" disabled={busy} onclick={acceptVault}>{$t('settings_sync_accept_v1')}</button>
+    {:else if pick === 'cloud' && confirm}
+      <button type="button" class="btn btn-primary" onclick={confirmThis}>{$t('ob_sync_confirm')}</button>
+    {:else if pick === 'cloud'}
       <button type="button" class="btn btn-primary" disabled={busy} onclick={enable}>{$t('ob_sync_enable')}</button>
     {:else}
       <button type="button" class="btn btn-primary" onclick={own}>{$t('ob_sync_setup')}</button>

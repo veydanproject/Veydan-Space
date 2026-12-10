@@ -66,7 +66,7 @@ use veydan_sync::rooted::catalogue_of;
 use veydan_sync::{Engine, Manifest, Probe, Storage, SyncError, Vmk};
 use zeroize::Zeroizing;
 
-use crate::escrow::words::VAULT_UNREACHABLE;
+use crate::escrow::words::{VAULT_ABSENT, VAULT_UNREACHABLE};
 
 /// The words of a vault that does not open (internal/cloud-recovery.md
 /// 14.2, 14.4).
@@ -163,6 +163,8 @@ const FACTS_KEY: &str = "cloud_vault_facts";
 const EXPOSED_KEY: &str = "cloud_vault_exposed";
 /// The answer of the last [`settle`].
 const STATUS_KEY: &str = "cloud_vault_status";
+/// What the answer of [`STATUS_KEY`] was made under ([`MadeUnder`]).
+const STATUS_OF_KEY: &str = "cloud_vault_status_of";
 /// The word of the last join the module refused, until a binding.
 pub(crate) const REFUSED_KEY: &str = "cloud_vault_refused";
 /// The sha256 of the manifest of the last join refused with
@@ -1984,6 +1986,31 @@ pub(crate) async fn forget_other_account(db: &Pool<Sqlite>, signer: &dyn Signer)
         forget_over(db).await;
     }
     let _ = settings::set(db, ACCOUNT_KEY, &npub).await;
+    // What the screens hold was said of the account before (ST-1).
+    if kept.is_some() {
+        tell();
+    }
+}
+
+/// Another account takes this device (`delete::forget_other_account`,
+/// platform-spec 9.9, D5): what was noted here of the account before goes
+/// at once, without waiting for a look — everything
+/// [`forget_other_account`] forgets, what was noted of its twelve words
+/// and of the escrow under them ([`forget_shares`], [`note_escrow`],
+/// [`note_escrow_secret`]), and the account the facts were kept for, so
+/// that the next look notes the account of now from nothing.
+pub(crate) async fn forget_account_before(db: &Pool<Sqlite>) {
+    forget_shares(db).await;
+    for key in [ESCROW_AT_KEY, ESCROW_PQ_KEY, ACCOUNT_KEY] {
+        if settings::get(db, key).await.is_some() {
+            let _ = settings::delete(db, key).await;
+        }
+    }
+    crate::recreate::forget_elsewhere(db).await;
+    crate::anew::forget_account(db).await;
+    forget_overwritten(db, None).await;
+    forget_over(db).await;
+    changed().notify_one();
 }
 
 /// How many times the module put an identity in place on this device
@@ -2174,6 +2201,28 @@ fn changed() -> &'static tokio::sync::Notify {
     &CHANGED
 }
 
+/// The screens hear the status of the vault here whenever a look ends and
+/// while a re-creation goes on ([`known_status`]): the card follows the
+/// looks the module makes by itself — a cycle that moved the device, the
+/// pass of the course, the hour — and the count of the carry, without a
+/// look of its own each time (QA 2026-12-10, R4-2, R4-4).
+pub const EVENT_VAULT: &str = "cloud://vault";
+
+/// How long [`watch`] gathers the news before it tells them: the carry
+/// wakes it with every object it writes.
+const TELL_PAUSE: Duration = Duration::from_secs(1);
+
+/// Wakes [`watch`] to tell the screens what is known now ([`EVENT_VAULT`]).
+fn told() -> &'static tokio::sync::Notify {
+    static TOLD: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &TOLD
+}
+
+/// A look ended, or the course went on: the screens are told.
+pub(crate) fn tell() {
+    told().notify_one();
+}
+
 /// The answer of `cloud_vault_status` (14.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultStatus {
@@ -2272,6 +2321,16 @@ pub struct VaultStatus {
     /// start is offered and why not. None when there is nothing to tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anew: Option<crate::anew::AnewStatus>,
+    /// Kinds of record this device knows the vault of Veydan Cloud it is
+    /// bound to keeps and no part of this app owns, sorted: noted by the
+    /// cycles of sync and by a start that read every log
+    /// (`veydan_sync_host::state::KINDS_UNKNOWN_KEY`). A re-encryption
+    /// started here is refused at once (`vault_types_unknown`), so it is
+    /// not offered (`remedy`): it is made in Space on a computer (14.3,
+    /// «Кто начинает»). Empty when none is known, which is no word that
+    /// there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types_unknown: Vec<String>,
 }
 
 impl VaultStatus {
@@ -2296,6 +2355,7 @@ impl VaultStatus {
             moved_at: 0,
             rewrap_waits_copy: false,
             anew: None,
+            types_unknown: Vec::new(),
         }
     }
 
@@ -2417,6 +2477,9 @@ async fn finish(
         let id = config::load_binding(sources.db).await.map(|b| b.vault_id);
         let mark = settings::get_json::<Unverified>(sources.db, UNVERIFIED_KEY).await;
         status.pq_unverified = mark.is_some_and(|m| Some(&m.vault_id) == id.as_ref() && m.refused.is_none());
+        if let Some(id) = id.as_deref() {
+            status.types_unknown = veydan_sync_host::state::kinds_unknown(sources.db, id).await;
+        }
     }
     let standing = match held_of(sources).await {
         Ok(PqHeld::Secret(_)) => Standing::Holds,
@@ -2434,14 +2497,18 @@ async fn finish(
         // A course met elsewhere (`none` with the flag) counts while its
         // catalogue is there: the look clears the flag once none is left
         // (`recreate::recheck_elsewhere`, thirteenth review, A).
-        let busy = status.course.as_ref().is_some_and(|m| m.stage != "ended");
-        let holder = !busy
+        let busy = status.course.as_ref().is_some_and(|m| m.stage != "ended" && m.stage != crate::recreate::DELETED);
+        // Nor where the vault keeps kinds no part of this app owns: the start
+        // refuses them at once (`types_unknown`, 14.3 «Кто начинает»).
+        let foreign = !status.types_unknown.is_empty();
+        let offered = !busy
+            && !foreign
             && match (heard, keys_of(sources).await.ok().and_then(|k| k.current.map(|key| key.generation))) {
                 (Some(heard), _) => heard,
                 (None, Some(generation)) => holder_unless_silent(sources, generation).await,
                 (None, None) => false,
             };
-        if !holder {
+        if !offered {
             remedy = None;
         }
     }
@@ -2452,6 +2519,11 @@ async fn finish(
     if kept.is_none_or(|kept| VaultStatus { moved_at: status.moved_at, ..kept } != status) {
         let _ = settings::set_json(sources.db, STATUS_KEY, &status).await;
     }
+    let under = MadeUnder::now(sources.db).await;
+    if settings::get_json::<MadeUnder>(sources.db, STATUS_OF_KEY).await.as_ref() != Some(&under) {
+        let _ = settings::set_json(sources.db, STATUS_OF_KEY, &under).await;
+    }
+    tell();
     if let Some(pq) = sources.pq {
         if let Err(e) = pq.vault_noted(&status.note(bound)).await {
             eprintln!("cloud: the messenger was not told of the sync vault: {e}");
@@ -2463,6 +2535,55 @@ async fn finish(
 /// The answer of the last [`settle`], when there was one.
 pub async fn kept_status(db: &Pool<Sqlite>) -> Option<VaultStatus> {
     settings::get_json(db, STATUS_KEY).await
+}
+
+/// The binding of sync and the account an answer was made under: one made
+/// under another says nothing of now (QA 2026-12-10 iOS, ST-1, ST-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct MadeUnder {
+    /// The vault this device was bound to; none: bound to nothing.
+    binding: Option<String>,
+    /// The account noted by the last look ([`forget_other_account`]).
+    account: Option<String>,
+}
+
+impl MadeUnder {
+    async fn now(db: &Pool<Sqlite>) -> MadeUnder {
+        MadeUnder { binding: config::load_binding(db).await.map(|b| b.vault_id), account: settings::get(db, ACCOUNT_KEY).await }
+    }
+}
+
+/// What is said of a vault while its first look under a new binding or a
+/// new account runs: where it is, and that what closes it is not known
+/// yet — not the refusal of a join the person has just said is theirs
+/// (ST-2), nor what a vault of another account said (ST-1).
+async fn looking(db: &Pool<Sqlite>) -> VaultStatus {
+    match (config::load_binding(db).await.is_some(), config::on_cloud(db).await) {
+        (false, _) => VaultStatus::of("none", "none"),
+        (true, true) => VaultStatus { opens: true, ..VaultStatus::of("cloud", "unknown") },
+        (true, false) => VaultStatus { opens: true, ..VaultStatus::of("own", "own") },
+    }
+}
+
+/// What is known without a look: the answer of the last one, with the
+/// course of a re-creation read now from the data file (`move`, `old_left`,
+/// `server_ready`). A course that runs here or elsewhere offers no start,
+/// as [`finish`] says. An answer made under another binding or another
+/// account is not given: [`looking`] until the look of now ends (ST-1,
+/// ST-2). None before the first look.
+pub async fn known_status(db: &Pool<Sqlite>) -> Option<VaultStatus> {
+    let mut status = kept_status(db).await?;
+    if let Some(made) = settings::get_json::<MadeUnder>(db, STATUS_OF_KEY).await {
+        if made != MadeUnder::now(db).await {
+            status = looking(db).await;
+        }
+    }
+    crate::recreate::fill(db, &mut status).await;
+    let busy = status.course.as_ref().is_some_and(|m| m.stage != "ended" && m.stage != crate::recreate::DELETED);
+    if busy && status.remedy.as_deref() == Some(remedy::RECREATE) {
+        status.remedy = None;
+    }
+    Some(status)
 }
 
 /// Whether the key of the vault this device is bound to may travel in a
@@ -2542,6 +2663,10 @@ pub async fn settle(
         return finish(sources, status, true, true, None).await;
     }
     forget_refusal(db).await;
+    // A device that offers the re-encryption looks whether another one
+    // runs it now, now and then (`recreate::look_elsewhere`).
+    let offered = kept_status(db).await.is_some_and(|kept| kept.remedy.as_deref() == Some(remedy::RECREATE));
+    crate::recreate::look_elsewhere(db, offered, || open().ok()).await;
     if crate::recreate::elsewhere_flagged(db).await {
         if let Ok(raw) = open() {
             crate::recreate::recheck_elsewhere(db, raw.as_ref()).await;
@@ -3067,7 +3192,15 @@ pub struct Took {
 /// needed for it (third review, D1). Without such a key, or under a seal of
 /// another one, the device is to be confirmed ([`words::NEEDS_CONFIRM`]);
 /// [`words::NEWER`] only when the successor was made by a later build.
-/// Anything else is `vault_unreachable`, as a storage that does not answer.
+/// A storage that answers and holds another vault in its root, not one made
+/// anew from the vault given, or none, is `vault_absent`
+/// ([`VAULT_ABSENT`]): the vault given is not the account's any more, and
+/// the device joins what the storage holds as a fresh sign-in does.
+/// No host of Veydan Cloud reached on the way (the network is down, a host
+/// does not answer) is [`code::NO_HOST`]: it passes, and the person tries
+/// again — not «the storage is out of reach», which offers to go on
+/// without it (QA 2026-12-10, F5). Anything else is `vault_unreachable`,
+/// as a storage that does not answer.
 /// Nothing is written; the device remembers the catalogue at its first
 /// look ([`settle`]) or cycle.
 pub async fn take(
@@ -3077,7 +3210,12 @@ pub async fn take(
     device: &str,
     carried: Option<(&dyn Signer, &VaultKey)>,
 ) -> Result<Took, CloudError> {
-    let unreachable = |e: String| CloudError::new(VAULT_UNREACHABLE, e);
+    let unreachable = unreachable_or_offline;
+    // What `join::locate` answers for a root that holds neither the vault
+    // nor a pointer to it: the words of the engine, through `AppError`.
+    let absent = |e: &AppError| {
+        [SyncError::VaultMismatch, SyncError::NoVault].iter().any(|word| e.to_string() == AppError::other(word).to_string())
+    };
     let catalogue = match veydan_sync_host::join::locate(storage.as_ref(), vault_id, "").await {
         Ok(veydan_sync_host::join::Place::Root) => String::new(),
         Ok(veydan_sync_host::join::Place::Catalogue(catalogue)) => catalogue,
@@ -3116,6 +3254,7 @@ pub async fn take(
                 moves: found.moves,
             });
         }
+        Err(e) if absent(&e) => return Err(CloudError::new(VAULT_ABSENT, e.to_string())),
         Err(e) => return Err(unreachable(e.to_string())),
     };
     let storage = config::rooted(storage, &catalogue).map_err(|e| unreachable(e.to_string()))?;
@@ -3124,10 +3263,26 @@ pub async fn take(
     Ok(Took { engine, vault_id: vault_id.to_string(), vmk: vmk.clone(), ancestors: Vec::new(), moves: 0 })
 }
 
+/// The failure `e` of the storage of Veydan Cloud while a vault is taken:
+/// [`code::NO_HOST`] when no host answered on the way
+/// ([`veydan_sync::storage_cloud::NO_HOST_ANSWERED`]), else
+/// [`VAULT_UNREACHABLE`]. The message of the first is the person's to
+/// read as «Veydan Cloud cannot be reached now», never the addresses.
+pub(crate) fn unreachable_or_offline(e: String) -> CloudError {
+    if e.contains(veydan_sync::storage_cloud::NO_HOST_ANSWERED) {
+        return CloudError::new(code::NO_HOST, e);
+    }
+    CloudError::new(VAULT_UNREACHABLE, e)
+}
+
 // ── In the app ──────────────────────────────────────────────────────────────
 
 /// One [`settle`] at a time.
 pub(crate) static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A look the person asked for waits behind the one that runs
+/// ([`cloud_vault_status`]): one is enough, however often the screen asks.
+pub(crate) static ASKED_LATER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The look the person asks for (`cloud_vault_status`): relays that were
 /// silent within the hour are asked again — the silence is kept only for
@@ -3200,10 +3355,34 @@ pub async fn cloud_vault_status<R: Runtime>(app: AppHandle<R>) -> Result<VaultSt
         // A device a join refused looks whether a start anew may be
         // offered (14.13); the look below tells what it found.
         crate::anew::look_app(&app).await;
+        // A look runs now (after a pass of the course, a cycle that moved
+        // the device, the hour): the answer is what is known, at once, and
+        // the person's look follows that one in the background and is told
+        // when it ends (`EVENT_VAULT`). Behind the lane a status waited up
+        // to a minute after the switch, the card empty meanwhile (QA
+        // 2026-12-10, R4-5).
+        let busy = LANE.try_lock().is_err();
+        if let (true, Some(core)) = (busy, app.try_state::<Core>()) {
+            if let Some(status) = known_status(&core.db).await {
+                if !ASKED_LATER.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let later = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = settle_app_with(&later, true).await {
+                            eprintln!("cloud: the sync vault was not looked at: {e}");
+                        }
+                        ASKED_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+                return Ok(status);
+            }
+        }
         match settle_app_with(&app, true).await {
             Ok(status) => Ok(status),
+            // What is known, with the course read now: the answer of the
+            // last look alone showed «the old copy is deleted on …» of a
+            // course long ended, until the person asked again (ST-1).
             Err(e) => match app.try_state::<Core>() {
-                Some(core) => kept_status(&core.db).await.ok_or(e),
+                Some(core) => known_status(&core.db).await.ok_or(e),
                 None => Err(e),
             },
         }
@@ -3301,13 +3480,34 @@ pub fn watch(app: AppHandle) {
         Woken::Lock => settle_trying(on_lock.clone()),
         Woken::Hour => settle_later(on_lock.clone()),
     }));
+    // The screens hear at once that the answer before says nothing of the
+    // new binding ([`known_status`]), not when the look ends (ST-2).
     let on_binding = app.clone();
-    config::on_binding_changed(Arc::new(move || settle_later(on_binding.clone())));
+    config::on_binding_changed(Arc::new(move || {
+        tell();
+        settle_later(on_binding.clone())
+    }));
     let on_note = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             changed().notified().await;
             settle_later(on_note.clone());
+        }
+    });
+    // What is known goes to the screens when a look ends and while the
+    // course goes on, at most once in [`TELL_PAUSE`].
+    let on_told = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Emitter;
+        loop {
+            told().notified().await;
+            tokio::time::sleep(TELL_PAUSE).await;
+            let Some(core) = on_told.try_state::<Core>() else {
+                continue;
+            };
+            if let Some(status) = known_status(&core.db).await {
+                let _ = on_told.emit(EVENT_VAULT, &status);
+            }
         }
     });
     // An identity the module itself put in place (a restore, a link): as

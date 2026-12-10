@@ -17,6 +17,7 @@
   import { distribution } from '$lib/core/store/distribution.svelte';
   import type { HostInfo } from '$lib/core/types';
   import { api, onSyncStatus, type SyncStatus } from '$lib/core/mobile/api';
+  import { joinsByItself } from '$lib/core/sync/accountSwitch';
   import { t, locale, type Locale } from '$lib/core/mobile/i18n';
   import { LANGUAGES } from '$lib/core/i18n';
   import { loadDefaultApp, registry, saveDefaultApp } from '$lib/core/registry';
@@ -108,6 +109,7 @@
   const syncLabel = $derived(
     sync?.running ? $t('settings_sync_running')
     : sync?.enabled && sync.joined ? $t('settings_sync_connected')
+    : joinsByItself(sync) ? $t('settings_sync_switch_joins')
     : $t('settings_sync_disconnected'),
   );
   const updateLabel = $derived(

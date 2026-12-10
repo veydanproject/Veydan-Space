@@ -8,6 +8,7 @@ import { IDLE_REQUEST, NO_TRUSTEES, type CloudHelpView, type CloudRequestView, t
 import {
   AlertsStore,
   daysBetween,
+  foldAlerts,
   healthKey,
   helpInputOf,
   HelpStore,
@@ -411,5 +412,43 @@ describe('the alerts of the owner', () => {
     mockCommand('cloud_recovery_cancel', refuse('rate_limited'));
     await store.cancel('r6');
     expect(store.closed.r6).toBeUndefined();
+  });
+});
+
+describe('the banners of the alerts (QA 2026-12-10)', () => {
+  const read = (id: string, at: number, own?: boolean) => ({ id, t: 'recovery.escrow_read', request_id: null, created_at: null, expires_at: null, at, own });
+  const requested = (id: string, request: string, at: number) => ({ id, t: 'recovery.requested', request_id: request, created_at: at, expires_at: at + 1800, at });
+
+  it('folds the same notice into one banner, the newest, and keeps every request apart (D9)', () => {
+    const folded = foldAlerts([read('c1', 1), requested('c2', 'r1', 2), read('c3', 5), requested('c4', 'r2', 3), read('c5', 4)]);
+    expect(folded.map((f) => f.alert.id)).toEqual(['c3', 'c2', 'c4']);
+    expect(folded[0].ids).toEqual(['c1', 'c3', 'c5']);
+    expect(folded[1].ids).toEqual(['c2']);
+    expect(folded[2].ids).toEqual(['c4']);
+    expect(foldAlerts([])).toEqual([]);
+  });
+
+  it('closes every alert of a folded banner at once (D9)', async () => {
+    mockCommand('cloud_recovery_alerts', [read('c1', 1), read('c2', 2), read('c3', 3)]);
+    const dismissed: string[] = [];
+    mockCommand('cloud_recovery_alert_dismiss', (args: Record<string, unknown>) => {
+      dismissed.push(String(args.id));
+    });
+    const store = new AlertsStore();
+    await store.load();
+    const [banner] = foldAlerts(store.warnings);
+    await store.dismissAll(banner.ids);
+    expect(dismissed.sort()).toEqual(['c1', 'c2', 'c3']);
+    expect(store.alerts).toEqual([]);
+  });
+
+  it('warns nobody on the device that read the escrow itself, and keeps its card calm (F6)', async () => {
+    mockCommand('cloud_recovery_alerts', [read('c1', 1, true), read('c2', 2), requested('c3', 'r1', 3)]);
+    const store = new AlertsStore();
+    await store.load();
+    expect(store.warnings.map((a) => a.id)).toEqual(['c2', 'c3']);
+    expect(store.ownRead('c1')).toBe(true);
+    expect(store.ownRead('c2')).toBe(false);
+    expect(store.ownRead('nope')).toBe(false);
   });
 });

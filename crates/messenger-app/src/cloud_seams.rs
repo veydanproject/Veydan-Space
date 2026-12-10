@@ -229,6 +229,18 @@ impl Signer for IdentitySigner {
         })
     }
 
+    fn since(&self) -> SeamFuture<'_, Option<i64>> {
+        Box::pin(async move {
+            let identity = self
+                .runtime()?
+                .identity()
+                .get()
+                .await
+                .map_err(from_messenger)?;
+            Ok(identity.map(|id| id.created_at.0))
+        })
+    }
+
     fn nip98<'a>(
         &'a self,
         method: &'a str,

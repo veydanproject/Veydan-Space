@@ -469,6 +469,21 @@ DtlsInfo dtls_info_by_ice_ufrag(rust::Str ice_ufrag) {
 // and role, for a bug report: 0xfefc DTLS 1.3, 0xfefd DTLS 1.2; 0x11ec
 // X25519MLKEM768, 0x001d X25519, 0x0017 P-256), and quietly after a
 // renegotiation while it is up, for the ufrag of an ICE restart.
+//
+// `connected` can come here before the transport knows what its handshake
+// agreed on. The network thread ends a handshake in one task, in which the
+// internal DTLS transport tells its new state to those who listen, in the
+// order they began to: first the transport of SRTP, whose answer posts the
+// new state of the connection to this thread, then the DtlsTransport of
+// the API, which only then updates its Information(). Read here in
+// between, Information() is still that of the handshake under way
+// (`connecting`, no version), and nothing came again to record it: the
+// DTLS of a connected end stayed unknown for the whole call (the answerer,
+// the DTLS client, in 4 of 60 tests of messenger-rtc's tests/pq_dtls.rs
+// on arm64 Linux, 2026-12-10). So a transport that does not tell its
+// version when the connection comes up is asked again on the network
+// thread, which runs that task to its end first: what the handshake agreed
+// on is in the table before the connection is told `connected`.
 void PeerConnection::RecordDtls(bool log) {
   if (!peer_connection_) {
     return;
@@ -479,8 +494,6 @@ void PeerConnection::RecordDtls(bool log) {
     return;
   }
   std::set<webrtc::DtlsTransportInterface*> logged;
-  std::lock_guard<std::mutex> lock(DtlsTableMutex());
-  auto& table = DtlsTable();
   for (const auto& t : peer_connection_->GetTransceivers()) {
     std::optional<std::string> mid = t->mid();
     auto dtls = t->sender()->dtls_transport();
@@ -489,19 +502,30 @@ void PeerConnection::RecordDtls(bool log) {
     }
     const webrtc::TransportInfo* transport =
         local->description()->GetTransportInfoByName(*mid);
+    if (transport == nullptr) {
+      continue;
+    }
     webrtc::DtlsTransportInformation info = dtls->Information();
-    if (transport == nullptr || !info.tls_version()) {
+    if (log && !info.tls_version()) {
+      info = rtc_runtime_->network_thread()->BlockingCall(
+          [&dtls] { return dtls->Information(); });
+    }
+    if (!info.tls_version()) {
       continue;
     }
     const std::string& ufrag = transport->description.ice_ufrag;
     uint16_t group = static_cast<uint16_t>(info.ssl_group_id().value_or(0));
-    table[ufrag] = DtlsInfo{
-        true, static_cast<uint16_t>(*info.tls_version()),
-        static_cast<uint16_t>(info.ssl_cipher_suite().value_or(0)), group,
-        info.role() && *info.role() == webrtc::DtlsTransportTlsRole::kClient};
-    if (std::find(dtls_keys_.begin(), dtls_keys_.end(), ufrag) ==
-        dtls_keys_.end()) {
-      dtls_keys_.push_back(ufrag);
+    {
+      std::lock_guard<std::mutex> lock(DtlsTableMutex());
+      DtlsTable()[ufrag] = DtlsInfo{
+          true, static_cast<uint16_t>(*info.tls_version()),
+          static_cast<uint16_t>(info.ssl_cipher_suite().value_or(0)), group,
+          info.role() &&
+              *info.role() == webrtc::DtlsTransportTlsRole::kClient};
+      if (std::find(dtls_keys_.begin(), dtls_keys_.end(), ufrag) ==
+          dtls_keys_.end()) {
+        dtls_keys_.push_back(ufrag);
+      }
     }
     if (log && logged.insert(dtls.get()).second) {
       std::ostringstream line;

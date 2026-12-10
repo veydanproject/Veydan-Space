@@ -33,6 +33,7 @@
   import { confirmedWay, issueWords, keyElsewhere, peopleSilent, recoveryRefusal, waitingLine, wordsActions, wordsAgain, wordsFinal } from '$lib/cloud/recoveryKey';
   import { cloudPage } from '$lib/cloud/status.svelte';
   import { connectCloudVault, loadVaultState, type VaultState } from '$lib/cloud/vault';
+  import { acceptableManifest, acceptCloudVault, cloudVaultExists, VAULT_DOWNGRADED, vaultWord } from '$lib/core/sync/cloud';
   import Actions from '$lib/cloud/Actions.svelte';
   import NavRow from '$lib/core/ui/NavRow.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
@@ -56,6 +57,13 @@
   let busy = $state(false);
   let error = $state('');
   let words = $state<string | null>(null);
+  /**
+   * The three words were checked and the words are being put in force (seconds: the escrow, the old words, the lock):
+   * the card gives way to a line that says so, as on the screen of the protection (QA 2026-12-10 round 3, F18b).
+   */
+  let saving = $state(false);
+  /** They are in force now: one line says the words are saved, the card having closed by itself (F18b). */
+  let saved = $state(false);
   /** Names the words of the card: «Done» and «Cancel» act on these alone. */
   let token = $state<string | null>(null);
   let how = $state(false);
@@ -63,6 +71,17 @@
   let noVault = $state(false);
   /** The vault of sync of this device, asked when the setup opens. */
   let vault = $state<VaultState>('joined');
+  /**
+   * The join of the first setup was refused as a vault still locked the old way (cloud-recovery.md 14.2): the sha256
+   * of its manifest, for the person's word «It's my vault — connect» (QA 2026-12-10, D1). Null otherwise.
+   */
+  let downgraded = $state<string | null>(null);
+  /**
+   * The first setup joins the vault the account has, and the lock that is on refuses that join (`ERR_JOIN_OWN_LOCK`,
+   * its key holds data behind its own lock): said when the setup opens, before the secret is typed, with the way to
+   * the settings of sync (QA 2026-12-10, D2).
+   */
+  let lockBlocks = $state(false);
   /** The settings of sync: a card of the settings on a computer, a page on a phone. */
   const syncHref = isMobile ? '/settings/sync' : '/settings#sync';
 
@@ -85,14 +104,17 @@
     if (!status) return loadError ? loadError.message || loadError.code : '';
     if (elsewhere) return $t('cloud_recovery_elsewhere');
     if (!status.issued) return $t('cloud_recovery_not_issued');
-    return status.escrow_written_at
-      ? $t('cloud_recovery_issued', { date: dateOf(status.escrow_written_at, $locale) })
+    // The day the words were issued, never that of a later write of their copy (QA 2026-12-10, D6).
+    return status.words_issued_at
+      ? $t('cloud_recovery_issued', { date: dateOf(status.words_issued_at, $locale) })
       : $t('cloud_recovery_key');
   });
   /** What the words say of the lock of this device, and of the copy kept under them (never an alarm: notes with the reissue as the way on). */
   const lockWords = $derived(lockWordsLine(status));
   const notes = $derived(escrowNotes(status));
   const notesShown = $derived(!asking && !words && !waiting && issued && !elsewhere);
+  /** The words just confirmed here are in force: not while others wait or the confirmation could not end yet. */
+  const savedShown = $derived(saved && !saving && !asking && !words && !waiting && !way && issued);
   const trusteesLine = $derived.by(() => {
     if (!issued) return $t('cloud_trustees_need_key');
     if (recovery?.configured && trustees && !trustees.configured) return $t('cloud_trustees_missing');
@@ -120,12 +142,15 @@
 
   async function start(what: 'setup' | 'reissue') {
     error = '';
+    saved = false;
     secret = '';
     noVault = false;
     if (what === 'setup') vault = await loadVaultState();
+    lockBlocks = what === 'setup' && vault === 'none' && lockOn && (await cloudVaultExists());
     // The explicit word of the owner: the button said «issue anew» and the form asks again.
     anyway = elsewhere;
     anew = false;
+    downgraded = null;
     asking = what;
   }
 
@@ -138,7 +163,9 @@
     noVault = false;
     try {
       if (asking === 'setup' && vault === 'none') {
-        await connectCloudVault(cloudPage.status?.account?.plan ?? cloudPage.status?.kept?.plan ?? null);
+        if (downgraded) await acceptCloudVault(downgraded);
+        else await connectCloudVault(cloudPage.status?.account?.plan ?? cloudPage.status?.kept?.plan ?? null);
+        downgraded = null;
         vault = 'joined';
       }
       // Words that wait are asked for by their token: a row that is behind the app never gets other words in their place.
@@ -167,9 +194,14 @@
         return;
       }
       noVault = refusal.code === 'no_sync_vault';
-      // The vault of the account was not joined: the words of the settings of sync.
+      // The vault of the account was not joined: the words of the settings of sync. One still locked the old way is
+      // the person's to accept here; with a lock on, the word would only reach the refusal of the lock (D2), so that
+      // refusal and its way out are said instead.
       const joinKey = joinErrorKey(e);
-      error = joinKey ? $t(joinKey) : recoveryRefusal(refusal, (key) => $t(key));
+      const old = vaultWord(e)?.code === VAULT_DOWNGRADED;
+      downgraded = old && !lockOn ? await acceptableManifest(e) : null;
+      lockBlocks = asking === 'setup' && (joinKey === 'settings_sync_join_own_lock' || (old && lockOn));
+      error = old && lockOn ? $t('settings_sync_join_own_lock') : joinKey ? $t(joinKey) : recoveryRefusal(refusal, (key) => $t(key));
     } finally {
       busy = false;
     }
@@ -185,6 +217,8 @@
   async function done() {
     if (busy || !token) return;
     busy = true;
+    saving = true;
+    saved = false;
     error = '';
     try {
       noteStale((await cloudApi.recoveryKeyConfirm(token))?.trustees_stale, (key) => $t(key));
@@ -192,6 +226,7 @@
       token = null;
       void appLock.refresh();
       await load();
+      saved = true;
     } catch (e) {
       const refusal = asCloudError(e);
       await load();
@@ -205,6 +240,7 @@
       error = refusal.code === 'reissue_secret_needed' || status?.words_confirmed ? '' : recoveryRefusal(refusal, (key) => $t(key));
     } finally {
       busy = false;
+      saving = false;
     }
   }
 
@@ -263,6 +299,11 @@
       {/snippet}
     </NavRow>
 
+    {#if savedShown}
+      <!-- The card closed by itself: one line says the words are saved; words still being put in place say so below. -->
+      <div class="panel on-glass" class:m={isMobile}><Notice tone="ok" role="status">{$t('cloud_recovery_words_saved')}</Notice></div>
+    {/if}
+
     {#if notesShown && (lockWords || notes.length)}
       <div class="panel on-glass notes" class:m={isMobile}>
         {#if lockWords}
@@ -278,7 +319,10 @@
       </div>
     {/if}
 
-    {#if words}
+    {#if saving}
+      <!-- Checked: the card goes at once, and the words are said to be put in force until that ends (F18b). -->
+      <div class="panel on-glass" class:m={isMobile}><Notice tone="info" wait>{$t('cloud_pq_words_saving')}</Notice></div>
+    {:else if words}
       <div class="panel on-glass" class:m={isMobile}>
         <RecoveryKeyCard code={words} ondone={done} />
         {#if error}<Notice tone="danger">{error}</Notice>{/if}
@@ -326,27 +370,32 @@
           {:else}
             <p class="text">{$t('cloud_recovery_how_text')}</p>
           {/if}
-          {#if vault === 'none'}
+          {#if lockBlocks}
+            <Notice tone="warn">{$t('settings_sync_join_own_lock')}</Notice>
+          {:else if vault === 'none'}
             <Notice tone="info">{$t('cloud_recovery_turns_sync_on')}</Notice>
           {:else if vault === 'own'}
             <Notice tone="warn">{$t('cloud_recovery_no_vault')}</Notice>
           {/if}
         {/if}
-        {#if lockOn && !(asking === 'setup' && vault === 'own')}
+        {#if lockOn && !(asking === 'setup' && (vault === 'own' || lockBlocks))}
           <div class="form-group">
             <label for="cloud-recovery-secret">{$t('cloud_recovery_lock_secret')}</label>
             <!-- svelte-ignore a11y_autofocus -->
             <input id="cloud-recovery-secret" type="password" bind:value={secret} autocomplete="current-password" disabled={busy} autofocus />
           </div>
         {/if}
-        {#if error}<Notice tone="danger">{error}</Notice>{/if}
+        {#if downgraded}
+          <Notice tone="info">{error}</Notice>
+          <Notice tone="info">{$t('settings_sync_accept_v1_hint')}</Notice>
+        {:else if error && !lockBlocks}<Notice tone="danger">{error}</Notice>{/if}
         <Actions>
           <button class="btn btn-ghost" type="button" disabled={busy} onclick={() => (asking = null)}>{$t('common_cancel')}</button>
-          {#if asking === 'setup' && vault === 'own'}
+          {#if asking === 'setup' && (vault === 'own' || lockBlocks)}
             <a class="btn btn-primary" href={syncHref}>{$t('nav_settings')} → {$t('settings_sync_section')}</a>
           {:else}
             <button class="btn btn-primary" type="submit" disabled={busy || (lockOn && !secret)}>
-              {anew ? $t('cloud_recovery_elsewhere_anew') : asking === 'setup' ? $t('cloud_recovery_show_words') : $t('cloud_recovery_reissue')}
+              {downgraded ? $t('settings_sync_accept_v1') : anew ? $t('cloud_recovery_elsewhere_anew') : asking === 'setup' ? $t('cloud_recovery_show_words') : $t('cloud_recovery_reissue')}
             </button>
           {/if}
         </Actions>

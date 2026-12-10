@@ -12,9 +12,25 @@ import { api } from '$lib/core/api';
 import type { SetupItem } from '$lib/core/module';
 import { isMobile } from '$lib/core/platform';
 import { registry } from '$lib/core/registry';
+import { vaultWord } from '$lib/core/sync/cloud';
 
 /** The settings of sync: a page on a phone, a card of the settings on a computer. */
 export const SYNC_HREF = isMobile ? '/settings/sync' : '/settings#sync';
+
+/** Mirrors `words::NEEDS_CONFIRM` in crates/cloud/src/vault.rs: the vault of the account waits for this device to be confirmed. */
+export const VAULT_NEEDS_CONFIRM = 'vault_needs_confirm';
+
+/**
+ * Whether a join was refused because this device is to be confirmed first (a sign-in with the key alone): the
+ * step of sync then leads to the confirmation, not to the same button again (QA 2026-12-10, F8). The word comes
+ * as the code of the module's error, or inside the text of the core's (`other` with `vault_needs_confirm: …`).
+ */
+export function joinNeedsConfirm(e: unknown): boolean {
+  if (vaultWord(e)?.code === VAULT_NEEDS_CONFIRM) return true;
+  if (e == null || typeof e !== 'object') return typeof e === 'string' && e.includes(`${VAULT_NEEDS_CONFIRM}:`);
+  const { code, message } = e as { code?: unknown; message?: unknown };
+  return code === VAULT_NEEDS_CONFIRM || (typeof message === 'string' && message.includes(`${VAULT_NEEDS_CONFIRM}:`));
+}
 
 const coreItems: SetupItem[] = [
   {

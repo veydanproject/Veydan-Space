@@ -10,7 +10,7 @@
 use crate::Registry;
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use veydan_core::{settings, AppError, CmdResult};
 use veydan_sync::{Hlc, LocalState, Op, PeerHead};
 
@@ -467,6 +467,77 @@ pub async fn quiet_went(db: &Pool<Sqlite>) -> CmdResult<()> {
     Ok(())
 }
 
+// ── The kinds no part of this build owns ─────────────────────────────────────
+
+/// The kinds of record met in a vault that no part of this build owns, and
+/// that vault (`{ "vault": <id>, "kinds": [...] }`). An op of such a kind is
+/// skipped and leaves no state (spec 9.2, rule 1): this note is the one
+/// thing here that remembers the vault holds it. The cycle adds the kinds
+/// of what it pulls, a read of every log from its start (the start of a
+/// re-encryption, internal/cloud-recovery.md 14.3) says all of them, and
+/// the start of a build that owns a kind takes it away. Read by the status
+/// of the vault of Veydan Cloud: a re-encryption these kinds would refuse
+/// is not offered (`types_unknown`, 14.6).
+pub const KINDS_UNKNOWN_KEY: &str = "sync_kinds_unknown";
+
+/// What [`KINDS_UNKNOWN_KEY`] holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct KindsUnknown {
+    vault: String,
+    kinds: Vec<String>,
+}
+
+/// The kinds noted in the vault `vault` that no part of this build owns,
+/// sorted; none for another vault.
+pub async fn kinds_unknown(db: &Pool<Sqlite>, vault: &str) -> Vec<String> {
+    settings::get_json::<KindsUnknown>(db, KINDS_UNKNOWN_KEY)
+        .await
+        .filter(|note| note.vault == vault)
+        .map(|note| note.kinds)
+        .unwrap_or_default()
+}
+
+/// Notes the kinds `seen` in the vault `vault` that `owned` does not own.
+/// `whole`: they are the kinds of every log of the vault read from its
+/// start, and the note is made of them alone; otherwise they are added to
+/// what was noted of that vault. A note of another vault goes, and so does
+/// a kind `owned` owns now. Written only when it changes.
+pub async fn note_kinds<'a>(
+    db: &Pool<Sqlite>,
+    vault: &str,
+    seen: impl IntoIterator<Item = &'a str>,
+    owned: &(dyn Fn(&str) -> bool + Sync),
+    whole: bool,
+) -> CmdResult<()> {
+    let stored = settings::get_json::<KindsUnknown>(db, KINDS_UNKNOWN_KEY).await;
+    let mut kinds: BTreeSet<String> = match &stored {
+        Some(note) if note.vault == vault && !whole => note.kinds.iter().cloned().collect(),
+        _ => BTreeSet::new(),
+    };
+    kinds.extend(seen.into_iter().map(str::to_string));
+    kinds.retain(|kind| !owned(kind));
+    let note = KindsUnknown {
+        vault: vault.to_string(),
+        kinds: kinds.into_iter().collect(),
+    };
+    match (note.kinds.is_empty(), stored) {
+        (true, None) => Ok(()),
+        (true, Some(_)) => settings::delete(db, KINDS_UNKNOWN_KEY).await,
+        (false, Some(stored)) if stored == note => Ok(()),
+        (false, _) => settings::set_json(db, KINDS_UNKNOWN_KEY, &note).await,
+    }
+}
+
+/// At start: the kinds the registry of this build owns leave the note
+/// (an update that brought their module).
+pub async fn forget_owned_kinds(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<()> {
+    let Some(note) = settings::get_json::<KindsUnknown>(db, KINDS_UNKNOWN_KEY).await else {
+        return Ok(());
+    };
+    let owned = registry.entities();
+    note_kinds(db, &note.vault, [], &|kind| owned.contains(&kind), false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +659,45 @@ mod tests {
         assert!(fill_labels(&db, &registry(false), async { Ok(0) })
             .await
             .unwrap());
+    }
+
+    /// The kinds of a vault no part of the build owns: added to as they
+    /// are seen, said whole by a read of every log, of one vault only, and
+    /// gone once the build owns them.
+    #[tokio::test]
+    async fn the_kinds_no_part_owns_are_noted_by_vault_until_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db::open(
+            &dir.path().join(db::DB_FILE),
+            &[veydan_core::SCHEMA, crate::SCHEMA],
+        )
+        .await
+        .unwrap();
+        let narrow = registry(false).entities();
+        let owns = |kind: &str| narrow.contains(&kind);
+        assert!(kinds_unknown(&db, "v-1").await.is_empty());
+
+        note_kinds(&db, "v-1", ["thing", "label"], &owns, false).await.unwrap();
+        note_kinds(&db, "v-1", ["password"], &owns, false).await.unwrap();
+        assert_eq!(kinds_unknown(&db, "v-1").await, ["password", "thing"]);
+        assert!(kinds_unknown(&db, "v-2").await.is_empty(), "of one vault");
+        note_kinds(&db, "v-1", [], &owns, false).await.unwrap();
+        assert_eq!(kinds_unknown(&db, "v-1").await, ["password", "thing"]);
+
+        // A read of every log says all of it.
+        note_kinds(&db, "v-1", ["thing"], &owns, true).await.unwrap();
+        assert_eq!(kinds_unknown(&db, "v-1").await, ["thing"]);
+        // Another vault: the note of the one before goes.
+        note_kinds(&db, "v-2", [], &owns, false).await.unwrap();
+        assert!(kinds_unknown(&db, "v-1").await.is_empty());
+        assert_eq!(settings::get(&db, KINDS_UNKNOWN_KEY).await, None);
+
+        // A build that owns the kind takes it away at its start.
+        note_kinds(&db, "v-2", ["thing"], &owns, false).await.unwrap();
+        forget_owned_kinds(&db, &registry(false)).await.unwrap();
+        assert_eq!(kinds_unknown(&db, "v-2").await, ["thing"]);
+        forget_owned_kinds(&db, &registry(true)).await.unwrap();
+        assert!(kinds_unknown(&db, "v-2").await.is_empty());
+        assert_eq!(settings::get(&db, KINDS_UNKNOWN_KEY).await, None);
     }
 }

@@ -5,15 +5,19 @@
 //! The card of a device (`devices/<id>/card.bin`, internal/platform-spec.md
 //! 9.8, «Карточка устройства»): what the device says of the post-quantum
 //! secret of its account — the generation it holds, the generation of the
-//! record it knows — when it said so, its build, and the devices it
-//! forgot. Sealed as the name of a device is (`name.bin`: an envelope of
+//! record it knows — when it said so, its build, the devices it forgot,
+//! and the copies of the secret it made (the key backup it issued last,
+//! the escrow of the twelve words it wrote last), so that every device of
+//! the account can tell that a copy exists. Sealed as the name of a device is (`name.bin`: an envelope of
 //! the kind of a blob under the key of the blobs), with an ident of its
 //! own. Only the device itself writes it, only in the vault it is placed
-//! in, and only on an account with a secret; the carry of a vault does not
-//! copy it, so a card in a successor says that its device opened that
-//! vault. The log [`crate::carry::carry_left`] makes up is told by its id
-//! ([`crate::carry::CARRIED_PREFIX`]) and has no card. The engines, the collection and the carry read nothing of it; a
-//! build that does not know of it neither reads nor removes it.
+//! in, and only on an account with a secret; the carry of a vault copies
+//! it as it is, with its own `at` (QA 2026-12-10, R4-3), so a card in a
+//! successor says what its device said last, wherever it said it. The log
+//! [`crate::carry::carry_left`] makes up is told by its id
+//! ([`crate::carry::CARRIED_PREFIX`]) and has no card. The engines and the
+//! collection read nothing of it; a build that does not know of it neither
+//! reads nor removes it.
 
 use crate::engine::Engine;
 use crate::envelope::{self, Kind};
@@ -53,6 +57,41 @@ pub struct Forgot {
     pub written: Option<u64>,
 }
 
+/// What a device says of the copies of the secret of its account it made:
+/// the generation the last key backup it issued carried (`backup`) and the
+/// generation the last escrow of the twelve words it wrote — or restored
+/// the account from — carries (`escrow`); `0` for one made without the
+/// secret, absent for none known there. The generations alone, never a
+/// secret, a password or an address (F2 of the QA of 2026-12-10: a device
+/// that was brought the account knows nothing of the copies made before
+/// it came, and said «none»).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardCopies {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow: Option<u32>,
+}
+
+impl CardCopies {
+    /// Nothing known: no field to write.
+    pub fn is_empty(&self) -> bool {
+        self.backup.is_none() && self.escrow.is_none()
+    }
+
+    /// The greater of each, of two devices.
+    pub fn max(self, other: CardCopies) -> CardCopies {
+        let most = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        CardCopies {
+            backup: most(self.backup, other.backup),
+            escrow: most(self.escrow, other.escrow),
+        }
+    }
+}
+
 /// What `card.bin` holds. Unknown fields are ignored by the reader.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCard {
@@ -76,6 +115,10 @@ pub struct DeviceCard {
     /// keys). Absent without `held`, and from a build before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_fp: Option<String>,
+    /// The copies of the secret the device made ([`CardCopies`]). Absent
+    /// without `held`, where it knows of none, and from a build before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<CardCopies>,
 }
 
 impl DeviceCard {
@@ -96,7 +139,16 @@ impl DeviceCard {
             build: build.to_string(),
             forgot,
             held_fp: None,
+            copies: None,
         }
+    }
+
+    /// The card with what its device says of the copies it made
+    /// ([`Self::copies`]): kept only beside `held`, and only when it knows
+    /// of one.
+    pub fn with_copies(mut self, copies: Option<CardCopies>) -> Self {
+        self.copies = copies.filter(|c| self.held.is_some() && !c.is_empty());
+        self
     }
 
     /// The card with the mark of the key it holds ([`Self::held_fp`]):
@@ -220,6 +272,31 @@ mod tests {
         assert!(named.same_as(&DeviceCard { at: 99, ..named.clone() }));
         let waits = DeviceCard::new(None, 1, 10, "space", Vec::new()).with_held_fp(Some("aa".into()));
         assert_eq!(waits.held_fp, None, "no secret held: no key named");
+    }
+
+    /// The copies a device made travel in its card beside `held` alone,
+    /// absent from the bytes when none is known (a card of before reads
+    /// back as it was written), and a new copy is a new card.
+    #[test]
+    fn a_card_tells_the_copies_its_device_made() {
+        let plain = DeviceCard::new(Some(2), 2, 10, "space", Vec::new());
+        let none = plain.clone().with_copies(Some(CardCopies::default()));
+        assert!(!serde_json::to_string(&none).unwrap().contains("copies"));
+        let made = plain.clone().with_copies(Some(CardCopies { backup: Some(2), escrow: Some(0) }));
+        let json = serde_json::to_string(&made).unwrap();
+        assert!(json.contains(r#""copies":{"backup":2,"escrow":0}"#), "{json}");
+        let read: DeviceCard = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.copies, Some(CardCopies { backup: Some(2), escrow: Some(0) }));
+        assert!(!made.same_as(&plain), "a copy made is a change of the card");
+        let waits = DeviceCard::new(None, 2, 10, "space", Vec::new()).with_copies(Some(CardCopies { backup: Some(2), escrow: None }));
+        assert_eq!(waits.copies, None, "no secret held: no copy told");
+        // A card of a build before the field.
+        let old: DeviceCard = serde_json::from_str(r#"{"v":1,"held":1,"record":1,"at":5}"#).unwrap();
+        assert_eq!(old.copies, None);
+        // Of two devices, the greater of each.
+        let a = CardCopies { backup: Some(1), escrow: None };
+        let b = CardCopies { backup: Some(0), escrow: Some(2) };
+        assert_eq!(a.max(b), CardCopies { backup: Some(1), escrow: Some(2) });
     }
 
     #[test]

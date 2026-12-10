@@ -7,6 +7,7 @@
   import Icon from '$lib/core/Icon.svelte';
   import { messengerStore } from '../store.svelte';
   import { messengerError, type IdentityImportKind } from '../api';
+  import BackupAgain from './BackupAgain.svelte';
   import BackupReveal from './BackupReveal.svelte';
 
   type Mode = 'choose' | 'create' | 'import';
@@ -82,6 +83,9 @@
 
   {#if created}
     <BackupReveal npub={created.npub} ncryptsec={created.ncryptsec} onDone={() => messengerStore.ackBackup()} />
+  {:else if messengerStore.backupOwed}
+    <!-- The app closed on the copy of the new key before «I have saved it»: a new one (F1 of the second QA of 2026-12-10). -->
+    <BackupAgain />
   {:else if mode === 'choose'}
     <div class="card-title">{$t('msg_id_welcome_title')}</div>
     <p class="muted">{$t('msg_id_welcome_text')}</p>

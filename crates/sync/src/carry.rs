@@ -20,6 +20,11 @@
 //!   of `to`, and every string of an op that is the name of an object
 //!   carried is replaced by its new name ([`Book`]).
 //! - The time and the author of an op (its HLC) do not change.
+//! - The name, the card and the notes of the escrows of a device go as
+//!   they are (the card with its own `at`), and so does when the device
+//!   last wrote: a storage dates
+//!   every object the carry writes by the carry, so the carry leaves a
+//!   mark of it beside them ([`Written`], [`last_writes`]).
 //!
 //! A round ([`round`]) carries what `from` holds that `to` does not, and may
 //! be run again at any moment: an object is written before the book says
@@ -31,8 +36,10 @@
 //! [`verify`] reads both vaults from scratch, as a device that joins reads
 //! them, and says where they differ.
 
+use crate::card::{card_ident, card_key, DeviceCard, CARD_MAX};
 use crate::engine::{is_broken, Engine};
 use crate::envelope::{self, Kind};
+use crate::escrow_note::{escrow_note_key, escrow_note_of, note_ident, ESCROW_DIR, NOTE_MAX};
 use crate::large_files::crypto::{self, CHUNKS_PREFIX, MANIFESTS_PREFIX};
 use crate::large_files::MAX_CHUNK_SIZE;
 use crate::log::{
@@ -64,6 +71,127 @@ pub mod kind {
 /// stands behind it, and the list of devices and the look of a start anew
 /// tell it by the id (platform-spec 9.8).
 pub const CARRIED_PREFIX: &str = "carried-";
+
+/// The mark of the carry under `devices/<id>/` ([`Written`]).
+pub const WRITTEN_FILE: &str = "written.bin";
+/// The version of [`Written`] this build writes; a reader takes `at` of any.
+pub const WRITTEN_VERSION: u32 = 1;
+/// The most a mark opens to.
+const WRITTEN_MAX: usize = 4 * 1024;
+
+/// What the carry says of a device whose objects it wrote into a vault
+/// (`devices/<id>/written.bin`, internal/platform-spec.md 9.8): when the
+/// device last wrote in the vault it was carried from, by the clock of
+/// that storage. The storage dates every object by its write, and the
+/// carry writes them all anew: without the mark every device of a vault
+/// made anew last wrote at the carry, a phone not seen for a month too
+/// (QA 2026-12-10, R4-3). A round writes it after the other objects of its
+/// device, so an object dated after the mark is one the device wrote
+/// itself ([`last_writes`]). Only from a storage that dates its objects;
+/// sealed as the card is, with an ident of its own. The engines read
+/// nothing of it; a build that does not know of it neither reads nor
+/// removes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub v: u32,
+    /// Unix seconds of the storage of the vault carried from.
+    pub at: u64,
+}
+
+/// The key of the mark of `device`.
+pub fn written_key(device: &str) -> String {
+    format!("devices/{device}/{WRITTEN_FILE}")
+}
+
+/// The device whose mark `key` (relative to a vault) is.
+pub fn written_of(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("devices/")?;
+    let (device, file) = rest.split_once('/')?;
+    (!device.is_empty() && file == WRITTEN_FILE).then_some(device)
+}
+
+fn written_ident(device: &str) -> String {
+    format!("device-written/{device}")
+}
+
+impl Engine {
+    /// The mark of the carry of `device` ([`Written`]); none when it has
+    /// none. One that does not open or does not read is an error.
+    pub async fn read_written(&self, device: &str) -> Result<Option<Written>> {
+        let Some(bytes) = self.storage.get(&written_key(device)).await? else {
+            return Ok(None);
+        };
+        let plain =
+            envelope::open_limited(&self.keys.blob, &self.vault_id, Kind::Blob, &written_ident(device), &bytes, WRITTEN_MAX)?;
+        Ok(Some(serde_json::from_slice(&plain)?))
+    }
+
+    async fn put_written(&self, device: &str, written: &Written) -> Result<()> {
+        let sealed = envelope::seal(
+            &self.keys.blob,
+            &self.vault_id,
+            Kind::Blob,
+            &written_ident(device),
+            &serde_json::to_vec(written)?,
+        )?;
+        self.storage.put(&written_key(device), &sealed).await
+    }
+}
+
+/// When each device of a vault last wrote, by the clock of its storage:
+/// `dated` is what `list_dated` gives of `devices/`, `marks` what the
+/// marks of the carry say ([`Written::at`]) by device. A device without a
+/// mark last wrote its newest object. A device with one last wrote at the
+/// mark's `at`, or after it: an object of it dated after the mark itself
+/// was written by the device, not by the carry, which writes the mark
+/// last. A mark listed whose word is not known (it did not open) is no
+/// mark: every object of its device counts, as before marks were.
+pub fn last_writes(dated: &BTreeMap<String, u64>, marks: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+    let marked: BTreeMap<&str, u64> = dated
+        .iter()
+        .filter_map(|(key, at)| written_of(key).filter(|device| marks.contains_key(*device)).map(|device| (device, *at)))
+        .collect();
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    let mut newest = |device: &str, at: u64| {
+        let entry = out.entry(device.to_string()).or_insert(0);
+        *entry = (*entry).max(at);
+    };
+    for (key, at) in dated {
+        let Some(device) = device_from_key(key) else {
+            continue;
+        };
+        match marked.get(device) {
+            // The mark, and what the carry wrote before it.
+            Some(mark) if *at <= *mark => {}
+            _ => newest(device, *at),
+        }
+    }
+    for (device, mark) in &marked {
+        newest(device, marks[*device].min(*mark));
+    }
+    out
+}
+
+/// [`last_writes`] of `engine`, the marks read from it; none from a
+/// storage that dates nothing. A mark that does not open is no mark.
+pub async fn written_in(engine: &Engine) -> Result<Option<BTreeMap<String, u64>>> {
+    let Some(dated) = engine.storage.list_dated("devices/").await? else {
+        return Ok(None);
+    };
+    let dated: BTreeMap<String, u64> = dated.into_iter().collect();
+    let mut marks = BTreeMap::new();
+    for device in dated.keys().filter_map(|key| written_of(key)) {
+        match engine.read_written(device).await {
+            Ok(Some(written)) => {
+                marks.insert(device.to_string(), written.at);
+            }
+            Ok(None) => {}
+            Err(e) if is_broken(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(last_writes(&dated, &marks)))
+}
 
 /// The new name of an object carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,23 +599,136 @@ async fn carry_blobs(
     Ok(())
 }
 
-/// The name of a device (`name.bin`), when `to` has none or another.
-async fn carry_name(from: &Engine, to: &Engine, device: &str) -> Result<()> {
+/// The name of a device (`name.bin`), when `to` has none or another;
+/// after the switch (`after`) only where `to` has none that opens: a
+/// device that moved names itself there. Whether it was written.
+async fn carry_name(from: &Engine, to: &Engine, device: &str, after: bool) -> Result<bool> {
     let Some(bytes) = from.storage.get(&name_key(device)).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let Ok(name) = envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, &name_ident(device), &bytes) else {
-        return Ok(());
+        return Ok(false);
     };
     if let Some(theirs) = to.storage.get(&name_key(device)).await? {
-        let same = envelope::open(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(device), &theirs)
-            .is_ok_and(|have| have == name);
-        if same {
-            return Ok(());
+        let there = envelope::open(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(device), &theirs);
+        if there.as_ref().is_ok_and(|have| *have == name) || (after && there.is_ok()) {
+            return Ok(false);
         }
     }
     let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &name_ident(device), &name)?;
-    to.storage.put(&name_key(device), &sealed).await
+    to.storage.put(&name_key(device), &sealed).await?;
+    Ok(true)
+}
+
+/// The card of a device (`card.bin`, [`crate::card`]) as it is, with its
+/// own `at`: its device tells what it holds of the secret by it, and a
+/// card made anew by the carry would say nothing its device said (QA
+/// 2026-12-10, R4-3: a device not seen since the move was «unknown» in
+/// the vault made anew). The bytes it opens to go over unparsed, so a
+/// card of a later build keeps what this one does not know. Written when
+/// `to` has none that opens, or one of an earlier `at` (the clock of that
+/// one device against itself); before the switch also over another of the
+/// same `at`. A card that does not open in `from` stays there. Whether it
+/// was written.
+async fn carry_card(from: &Engine, to: &Engine, device: &str, after: bool) -> Result<bool> {
+    let Some(bytes) = from.storage.get(&card_key(device)).await? else {
+        return Ok(false);
+    };
+    let open = |engine: &Engine, bytes: &[u8]| {
+        envelope::open_limited(&engine.keys.blob, &engine.vault_id, Kind::Blob, &card_ident(device), bytes, CARD_MAX)
+    };
+    let at_of = |plain: &[u8]| serde_json::from_slice::<DeviceCard>(plain).ok().map(|card| card.at);
+    let Ok(card) = open(from, &bytes) else {
+        return Ok(false);
+    };
+    let Some(at) = at_of(&card) else {
+        return Ok(false);
+    };
+    if let Some(theirs) = to.storage.get(&card_key(device)).await? {
+        if let Ok(have) = open(to, &theirs) {
+            let there = at_of(&have).unwrap_or(0);
+            if have == card || there > at || (after && there == at) {
+                return Ok(false);
+            }
+        }
+    }
+    let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &card_ident(device), &card)?;
+    to.storage.put(&card_key(device), &sealed).await?;
+    Ok(true)
+}
+
+/// The notes of the escrows a device left ([`crate::escrow_note`]), each
+/// as it is: a device that moves before the others finds in `to` what
+/// another device with the same words wrote before the switch, and reads
+/// no escrow from the server for it (QA 2026-12-10, R4-1). Before the
+/// switch `to` holds the notes `from` holds of the device, no more; after
+/// it a note is only added where there is none. Whether one was written.
+async fn carry_notes(from: &Engine, to: &Engine, device: &str, listing: &[String], after: bool) -> Result<bool> {
+    let theirs: BTreeSet<String> = listing
+        .iter()
+        .filter_map(|key| escrow_note_of(key))
+        .filter(|(of, _)| *of == device)
+        .map(|(_, sha)| sha.to_string())
+        .collect();
+    let ours: BTreeSet<String> = to
+        .storage
+        .list(&format!("devices/{device}/{ESCROW_DIR}/"))
+        .await?
+        .iter()
+        .filter_map(|key| escrow_note_of(key))
+        .filter(|(of, _)| *of == device)
+        .map(|(_, sha)| sha.to_string())
+        .collect();
+    let open = |engine: &Engine, sha: &str, bytes: &[u8]| {
+        envelope::open_limited(&engine.keys.blob, &engine.vault_id, Kind::Blob, &note_ident(device, sha), bytes, NOTE_MAX)
+    };
+    let mut wrote = false;
+    for sha in &theirs {
+        let key = escrow_note_key(device, sha);
+        let Some(bytes) = from.storage.get(&key).await? else {
+            continue;
+        };
+        let Ok(note) = open(from, sha, &bytes) else {
+            continue;
+        };
+        if ours.contains(sha) {
+            if after {
+                continue;
+            }
+            if let Some(have) = to.storage.get(&key).await? {
+                if open(to, sha, &have).is_ok_and(|have| have == note) {
+                    continue;
+                }
+            }
+        }
+        let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &note_ident(device, sha), &note)?;
+        to.storage.put(&key, &sealed).await?;
+        wrote = true;
+    }
+    if !after {
+        for sha in ours.difference(&theirs) {
+            to.storage.delete(&escrow_note_key(device, sha)).await?;
+        }
+    }
+    Ok(wrote)
+}
+
+/// The mark of the carry of `device` in `to` ([`Written`]): `at` is when
+/// it last wrote in `from` ([`written_in`]). Before the switch written
+/// when anything of the device was written this round (`wrote`), or the
+/// mark there says another time or none; after it only with a write of
+/// the round — a mark written again would hide what the device wrote in
+/// `to` itself since it moved.
+async fn mark_written(to: &Engine, device: &str, at: u64, wrote: bool, after: bool) -> Result<()> {
+    let due = match (wrote, after) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => !matches!(to.read_written(device).await, Ok(Some(w)) if w.at == at),
+    };
+    if !due {
+        return Ok(());
+    }
+    to.put_written(device, &Written { v: WRITTEN_VERSION, at }).await
 }
 
 /// Writes what `plan` holds into the log of its device in `to`. After the
@@ -673,9 +914,23 @@ async fn run(
     carry_chunks(from, to, book, ledger, &mut round, tick).await?;
     carry_manifests(from, to, book, ledger, &mut round, tick).await?;
     carry_blobs(from, to, book, ledger, &mut round, tick).await?;
+    // When each device last wrote in `from`, before anything of it is
+    // written into `to`: its mark goes after its objects.
+    let last = written_in(from).await?;
     for plan in plans {
-        carry_name(from, to, &plan.device).await?;
+        let device = plan.device.clone();
+        let mut wrote = carry_name(from, to, &device, after).await?;
+        wrote |= carry_card(from, to, &device, after).await?;
+        wrote |= carry_notes(from, to, &device, &listing, after).await?;
+        let before = round.written;
         carry_log(to, plan, book, ledger, &mut round, tick, after).await?;
+        wrote |= round.written != before;
+        if book.left.contains(&device) {
+            continue;
+        }
+        if let Some(at) = last.as_ref().and_then(|last| last.get(&device)) {
+            mark_written(to, &device, *at, wrote, after).await?;
+        }
     }
     Ok(round)
 }

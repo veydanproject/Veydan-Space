@@ -3,7 +3,8 @@
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
-  import { t } from '$lib/core/i18n';
+  import { onMount } from 'svelte';
+  import { locale, localeTag, t, type TranslationKey } from '$lib/core/i18n';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { stamp } from '../shared/time';
   import Icon from '$lib/core/Icon.svelte';
@@ -12,6 +13,7 @@
   import CopyField from './CopyField.svelte';
   import { pqStore } from '../pq/pqStore.svelte';
   import { goneCopy } from '../pq/logic';
+  import { followSyncProgress, isUnsynced, listOf, localNotice, readUnsynced, unsyncedCause, type LocalPart } from './unsynced';
 
   interface Props { identity: MessengerIdentity }
   let { identity }: Props = $props();
@@ -22,15 +24,43 @@
   let error = $state('');
   let exportPassword = $state('');
   let exported = $state('');
+  /**
+   * The last sync of the account before its key goes did not end, and why in words: the person syncs again (the
+   * key goes when it ends), or removes the key all the same (platform-spec 9.9).
+   */
+  let unsynced = $state<TranslationKey | null>(null);
+  /** The last sync runs before the key goes: its progress is shown on the button. */
+  let syncing = $state(false);
+  let progress = $state<number | null>(null);
+  /**
+   * What this device holds of the account that no vault holds, where another key would erase it and no last sync
+   * carries it first (sync off, or never on): said before the key goes (QA 2026-12-10 round 3, F-2).
+   */
+  let local = $state<LocalPart[] | null>(null);
+  const localList = $derived(local ? listOf(local.map((p) => $t(p.key, { n: String(p.n) })), localeTag($locale)) : '');
+  const percent = $derived(syncing && progress !== null ? Math.round(progress) : null);
+
+  // The progress of the last sync comes from the events of sync, heard while the card is on the screen.
+  onMount(() => {
+    let off: (() => void) | null = null;
+    let gone = false;
+    void followSyncProgress((p) => (progress = p)).then((fn) => (gone ? fn() : (off = fn)));
+    return () => {
+      gone = true;
+      off?.();
+    };
+  });
 
   const locked = $derived(!messengerStore.secretsUnlocked);
   /** The protection key leaves with the key (D19): whether a copy of it is kept, as the status says now (row 24). */
   const gone = $derived(goneCopy(pqStore.status));
 
   function open(p: Panel) {
-    panel = p; error = ''; exported = ''; exportPassword = '';
+    panel = p; error = ''; exported = ''; exportPassword = ''; unsynced = null; local = null;
     // A backup made a moment ago counts: the copies are read again before the warning is read.
     if (p === 'delete') pqStore.reload().catch(() => {});
+    // What no vault holds is counted when the panel opens: a note made a moment ago counts too.
+    if (p === 'delete') void readUnsynced().then((c) => { if (panel === 'delete') local = localNotice(c); });
   }
 
   async function doExport() {
@@ -42,13 +72,29 @@
     finally { busy = false; }
   }
 
-  async function doDelete() {
+  /**
+   * Without `force` the last sync of the account runs first and the key goes when it ends — the first press,
+   * and «Sync and remove» after a sync that did not end; `force`: the person chose to remove the key though it
+   * did not end.
+   */
+  async function doDelete(force = false) {
     error = '';
     busy = true;
-    try { await messengerStore.deleteIdentity(); panel = 'none'; }
-    catch (e) { error = messengerError(e); }
-    finally { busy = false; }
+    syncing = !force;
+    progress = null;
+    try { await messengerStore.deleteIdentity(force); panel = 'none'; unsynced = null; }
+    catch (e) {
+      if (!force && isUnsynced(e)) unsynced = unsyncedCause(e);
+      else error = messengerError(e);
+    }
+    finally { busy = false; syncing = false; }
   }
+  /** The button while the last sync runs: its words, and how far it is in the way of the language. */
+  const syncingLabel = $derived(
+    percent !== null && percent > 0
+      ? `${$t('msg_id_delete_syncing')} ${new Intl.NumberFormat($locale, { style: 'percent' }).format(percent / 100)}`
+      : $t('msg_id_delete_syncing'),
+  );
 </script>
 
 <div class="card identity">
@@ -72,7 +118,7 @@
   {#if panel === 'export'}
     <div class="panel">
       {#if exported}
-        <CopyField label={$t('msg_id_ncryptsec')} value={exported} mono />
+        <CopyField label={$t('msg_pq_step_line')} value={exported} mono />
         <p class="muted">{$t('msg_id_export_hint_done')}</p>
       {:else}
         <p class="muted">{$t('msg_id_export_text')}</p>
@@ -95,11 +141,23 @@
         {:else if gone === 'none'}
           <p>{$t('msg_pq_gone_none')} {$t('msg_id_delete_pq_export')}</p>
         {/if}
+        <p>{$t('msg_id_delete_switch')}</p>
       </div>
+      {#if local}
+        <Notice tone="warn">{$t('msg_id_delete_local', { what: localList })}</Notice>
+      {/if}
+      {#if unsynced}
+        <Notice tone="warn">{$t('msg_id_delete_unsynced')} {$t(unsynced)} {$t('msg_id_delete_unsynced_lost')}</Notice>
+      {/if}
       {#if error}<Notice tone="danger">{error}</Notice>{/if}
       <div class="actions end">
         <button class="btn btn-ghost" disabled={busy} onclick={() => open('none')}>{$t('common_back')}</button>
-        <button class="btn btn-danger" disabled={busy} onclick={doDelete}>{$t('common_remove')}</button>
+        {#if unsynced}
+          <button class="btn btn-primary" disabled={busy} onclick={() => doDelete()}>{syncing ? syncingLabel : $t('msg_id_delete_retry')}</button>
+          <button class="btn btn-danger" disabled={busy} onclick={() => doDelete(true)}>{$t('msg_id_delete_anyway')}</button>
+        {:else}
+          <button class="btn btn-danger" disabled={busy} onclick={() => doDelete()}>{syncing ? syncingLabel : $t('common_remove')}</button>
+        {/if}
       </div>
     </div>
   {/if}
