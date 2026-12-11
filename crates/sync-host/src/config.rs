@@ -694,6 +694,7 @@ pub async fn clear_binding(db: &Pool<Sqlite>, registry: &Registry) -> CmdResult<
         crate::devices::FORGOT_KEY,
         crate::devices::CARD_KEY,
         crate::devices::READS_KEY,
+        crate::devices::WORDS_SHARED_KEY,
         "sync_gc_last",
         "sync_gc_blobs_total",
         "sync_gc_removed",

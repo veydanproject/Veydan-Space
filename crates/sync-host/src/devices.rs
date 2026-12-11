@@ -34,6 +34,11 @@ pub const CARD_KEY: &str = "sync_device_card";
 /// What the last list read of the names and cards of the devices, with the
 /// times the storage gave them: what the next list need not read again.
 pub const READS_KEY: &str = "sync_device_reads";
+/// What this device knows of the shares of the twelve words in force on
+/// it, `true` or `false`, for its card (`words_shared`): noted by the look
+/// at the vault of Veydan Cloud ([`note_words_shared`]); absent where it
+/// keeps no words in force or knows nothing of their shares.
+pub const WORDS_SHARED_KEY: &str = "sync_card_words_shared";
 /// A card that did not change is written again after 20 hours: a device
 /// that runs the app writes into its vault within every day
 /// (internal/cloud-recovery.md 14.13, the look before a start anew).
@@ -224,9 +229,16 @@ pub async fn publish_card(
         (Some(source), Some(_)) => source.copies().await,
         _ => None,
     };
+    // And whether shares of the twelve words kept here are out: a device
+    // that keeps none tells by it whether the vault may be made anew there.
+    let words_shared = match held {
+        Some(_) => settings::get_json::<bool>(db, WORDS_SHARED_KEY).await,
+        None => None,
+    };
     let card = DeviceCard::new(held, record, now, &build, load_forgot(db).await)
         .with_held_fp(held_fp)
-        .with_copies(copies);
+        .with_copies(copies)
+        .with_words_shared(words_shared);
     let fresh = last.as_ref().is_some_and(|w| {
         here(w)
             && w.card.same_as(&card)
@@ -329,9 +341,19 @@ struct Read {
     written_time: Option<u64>,
 }
 
+/// The form of [`Reads`]: a card is kept as this build reads it, so one
+/// kept by a build that did not know a field of the card has lost it, and
+/// is read again. 1: `words_shared` (QA of rc.3, 2026-12-11: a computer
+/// still on rc.3 kept the phone's card without it, and after its update
+/// took it from what it kept for up to 20 hours).
+const READS_FORM: u32 = 1;
+
 /// [`READS_KEY`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Reads {
+    /// [`READS_FORM`]; 0 from a build before it.
+    #[serde(default)]
+    form: u32,
     vault: String,
     /// When the names and cards were read in full, the clock of this device.
     at: u64,
@@ -413,7 +435,7 @@ pub(crate) async fn survey(
     // while young.
     let before = settings::get_json::<Reads>(db, READS_KEY)
         .await
-        .filter(|r| r.vault == engine.vault_id());
+        .filter(|r| r.vault == engine.vault_id() && r.form == READS_FORM);
     let young = before
         .as_ref()
         .is_some_and(|r| r.at <= now && now < r.at.saturating_add(READS_MAX_AGE_SECS));
@@ -428,6 +450,7 @@ pub(crate) async fn survey(
             }
     };
     let mut reads = Reads {
+        form: READS_FORM,
         vault: engine.vault_id().to_string(),
         at: match (told_times, young && !fresh) {
             (false, true) => before.as_ref().map(|r| r.at).unwrap_or(now),
@@ -589,6 +612,7 @@ pub(crate) async fn survey(
                 forgotten: !is_own && key != DeviceKey::Confirmed && standing_forget,
                 held_fp: card.filter(|c| !is_own && c.held.is_some()).and_then(|c| c.held_fp.clone()),
                 copies: card.filter(|_| !is_own).and_then(|c| c.copies),
+                words_shared: card.filter(|_| !is_own).and_then(|c| c.words_shared),
                 build: card.map(|c| c.build.trim()).filter(|b| !b.is_empty()).map(str::to_string),
             }
         })
@@ -614,8 +638,21 @@ pub async fn refresh(
         .await
         .map_err(AppError::other)?;
     let json = serde_json::to_string(&survey.devices).map_err(AppError::other)?;
+    let words_before = words_shared_elsewhere(db, now).await;
     settings::set(db, "sync_devices", &json).await?;
+    if words_shared_elsewhere(db, now).await != words_before {
+        words_told().notify_one();
+    }
     Ok(survey.devices)
+}
+
+/// Woken when what the cards of the other devices say of the shares of
+/// the twelve words changed ([`words_shared_elsewhere`]): the look at the
+/// vault of Veydan Cloud waits on it, so that the remedy follows the card
+/// of the keeper within a cycle, not within the hour of its next look.
+pub fn words_told() -> &'static tokio::sync::Notify {
+    static TOLD: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    TOLD.get_or_init(tokio::sync::Notify::new)
 }
 
 /// What the other devices of the vault say, in their cards, of the copies
@@ -633,6 +670,66 @@ pub async fn account_copies(db: &sqlx::SqlitePool) -> CardCopies {
         .filter_map(|d| d.copies)
         .fold(CardCopies::default(), CardCopies::max)
 }
+
+/// Notes for the card of this device what it knows of the shares of the
+/// twelve words in force on it ([`WORDS_SHARED_KEY`]): `None` where it
+/// keeps none or knows nothing of their shares. The next cycle writes the
+/// card when it changed.
+pub async fn note_words_shared(db: &sqlx::SqlitePool, shared: Option<bool>) {
+    if settings::get_json::<bool>(db, WORDS_SHARED_KEY).await == shared {
+        return;
+    }
+    let _ = match shared {
+        Some(shared) => settings::set_json(db, WORDS_SHARED_KEY, &shared).await,
+        None => settings::delete(db, WORDS_SHARED_KEY).await,
+    };
+}
+
+/// What the other devices of the vault say, in their cards, of the shares
+/// of the twelve words each keeps in force (`words_shared`), from the list
+/// the last cycle kept: `Some(true)` when one says they are, or may be,
+/// out; `Some(false)` when those that say anything say none went out;
+/// `None` when none says anything. Only a device that holds the secret of
+/// the record known here (`key` confirmed) and wrote — its card or anything
+/// else — within [`WORDS_CARD_SECS`] by the clock of `now` counts (a date
+/// more than [`WORDS_AHEAD_SECS`] ahead of it is no date): a phone left in
+/// a drawer, or one that kept the words before they were issued anew
+/// elsewhere, does not decide for ever. A forgotten device and the log a
+/// re-creation made up do not count, nor this device's own row or an id
+/// this install wrote under before: it tells by what it noted itself. The
+/// device that keeps the words writes it, so a device that keeps none — a
+/// computer brought the account by a link, the words kept on a phone —
+/// learns whether the vault may be made anew on it (QA of rc.3,
+/// 2026-12-11).
+pub async fn words_shared_elsewhere(db: &sqlx::SqlitePool, now: u64) -> Option<bool> {
+    let devices: Vec<StorageDevice> = settings::get_json(db, "sync_devices").await.unwrap_or_default();
+    let since = now.saturating_sub(WORDS_CARD_SECS);
+    let ahead = now.saturating_add(WORDS_AHEAD_SECS);
+    let lately = |d: &StorageDevice| {
+        [d.card_at, d.last_write_at]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at <= ahead)
+            .max()
+            .is_some_and(|at| at >= since)
+    };
+    devices
+        .iter()
+        .filter(|d| !d.own && !d.former_own && !d.carried && !d.forgotten)
+        .filter(|d| d.key == DeviceKey::Confirmed && lately(d))
+        .filter_map(|d| d.words_shared)
+        .reduce(|a, b| a || b)
+}
+
+/// How long the word of a card on the shares of the twelve words counts
+/// ([`words_shared_elsewhere`]): a week since it, or anything of its
+/// device, was written. A device that runs writes its card every
+/// [`CARD_REFRESH_SECS`].
+pub const WORDS_CARD_SECS: u64 = 7 * 24 * 3600;
+
+/// How far ahead of the clock of this device such a date may stand: the
+/// clocks of two devices differ by minutes, not more.
+pub const WORDS_AHEAD_SECS: u64 = 10 * 60;
 
 /// How long a forget waits for a running cycle to end.
 const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1115,6 +1212,105 @@ mod tests {
         single.pq.made(Some(CardCopies { backup: Some(1), escrow: Some(1) }));
         assert_eq!(single.housekeeping().await, Vec::<String>::new());
         assert_eq!(account_copies(&single.core.db).await, CardCopies::default(), "its own copies are not another's");
+    }
+
+    /// QA of rc.3 (2026-12-11): the words kept on a phone, a computer
+    /// brought the account by a link. The phone's card says whether shares
+    /// of its words are out (noted by its look, written beside `held`
+    /// alone); the computer reads it from the list (`words_shared_elsewhere`):
+    /// one that says «out» wins, a forgotten device and its own row never
+    /// count, and nothing is known while no card says anything.
+    #[tokio::test]
+    async fn the_device_that_keeps_the_words_tells_whether_their_shares_are_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let me = device(folder.path(), Some(PqStanding::Holds(1))).await;
+        let db = &me.core.db;
+        let publish = |standing, at| publish_card(&me.engine, db, &me.sync, standing, at, false);
+        assert!(publish(Some(PqStanding::Holds(1)), 1_000).await.unwrap());
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().words_shared, None, "nothing noted");
+        note_words_shared(db, Some(false)).await;
+        assert!(publish(Some(PqStanding::Holds(1)), 1_001).await.unwrap(), "the word of the shares is told at once");
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().words_shared, Some(false));
+        assert!(!publish(Some(PqStanding::Holds(1)), 1_002).await.unwrap(), "the same card is not written again");
+        // To be confirmed: nothing told of the words.
+        assert!(publish(Some(PqStanding::Unconfirmed { record: 1 }), 1_003).await.unwrap());
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().words_shared, None);
+        // The words let go here: nothing told.
+        note_words_shared(db, None).await;
+        assert!(publish(Some(PqStanding::Holds(1)), 1_004).await.unwrap());
+        assert_eq!(me.engine.read_device_card(me.id()).await.unwrap().unwrap().words_shared, None);
+        // Its own word never counts as another's.
+        note_words_shared(db, Some(false)).await;
+        assert!(publish(Some(PqStanding::Holds(1)), 1_005).await.unwrap());
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        assert_eq!(words_shared_elsewhere(db, now()).await, None);
+
+        let at = now();
+        let with = |shared| DeviceCard::new(Some(1), 1, at, "space 5.3.0", Vec::new()).with_words_shared(shared);
+        other(folder.path(), "phone").write_device_card(&with(Some(false))).await.unwrap();
+        card(&other(folder.path(), "old-build"), Some(1), 1, at).await;
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        let list = me.listed().await;
+        assert_eq!(list["phone"].words_shared, Some(false));
+        assert_eq!(list["old-build"].words_shared, None);
+        assert_eq!(list[me.id()].words_shared, None, "the own row tells by what this device noted");
+        assert_eq!(words_shared_elsewhere(db, now()).await, Some(false));
+        // The look at the vault is woken when what the cards say changed,
+        // and not by a cycle that changed nothing.
+        // Polled once: a word told waits as a permit, none is not there.
+        let told = || {
+            let mut notified = std::pin::pin!(words_told().notified());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::future::Future::poll(notified.as_mut(), &mut cx).is_ready()
+        };
+        assert!(told(), "the phone's word is told");
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        assert!(!told(), "nothing new, nothing told");
+        // What the list kept of the phone's card is taken again while the
+        // card is the same — and not when a build before the field kept it
+        // (it dropped the field as it read the card).
+        let strip = |form: u32| async move {
+            let mut kept: Reads = settings::get_json(db, READS_KEY).await.unwrap();
+            if let Some(Read { card: CardRead::Card { card }, .. }) = kept.devices.get_mut("phone") {
+                card.words_shared = None;
+            }
+            kept.form = form;
+            settings::set_json(db, READS_KEY, &kept).await.unwrap();
+        };
+        strip(READS_FORM).await;
+        me.status(false).await;
+        assert_eq!(me.cycle_end().await, Vec::<String>::new());
+        assert_eq!(me.listed().await["phone"].words_shared, None, "the card kept is taken again");
+        strip(0).await;
+        me.status(false).await;
+        assert_eq!(me.cycle_end().await, Vec::<String>::new());
+        assert_eq!(me.listed().await["phone"].words_shared, Some(false), "kept by a build before the field: read again");
+        // Another device says its words are, or may be, shared: that wins.
+        other(folder.path(), "laptop").write_device_card(&with(Some(true))).await.unwrap();
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        assert_eq!(words_shared_elsewhere(db, now()).await, Some(true));
+        assert!(told(), "the laptop's word is told");
+        // The laptop is forgotten: its word goes with it.
+        let mut devices: Vec<StorageDevice> = settings::get_json(db, "sync_devices").await.unwrap();
+        devices.iter_mut().filter(|d| d.id == "laptop").for_each(|d| d.forgotten = true);
+        settings::set_json(db, "sync_devices", &devices).await.unwrap();
+        assert_eq!(words_shared_elsewhere(db, now()).await, Some(false));
+        // A phone that has written nothing for a week, or holds no secret
+        // of the record known here, decides nothing.
+        let phone = |change: fn(&mut StorageDevice)| {
+            let mut devices = devices.clone();
+            devices.iter_mut().filter(|d| d.id == "phone").for_each(change);
+            async move { settings::set_json(db, "sync_devices", &devices).await.unwrap() }
+        };
+        assert_eq!(list["phone"].key, DeviceKey::Confirmed);
+        phone(|d| (d.card_at, d.last_write_at) = (d.card_at.map(|at| at - WORDS_CARD_SECS - 1), None)).await;
+        assert_eq!(words_shared_elsewhere(db, now()).await, None);
+        phone(|d| (d.card_at, d.last_write_at) = (d.card_at.map(|at| at - WORDS_CARD_SECS - 1), Some(now()))).await;
+        assert_eq!(words_shared_elsewhere(db, now()).await, Some(false), "a write of lately counts");
+        phone(|d| (d.card_at, d.last_write_at) = (Some(now() + WORDS_AHEAD_SECS + 60), None)).await;
+        assert_eq!(words_shared_elsewhere(db, now()).await, None, "a date ahead is no date");
+        phone(|d| d.key = DeviceKey::Unconfirmed).await;
+        assert_eq!(words_shared_elsewhere(db, now()).await, None);
     }
 
     /// The list says the product and version each card names, its own row

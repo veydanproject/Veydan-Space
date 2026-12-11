@@ -8,7 +8,9 @@
 //! record it knows — when it said so, its build, the devices it forgot,
 //! and the copies of the secret it made (the key backup it issued last,
 //! the escrow of the twelve words it wrote last), so that every device of
-//! the account can tell that a copy exists. Sealed as the name of a device is (`name.bin`: an envelope of
+//! the account can tell that a copy exists, and whether shares of the
+//! twelve words it keeps are out (a device that keeps none tells by it
+//! whether the vault may be made anew there). Sealed as the name of a device is (`name.bin`: an envelope of
 //! the kind of a blob under the key of the blobs), with an ident of its
 //! own. Only the device itself writes it, only in the vault it is placed
 //! in, and only on an account with a secret; the carry of a vault copies
@@ -119,6 +121,17 @@ pub struct DeviceCard {
     /// without `held`, where it knows of none, and from a build before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<CardCopies>,
+    /// The twelve words in force on this device: whether shares of them
+    /// are, or may be, with trusted people (`true`), or none went out
+    /// (`false`). A device that keeps no words cannot tell, and reads it
+    /// here for the remedy of its vault (internal/cloud-recovery.md 14.6,
+    /// `remedy`): the words kept on a phone, and only Space on a computer
+    /// able to make anew a vault with the kinds of the browser (QA of
+    /// rc.3, 2026-12-11). A flag, never the words or their address.
+    /// Absent without `held`, on a device that keeps no words in force or
+    /// knows nothing of their shares, and from a build before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_shared: Option<bool>,
 }
 
 impl DeviceCard {
@@ -140,6 +153,7 @@ impl DeviceCard {
             forgot,
             held_fp: None,
             copies: None,
+            words_shared: None,
         }
     }
 
@@ -155,6 +169,14 @@ impl DeviceCard {
     /// kept only beside `held`.
     pub fn with_held_fp(mut self, held_fp: Option<String>) -> Self {
         self.held_fp = held_fp.filter(|_| self.held.is_some());
+        self
+    }
+
+    /// The card with what its device knows of the shares of the twelve
+    /// words in force there ([`Self::words_shared`]): kept only beside
+    /// `held`.
+    pub fn with_words_shared(mut self, words_shared: Option<bool>) -> Self {
+        self.words_shared = words_shared.filter(|_| self.held.is_some());
         self
     }
 
@@ -297,6 +319,26 @@ mod tests {
         let a = CardCopies { backup: Some(1), escrow: None };
         let b = CardCopies { backup: Some(0), escrow: Some(2) };
         assert_eq!(a.max(b), CardCopies { backup: Some(1), escrow: Some(2) });
+    }
+
+    /// What the device knows of the shares of its twelve words travels
+    /// beside `held` alone, absent from the bytes when it knows nothing (a
+    /// card of before reads as none), and a change of it is a new card.
+    #[test]
+    fn a_card_tells_whether_shares_of_its_words_are_out() {
+        let plain = DeviceCard::new(Some(2), 2, 10, "space", Vec::new());
+        assert!(!serde_json::to_string(&plain.clone().with_words_shared(None)).unwrap().contains("words_shared"));
+        let none_out = plain.clone().with_words_shared(Some(false));
+        let json = serde_json::to_string(&none_out).unwrap();
+        assert!(json.contains(r#""words_shared":false"#), "{json}");
+        let read: DeviceCard = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.words_shared, Some(false));
+        assert!(!none_out.same_as(&plain), "a word of the shares is a change of the card");
+        assert!(!none_out.same_as(&plain.clone().with_words_shared(Some(true))));
+        let waits = DeviceCard::new(None, 2, 10, "space", Vec::new()).with_words_shared(Some(false));
+        assert_eq!(waits.words_shared, None, "no secret held: nothing told of the words");
+        let old: DeviceCard = serde_json::from_str(r#"{"v":1,"held":1,"record":1,"at":5}"#).unwrap();
+        assert_eq!(old.words_shared, None);
     }
 
     #[test]

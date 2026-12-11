@@ -1218,6 +1218,121 @@ async fn the_look_takes_the_shares_of_the_words_from_the_box() {
     assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
 }
 
+/// QA of rc.3, 2026-12-11: the words issued on a phone, a computer brought
+/// the account by a link, a vault with the kinds of the browser that only
+/// Space on a computer makes anew — the phone sent the person to the
+/// computer, the computer to the device that keeps the words. The keeper
+/// notes for its card whether shares of its words are out; a device that
+/// keeps no words reads the cards of the others (`words_shared_elsewhere`)
+/// and is offered the re-creation where they say none went out, as the
+/// keeper would be, trusted people or not. A card that says «out», or no
+/// card that says anything: it cannot tell, as before (twelfth review, 3).
+/// Words this
+/// device learnt were replaced on another one are not in force: nothing is
+/// noted of them, for the remedy or for the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_without_the_words_reads_their_shares_in_the_card_of_their_keeper() {
+    let closed = tempfile::tempdir().expect("root");
+    let a = Device::new(Stand::Secret(1, K1)).await;
+    let (vault_id, _) = a.create(closed.path()).await;
+    note_exposed(&a.db, &vault_id, exposed::ESCROW_SHARES).await;
+    let card = || settings::get_json::<bool>(&a.db, veydan_sync_host::devices::WORDS_SHARED_KEY);
+
+    // The keeper: what it noted of its words goes into its card.
+    note_words(&a.db, Some(WORDS)).await;
+    note_shares(&a.db, WORDS, false).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    assert_eq!(card().await, Some(false));
+    note_shares(&a.db, WORDS, true).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS));
+    assert_eq!(card().await, Some(true));
+
+    // The computer keeps no words: it tells nothing of them, and reads the
+    // card of the phone.
+    forget_shares(&a.db).await;
+    let db = &a.db;
+    let phone = |shared: Option<bool>| async move {
+        let list = serde_json::json!([
+            {"id": "phone", "name": "phone", "own": false, "key": "confirmed", "card_at": now(), "words_shared": shared},
+            {"id": "own", "name": "", "own": true},
+        ]);
+        settings::set_json(db, "sync_devices", &list).await.expect("the list");
+    };
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    assert_eq!(card().await, None, "no words kept here, nothing told");
+    phone(Some(false)).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    assert_eq!(card().await, None, "what another device said is not this one's word");
+    phone(Some(true)).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    phone(None).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    // The account has trusted people: the keeper, which knows its shares
+    // best, makes the vault anew all the same, and so does this device.
+    phone(Some(false)).await;
+    note_trusted(&a.db, Some(true)).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    note_trusted(&a.db, Some(false)).await;
+    // An id this install wrote under before is no other device.
+    let list = serde_json::json!([{"id": "before", "name": "", "own": false, "former_own": true, "key": "confirmed", "card_at": now(), "words_shared": false}]);
+    settings::set_json(db, "sync_devices", &list).await.expect("the list");
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    // The account let go here: the card says nothing of the words any more.
+    note_words(db, Some(WORDS)).await;
+    note_shares(db, WORDS, false).await;
+    a.settle(closed.path()).await;
+    assert_eq!(card().await, Some(false));
+    forget_shares(db).await;
+    assert_eq!(card().await, None);
+
+    // Words in the box of this device, replaced since on another one: not
+    // in force — the card of the keeper decides, and this card says nothing.
+    phone(None).await;
+    let boxed = crate::fake::MemoryBox::default();
+    let rk = veydan_recovery::RecoveryKey::generate().expect("rk");
+    let address = crate::escrow::address_of_key(&rk).expect("address");
+    crate::escrow::save_rk(&boxed, &rk, 1).await.expect("the words in the box");
+    crate::escrow::mark_shares(&boxed, &address, false).await.expect("no share out");
+    let state = serde_json::json!({"address": address, "fingerprint": "f", "generation": 1, "written_at": 1});
+    let state: crate::escrow::EscrowState = serde_json::from_value(state).expect("a state");
+    crate::escrow::save_state(&boxed, &state).await.expect("the state");
+    note_words_of(&a.db, &boxed).await;
+    assert_eq!(shares_out(&a.db).await, Some(false));
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    assert_eq!(card().await, Some(false));
+    // A state of other words that says «replaced» says nothing of these (a
+    // look in the middle of a reissue here).
+    let other = serde_json::json!({"address": "other words", "fingerprint": "f", "generation": 1, "written_at": 1, "replaced_at": 5});
+    let other: crate::escrow::EscrowState = serde_json::from_value(other).expect("a state");
+    crate::escrow::save_state(&boxed, &other).await.expect("the state");
+    note_words_of(&a.db, &boxed).await;
+    assert_eq!(shares_out(&a.db).await, Some(false));
+    crate::escrow::save_state(&boxed, &state).await.expect("the state");
+    crate::escrow::mark_replaced(&boxed).await.expect("replaced");
+    note_words_of(&a.db, &boxed).await;
+    assert_eq!(shares_out(&a.db).await, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    assert_eq!(card().await, None);
+    // What an escrow pass or a course notes of them again does not bring
+    // them back.
+    note_shares(db, &address, false).await;
+    assert_eq!(shares_out(&a.db).await, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    assert_eq!(card().await, None);
+    phone(Some(false)).await;
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    // Other words in the box (a restore): in force again.
+    let fresh = crate::fake::MemoryBox::default();
+    let new = veydan_recovery::RecoveryKey::generate().expect("rk");
+    let new_address = crate::escrow::address_of_key(&new).expect("address");
+    crate::escrow::save_rk(&fresh, &new, 2).await.expect("the words in the box");
+    crate::escrow::mark_shares(&fresh, &new_address, false).await.expect("no share out");
+    note_words_of(&a.db, &fresh).await;
+    assert_eq!(shares_out(&a.db).await, Some(false));
+    a.settle(closed.path()).await;
+    assert_eq!(card().await, Some(false));
+}
+
 /// Two secrets under one generation: the record agrees with one of them.
 /// The device with the other is not the holder once the relays answer —
 /// it leaves the manifest, works on with the key of the vault it has, and

@@ -190,6 +190,11 @@ const ESCROW_PQ_KEY: &str = "cloud_vault_escrow_pq";
 const SHARES_KEY: &str = "cloud_vault_shares_out";
 /// The address of the twelve words in force on this device ([`note_words`]).
 const WORDS_KEY: &str = "cloud_vault_words";
+/// The address of the twelve words in the box of this device that it
+/// learnt were replaced on another one ([`note_words_of`]): while it names
+/// the words noted, [`shares_out`] knows nothing of them — whatever an
+/// escrow pass or a course notes of them again (QA of rc.3, 2026-12-11).
+const REPLACED_KEY: &str = "cloud_vault_words_replaced";
 /// Whether the account has trusted people configured, as the account the
 /// box keeps says (`recovery.configured`, [`note_trusted`]): "1" or "0".
 const TRUSTED_KEY: &str = "cloud_vault_trusted";
@@ -2053,7 +2058,11 @@ pub fn signer_changes() -> u64 {
 /// escrow written or looked at, a reissue or a restore noted the shares:
 /// a device updated since had words and no note, and the status of a vault
 /// exposed to the shares offered nothing at all (row 230 of §11 of
-/// internal/pq-plan.md). A box that does not read now leaves what was
+/// internal/pq-plan.md). Words of the box that the escrow state says were
+/// replaced on another device (`replaced_at` of the state of these very
+/// words) are not in force: [`REPLACED_KEY`] names them, and neither the
+/// remedy here nor the card of this device says anything of their shares
+/// (QA of rc.3, 2026-12-11). A box that does not read now leaves what was
 /// noted.
 pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::seams::LockBox) {
     match crate::escrow::load_rk(boxed).await {
@@ -2061,6 +2070,11 @@ pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::s
             let Ok(address) = crate::escrow::address_of_key(&rk) else {
                 return;
             };
+            let Ok(state) = crate::escrow::load_state(boxed).await else {
+                return;
+            };
+            let replaced = state.is_some_and(|s| s.address == address && s.replaced_at.is_some());
+            note_replaced(db, replaced.then_some(address.as_str())).await;
             note_words(db, Some(&address)).await;
             if shares_out(db).await.is_none() {
                 if let Ok(shares) = crate::escrow::shares_of(boxed, &address).await {
@@ -2068,8 +2082,25 @@ pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::s
                 }
             }
         }
-        Ok(None) => note_words(db, None).await,
+        Ok(None) => {
+            note_replaced(db, None).await;
+            note_words(db, None).await
+        }
         Err(_) => {}
+    }
+}
+
+/// Notes the words of the box replaced on another device ([`REPLACED_KEY`]),
+/// none when they are not.
+async fn note_replaced(db: &Pool<Sqlite>, address: Option<&str>) {
+    match address {
+        Some(address) if settings::get(db, REPLACED_KEY).await.as_deref() != Some(address) => {
+            let _ = settings::set(db, REPLACED_KEY, address).await;
+        }
+        None if settings::get(db, REPLACED_KEY).await.is_some() => {
+            let _ = settings::delete(db, REPLACED_KEY).await;
+        }
+        _ => {}
     }
 }
 
@@ -2077,6 +2108,10 @@ pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::s
 /// that keeps no twelve words, or when it kept nothing of these.
 pub(crate) async fn shares_out(db: &Pool<Sqlite>) -> Option<bool> {
     let words = settings::get(db, WORDS_KEY).await?;
+    // Words replaced on another device: not in force, nothing known.
+    if settings::get(db, REPLACED_KEY).await.as_deref() == Some(words.as_str()) {
+        return None;
+    }
     settings::get_json::<SharesOut>(db, SHARES_KEY).await.filter(|s| s.address == words).map(|s| s.out)
 }
 
@@ -2085,11 +2120,13 @@ pub(crate) async fn shares_out(db: &Pool<Sqlite>) -> Option<bool> {
 /// heard for it goes too: an account made next here is asked at once
 /// (fourteenth review, 4).
 pub async fn forget_shares(db: &Pool<Sqlite>) {
-    for key in [SHARES_KEY, WORDS_KEY, SILENT_KEY, TRUSTED_KEY] {
+    for key in [SHARES_KEY, WORDS_KEY, REPLACED_KEY, SILENT_KEY, TRUSTED_KEY] {
         if settings::get(db, key).await.is_some() {
             let _ = settings::delete(db, key).await;
         }
     }
+    // Nor does the card of this device say anything of them any more.
+    veydan_sync_host::devices::note_words_shared(db, None).await;
 }
 
 /// The escrow this device wrote names the vault `vault_id` (fourth review,
@@ -2524,7 +2561,22 @@ async fn finish(
     };
     status.warning = status.warning_of(bound, standing).map(str::to_string);
     let shares = shares_out(sources.db).await;
+    // What this device knows of the shares of the words in force on it
+    // goes into its card, for the devices of the vault that keep none.
+    veydan_sync_host::devices::note_words_shared(sources.db, shares).await;
     let trusted = settings::get(sources.db, TRUSTED_KEY).await.as_deref() == Some("1");
+    // A device that keeps no words hears of their shares from the card of
+    // the device that keeps them (`words_shared`): none out there is what
+    // that device would make the vault anew on, trusted people or not
+    // ([`VaultStatus::remedy_of`]; it knows its shares best). QA of rc.3,
+    // 2026-12-11: the words kept on a phone, a vault with the kinds of the
+    // browser that only Space on a computer makes anew, and each sent the
+    // person to the other. A card that says «out», or none that says
+    // anything: this device cannot tell, as before (twelfth review, 3).
+    let shares = match shares {
+        None if veydan_sync_host::devices::words_shared_elsewhere(sources.db, now()).await == Some(false) => Some(false),
+        shares => shares,
+    };
     let mut remedy = status.warning.as_ref().and_then(|_| status.remedy_of(standing, shares, trusted, startable));
     if remedy == Some(remedy::RECREATE) {
         // The start refuses while a course runs, here or on another device,
@@ -3355,6 +3407,9 @@ async fn settle_app_with<R: Runtime>(app: &AppHandle<R>, asked: bool) -> Result<
     // What was noted under another account goes before anything of this
     // one is noted.
     forget_other_account(&core.db, signer.as_ref()).await;
+    // The card of this device says what is noted of the words now, also
+    // when the look fails before its end ([`finish`] says it again).
+    veydan_sync_host::devices::note_words_shared(&core.db, shares_out(&core.db).await).await;
     // Whether the account has trusted people, as the account kept says
     // (fifteenth review, L1-1) — when it is the account of the identity in
     // use (`account::load_mine`): after another key is entered the box
@@ -3521,6 +3576,16 @@ pub fn watch(app: AppHandle) {
         loop {
             changed().notified().await;
             settle_later(on_note.clone());
+        }
+    });
+    // The cards of the other devices said anew whether shares of the words
+    // they keep are out: the remedy of a device without words follows
+    // within a cycle (QA of rc.3, 2026-12-11).
+    let on_words = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            veydan_sync_host::devices::words_told().notified().await;
+            settle_later(on_words.clone());
         }
     });
     // What is known goes to the screens when a look ends and while the

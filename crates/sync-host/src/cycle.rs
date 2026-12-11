@@ -77,6 +77,11 @@ pub struct StorageDevice {
     /// card); none for the own row and from a card without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<veydan_sync::CardCopies>,
+    /// Whether shares of the twelve words its card says it keeps are out
+    /// (`words_shared` of the card); none for the own row and from a card
+    /// without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_shared: Option<bool>,
     /// The product and its version its card names (`build` of the card,
     /// «Veydan Space 5.3.0»); none without a card, or from a card that
     /// names none. The settings tell by it whether every device runs a
