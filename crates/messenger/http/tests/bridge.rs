@@ -181,6 +181,48 @@ async fn a_change_that_leaves_the_host_alone_interrupts_nothing() {
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
 }
 
+/// A client of `Kept` keeps its connection through the bridge for the
+/// requests that follow, and none of them across a change of the way:
+/// bridges off, a request does not go over the connection through the
+/// bridge; on again, it takes a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_connection_serves_the_next_requests_and_never_another_way() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/blob")).respond_with(ResponseTemplate::new(200).set_body_string("the blob")).mount(&server).await;
+    let fake = bridge(Behaviour::CarryTo(*server.address())).await;
+    let net = Net::new();
+    let config = |active| NetConfig { active, hosts: BTreeSet::from([OURS.to_string()]), bridges: vec![fake.bridge.clone()] };
+    net.configure(config(true)).await.unwrap();
+    let kept = messenger_http::Kept::on(net.clone());
+    let get = || async {
+        let client = kept.client(OURS, Duration::from_secs(5), Duration::from_secs(20), "a1").unwrap();
+        client.get(format!("http://{OURS}/blob")).send().await?.text().await
+    };
+
+    const RUN: usize = 5;
+    for _ in 0..RUN {
+        assert_eq!(get().await.unwrap(), "the blob");
+        // The connection goes back to the pool once the answer is read.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let streams = fake.streams.load(Ordering::Relaxed);
+    assert!((1..RUN).contains(&streams), "{streams} connections through the bridge for {RUN} requests");
+    assert_eq!(kept.built(), 1);
+
+    // Bridges off: the name of the project's server does not resolve
+    // here, and the connection kept through the bridge carries nothing.
+    net.configure(config(false)).await.unwrap();
+    assert!(get().await.is_err());
+    assert_eq!(fake.streams.load(Ordering::Relaxed), streams);
+    assert_eq!(server.received_requests().await.unwrap().len(), RUN);
+
+    // On again: a new client, a new connection through the bridge.
+    net.configure(config(true)).await.unwrap();
+    assert_eq!(get().await.unwrap(), "the blob");
+    assert_eq!(fake.streams.load(Ordering::Relaxed), streams + 1);
+    assert_eq!(kept.built(), 3);
+}
+
 fn http_status_ok() -> http::StatusCode {
     http::StatusCode::OK
 }

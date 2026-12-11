@@ -243,7 +243,7 @@ impl ReportSender for ProjectReports {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use messenger_core::{MessengerConfig, SecretStore};
     use messenger_runtime::report::{

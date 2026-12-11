@@ -69,6 +69,9 @@ impl ArchiveStore for Archive {
     async fn park(&self, entity_id: &str, hash: &str, why: &str) -> Result<()> {
         Archive::park(self, entity_id, hash, why).await
     }
+    async fn is_parked(&self, entity_id: &str, hash: &str) -> Result<bool> {
+        Archive::is_parked(self, entity_id, hash).await
+    }
     async fn refuse(&self, entity_id: &str, hash: &str, error: &str, build: &str) -> Result<()> {
         Archive::refuse(self, entity_id, hash, error, build).await
     }

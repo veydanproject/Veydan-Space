@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "Pembaca menerima penolakan beserta alasan Anda. Levelnya tidak berubah.",
     "chan_level_req_reason": "Alasan (opsional)",
     "chan_err_not_found": "File sudah tidak tersedia di penyimpanan.",
-    "chan_err_pq_peer_key_unknown": "Tidak terkirim: tidak bisa diperiksa apakah orang ini punya kunci perlindungan. Teks Anda tetap tersimpan. Coba lagi saat koneksi kembali.",
-    "chan_err_pq_own_key_unknown": "Belum terkirim: aplikasi Anda tidak bisa memastikan kunci perlindungan Anda sendiri ke jaringan. Teks Anda disimpan; coba lagi sebentar lagi.",
-    "chan_err_pq_needs_confirm": "Perangkat ini belum dikonfirmasi. Konfirmasi dari perangkat lain, dengan cadangan kunci, atau dengan 12 kata.",
+    "chan_err_pq_peer_key_unknown": "Tidak terkirim: jaringan belum menjawab — ini terjadi pada detik-detik pertama setelah aplikasi dibuka. Teks Anda masih ada; kirim lagi dalam beberapa detik.",
+    "chan_err_pq_own_key_unknown": "Tidak terkirim: jaringan belum menjawab — ini terjadi pada detik-detik pertama setelah aplikasi dibuka. Teks Anda masih ada; kirim lagi dalam beberapa detik.",
+    "chan_err_pq_needs_confirm": "Perangkat ini belum dikonfirmasi. Konfirmasi dari perangkat lain, dengan cadangan kunci, atau dengan frasa pemulihan.",
     "chan_err_pq_relays_unreachable": "Tidak ada jawaban dari jaringan. Periksa koneksi Anda dan coba lagi.",
     "chan_err_pq_unreadable": "Kunci perlindungan yang tersimpan di perangkat ini tidak bisa dibaca. Konfirmasikan perangkat ini lagi.",
     "chan_err_pq_off": "Akun ini tidak punya kunci perlindungan, jadi tidak ada yang perlu dibuat ulang atau diteruskan."

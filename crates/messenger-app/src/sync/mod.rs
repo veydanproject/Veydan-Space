@@ -175,6 +175,9 @@ pub trait ArchiveStore: Send + Sync {
     /// The runtime refuses it for now (`group_unknown`, `server_unknown`);
     /// `retry_parked` puts it back.
     async fn park(&self, entity_id: &str, hash: &str, why: &str) -> messenger_core::Result<()>;
+    /// Whether the version `hash` is parked and not put back yet: the
+    /// collect does not merge it either.
+    async fn is_parked(&self, entity_id: &str, hash: &str) -> messenger_core::Result<bool>;
     /// A file `build` does not read; `retry_refused` of another build puts
     /// it back.
     async fn refuse(&self, entity_id: &str, hash: &str, error: &str, build: &str) -> messenger_core::Result<()>;

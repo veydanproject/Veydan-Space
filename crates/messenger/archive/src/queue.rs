@@ -157,6 +157,17 @@ impl Archive {
         repo::set_status(&self.store, entity_id, hash, QUEUE_REFUSED, Some(error), build, self.now()).await
     }
 
+    /// Whether the version `hash` of the segment is parked ([`park`]) and
+    /// nothing put it back yet ([`retry_parked`]): the handler of the sync
+    /// entities does not merge it either, as the merge replays what the
+    /// restore could not.
+    ///
+    /// [`park`]: Archive::park
+    /// [`retry_parked`]: Archive::retry_parked
+    pub async fn is_parked(&self, entity_id: &str, hash: &str) -> Result<bool> {
+        Ok(repo::queue_row(&self.store, entity_id).await?.is_some_and(|row| row.hash == hash && row.status == QUEUE_PARKED))
+    }
+
     pub async fn retry_failed(&self) -> Result<u64> {
         repo::retry(&self.store, QUEUE_FAILED, self.now()).await
     }

@@ -7,7 +7,7 @@ import type { MessengerMessage, PqStatus } from '../api';
 import {
   classicalInProtected, copyKept, editKeeping, goneCopy, isDone, markShown, mayExport, mayFinish, parseDone, replyKeeping, requiredScreen, restoresText,
   unconfirmedStrip, unpublishedStrip, keyLinePeer, withKeyLines, KEY_LINE_TEXT, applyCopies, copiesForgotten, enablingRelays, mayPostponeWait, waitKey, waitStrip, waitTitle, watchHeard, watchRefused, watchStart, wordsKept,
-  copyOffer, copyRow, copyWaits, keptWhere, lineKept, oldCopyNote, requiredOpen, withheldNote, type CopyRow, type RequiredOpenWhy,
+  copyOffer, copyRow, copyWaits, keptWhere, lineKept, oldCopyNote, requiredOpen, withheldNote, vaultStepLeft, type CopyRow, type RequiredOpenWhy,
 } from './logic';
 
 const ready: PqStatus = {
@@ -134,6 +134,30 @@ describe('the mandatory screen', () => {
     expect(ask(false, true)).toBe(false);
     expect(ask(true, false)).toBe(false);
     expect(ask(false, false)).toBe(true);
+  });
+});
+
+describe('the last step of the screen: the vault made before 5.3.0 (row 233 of §11)', () => {
+  const vault = (v: string, over: { closed?: boolean; bound?: boolean } = {}) => status({ vault: { vault: v, closed: false, exposed: [], bound: true, moved_at: 0, ...over } });
+
+  it('is said of a vault of Veydan Cloud the update only wrapped again, as its module told the messenger', () => {
+    expect(vaultStepLeft(vault('v1'))).toBe(true);
+    expect(vaultStepLeft(vault('rewrapped'))).toBe(true);
+    // A note of an older side has no `bound`: missing never means «left».
+    expect(vaultStepLeft(status({ vault: { vault: 'v1', closed: false } }))).toBe(true);
+  });
+
+  it('is not said of a vault made since, the person\'s own storage, no vault, one this device left, or a product without Cloud', () => {
+    expect(vaultStepLeft(vault('v2', { closed: true }))).toBe(false);
+    expect(vaultStepLeft(vault('v2'))).toBe(false);
+    expect(vaultStepLeft(vault('rewrapped', { closed: true }))).toBe(false);
+    expect(vaultStepLeft(vault('own'))).toBe(false);
+    expect(vaultStepLeft(vault('none'))).toBe(false);
+    expect(vaultStepLeft(vault('unknown'))).toBe(false);
+    expect(vaultStepLeft(vault('v1', { bound: false }))).toBe(false);
+    expect(vaultStepLeft(status({ vault: null }))).toBe(false);
+    expect(vaultStepLeft(ready)).toBe(false);
+    expect(vaultStepLeft(null)).toBe(false);
   });
 });
 

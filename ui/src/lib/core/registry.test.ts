@@ -93,6 +93,29 @@ describe('the registry', () => {
     expect(registry.lockRecover()).toBeUndefined();
   });
 
+  it('gives the notices of the settings of the modules that are on while they stand, and the dot of Settings with them', () => {
+    let stands = true;
+    const notice = { component: card, shown: () => stands };
+    const cloud: ModuleDef = { ...backup, id: 'cloud', settings: [], requires: ['messenger'], settingsNotice: notice };
+    use(notes, chat);
+    expect(registry.settingsNotices()).toEqual([]);
+    expect(registry.settingsAttention()).toBe(false);
+    use(notes, chat, cloud);
+    expect(registry.settingsNotices()).toEqual([notice]);
+    expect(registry.settingsAttention()).toBe(true);
+    // The root bar of a product of one module carries the same dot on Settings.
+    use(notes, { ...backup, id: 'svc', settings: [], settingsNotice: notice });
+    expect(rootNav()?.find((n) => n.id === 'settings')?.dot?.()).toBe(true);
+    use(notes, chat, cloud);
+    stands = false;
+    expect(registry.settingsNotices()).toEqual([]);
+    expect(registry.settingsAttention()).toBe(false);
+    // Off with the messenger it follows.
+    stands = true;
+    switches(['notes', 'messenger', 'cloud'], ['messenger']);
+    expect(registry.settingsAttention()).toBe(false);
+  });
+
   it('gives the saves of the data of the product’s modules by their order, on or off', () => {
     const run = async () => '';
     const notesSave = { title: 'ctx_kind_note' as const, order: 20, run, part: true };

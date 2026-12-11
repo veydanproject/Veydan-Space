@@ -32,9 +32,12 @@
   import Actions from '$lib/cloud/Actions.svelte';
   import RowList from '$lib/cloud/RowList.svelte';
   import DeleteOldDialog from '$lib/cloud/DeleteOldDialog.svelte';
+  import { api, type StorageDevice } from '$lib/core/api';
+  import { shortId } from '$lib/core/sync/devices';
+  import { devicesState, moveReminder } from '$lib/cloud/moveReminder.svelte';
   import {
     acceptableOf, anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, oldBuild, pauseKey, pauseOffersWords, recreateConfirmKeys, refusalText, elsewhereKey, readOnShow, remedyOf, runningKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
-    EVERY_KIND, moveLineKey, moveRuns, notMovedHere, startChecks, stateKey, typesUnknownKey, typesUnknownShown, vaultWordOf,
+    EVERY_KIND, moveCount, moveLineKey, whyKey, moveRuns, notMovedHere, startChecks, stateKey, typesUnknownKey, typesUnknownShown, vaultWordOf,
   } from '$lib/cloud/vaultWords';
 
   let {
@@ -44,10 +47,19 @@
     initial = null,
     /** The Sync tab is seen: the card looks again by itself only then. */
     visible = true,
-  }: { onwords?: () => void; initial?: CloudVaultStatus | null; visible?: boolean } = $props();
+    /**
+     * The reminder of the settings led here by «Re-encrypt the vault» (row 233 of §11): the confirmation of the start
+     * is asked at once, once, when the status read on showing still offers it — the start itself stays this card's.
+     */
+    askStart = false,
+  }: { onwords?: () => void; initial?: CloudVaultStatus | null; visible?: boolean; askStart?: boolean } = $props();
 
+  // The status known before the look of the card: its own of the run, else the one the module told the reminder.
   // svelte-ignore state_referenced_locally
-  let status = $state<CloudVaultStatus | null>(initial ?? lastKnown);
+  let status = $state<CloudVaultStatus | null>(initial ?? lastKnown ?? moveReminder.status);
+  /** The status was read since the card was shown: the one kept may be old, and `askStart` waits for this one. */
+  let fresh = $state(false);
+  let started = false;
   /** A refusal, and the state it was said under: it goes once the status stands elsewhere (R4-4). */
   let said = $state<{ text: string; at: string } | null>(null);
   const error = $derived(said && said.at === stateKey(status) ? said.text : '');
@@ -63,7 +75,11 @@
   const phase = $derived(anewPhase(anew));
   const exposed = $derived(exposedKeys(status?.exposed ?? []));
   const remedy = $derived(status ? remedyOf(status) : null);
+  /** Why to re-encrypt a vault made before 5.3.0 (row 229). */
+  const why = $derived(whyKey(status));
   const move = $derived(status?.move && status.move.stage !== 'none' && status.move.stage !== 'ended' ? status.move : null);
+  /** What is copied, and about how many there are once that is known (row 228). */
+  const count = $derived(move ? moveCount(move) : null);
   /** The course switched and this device moves at its next sync: the line of the course says it, once (RE-1). */
   const movesNext = $derived(!!move && notMovedHere(status));
   const start = $derived(startArgs(anew, { noOtherDevice: noOther, wordsLost }));
@@ -75,6 +91,8 @@
   const date = (s: number | null | undefined) => (s ? dateOf(s, $locale) : '');
   $effect(() => {
     if (status) lastKnown = status;
+    // The reminder at the top of the settings says what the card knows (row 233).
+    moveReminder.note(status);
   });
   // The module tells the status itself as a look ends and while a re-encryption goes on (`cloud://vault`, 14.6):
   // the count of the carry, its steps, a course of another device, the remedy gone after a switch (R4-2, R4-4).
@@ -99,6 +117,7 @@
   async function load() {
     try {
       status = await cloudApi.vaultStatus();
+      fresh = true;
     } catch {
       // A product or a host without the vault: the card stays as it was, or hidden.
     }
@@ -115,6 +134,12 @@
     if (!shouldPoll(status, { visible, deleteOpen })) return;
     const timer = setInterval(() => void load(), 20_000);
     return () => clearInterval(timer);
+  });
+  // Led here by the reminder: the confirmation of the start, once, if the status read now still offers it.
+  $effect(() => {
+    if (!askStart || started || !fresh || !visible || busy || !status || !canRecreate(status)) return;
+    started = true;
+    untrack(() => void recreate());
   });
   // The pause was lifted while the screen of the deletion stood open: nothing is left to ask about.
   $effect(() => {
@@ -140,7 +165,12 @@
   }
 
   async function recreate() {
-    const message = recreateConfirmKeys(status).map((key) => $t(key)).join('\n\n');
+    // The other devices by their cards, as the reminder in the settings says them: the update line only where it is due.
+    const devices = await api.sync.status().then((s) => (s.joined ? s.storage_devices : null)).catch(() => null);
+    const others = devicesState(devices);
+    const name = (d: StorageDevice) => d.name || $t('settings_sync_dev_named', { id: shortId(d.id) });
+    const names = others && !others.all ? others.behind.map(name).join(', ') : '';
+    const message = recreateConfirmKeys(status, others).map((key) => $t(key, { names })).join('\n\n');
     if (!(await ask({ title: $t('cloud_vault_recreate_go'), message, confirmLabel: $t('cloud_vault_recreate_go'), variant: 'primary' }))) return;
     checking = true;
     const refusal = await run(() => cloudApi.vaultMoveStart()).finally(() => (checking = false));
@@ -209,7 +239,9 @@
     <div class="panel on-glass" class:m={isMobile}>
       {#if kind === 'warning' && status}
         <!-- A separate warning of the vault; the mark of a chat speaks of messages only. -->
-        <Notice tone="warn">{$t(warningKey(status.warning) ?? 'cloud_vault_warn_vault_exposed')}</Notice>
+        <Notice tone="warn">{$t(warningKey(status.warning) ?? 'cloud_vault_warn_vault_exposed')}
+          {#if why}<span class="line">{$t(why)}</span>{/if}
+        </Notice>
         {#if exposed.length}
           <p class="note">{$t('cloud_vault_exp_lead')}</p>
           <ul class="why">{#each exposed as key (key)}<li>{$t(key)}</li>{/each}</ul>
@@ -221,6 +253,8 @@
             {#snippet action()}{#if onwords}<button class="btn btn-ghost btn-sm" type="button" onclick={onwords}>{$t('cloud_vault_remedy_reissue_go')}</button>{/if}{/snippet}
           </Notice>
         {/if}
+        <!-- This device keeps no words, or knows nothing of their shares: it says where the new ones are issued (row 230). -->
+        {#if remedy === 'reissue_words_elsewhere'}<Notice tone="info">{$t('cloud_vault_remedy_reissue_elsewhere')}</Notice>{/if}
         {#if checking || startChecks(status)}
           <!-- A start reads the whole vault before the course has its row: a minute and more on a phone. -->
           <Notice tone="info" wait>{$t('cloud_vault_recreate_checking')}</Notice>
@@ -260,9 +294,9 @@
       {/if}
 
       {#if move && status?.move}
-        <!-- Each step of the pass in words, and a count of what is copied that only grows (R4-2). -->
+        <!-- Each step of the pass in words, and a count of what is copied that only grows, of about how many (R4-2, row 228). -->
         <Notice tone="info" wait={moveRuns(move)}>
-          {$t(moveLineKey(move, movesNext), { done: String(move.done), date: date(move.delete_at) })}
+          {$t(moveLineKey(move, movesNext), { done: String(count?.done ?? move.done), total: String(count?.total ?? ''), date: date(move.delete_at) })}
           {#if move.paused}<span class="line">{$t(pauseKey(move.paused) ?? 'cloud_vault_paused_wait')}</span>{/if}
           {#snippet action()}
             {#if move.stage === 'made' || move.stage === 'carrying' || move.paused === 'not_converging' || move.paused === 'keys_lost'}

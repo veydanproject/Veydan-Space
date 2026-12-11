@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import Icon from '$lib/core/Icon.svelte';
+  import AttentionDot from '$lib/core/ui/AttentionDot.svelte';
   import { t } from '$lib/core/mobile/i18n';
   import { navItems } from '$lib/core/mobile/nav';
   import type { NavItem } from '$lib/core/module';
@@ -36,6 +37,11 @@
   {#if n > 0}<span class="count-pill sm nav-count" class:danger={it.danger}>{n > 99 ? "99+" : n}</span>{/if}
 {/snippet}
 
+<!-- The icon of an item, with the dot of what waits there (Settings) while no count stands. -->
+{#snippet icon(it: NavItem)}
+  <AttentionDot on={!(it.badge?.() ?? 0) && (it.dot?.() ?? false)}><Icon name={it.icon} size={20} /></AttentionDot>
+{/snippet}
+
 {#snippet item(it: NavItem)}
   {#if it.href}
     <a
@@ -45,12 +51,12 @@
       aria-current={activeId === it.id ? 'page' : undefined}
       data-sveltekit-replacestate={isTab(it.href) ? '' : undefined}
     >
-      <span class="m-bar-ico"><Icon name={it.icon} size={20} />{@render count(it)}</span>
+      <span class="m-bar-ico">{@render icon(it)}{@render count(it)}</span>
       <span class="m-bar-label">{$t(it.title)}</span>
     </a>
   {:else}
     <button type="button" class="m-bar-item" class:active={activeId === it.id} onclick={it.onclick}>
-      <span class="m-bar-ico"><Icon name={it.icon} size={20} />{@render count(it)}</span>
+      <span class="m-bar-ico">{@render icon(it)}{@render count(it)}</span>
       <span class="m-bar-label">{$t(it.title)}</span>
     </button>
   {/if}

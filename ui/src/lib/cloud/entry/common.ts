@@ -23,6 +23,8 @@ import { ensureAccount } from '$lib/cloud/ensure';
 import RecoveryStep from '$lib/cloud/RecoveryStep.svelte';
 import LockTrusted from '$lib/cloud/LockTrusted.svelte';
 import { forgetLockRequest, lockRequestRunning } from '$lib/cloud/social.svelte';
+import VaultReminder from '$lib/cloud/VaultReminder.svelte';
+import { listenMoveReminder, moveReminder, readMoveReminderOnce, stopMoveReminder } from '$lib/cloud/moveReminder.svelte';
 
 // The sync settings of the core ask the module of the account and its room
 // (vcloud-plan.md 4.5, 4.7), and the first start has it make the account
@@ -78,14 +80,21 @@ export const common: Omit<ModuleDef, 'nav' | 'settings'> = {
   requires: ['messenger'],
   // The cards of the bot in its chat are worded and acted on by this module (the messenger's seam, cloud-recovery.md §10),
   // and so are the 12 words on the mandatory screen of the protection (seams/words, pq-plan.md D30).
+  // The status of the vault the module tells is kept for the reminder of the re-encryption (row 233 of §11).
   start: async () => {
     await takeBotCards();
     takePqWords();
+    void listenMoveReminder();
   },
   stop: () => {
     dropBotCards();
     dropPqWords();
+    stopMoveReminder();
   },
+  // A vault made before 5.3.0 still to be re-encrypted: said at the top of the settings and of the page of sync, with a
+  // dot on «Настройки», where this device can do something and no re-encryption runs (pq-plan.md §11, row 233).
+  // Opened before the module told anything in this run (a window opened again over a running app): the look, once.
+  settingsNotice: { component: VaultReminder, shown: () => moveReminder.way !== null, seen: () => void readMoveReminderOnce() },
   // The last step of the first start: the Recovery Key, issued in the wizard itself.
   onboarding: [{ id: 'recovery', title: 'ob_step_protect', order: 40, component: RecoveryStep }],
   setup: [recoveryWords],

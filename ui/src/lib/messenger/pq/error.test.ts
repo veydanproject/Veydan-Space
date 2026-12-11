@@ -33,8 +33,9 @@ describe('the text of an error that is a word of the protection', () => {
     expect(messengerError({ code: 'other', message: 'backup_not_backup' })).toBe(en.msg_pq_err_not_backup);
   });
 
-  it('says the truth about a key that could not be checked: the check, not a promise to tell later', () => {
-    expect(en.msg_pq_err_pq_peer_key_unknown).toContain('could not be checked');
+  it('says the truth about a key that could not be checked: the network did not answer, not a promise to tell later', () => {
+    expect(en.msg_pq_err_pq_peer_key_unknown).toContain('the network has not answered');
+    expect((messengerTranslations.ru as Record<string, string>).msg_pq_err_pq_peer_key_unknown).toContain('сеть ещё не ответила');
     expect(en.msg_pq_err_pq_peer_key_unknown).not.toMatch(/told|notif/i);
     expect((messengerTranslations.ru as Record<string, string>).msg_pq_err_pq_peer_key_unknown).not.toContain('скажут');
   });

@@ -5,6 +5,7 @@
 //! Vault engine: create/open, push own ops, pull peers' ops, blobs, compaction.
 
 use crate::envelope::{self, Kind};
+use crate::flight::read_in_order;
 use crate::hlc::Hlc;
 use crate::keys::{Keys, Manifest, Vmk, MANIFEST_KEY};
 use crate::large_files::{LargeFileConfig, LargeFileStore};
@@ -1027,16 +1028,20 @@ impl Engine {
                 hash: snap.head_hash,
             };
         }
-        let from = head.seq;
-        for seq in seqs.into_iter().filter(|s| *s > from) {
-            if seq != head.seq + 1 {
-                return Err(SyncError::Storage(format!(
-                    "chunk {} of {device} is not there yet",
-                    head.seq + 1
-                )));
+        // The files that follow one another from the snapshot, read several
+        // at once and taken in their order; a file missing before a listed
+        // one ends the log there, as it did one file at a time.
+        let mut run = Vec::new();
+        let mut gap = None;
+        for (seq, next) in seqs.into_iter().filter(|s| *s > head.seq).zip(head.seq + 1..) {
+            if seq != next {
+                gap = Some(next);
+                break;
             }
-            let key = chunk_key(device, seq);
-            let bytes = self.storage.get(&key).await?.ok_or_else(|| {
+            run.push((chunk_key(device, seq), seq));
+        }
+        read_in_order(&*self.storage, run, |key, seq, bytes| {
+            let bytes = bytes.ok_or_else(|| {
                 SyncError::Storage(format!("chunk {key} listed but not readable"))
             })?;
             let chunk = self.open_chunk(device, seq, &bytes)?;
@@ -1056,8 +1061,15 @@ impl Engine {
                 seq,
                 hash: sha256_hex(&bytes),
             };
+            Ok(())
+        })
+        .await?;
+        match gap {
+            Some(next) => Err(SyncError::Storage(format!(
+                "chunk {next} of {device} is not there yet"
+            ))),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     // ── Blobs ────────────────────────────────────────────────────────────────

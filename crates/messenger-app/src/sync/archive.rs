@@ -27,7 +27,12 @@
 //! when the storage holds a version this device has not merged — that
 //! version is merged first (from what is held when this device read it
 //! already, else downloaded), its own events replayed (D7); the union goes
-//! up only when it is more than the storage holds (§4.2). A cycle moves at
+//! up only when it is more than the storage holds (§4.2). A version whose
+//! events the runtime refuses for now — a group this device is not in
+//! (`group_unknown`: left, removed, or its welcome not come), a private
+//! server it does not have (`server_unknown`) — cannot be merged, as it
+//! cannot be restored: it is parked in the queue as the restore parks it
+//! and left until something puts it back (`park_merge`). A cycle moves at
 //! most [`BUDGET_SEGMENTS`] segments or [`BUDGET_BYTES`] bytes of the
 //! archive, so the other types of the vault never wait long for it.
 //! Reading (apply): every newer op is recorded and queued; the queue is
@@ -711,6 +716,41 @@ async fn compact_closed(db: &Pool<Sqlite>, store: &dyn ArchiveStore, states: &[S
     settings::set(db, COMPACTED_AT_KEY, &now.secs().to_string()).await
 }
 
+/// The merge of the storage's version stopped where the runtime refuses its
+/// events for now ([`is_parked_reason`]: `group_unknown` — this device is
+/// not in the group: it left or was removed here, or the welcome has not
+/// come; `server_unknown`). The restore cannot take that version either:
+/// it is parked in the queue with the reason, as the restore parks it, and
+/// the collect does not merge it again until the queue puts it back
+/// (`retry_parked`: a welcome or another change of membership, a key of a
+/// group, a server put in or out, the first restore of a session, once an
+/// hour); the restore replays it then, and the next collect merges.
+///
+/// No warning: the storage holds what it held and lacks nothing it had,
+/// and this device knows every op of the vault, so the cycle stays clean
+/// and the collection of garbage runs. What this device holds of the month
+/// waits for the merge, dirty, in its archive, and nothing of the segment
+/// goes up before it: the union is written only over a version merged
+/// (D7), since the deletions the version carries must be replayed here for
+/// the rewrite to drop what they deleted (D5) — written now, it would put
+/// back into the storage what another device compacted away. The events
+/// already held of the version stay, not replayed, so the merge after the
+/// group comes back needs no download.
+async fn park_merge(store: &dyn ArchiveStore, st: &SegmentState, why: &MessengerError, out: &mut Collected) {
+    // The queue holds the version as the op was applied; made sure, so
+    // that the mark holds also for a version it no longer names.
+    if let Some(meta) = &st.meta {
+        if let Err(e) = store.enqueue(&st.entity_id, meta).await {
+            warn(out, format!("{}: {}", st.entity_id, messenger(e)));
+            return;
+        }
+    }
+    match store.park(&st.entity_id, &st.hash, &why.to_string()).await {
+        Ok(()) => eprintln!("messenger: archive {}: not merged while the runtime refuses it: {why}", st.entity_id),
+        Err(e) => warn(out, format!("{}: {}", st.entity_id, messenger(e))),
+    }
+}
+
 pub(crate) async fn collect_segments(cx: &mut Cycle<'_>, arch: &ArchiveSync, saves: &mut Saves, out: &mut Collected) -> CmdResult<()> {
     let app = cx.host.app();
     // The runtime records into the archive whatever the storage is.
@@ -805,6 +845,16 @@ pub(crate) async fn collect_segments(cx: &mut Cycle<'_>, arch: &ArchiveSync, sav
                     // This build could not read it; another will.
                     continue;
                 }
+                // Its group or its server is not here: it waits, parked,
+                // until the queue puts it back (`park_merge`).
+                match store.is_parked(&id, &st.hash).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        warn(out, format!("{id}: {}", messenger(e)));
+                        continue;
+                    }
+                }
                 // The merge replays: it waits for the runtime.
                 let Some(replayer) = arch.replayer() else { continue };
                 // A version this device read already is merged from what
@@ -812,6 +862,10 @@ pub(crate) async fn collect_segments(cx: &mut Cycle<'_>, arch: &ArchiveSync, sav
                 let held = match store.holds(seg, &st.hash).await {
                     Ok(true) => match store.merge_held(seg, &st.hash, &*replayer).await {
                         Ok(merged) => merged,
+                        Err(e) if is_parked_reason(&e) => {
+                            park_merge(&*store, &st, &e, out).await;
+                            continue;
+                        }
                         Err(e) => {
                             warn(out, format!("{id}: merge: {}", messenger(e)));
                             continue;
@@ -873,6 +927,12 @@ pub(crate) async fn collect_segments(cx: &mut Cycle<'_>, arch: &ArchiveSync, sav
                         };
                         match store.merge(seg, &bytes, &*replayer).await {
                             Ok(merged) => merged,
+                            // Kept, not replayed: the merge after the group
+                            // comes back reads it from what is held.
+                            Err(e) if is_parked_reason(&e) => {
+                                park_merge(&*store, &st, &e, out).await;
+                                continue;
+                            }
                             Err(e) => {
                                 if is_format_error(&e) {
                                     // Not this build's to read: not downloaded

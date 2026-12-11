@@ -6,6 +6,7 @@
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
   import Icon from '$lib/core/Icon.svelte';
+  import AttentionDot from '$lib/core/ui/AttentionDot.svelte';
   import { t } from '$lib/core/mobile/i18n';
   import { page } from '$app/state';
   import { loadDefaultApp, registry } from '$lib/core/registry';
@@ -87,7 +88,7 @@
       {/each}
       <!-- Home has no bar: Settings is the last tile. -->
       <a href="/settings" class="m-tile">
-        <Icon name="settings" size={24} />
+        <AttentionDot on={registry.settingsAttention()}><Icon name="settings" size={24} /></AttentionDot>
         <span class="label">{$t('app_settings')}</span>
       </a>
     </div>

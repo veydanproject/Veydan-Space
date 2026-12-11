@@ -53,7 +53,7 @@
   hub.available = registry.only === undefined;
   const withHub = hub.available;
   // A product of one module has no Settings in its tab bar: the avatar of the module's tabs opens the app's settings (messenger/mobile/MeButton).
-  if (registry.only) setContext('app-settings', { href: '/settings', label: derived(t, (tr) => tr('app_settings')) });
+  if (registry.only) setContext('app-settings', { href: '/settings', label: derived(t, (tr) => tr('app_settings')), dot: () => registry.settingsAttention() });
 
   // The bar for this screen: a module's own or the root one (platform-spec 11.7).
   const items = $derived(navItems(page.url));

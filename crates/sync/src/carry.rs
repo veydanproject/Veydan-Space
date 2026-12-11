@@ -28,10 +28,13 @@
 //!
 //! A round ([`round`]) carries what `from` holds that `to` does not, and may
 //! be run again at any moment: an object is written before the book says
-//! so, and a write that finds its object there is the same write. A log of
-//! `from` that stops at a broken file stops the round before anything is
-//! written ([`Round::broken`]): a reader sees such a log up to the break,
-//! and a carry up to the break would drop the rest in silence.
+//! so, and a write that finds its object there is the same write. Chunks,
+//! manifests and blobs go several at once, the files of a log are read so
+//! (`flight.rs`) and written one after another, each chained to the one
+//! before it. A log of `from` that stops at a broken file stops the round
+//! before anything is written ([`Round::broken`]): a reader sees such a log
+//! up to the break, and a carry up to the break would drop the rest in
+//! silence.
 //!
 //! [`verify`] reads both vaults from scratch, as a device that joins reads
 //! them, and says where they differ.
@@ -40,6 +43,7 @@ use crate::card::{card_ident, card_key, DeviceCard, CARD_MAX};
 use crate::engine::{is_broken, Engine};
 use crate::envelope::{self, Kind};
 use crate::escrow_note::{escrow_note_key, escrow_note_of, note_ident, ESCROW_DIR, NOTE_MAX};
+use crate::flight::{read_in_order, Flow};
 use crate::large_files::crypto::{self, CHUNKS_PREFIX, MANIFESTS_PREFIX};
 use crate::large_files::MAX_CHUNK_SIZE;
 use crate::log::{
@@ -49,6 +53,8 @@ use crate::log::{
 use crate::names::Names;
 use crate::{sha256_hex, Result, SyncError};
 use async_trait::async_trait;
+use futures_util::future::{try_join, BoxFuture};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -389,17 +395,20 @@ async fn plan_log(from: &Engine, to: &Engine, device: &str, listing: &[String], 
             .ok_or_else(|| SyncError::Storage(format!("chunk {key} was carried and is not there")))?;
         sha256_hex(&bytes)
     };
-    let mut chunks = Vec::new();
+    // The files read several at once, taken in their order: what is
+    // checked of each, and where, is as one file at a time.
+    let mut run = Vec::new();
+    let mut gap = None;
     for (seq, next) in seqs.into_iter().filter(|s| *s > start).zip(start + 1..) {
         if seq != next {
-            return Err(SyncError::Storage(format!("chunk {next} of {device} is not there yet")));
+            gap = Some(next);
+            break;
         }
-        let key = chunk_key(device, seq);
-        let bytes = from
-            .storage
-            .get(&key)
-            .await?
-            .ok_or_else(|| SyncError::Storage(format!("chunk {key} listed but not readable")))?;
+        run.push((chunk_key(device, seq), seq));
+    }
+    let mut chunks = Vec::new();
+    read_in_order(&*from.storage, run, |key, seq, bytes| {
+        let bytes = bytes.ok_or_else(|| SyncError::Storage(format!("chunk {key} listed but not readable")))?;
         let chunk = from.open_chunk(device, seq, &bytes)?;
         if chunk.seq != seq {
             return Err(SyncError::Integrity(format!("chunk {seq} carries seq {}", chunk.seq)));
@@ -409,12 +418,142 @@ async fn plan_log(from: &Engine, to: &Engine, device: &str, listing: &[String], 
         }
         head = sha256_hex(&bytes);
         chunks.push(chunk);
+        Ok(())
+    })
+    .await?;
+    if let Some(next) = gap {
+        return Err(SyncError::Storage(format!("chunk {next} of {device} is not there yet")));
     }
     let snapshot = match (snapshot, to.read_snapshot(device).await?) {
         (Some(theirs), Some(ours)) if ours.up_to_seq >= theirs.up_to_seq => None,
         (theirs, _) => theirs,
     };
     Ok(LogPlan { device: device.to_string(), snapshot, chunks })
+}
+
+/// What a pass makes of an object of `from` it read ([`fly`]).
+enum Resealed {
+    /// It goes into `to` under `key`; once it is there the book gets
+    /// `names` (its name under `from` → the new one, and so on).
+    Put { key: String, sealed: Vec<u8>, names: Vec<(String, Name)> },
+    /// It does not open with the keys of `from` ([`Round::unreadable`]).
+    Unreadable,
+    /// Not in this pass: a blob that names a blob still to carry.
+    Later,
+}
+
+/// An object of a pass in flight.
+struct Entry {
+    /// Its key in `from`.
+    key: String,
+    /// Its name there.
+    old: String,
+    /// What it is counted as in the [`Flow`].
+    counted: u64,
+    /// The names it gets once it is written.
+    names: Vec<(String, Name)>,
+}
+
+/// What came back of an object in flight.
+enum Back {
+    /// It was read from `from`; `None`: it is not there.
+    Read(Option<Vec<u8>>),
+    /// It is in `to`.
+    Written,
+}
+
+/// Carries the objects `todo` (each its key in `from` and its name there)
+/// several at once ([`Flow`], internal/pq-plan.md §11, row 234), each taken
+/// as it comes back: `reseal` makes of an object read what goes into `to`,
+/// with the book as it is at that moment. A write that succeeded goes into
+/// the ledger and the book, the round counts it and `tick` hears of it;
+/// nothing else does. So the first error ends the pass with what is in
+/// flight dropped, and the next round carries what the book lacks: a write
+/// that finds its object there is the same write, the names are made of the
+/// bytes. The names carried or found unreadable, in no order; the keys of
+/// the unreadable ones go into the round in their order.
+#[allow(clippy::too_many_arguments)]
+async fn fly(
+    from: &Engine,
+    to: &Engine,
+    todo: Vec<(String, String)>,
+    book: &mut Book,
+    ledger: &mut dyn Ledger,
+    round: &mut Round,
+    tick: &mut (dyn FnMut(&Round) + Send),
+    mut reseal: impl FnMut(&Book, &str, Vec<u8>) -> Result<Resealed> + Send,
+) -> Result<Vec<String>> {
+    let mut todo = todo.into_iter();
+    let mut flow = Flow::default();
+    let mut flight: FuturesUnordered<BoxFuture<'_, (Entry, Result<Back>)>> = FuturesUnordered::new();
+    let (mut done, mut unreadable) = (Vec::new(), Vec::new());
+    loop {
+        while flow.room(flight.len()) {
+            let Some((key, old)) = todo.next() else {
+                break;
+            };
+            let entry = Entry { key, old, counted: flow.start(), names: Vec::new() };
+            flight.push(Box::pin(async move {
+                let read = from.storage.get(&entry.key).await.map(Back::Read);
+                (entry, read)
+            }));
+        }
+        let Some((mut entry, back)) = flight.next().await else {
+            break;
+        };
+        flow.end(entry.counted);
+        match back? {
+            Back::Read(bytes) => {
+                let bytes = bytes.ok_or_else(|| not_readable(&entry.key))?;
+                flow.read(bytes.len() as u64);
+                match reseal(book, &entry.old, bytes)? {
+                    Resealed::Put { key, sealed, names } => {
+                        entry.counted = flow.hold(sealed.len() as u64);
+                        entry.names = names;
+                        flight.push(Box::pin(async move {
+                            let written = to.storage.put_if_absent(&key, &sealed).await.map(|_| Back::Written);
+                            (entry, written)
+                        }));
+                    }
+                    Resealed::Unreadable => {
+                        unreadable.push(entry.key);
+                        done.push(entry.old);
+                    }
+                    Resealed::Later => {}
+                }
+            }
+            Back::Written => {
+                for (old, name) in entry.names {
+                    ledger.name(&old, &name).await?;
+                    book.names.insert(old, name);
+                }
+                round.written += 1;
+                tick(round);
+                done.push(entry.old);
+            }
+        }
+    }
+    unreadable.sort();
+    round.unreadable.extend(unreadable);
+    Ok(done)
+}
+
+/// The objects of `listing` under `prefix` named as the vault names them,
+/// each counted in the round; those the book has not carried yet, with
+/// their names.
+fn to_carry(listing: Vec<String>, prefix: &str, book: &Book, round: &mut Round) -> Vec<(String, String)> {
+    let mut todo = Vec::new();
+    for key in listing {
+        let Some(id) = key.strip_prefix(prefix).filter(|id| is_name(id)) else {
+            continue;
+        };
+        round.total += 1;
+        if !book.names.contains_key(id) {
+            let id = id.to_string();
+            todo.push((key, id));
+        }
+    }
+    todo
 }
 
 async fn carry_chunks(
@@ -425,38 +564,22 @@ async fn carry_chunks(
     round: &mut Round,
     tick: &mut (dyn FnMut(&Round) + Send),
 ) -> Result<()> {
-    let listing = from.storage.list(CHUNKS_PREFIX).await?;
-    for key in listing {
-        let Some(id) = key.strip_prefix(CHUNKS_PREFIX).filter(|id| is_name(id)) else {
-            continue;
-        };
-        round.total += 1;
-        if book.names.contains_key(id) {
-            continue;
-        }
-        let bytes = from.storage.get(&key).await?.ok_or_else(|| not_readable(&key))?;
-        let max = usize::try_from(MAX_CHUNK_SIZE).unwrap_or(usize::MAX);
+    let todo = to_carry(from.storage.list(CHUNKS_PREFIX).await?, CHUNKS_PREFIX, book, round);
+    let max = usize::try_from(MAX_CHUNK_SIZE).unwrap_or(usize::MAX);
+    let reseal = |_: &Book, id: &str, bytes: Vec<u8>| {
         let plain = match envelope::open_limited(&from.keys.lf_chunk, &from.vault_id, Kind::LfChunk, id, &bytes, max) {
             Ok(plain) if crypto::chunk_id(&from.keys, &plain) == id => plain,
-            Ok(_) => {
-                round.unreadable.push(key);
-                continue;
-            }
-            Err(e) if is_broken(&e) => {
-                round.unreadable.push(key);
-                continue;
-            }
+            Ok(_) => return Ok(Resealed::Unreadable),
+            Err(e) if is_broken(&e) => return Ok(Resealed::Unreadable),
             Err(e) => return Err(e),
         };
+        drop(bytes);
         let new = crypto::chunk_id(&to.keys, &plain);
         let sealed = crypto::seal_chunk(&to.keys, &to.vault_id, &new, &plain)?;
-        to.storage.put_if_absent(&crypto::chunk_key(&new), &sealed).await?;
-        let name = Name { kind: kind::CHUNK.into(), new };
-        ledger.name(id, &name).await?;
-        book.names.insert(id.to_string(), name);
-        round.written += 1;
-        tick(round);
-    }
+        let key = crypto::chunk_key(&new);
+        Ok(Resealed::Put { key, sealed, names: vec![(id.to_string(), Name { kind: kind::CHUNK.into(), new })] })
+    };
+    fly(from, to, todo, book, ledger, round, tick, reseal).await?;
     Ok(())
 }
 
@@ -468,51 +591,32 @@ async fn carry_manifests(
     round: &mut Round,
     tick: &mut (dyn FnMut(&Round) + Send),
 ) -> Result<()> {
-    let listing = from.storage.list(MANIFESTS_PREFIX).await?;
-    for key in listing {
-        let Some(id) = key.strip_prefix(MANIFESTS_PREFIX).filter(|id| is_name(id)) else {
-            continue;
-        };
-        round.total += 1;
-        if book.names.contains_key(id) {
-            continue;
-        }
-        let bytes = from.storage.get(&key).await?.ok_or_else(|| not_readable(&key))?;
+    let todo = to_carry(from.storage.list(MANIFESTS_PREFIX).await?, MANIFESTS_PREFIX, book, round);
+    let reseal = |book: &Book, id: &str, bytes: Vec<u8>| {
         let mut manifest = match crypto::open_manifest(&from.keys, &from.vault_id, id, &bytes) {
             Ok(manifest) => manifest,
-            Err(e) if is_broken(&e) => {
-                round.unreadable.push(key);
-                continue;
-            }
+            Err(e) if is_broken(&e) => return Ok(Resealed::Unreadable),
             Err(e) => return Err(e),
         };
         // A manifest whose chunk is not in `from` names a file nobody can
-        // read there: it has no id under the keys of `to`.
-        let mut whole = true;
+        // read there: it has no id under the keys of `to`. The chunks are
+        // all carried before the first manifest is read.
         for chunk in &mut manifest.chunks {
             match book.names.get(&chunk.id).filter(|n| n.kind == kind::CHUNK) {
                 Some(name) => chunk.id = name.new.clone(),
-                None => whole = false,
+                None => return Ok(Resealed::Unreadable),
             }
-        }
-        if !whole {
-            round.unreadable.push(key);
-            continue;
         }
         let old_file = manifest.file_id.clone();
         let ids: Vec<String> = manifest.chunks.iter().map(|c| c.id.clone()).collect();
         manifest.file_id = crypto::file_id(&to.keys, &ids);
         let (new, sealed) = crypto::seal_manifest(&to.keys, &to.vault_id, &manifest)?;
-        to.storage.put_if_absent(&crypto::manifest_key(&new), &sealed).await?;
-        let file = Name { kind: kind::FILE.into(), new: manifest.file_id.clone() };
-        ledger.name(&old_file, &file).await?;
-        book.names.insert(old_file, file);
+        let key = crypto::manifest_key(&new);
+        let file = Name { kind: kind::FILE.into(), new: manifest.file_id };
         let name = Name { kind: kind::MANIFEST.into(), new };
-        ledger.name(id, &name).await?;
-        book.names.insert(id.to_string(), name);
-        round.written += 1;
-        tick(round);
-    }
+        Ok(Resealed::Put { key, sealed, names: vec![(old_file, file), (id.to_string(), name)] })
+    };
+    fly(from, to, todo, book, ledger, round, tick, reseal).await?;
     Ok(())
 }
 
@@ -562,35 +666,29 @@ async fn carry_blobs(
         listing.iter().filter(|name| is_name(name) && !book.names.contains_key(*name)).cloned().collect();
     // A blob that names blobs goes after them: passes until one carries
     // nothing; what is left then names something that is not there, and
-    // goes as it is.
+    // goes as it is. One read while a blob it names is still in flight
+    // waits for the next pass.
     let mut last = false;
     while !waiting.is_empty() {
-        let mut carried = Vec::new();
-        for old in &waiting {
-            let bytes = from.storage.get(&blob_key(old)).await?.ok_or_else(|| not_readable(&blob_key(old)))?;
+        let todo = waiting.iter().map(|old| (blob_key(old), old.clone())).collect();
+        let still = &waiting;
+        let reseal = |book: &Book, old: &str, bytes: Vec<u8>| {
             let plain = match envelope::open(&from.keys.blob, &from.vault_id, Kind::Blob, old, &bytes) {
                 Ok(plain) => plain,
-                Err(e) if is_broken(&e) => {
-                    round.unreadable.push(blob_key(old));
-                    carried.push(old.clone());
-                    continue;
-                }
+                Err(e) if is_broken(&e) => return Ok(Resealed::Unreadable),
                 Err(e) => return Err(e),
             };
+            drop(bytes);
             // A blob does not name itself: its name is made of its bytes.
-            let Some(plain) = blob_rewritten(&plain, book, (!last).then_some(&waiting)) else {
-                continue;
+            let Some(plain) = blob_rewritten(&plain, book, (!last).then_some(still)) else {
+                return Ok(Resealed::Later);
             };
             let new = blob_name(to, &plain);
             let sealed = envelope::seal(&to.keys.blob, &to.vault_id, Kind::Blob, &new, &plain)?;
-            to.storage.put_if_absent(&blob_key(&new), &sealed).await?;
-            let name = Name { kind: kind::BLOB.into(), new };
-            ledger.name(old, &name).await?;
-            book.names.insert(old.clone(), name);
-            carried.push(old.clone());
-            round.written += 1;
-            tick(round);
-        }
+            let key = blob_key(&new);
+            Ok(Resealed::Put { key, sealed, names: vec![(old.to_string(), Name { kind: kind::BLOB.into(), new })] })
+        };
+        let carried = fly(from, to, todo, book, ledger, round, tick, reseal).await?;
         last = carried.is_empty();
         for old in carried {
             waiting.remove(&old);
@@ -855,6 +953,41 @@ async fn carry_log(
     Ok(())
 }
 
+/// About what `book` counts once every object and log file `from` holds
+/// now is carried — each object named in the book, and for each log the
+/// file it was carried up to — from the listings of `from` alone, before
+/// a round reads or writes anything: every chunk, manifest and blob named
+/// there, and for each log the last file listed, or the one its snapshot
+/// ends at when every file was folded into it. For the count of a progress
+/// line while the first round runs, which alone carries nearly everything
+/// and learns its own total only at its end. No promise: devices keep
+/// writing into `from`, and an object that does not open is never carried.
+pub async fn estimate(from: &Engine, book: &Book) -> Result<u64> {
+    let mut count = 0u64;
+    for prefix in [CHUNKS_PREFIX, MANIFESTS_PREFIX] {
+        let listing = from.storage.list(prefix).await?;
+        count += listing.iter().filter(|key| key.strip_prefix(prefix).is_some_and(is_name)).count() as u64;
+    }
+    count += from.list_blobs().await?.iter().filter(|name| is_name(name)).count() as u64;
+    let listing = from.storage.list("devices/").await?;
+    for device in devices_of(&listing) {
+        let carried = book.carried.get(&device).copied().unwrap_or(0);
+        if book.left.contains(&device) {
+            count += carried;
+            continue;
+        }
+        let last = match seqs_of(&listing, &device).last() {
+            Some(seq) => *seq,
+            None if listing.contains(&snapshot_key(&device)) => {
+                from.read_snapshot(&device).await?.map(|s| s.up_to_seq).unwrap_or(0)
+            }
+            None => 0,
+        };
+        count += last.max(carried);
+    }
+    Ok(count)
+}
+
 /// One round of the carry of `from` into `to`, before the switch: nobody
 /// but the carry writes into `to`. `tick` hears of every write, for a
 /// progress line.
@@ -947,7 +1080,7 @@ pub async fn carry_left(from: &Engine, to: &Engine, book: &Book) -> Result<Optio
     if book.left.is_empty() {
         return Ok(None);
     }
-    let (old, new) = (from.read_every_log().await?, to.read_every_log().await?);
+    let (old, new) = try_join(from.read_every_log(), to.read_every_log()).await?;
     let key = |op: &Op| (op.entity_type.clone(), op.entity_id.clone());
     let there: BTreeMap<(String, String), crate::Hlc> = new.ops.iter().map(|op| (key(op), op.hlc.clone())).collect();
     let lacking: Vec<Op> = rewritten(old.ops, book)
@@ -1149,7 +1282,7 @@ pub enum Compare {
 /// file is opened and its chunks are looked for.
 pub async fn verify(from: &Engine, to: &Engine, book: &Book, compare: Compare) -> Result<Vec<String>> {
     let mut wrong = Vec::new();
-    let (old, new) = (from.read_every_log().await?, to.read_every_log().await?);
+    let (old, new) = try_join(from.read_every_log(), to.read_every_log()).await?;
     for (device, why) in old.broken.iter().chain(&new.broken) {
         wrong.push(format!("the log of {device} is broken: {why}"));
     }

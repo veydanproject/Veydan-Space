@@ -27,6 +27,7 @@ import type {
   NavItem,
   OnboardingStep,
   OverlayDef,
+  SettingsNotice,
   SettingsSection,
   SetupItem,
   SplitDef,
@@ -183,6 +184,16 @@ class Registry {
   /** The answers of the module that owns the key of the account, where one is on. */
   account(): AccountSource | undefined {
     return this.active.find((m) => m.account)?.account;
+  }
+
+  /** What the modules that are on ask the settings to say at their top now (`ModuleDef.settingsNotice`). */
+  settingsNotices(): SettingsNotice[] {
+    return this.active.flatMap((m) => (m.settingsNotice?.shown() ? [m.settingsNotice] : []));
+  }
+
+  /** Something stands at the top of the settings: the entry «Настройки» carries a dot. */
+  settingsAttention(): boolean {
+    return this.settingsNotices().length > 0;
   }
 
   /** The way of «Забыл пароль» beside the 12 words, where a module that is on gives one. */

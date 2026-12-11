@@ -26,6 +26,7 @@
   import Dialog from '$lib/core/ui/Dialog.svelte';
   import BugReportDialog from '$lib/core/BugReportDialog.svelte';
   import ModulesSettings from '$lib/core/ModulesSettings.svelte';
+  import SettingsNotices from '$lib/core/SettingsNotices.svelte';
   import { formatError } from '$lib/core/utils';
   import { appLock } from '$lib/core/lock/store.svelte';
   import { isWrongSecret } from '$lib/core/lock/secret';
@@ -224,6 +225,8 @@
   {/if}
 
   <div class="m-body">
+  <!-- What a module asks the settings to say (the last step of the move to post-quantum protection): over every tab of the page. -->
+  <SettingsNotices />
   {#if shown}
     <shown.component {...shown.props} />
   {:else}
@@ -486,6 +489,7 @@
   .page-tabs { flex-shrink: 0; padding: 0 var(--sp-4); }
   .ok, .m-row-value.ok { color: var(--success-text); font-weight: var(--fw-semibold); }
   .account { margin-top: var(--sp-3); }
+  .m-body > :global(.settings-notices) { margin-top: var(--sp-3); }
   .new, .m-row-value.new { color: var(--accent-text); font-weight: var(--fw-semibold); }
   .update-card {
     display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2);

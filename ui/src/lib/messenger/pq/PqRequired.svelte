@@ -16,7 +16,9 @@
   ArchiveGate); it steps aside for the pages of the module Cloud it sends the person to (another device is
   confirmed there), and for the lock. One thing at a time (F1 of the QA of 2026-12-10): it waits for the end of the
   first start (the wizard makes the copies of a new account itself), for the screen that unpacks restored chats, and
-  for the backup of a key just made (`requiredOpen`).
+  for the backup of a key just made (`requiredOpen`). A vault of Veydan Cloud made before 5.3.0 gets one line before
+  «Done», without a button: its re-encryption is the last step, made once the other devices are updated; the screen
+  knows of the vault only what its module told the messenger (`vault` of the status, `logic.vaultStepLeft`, row 233).
 -->
 <script lang="ts">
   import { page } from '$app/state';
@@ -28,7 +30,7 @@
   import { groupCallStore } from '../calls/groupCallStore.svelte';
   import { messengerStore } from '../store.svelte';
   import { pqStore } from './pqStore.svelte';
-  import { copyKept, copyWaits, mayFinish, mayPostponeWait, requiredOpen, waitKey, waitTitle, withheldNote, wordsKept } from './logic';
+  import { copyKept, copyWaits, mayFinish, mayPostponeWait, requiredOpen, vaultStepLeft, waitKey, waitTitle, withheldNote, wordsKept } from './logic';
   import { recoveryWords } from '../seams/words.svelte';
   import PqConfirm from './PqConfirm.svelte';
   import PqLine from './PqLine.svelte';
@@ -146,6 +148,10 @@
           {/if}
         </section>
 
+        <!-- A vault of Veydan Cloud made before 5.3.0: its re-encryption is the last step, not now (the other devices are
+             updated first, or they stop syncing); the settings remind of it with a button (row 233 of §11). -->
+        {#if vaultStepLeft(status)}<p class="last">{$t('msg_pq_step_vault')}</p>{/if}
+
         <button class="btn btn-primary done" disabled={!finishable} onclick={() => pqStore.finish()}>{$t('common_done')}</button>
         <!-- Words checked and being put in force are no copy still to be saved: their line says where they are. -->
         {#if !finishable && !(wordsWay && wordsSaving)}<p class="hint">{$t('msg_pq_done_hint')}</p>{/if}
@@ -186,4 +192,5 @@
   .later { align-self: center; }
   .done { width: 100%; min-height: 48px; }
   .hint { margin: 0; font-size: var(--fs-xs); color: var(--text-3); }
+  .last { margin: 0; font-size: var(--fs-sm); color: var(--text-2); line-height: var(--lh-normal); }
 </style>

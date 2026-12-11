@@ -1018,9 +1018,10 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     // The account has trusted people, and `exposed` does not say so yet:
     // the escrow would name the vault made anew at once, and their shares
     // expose it again — made anew twice (fifteenth review, L1-1). A device
-    // without the words cannot tell and cannot issue them: nothing.
+    // without the words cannot tell and cannot issue them: it is told to
+    // issue them where they are kept (row 230 of §11).
     note_trusted(&device.db, Some(true)).await;
-    assert_eq!(device.settle(root.path()).await.remedy, None);
+    assert_eq!(device.settle(root.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
     // With the words, shares out: issued anew first; none out: made anew.
     note_words(&device.db, Some(WORDS)).await;
     note_shares(&device.db, WORDS, true).await;
@@ -1066,8 +1067,9 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     assert_eq!(status.warning.as_deref(), Some(warning::VAULT_EXPOSED));
     // A device that keeps no words cannot tell whether shares are out:
     // new words here would void those the keeper may have just written
-    // down, so nothing is offered (twelfth review, 3).
-    assert_eq!(status.remedy, None);
+    // down, so nothing is offered here (twelfth review, 3) — the person is
+    // told to issue them on the device that keeps them (row 230 of §11).
+    assert_eq!(status.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
     // Shares out: the words are issued anew first (tenth review, 2).
     note_shares(&a.db, WORDS, true).await;
     assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS));
@@ -1081,7 +1083,7 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     // What was noted of other words is not read: the words in force here
     // changed (a restore by others, another identity; twelfth review, 2).
     note_words(&a.db, Some("other words")).await;
-    assert_eq!(a.settle(closed.path()).await.remedy, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
     note_words(&a.db, Some(WORDS)).await;
     // The start refuses on a device the relays do not name the holder
     // now: not offered then (twelfth review, 4).
@@ -1109,7 +1111,7 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
     // The account let go on this device: what was noted of its words goes.
     forget_shares(&a.db).await;
-    assert_eq!(a.settle(closed.path()).await.remedy, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
     // The silence of the relays goes with the account: the one made next
     // on this device is asked at once, not an hour later (fourteenth
     // review, 4).
@@ -1124,7 +1126,7 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     a.pq.set(Stand::Secret(1, K1), Some(Stand::Secret(1, K1)));
     assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
     forget_shares(&a.db).await;
-    assert_eq!(a.settle(closed.path()).await.remedy, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
 
     // Bound to nothing: nothing to warn of here.
     let nothing = tempfile::tempdir().expect("root");
@@ -1138,7 +1140,7 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
     note_exposed(&own.db, &"0a".repeat(16), exposed::ESCROW_SHARES).await;
     let status = own.settle(nothing.path()).await;
     assert_eq!(status.warning.as_deref(), Some(warning::VAULT_EXPOSED));
-    assert_eq!(status.remedy, None);
+    assert_eq!(status.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
     note_shares(&own.db, WORDS, true).await;
     assert_eq!(own.settle(nothing.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS));
     // No share out any more: a storage of the user's own is never made
@@ -1149,6 +1151,72 @@ async fn a_vault_that_is_not_closed_is_warned_of_in_the_settings() {
 
 /// The address of the twelve words of the tests.
 const WORDS: &str = "the address of the words";
+
+/// A device whose box keeps the words in force and that noted nothing of
+/// their shares — updated from a build before the count of the shares,
+/// whose escrow was not written or looked at since — works them out from
+/// its box at the look: words of an older build are taken as shared, and
+/// the remedy says to issue new words, where it said nothing at all (row
+/// 230 of §11 of internal/pq-plan.md). What an escrow, a reissue or a
+/// restore noted stays; a box without words notes none; a closed box
+/// leaves what was noted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_takes_the_shares_of_the_words_from_the_box() {
+    let closed = tempfile::tempdir().expect("root");
+    let a = Device::new(Stand::Secret(1, K1)).await;
+    let (vault_id, _) = a.create(closed.path()).await;
+    note_exposed(&a.db, &vault_id, exposed::ESCROW_SHARES).await;
+    let boxed = crate::fake::MemoryBox::default();
+    let rk = veydan_recovery::RecoveryKey::generate().expect("rk");
+    let address = crate::escrow::address_of_key(&rk).expect("address");
+    crate::escrow::save_rk(&boxed, &rk, 1).await.expect("the words in the box");
+
+    // Words of a build before the count: no mark of their shares.
+    assert_eq!(crate::escrow::shares_of(&boxed, &address).await.expect("shares"), crate::escrow::Shares::Unknown);
+    assert_eq!(shares_out(&a.db).await, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+    note_words_of(&a.db, &boxed).await;
+    assert_eq!(shares_out(&a.db).await, Some(true), "taken as shared");
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS));
+
+    // What the escrow noted of these words stays: the box does not
+    // overrule it at the next look.
+    note_shares(&a.db, &address, false).await;
+    note_words_of(&a.db, &boxed).await;
+    assert_eq!(shares_out(&a.db).await, Some(false));
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+
+    // Other words in the box now (a restore, a reissue elsewhere): what
+    // was noted of the words before is not read, and these, made by a
+    // build that keeps count with no share out, are made anew next.
+    let fresh = crate::fake::MemoryBox::default();
+    let new = veydan_recovery::RecoveryKey::generate().expect("rk");
+    let new_address = crate::escrow::address_of_key(&new).expect("address");
+    crate::escrow::save_rk(&fresh, &new, 2).await.expect("the words in the box");
+    crate::escrow::mark_shares(&fresh, &new_address, false).await.expect("no share out");
+    note_words_of(&a.db, &fresh).await;
+    assert_eq!(shares_out(&a.db).await, Some(false));
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::RECREATE));
+    // Words whose shares went out, as the marks of the box say: issued
+    // anew first.
+    let shared = crate::fake::MemoryBox::default();
+    let other = veydan_recovery::RecoveryKey::generate().expect("rk");
+    crate::escrow::save_rk(&shared, &other, 3).await.expect("the words in the box");
+    let other_address = crate::escrow::address_of_key(&other).expect("address");
+    crate::escrow::mark_shares(&shared, &other_address, true).await.expect("shares out");
+    note_words_of(&a.db, &shared).await;
+    assert_eq!(shares_out(&a.db).await, Some(true));
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS));
+
+    // A closed box leaves what was noted; a box without words notes none.
+    shared.close();
+    note_words_of(&a.db, &shared).await;
+    assert_eq!(shares_out(&a.db).await, Some(true));
+    let empty = crate::fake::MemoryBox::default();
+    note_words_of(&a.db, &empty).await;
+    assert_eq!(shares_out(&a.db).await, None);
+    assert_eq!(a.settle(closed.path()).await.remedy.as_deref(), Some(remedy::REISSUE_WORDS_ELSEWHERE));
+}
 
 /// Two secrets under one generation: the record agrees with one of them.
 /// The device with the other is not the holder once the relays answer —

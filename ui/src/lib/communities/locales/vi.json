@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "Người đọc nhận được lời từ chối kèm lý do của bạn. Các cấp của họ không đổi.",
     "chan_level_req_reason": "Lý do (không bắt buộc)",
     "chan_err_not_found": "Tệp không còn khả dụng trên nơi lưu trữ.",
-    "chan_err_pq_peer_key_unknown": "Chưa gửi: không kiểm tra được người này có khóa bảo vệ hay không. Nội dung của bạn vẫn được giữ. Hãy thử lại khi có kết nối.",
-    "chan_err_pq_own_key_unknown": "Chưa gửi: ứng dụng của bạn không thể xác nhận khóa bảo vệ của chính bạn với mạng. Nội dung vẫn được giữ lại; hãy thử lại sau giây lát.",
-    "chan_err_pq_needs_confirm": "Thiết bị này chưa được xác nhận. Hãy xác nhận từ thiết bị khác, bằng bản sao lưu khóa hoặc bằng 12 từ.",
+    "chan_err_pq_peer_key_unknown": "Chưa gửi: mạng chưa phản hồi — điều này xảy ra trong vài giây đầu sau khi mở ứng dụng. Nội dung của bạn vẫn còn; hãy gửi lại sau vài giây.",
+    "chan_err_pq_own_key_unknown": "Chưa gửi: mạng chưa phản hồi — điều này xảy ra trong vài giây đầu sau khi mở ứng dụng. Nội dung của bạn vẫn còn; hãy gửi lại sau vài giây.",
+    "chan_err_pq_needs_confirm": "Thiết bị này chưa được xác nhận. Hãy xác nhận từ thiết bị khác, bằng bản sao lưu khóa hoặc bằng cụm từ khôi phục.",
     "chan_err_pq_relays_unreachable": "Mạng không phản hồi. Hãy kiểm tra kết nối và thử lại.",
     "chan_err_pq_unreadable": "Không đọc được khóa bảo vệ lưu trên thiết bị này. Hãy xác nhận lại thiết bị này.",
     "chan_err_pq_off": "Tài khoản này chưa có khóa bảo vệ, nên không có gì để tạo lại hay chuyển đi."

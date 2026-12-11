@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "Le lecteur recevra le refus avec votre raison. Ses niveaux ne changent pas.",
     "chan_level_req_reason": "Raison (facultatif)",
     "chan_err_not_found": "Le fichier n'est plus disponible sur le stockage.",
-    "chan_err_pq_peer_key_unknown": "Non envoyé : impossible de vérifier si cette personne a la clé de protection. Votre texte est conservé. Réessayez quand la connexion sera revenue.",
-    "chan_err_pq_own_key_unknown": "Pas encore envoyé : votre appli n'a pas pu vérifier votre propre clé de protection auprès du réseau. Votre texte est conservé ; réessayez dans un instant.",
-    "chan_err_pq_needs_confirm": "Cet appareil n'est pas encore confirmé. Confirmez-le depuis un autre appareil, avec la sauvegarde de la clé ou avec les 12 mots.",
+    "chan_err_pq_peer_key_unknown": "Non envoyé : le réseau n'a pas encore répondu — cela arrive dans les premières secondes après l'ouverture de l'app. Votre texte est toujours là ; renvoyez-le dans quelques secondes.",
+    "chan_err_pq_own_key_unknown": "Non envoyé : le réseau n'a pas encore répondu — cela arrive dans les premières secondes après l'ouverture de l'app. Votre texte est toujours là ; renvoyez-le dans quelques secondes.",
+    "chan_err_pq_needs_confirm": "Cet appareil n'est pas encore confirmé. Confirmez-le depuis un autre appareil, avec la sauvegarde de la clé ou avec la phrase de récupération.",
     "chan_err_pq_relays_unreachable": "Pas de réponse du réseau. Vérifiez votre connexion et réessayez.",
     "chan_err_pq_unreadable": "La clé de protection gardée sur cet appareil est illisible. Confirmez à nouveau cet appareil.",
     "chan_err_pq_off": "Ce compte n'a pas de clé de protection : il n'y a rien à refaire ni à transmettre."

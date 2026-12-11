@@ -332,6 +332,9 @@ impl ArchiveStore for FakeStore {
         self.set_status(entity_id, hash, "parked", "");
         Ok(())
     }
+    async fn is_parked(&self, entity_id: &str, hash: &str) -> messenger_core::Result<bool> {
+        Ok(self.inner().queue.get(entity_id).is_some_and(|q| q.meta.hash == hash && q.status == "parked"))
+    }
     async fn refuse(&self, entity_id: &str, hash: &str, _error: &str, build: &str) -> messenger_core::Result<()> {
         self.set_status(entity_id, hash, "refused", build);
         Ok(())
@@ -1433,6 +1436,83 @@ async fn a_group_refused_before_its_welcome_is_parked_and_tried_again() {
     assert!(c.store.statuses("parked").is_empty());
     assert_eq!(c.store.inner().downloads, 2, "not downloaded again");
     assert!(status(&c.arch, &c.core).await.unwrap().restoring_scopes.is_empty());
+}
+
+/// A month of a group this device is not in (it left the group here, or
+/// was removed; another device of the account archived the month), which
+/// it holds events of: the merge cannot replay the storage's version, as
+/// the restore cannot. The collect parks it as the restore does, without
+/// a warning — the cycle stays clean — and does not try it again by every
+/// cycle; nothing of the month goes up while it waits. When the group is
+/// here again (its welcome wakes the handler, the parked go back) the
+/// restore replays the version from what is held and the next collect
+/// writes the union, this device's events in it. A version the restore
+/// parked first is left by the collect alike.
+#[tokio::test]
+async fn a_month_of_a_group_not_here_is_parked_by_the_collect_without_a_warning() {
+    let v = vault().await;
+    let engine = &v.engine;
+    let oct = seg(group("g1"), 2026, 10);
+    let a = Device::new("dev-a").await;
+    a.store.hold(&oct, &[&id(5), &id(6)]);
+    let (ops, _) = a.collect(engine).await;
+
+    // B takes A's op while its messenger does not run: queued, not yet
+    // replayed. B is not in the group and holds its own events of the month.
+    let b = Device::new("dev-b").await;
+    b.arch.provide_runtime(None, None);
+    b.apply(engine, &ops).await;
+    b.arch.provide_runtime(Some(b.runtime.clone()), None);
+    *b.runtime.replayer.welcome.lock().unwrap() = Some(id(1));
+    b.store.hold(&oct, &[&id(6), &id(7)]);
+
+    let (mine, warnings) = b.collect(engine).await;
+    assert!(warnings.is_empty(), "no warning, the cycle is clean: {warnings:?}");
+    assert!(mine.is_empty(), "nothing goes up before the merge: {mine:?}");
+    assert_eq!(b.store.statuses("parked"), [eid("group:g1/2026-10")]);
+    assert_eq!(b.store.inner().downloads, 1);
+    let st = archive::load(&b.core.db, &eid("group:g1/2026-10")).await.unwrap().unwrap();
+    assert!(st.merged_hash.is_empty() && st.replayed_hash.is_empty(), "neither merged nor replayed");
+
+    // The next cycles leave it: no warning, no download, no replay.
+    let calls = b.runtime.replayer.calls.load(Ordering::SeqCst);
+    for _ in 0..2 {
+        let (mine, warnings) = b.collect(engine).await;
+        assert!(warnings.is_empty() && mine.is_empty(), "{warnings:?} {mine:?}");
+    }
+    assert_eq!(b.store.inner().downloads, 1);
+    assert_eq!(b.runtime.replayer.calls.load(Ordering::SeqCst), calls, "not tried by the collect");
+    // The restore is over without it.
+    b.drain(engine).await;
+    assert_eq!(b.store.statuses("parked"), [eid("group:g1/2026-10")]);
+    assert_eq!(b.runtime.restored.load(Ordering::SeqCst), 1);
+
+    // The group is here again: its welcome wakes the handler (`woke`), the
+    // parked go back, the restore replays from what is held.
+    *b.runtime.replayer.welcome.lock().unwrap() = None;
+    assert_eq!(b.store.retry_parked().await.unwrap(), 1);
+    b.drain(engine).await;
+    assert!(b.replayed().contains(&id(5)), "{:?}", b.replayed());
+    assert!(b.store.statuses("parked").is_empty());
+    let (mine, warnings) = b.collect(engine).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(mine.len(), 1);
+    let union = built(&oct, &[id(5), id(6), id(7)].into_iter().collect());
+    assert_eq!(mine[0].payload["hash"], union.meta.hash.as_str());
+    assert_eq!(b.store.inner().downloads, 1, "merged from what is held");
+    let st = archive::load(&b.core.db, &eid("group:g1/2026-10")).await.unwrap().unwrap();
+    assert_eq!((st.merged_hash.as_str(), st.replayed_hash.as_str()), (union.meta.hash.as_str(), union.meta.hash.as_str()));
+
+    // C's restore parks the version first: its collect leaves it as well.
+    let c = Device::new("dev-c").await;
+    *c.runtime.replayer.welcome.lock().unwrap() = Some(id(1));
+    c.store.hold(&oct, &[&id(7)]);
+    c.apply(engine, &ops).await;
+    assert_eq!(c.store.statuses("parked"), [eid("group:g1/2026-10")]);
+    let calls = c.runtime.replayer.calls.load(Ordering::SeqCst);
+    let (mine, warnings) = c.collect(engine).await;
+    assert!(warnings.is_empty() && mine.is_empty(), "{warnings:?} {mine:?}");
+    assert_eq!((c.store.inner().downloads, c.runtime.replayer.calls.load(Ordering::SeqCst)), (1, calls));
 }
 
 /// Between two sessions of the runtime (`NotLoggedIn`) a segment stays

@@ -18,6 +18,7 @@
   import type { ToolItem } from '$lib/core/module';
   import { theme, toggleTheme } from '$lib/core/theme';
   import Icon from '$lib/core/Icon.svelte';
+  import AttentionDot from '$lib/core/ui/AttentionDot.svelte';
   import { api, isSecondaryWindow, windowLabel } from '$lib/core/api';
   import CommandPalette from '$lib/core/desktop/CommandPalette.svelte';
   import { commands, registerDirectoryCommands } from '$lib/core/commands';
@@ -340,6 +341,8 @@
 
   // Settings and the cloud's card of the lock are one place: the icon is lit on both.
   const settingsActive = $derived(isActive('/settings') || isActive('/cloud'));
+  // A module asks the settings to say something at their top (`ModuleDef.settingsNotice`): a dot on their gear.
+  const settingsDot = $derived(registry.settingsAttention());
 
   // Settings are two panes 12 from the window's sides, like a module's columns.
   const fullWidth = $derived(standaloneNotes || registry.fullWidth($page.url.pathname) || $page.url.pathname === '/settings');
@@ -406,7 +409,7 @@
         aria-pressed={single ? isActive('/settings') : undefined}
         title={$t('nav_settings')}
       >
-        <Icon name="settings" size={15} />
+        <AttentionDot on={settingsDot}><Icon name="settings" size={15} /></AttentionDot>
       </button>
     {/if}
   {/if}
@@ -481,12 +484,12 @@
         {#if single}
           <!-- Named, so it is not taken for a module's own settings gear. -->
           <button class="theme-toggle labelled" class:active={settingsActive} onclick={toggleSettings} aria-pressed={isActive('/settings')}>
-            <Icon name="settings" size={15} />
+            <AttentionDot on={settingsDot}><Icon name="settings" size={15} /></AttentionDot>
             <span>{$t('nav_settings')}</span>
           </button>
         {:else if !isCsd}
           <button class="theme-toggle" class:active={settingsActive} onclick={() => goto('/settings')} title={$t('nav_settings')}>
-            <Icon name="settings" size={15} />
+            <AttentionDot on={settingsDot}><Icon name="settings" size={15} /></AttentionDot>
           </button>
         {/if}
       </div>

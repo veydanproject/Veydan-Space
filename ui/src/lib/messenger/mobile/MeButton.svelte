@@ -8,17 +8,21 @@
   import type { Readable } from 'svelte/store';
   import { goto } from '$app/navigation';
   import { t } from '$lib/core/i18n';
+  import AttentionDot from '$lib/core/ui/AttentionDot.svelte';
   import Avatar from '../contacts/Avatar.svelte';
   import { profileLabel } from '../api';
   import { messengerStore } from '../store.svelte';
   import { profileHref } from './routes';
 
-  const app = getContext<{ href: string; label: Readable<string> } | undefined>('app-settings');
+  const app = getContext<{ href: string; label: Readable<string>; dot?: () => boolean } | undefined>('app-settings');
   const appLabel = app?.label;
 </script>
 
 <button class="me" onclick={() => goto(app?.href ?? profileHref())} aria-label={$appLabel ?? $t('msg_settings_tab_profile')}>
-  <Avatar url={messengerStore.ownProfile?.picture ?? null} label={profileLabel(messengerStore.ownProfile) || $t('msg_you')} seed={messengerStore.identity?.pubkey ?? null} size={34} />
+  <!-- The settings it opens ask for something at their top (a notice of a module): their dot, here at the avatar. -->
+  <AttentionDot on={app?.dot?.() ?? false}>
+    <Avatar url={messengerStore.ownProfile?.picture ?? null} label={profileLabel(messengerStore.ownProfile) || $t('msg_you')} seed={messengerStore.identity?.pubkey ?? null} size={34} />
+  </AttentionDot>
 </button>
 
 <style>

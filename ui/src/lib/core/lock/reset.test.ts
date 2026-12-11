@@ -32,8 +32,8 @@ describe('the confirmation of the reset of the vault', () => {
   it('says the passwords it deletes go from every device, and what to try before', () => {
     expect(dictionary.en.pw_reset_confirm).toMatch(/on all your devices, not only here/);
     expect(dictionary.ru.pw_reset_confirm).toMatch(/на всех ваших устройствах, а не только здесь/);
-    expect(dictionary.en.pw_reset_confirm).toMatch(/other device.*recovery key/);
-    expect(dictionary.ru.pw_reset_confirm).toMatch(/другом вашем устройстве.*ключ восстановления/);
+    expect(dictionary.en.pw_reset_confirm).toMatch(/other device.*seed phrase or recovery code/);
+    expect(dictionary.ru.pw_reset_confirm).toMatch(/другом вашем устройстве.*сид-фразу либо код восстановления/);
     const pass = readFileSync(new URL('../../../../../crates/pass/src/lib.rs', import.meta.url), 'utf8');
     expect(pass).toMatch(/TableSpec::plain\(\s*"password",\s*"passwords"/);
   });

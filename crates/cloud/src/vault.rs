@@ -131,6 +131,13 @@ pub mod remedy {
     /// (14.5). Once the words in force have no share out, the remedy is
     /// [`RECREATE`] (eleventh review, 2).
     pub const REISSUE_WORDS: &str = "reissue_words";
+    /// [`REISSUE_WORDS`] told to a device that keeps no twelve words, or
+    /// none it knows the shares of: it cannot tell whether shares are out,
+    /// and new words issued here would void those the keeper may have just
+    /// written down (twelfth review, 3). The person is told to issue them
+    /// on the device that keeps the words; nothing is done here. The card
+    /// said nothing at all before (row 230 of §11 of internal/pq-plan.md).
+    pub const REISSUE_WORDS_ELSEWHERE: &str = "reissue_words_elsewhere";
     /// Confirm this device first: it holds no secret of the account and
     /// can make nothing anew (eleventh review, 3).
     pub const CONFIRM_DEVICE: &str = "confirm_device";
@@ -2039,6 +2046,33 @@ pub fn signer_changes() -> u64 {
     SIGNER_CHANGES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The words in force on this device, as its box keeps them, noted for the
+/// remedy ([`note_words`]); and, while nothing is noted of their shares,
+/// what the box tells of them ([`crate::escrow::shares_of`]; words of a
+/// build before the count of the shares are taken as shared). Only an
+/// escrow written or looked at, a reissue or a restore noted the shares:
+/// a device updated since had words and no note, and the status of a vault
+/// exposed to the shares offered nothing at all (row 230 of §11 of
+/// internal/pq-plan.md). A box that does not read now leaves what was
+/// noted.
+pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::seams::LockBox) {
+    match crate::escrow::load_rk(boxed).await {
+        Ok(Some(rk)) => {
+            let Ok(address) = crate::escrow::address_of_key(&rk) else {
+                return;
+            };
+            note_words(db, Some(&address)).await;
+            if shares_out(db).await.is_none() {
+                if let Ok(shares) = crate::escrow::shares_of(boxed, &address).await {
+                    note_shares(db, &address, shares != crate::escrow::Shares::Never).await;
+                }
+            }
+        }
+        Ok(None) => note_words(db, None).await,
+        Err(_) => {}
+    }
+}
+
 /// What [`note_shares`] kept of the words in force here: none on a device
 /// that keeps no twelve words, or when it kept nothing of these.
 pub(crate) async fn shares_out(db: &Pool<Sqlite>) -> Option<bool> {
@@ -2390,7 +2424,8 @@ impl VaultStatus {
     /// confirmed is confirmed first; the twelve words are issued anew
     /// while shares of those in force are, or may be, out — a vault made
     /// anew before that is exposed again at once (14.5; `shares` none: this
-    /// device keeps no words and cannot tell: nothing is offered); else
+    /// device keeps no words and cannot tell: it is told to issue them on
+    /// the device that keeps them, and offered nothing here); else
     /// the vault is made anew, on Veydan Cloud, when its line is one the
     /// start can tell (`startable`).
     ///
@@ -2409,8 +2444,9 @@ impl VaultStatus {
                 // A device without the words cannot tell: new words here
                 // would void those the keeper may have just written down,
                 // and a vault made anew may be exposed again at once
-                // (twelfth review, 3).
-                None => return None,
+                // (twelfth review, 3). It says where they are issued, not
+                // nothing (row 230 of §11).
+                None => return Some(remedy::REISSUE_WORDS_ELSEWHERE),
                 Some(false) => {}
             }
         }
@@ -3312,17 +3348,10 @@ async fn settle_app_with<R: Runtime>(app: &AppHandle<R>, asked: bool) -> Result<
     let pq = veydan_shell::seam::<dyn PqAccount, _, _>(app);
     let sources = Sources { db: &core.db, signer: signer.as_ref(), pq: pq.as_deref() };
     let cfg = config::load_config(&core.db).await;
-    // The words in force on this device, for the remedy (twelfth review,
-    // 2): a box that does not read now leaves what was noted.
-    match crate::escrow::load_rk(crate::account::boxed(app).as_ref()).await {
-        Ok(Some(rk)) => {
-            if let Ok(address) = crate::escrow::address_of_key(&rk) {
-                note_words(&core.db, Some(&address)).await;
-            }
-        }
-        Ok(None) => note_words(&core.db, None).await,
-        Err(_) => {}
-    }
+    // The words in force on this device and their shares, for the remedy
+    // (twelfth review, 2; row 230 of §11): a box that does not read now
+    // leaves what was noted.
+    note_words_of(&core.db, crate::account::boxed(app).as_ref()).await;
     // What was noted under another account goes before anything of this
     // one is noted.
     forget_other_account(&core.db, signer.as_ref()).await;

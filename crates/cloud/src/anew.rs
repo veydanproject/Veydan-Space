@@ -571,6 +571,12 @@ async fn save(db: &Pool<Sqlite>, c: &Course) -> Result<(), Stop> {
     Ok(settings::set_json(db, COURSE_KEY, c).await?)
 }
 
+/// The course here waits for the network: `recreate::watch` asks it again
+/// in a minute, not in an hour.
+pub(crate) async fn waits_for_network(db: &Pool<Sqlite>) -> bool {
+    load(db).await.ok().flatten().is_some_and(|c| c.paused == paused::OFFLINE)
+}
+
 /// The course and its key go.
 async fn forget(g: &Ground<'_>) -> Result<(), Stop> {
     settings::delete(g.sources.db, COURSE_KEY).await?;

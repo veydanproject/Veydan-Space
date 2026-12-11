@@ -7,11 +7,12 @@
 // a person: the words below are the only way a refusal is shown.
 
 import type { TranslationKey } from '$lib/core/i18n';
+import type { DevicesState } from '$lib/cloud/moveReminder.svelte';
 import { isMobile } from '$lib/core/platform';
 import { product } from '$lib/core/product';
 import { errorKeyOf } from '$lib/cloud/account';
 import { accessWordKey } from '$lib/cloud/accessWords';
-import type { CloudAnew, CloudError, CloudVaultExposed, CloudVaultMove, CloudVaultMovePause, CloudVaultStatus, CloudVaultWarning } from '$lib/cloud/api';
+import type { CloudAnew, CloudError, CloudVaultExposed, CloudVaultMove, CloudVaultMovePause, CloudVaultRemedy, CloudVaultStatus, CloudVaultWarning } from '$lib/cloud/api';
 
 /** The sentence of each word of a refusal or of `why_not`, by its code (`vault_*`, `anew_*`). */
 const WORDS = {
@@ -227,10 +228,13 @@ export function vaultKind(s: CloudVaultStatus | null): VaultKind {
   return waitsCopy(s) ? 'waits' : 'hidden';
 }
 
-/** The button of the remedy, when the warning has one this device can do. */
-export function remedyOf(s: CloudVaultStatus): 'recreate' | 'reissue_words' | 'confirm_device' | null {
+/**
+ * The remedy of the warning, when it is one this screen knows: a button of this device, or where the new words are
+ * issued (`reissue_words_elsewhere`, a line with no button: the card said nothing at all there, row 230).
+ */
+export function remedyOf(s: CloudVaultStatus): CloudVaultRemedy | null {
   const r = s.remedy;
-  return r === 'recreate' || r === 'reissue_words' || r === 'confirm_device' ? r : null;
+  return r === 'recreate' || r === 'reissue_words' || r === 'reissue_words_elsewhere' || r === 'confirm_device' ? r : null;
 }
 
 /**
@@ -249,12 +253,25 @@ export function pauseOffersWords(m: CloudVaultMove | null | undefined): boolean 
 }
 
 /**
- * The paragraphs of the confirmation of a re-creation: what it does; that the other devices are updated first, or
- * an older build there stops syncing (14.8, row 56); and the older build that still writes the copy under the words,
- * when the status names one (row 117).
+ * Why to re-encrypt a vault made before 5.3.0 (`vault_v1`, `vault_rewrapped`): it completes the move to post-quantum
+ * protection (row 229: the texts never said why). Said under the warning and in the confirmation of the start; a vault
+ * made since (`born`) never has these warnings, and one exposed another way (`vault_exposed`) says its own reasons.
  */
-export function recreateConfirmKeys(s: CloudVaultStatus | null): TranslationKey[] {
-  return ['cloud_vault_recreate_confirm', 'cloud_vault_recreate_update', ...(oldBuild(s) ? (['cloud_vault_old_build'] as const) : [])];
+export function whyKey(s: CloudVaultStatus | null): 'cloud_vault_recreate_why' | null {
+  return s?.warning === 'vault_v1' || s?.warning === 'vault_rewrapped' ? 'cloud_vault_recreate_why' : null;
+}
+
+/**
+ * The paragraphs of the confirmation of a re-creation: why, for a vault made before 5.3.0 (`whyKey`); what it does;
+ * the other devices by their cards, as the reminder in the settings says them (`devicesState`): those still to update
+ * by name (`{names}`), nothing when all run 5.3.0 or later, the general line to update them first when the list is not
+ * known (an older build there stops syncing, 14.8, row 56; QA of rc.3, D2: the line stood when all were updated); and
+ * the older build that still writes the copy under the words, when the status names one (row 117).
+ */
+export function recreateConfirmKeys(s: CloudVaultStatus | null, others: DevicesState = null): TranslationKey[] {
+  const why = whyKey(s);
+  const update: TranslationKey[] = others?.all ? [] : others ? ['cloud_move_update_first'] : ['cloud_vault_recreate_update'];
+  return [...(why ? [why] : []), 'cloud_vault_recreate_confirm', ...update, ...(oldBuild(s) ? (['cloud_vault_old_build'] as const) : [])];
 }
 
 /**
@@ -273,19 +290,32 @@ export function startChecks(s: CloudVaultStatus | null): boolean {
 }
 
 /**
+ * The count of a re-encryption for its line (14.6, `move.done`, `move.total`): what is copied, and about how many the
+ * old vault holds once the backend knows it — listed before the first round copies anything, which alone takes nearly
+ * all the time (row 228: the owner's vault of 2.4 GB, over an hour, «Copied: 1200» said nothing of how long). The total
+ * is never shown below what is copied; none while it is 0 (QA 2026-12-10, R4-2: «0 of 0»).
+ */
+export function moveCount(m: CloudVaultMove): { done: number; total: number | null } {
+  const done = Math.max(0, m.done || 0);
+  return { done, total: m.total > 0 ? Math.max(m.total, done) : null };
+}
+
+/**
  * The sentence of a re-encryption of this device, by its stage and the step its pass is at (`move.step`, 14.6): each
- * step in words, and a count of what is copied that only grows — no total, which the devices that keep writing into
- * the old vault move (QA 2026-12-10, R4-2: «0 of 0», then «252 of 380»).
+ * step in words, and a count of what is copied that only grows, «of about» a total once one is known (`moveCount`).
  */
 export function moveLineKey(m: CloudVaultMove, notMovedHere = false): TranslationKey {
   switch (m.stage) {
     case 'made':
       return 'cloud_vault_move_preparing';
-    case 'carrying':
+    case 'carrying': {
       if (m.step === 'verifying') return 'cloud_vault_move_verifying';
       if (m.step === 'switching') return 'cloud_vault_move_switching';
+      const of = moveCount(m).total !== null;
       // Between two passes, or one paused: what is copied stands, and the course goes on by itself.
-      return m.step || m.paused ? 'cloud_vault_move_carrying' : 'cloud_vault_move_waiting';
+      if (m.step || m.paused) return of ? 'cloud_vault_move_carrying_of' : 'cloud_vault_move_carrying';
+      return of ? 'cloud_vault_move_waiting_of' : 'cloud_vault_move_waiting';
+    }
     case 'switched':
       return notMovedHere ? 'cloud_w_vault_moved' : 'cloud_vault_move_switched';
     // The old copy was deleted, by this device or another one of the account (RE-2): said for a week, with its date.

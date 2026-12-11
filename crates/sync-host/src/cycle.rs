@@ -77,6 +77,13 @@ pub struct StorageDevice {
     /// card); none for the own row and from a card without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<veydan_sync::CardCopies>,
+    /// The product and its version its card names (`build` of the card,
+    /// «Veydan Space 5.3.0»); none without a card, or from a card that
+    /// names none. The settings tell by it whether every device runs a
+    /// version that follows a re-encryption of the vault (row 233 of §11
+    /// of internal/pq-plan.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

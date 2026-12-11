@@ -419,8 +419,13 @@ export type CloudVaultMoveEnded = 'left' | 'not_cloud' | 'superseded';
 /** The warning of the sync settings: the vault of a protected account is not closed. */
 export type CloudVaultWarning = 'vault_v1' | 'vault_rewrapped' | 'vault_exposed';
 
-/** What lifts the warning: make the vault anew; issue the twelve words anew first (shares of those in force are, or may be, out); confirm this device first (it holds no secret of the account). None: nothing this device can do now (it keeps no words, a re-creation runs, it is not the holder now, or its own storage). */
-export type CloudVaultRemedy = 'recreate' | 'reissue_words' | 'confirm_device';
+/**
+ * What lifts the warning: make the vault anew; issue the twelve words anew first (shares of those in force are, or may
+ * be, out); the same, on the device that keeps the words (`reissue_words_elsewhere`: this one keeps none, or knows
+ * nothing of their shares, and issues nothing here); confirm this device first (it holds no secret of the account).
+ * None: nothing this device can do now (a re-creation runs, it is not the holder now, or its own storage).
+ */
+export type CloudVaultRemedy = 'recreate' | 'reissue_words' | 'reissue_words_elsewhere' | 'confirm_device';
 
 /** Why the vault does not open on this device (14.6); other words may come from a newer backend. */
 export type CloudVaultWhyNot =
@@ -439,7 +444,11 @@ export interface CloudVaultMove {
   stage: CloudVaultMoveStage;
   /** What the pass does here now; absent between the passes. */
   step?: CloudVaultMoveStep | null;
-  /** Objects and log files carried, counted as each is written; `total` is no promise (the old vault still grows). */
+  /**
+   * Objects and log files carried, counted as each is written; `total`: about how many the old vault holds, listed
+   * before the first round copies anything, never below `done`, 0 while none is known — no promise (the old vault still
+   * grows).
+   */
   done: number;
   total: number;
   paused: CloudVaultMovePause | null;

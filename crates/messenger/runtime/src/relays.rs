@@ -15,6 +15,7 @@ use messenger_transport::manifest::{diff_relays, StoredRelay, REGION_DEFAULT};
 use messenger_transport::{Manifest, RelayChanges, RelayConfig, RelayPool, EMBEDDED_MANIFEST_JSON, PROJECT_MANIFEST_PUBKEY};
 use nostr::key::Keys;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -115,6 +116,8 @@ pub struct RelayService {
     /// the manifest in use (the update the network asks for, read by the
     /// shell) reads it again when it moves.
     adopted: tokio::sync::watch::Sender<u64>,
+    /// See [`Self::generation`].
+    generation: AtomicU64,
 }
 
 impl RelayService {
@@ -127,6 +130,7 @@ impl RelayService {
             pool: RwLock::new(Arc::new(RelayPool::new(signer))),
             pinned: std::sync::RwLock::new(PROJECT_MANIFEST_PUBKEY.to_string()),
             adopted: tokio::sync::watch::channel(0).0,
+            generation: AtomicU64::new(0),
         };
         if svc.servers_mode().await? == Some(ServersMode::Veydan) {
             let (current, _, _) = svc.in_use().await?;
@@ -168,7 +172,24 @@ impl RelayService {
             std::mem::replace(&mut *guard, fresh)
         };
         old.shutdown().await;
-        self.reload().await
+        let reloaded = self.reload().await;
+        self.moved();
+        reloaded
+    }
+
+    /// Grows at every change of what the servers in use are for this
+    /// device and of who signs: a manifest applied, the region, whose
+    /// servers are used, the key a stored manifest is to be signed by, the
+    /// signer of the pool. Who keeps what it read of them (the hosts of
+    /// Veydan Cloud the app sends to) reads again when it moved. It moves
+    /// after the change is written: a reader that took the generation
+    /// before it read finds the change or a newer generation.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn moved(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     // ─── Manifest ───────────────────────────────────────────────────────────
@@ -212,12 +233,15 @@ impl RelayService {
     /// Record the choice. Applying what it means (manifest rows in or out)
     /// is the caller's: see `MessengerRuntime::servers_use_*`.
     pub async fn set_servers_mode(&self, mode: ServersMode) -> Result<()> {
-        settings::set(&self.store, KEY_MODE, mode.as_str()).await
+        let written = settings::set(&self.store, KEY_MODE, mode.as_str()).await;
+        self.moved();
+        written
     }
 
     /// The key a stored manifest has to be signed by from now on.
     pub fn set_pinned(&self, pinned: &str) {
         *self.pinned.write().expect("pinned key") = pinned.to_string();
+        self.moved();
     }
 
     /// The best manifest this install knows and where it came from: the
@@ -305,6 +329,7 @@ impl RelayService {
             None => settings::delete(&self.store, KEY_SIGNED).await?,
         }
         self.adopted.send_modify(|n| *n = n.wrapping_add(1));
+        self.moved();
         Ok(changes)
     }
 
@@ -447,7 +472,9 @@ impl RelayService {
                 "region must be alphanumeric".into(),
             ));
         }
-        settings::set(&self.store, KEY_REGION, region).await?;
+        let written = settings::set(&self.store, KEY_REGION, region).await;
+        self.moved();
+        written?;
         if self.servers_mode().await? == Some(ServersMode::Veydan) {
             self.adopt_current(true).await?;
         }
@@ -813,6 +840,41 @@ mod tests {
         svc.set_region("ru").await.unwrap();
         assert!(watch.has_changed().unwrap());
         assert_eq!(svc.manifest_in_use_signed().await.unwrap().as_deref(), Some(given.as_str()));
+        svc.shutdown().await;
+    }
+
+    /// Every change of what the servers in use are, and of the signer,
+    /// moves the generation the hosts of Veydan Cloud are kept by; what
+    /// changes nothing of them leaves it.
+    #[tokio::test]
+    async fn the_generation_moves_with_every_change_of_the_servers_and_of_the_signer() {
+        let store = veydan_store().await;
+        let svc = RelayService::init(store, None).await.unwrap();
+        let mut seen = svc.generation();
+        let mut moved = |svc: &RelayService, what: &str| {
+            let now = svc.generation();
+            assert!(now > seen, "{what} moves the generation");
+            seen = now;
+        };
+
+        let mut m = Manifest::parse_content(EMBEDDED_MANIFEST_JSON).unwrap();
+        m.serial += 1;
+        svc.adopt_for_test(&m, false).await.unwrap();
+        moved(&svc, "a manifest adopted");
+        svc.set_region("ru").await.unwrap();
+        moved(&svc, "the region");
+        svc.set_servers_mode(ServersMode::Own).await.unwrap();
+        moved(&svc, "the user's own servers");
+        svc.set_servers_mode(ServersMode::Veydan).await.unwrap();
+        moved(&svc, "the project's servers");
+        svc.set_pinned(&Keys::generate().public_key().to_hex());
+        moved(&svc, "the key of the manifest");
+        svc.set_signer(Some(Keys::generate())).await.unwrap();
+        moved(&svc, "another signer");
+
+        assert!(svc.region().await.is_ok() && svc.servers_mode().await.is_ok());
+        svc.current_manifest().await.unwrap();
+        assert_eq!(svc.generation(), seen, "reading moves nothing");
         svc.shutdown().await;
     }
 

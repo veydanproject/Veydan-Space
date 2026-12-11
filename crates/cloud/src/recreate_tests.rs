@@ -1272,6 +1272,29 @@ async fn a_manifest_that_does_not_parse_is_no_catalogue_taken_away() {
     assert_eq!(w.advance(&w.a, None).await.unwrap().stage, stage::SWITCHED);
 }
 
+/// A course waiting for the network is asked again in a minute, not an
+/// hour: its card says it goes on once the connection is back (the QA of
+/// rc.3, 2026-12-11: a carry cut off by airplane mode stood for the hour).
+#[tokio::test]
+async fn a_course_waiting_for_the_network_is_asked_again_in_a_minute() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    assert_eq!(next_pass(w.a.db()).await, RETRY, "no course");
+    let halt = |at: Halt| at == Halt::After(2);
+    assert!(w.start(&w.a, Some(&halt)).await.is_err());
+    assert_eq!(next_pass(w.a.db()).await, RETRY, "a course that is not paused");
+    let c = w.a.course().await.unwrap();
+    let key = w.root().join(format!("{}/{MANIFEST_KEY}", catalogue_of(&c.catalogue)));
+    let whole_manifest = std::fs::read(&key).unwrap();
+    std::fs::write(&key, b"{\"cut").unwrap();
+    let status = w.advance(&w.a, None).await.expect("a pause");
+    assert_eq!(status.paused.as_deref(), Some(paused::OFFLINE), "{status:?}");
+    assert_eq!(next_pass(w.a.db()).await, OFFLINE_RETRY);
+    std::fs::write(&key, &whole_manifest).unwrap();
+    assert_eq!(w.advance(&w.a, None).await.unwrap().stage, stage::SWITCHED);
+    assert_eq!(next_pass(w.a.db()).await, RETRY, "the pause is over");
+}
+
 /// The end of a course whose creator left waits for a step that runs: the
 /// drop of the course does not race the step's save (eighth review, 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4801,6 +4824,7 @@ struct Seen {
     stage: String,
     step: Option<String>,
     done: u64,
+    total: u64,
     row: u64,
 }
 
@@ -4836,7 +4860,7 @@ async fn the_status_tells_each_step_and_counts_while_it_carries() {
             })
         });
         if let Some(m) = status {
-            seen.lock().unwrap().push(Seen { at, stage: m.stage, step: m.step, done: m.done, row });
+            seen.lock().unwrap().push(Seen { at, stage: m.stage, step: m.step, done: m.done, total: m.total, row });
         }
         false
     };
@@ -4861,6 +4885,10 @@ async fn the_status_tells_each_step_and_counts_while_it_carries() {
     assert!(seen.iter().filter(|s| matches!(s.at, Halt::Write(_))).take(first.len()).all(|s| s.row == 0), "the row waits for the end of the round");
     // Each object once: what the old vault holds is what was carried.
     assert_eq!(status.total, status.done, "{status:?}");
+    // About how many there are is told from the first write of the first
+    // round, listed before it copied anything, and was what it carried
+    // (row 228 of §11).
+    assert!(writes.iter().take(first.len()).all(|s| s.total == status.total && s.total >= s.done), "{seen:#?}");
     // The pass is over: no step is told.
     assert_eq!(status.step, None, "{status:?}");
     assert!(settings::get(db, STEP_KEY).await.is_none());

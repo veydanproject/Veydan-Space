@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "El lector recibirá el rechazo con tu motivo. Sus niveles no cambian.",
     "chan_level_req_reason": "Motivo (opcional)",
     "chan_err_not_found": "El archivo ya no está disponible en el almacenamiento.",
-    "chan_err_pq_peer_key_unknown": "No enviado: no se pudo comprobar si esta persona tiene la clave de protección. Tu texto se conserva. Inténtalo de nuevo cuando vuelva la conexión.",
-    "chan_err_pq_own_key_unknown": "Aún no enviado: tu app no pudo comprobar tu propia clave de protección con la red. Tu texto se conserva; inténtalo de nuevo en un momento.",
-    "chan_err_pq_needs_confirm": "Este dispositivo aún no está confirmado. Confírmalo desde otro dispositivo, con la copia de seguridad de la clave o con las 12 palabras.",
+    "chan_err_pq_peer_key_unknown": "No enviado: la red aún no ha respondido; pasa en los primeros segundos tras abrir la app. Tu texto sigue aquí: envíalo de nuevo en unos segundos.",
+    "chan_err_pq_own_key_unknown": "No enviado: la red aún no ha respondido; pasa en los primeros segundos tras abrir la app. Tu texto sigue aquí: envíalo de nuevo en unos segundos.",
+    "chan_err_pq_needs_confirm": "Este dispositivo aún no está confirmado. Confírmalo desde otro dispositivo, con la copia de seguridad de la clave o con la frase semilla.",
     "chan_err_pq_relays_unreachable": "La red no responde. Comprueba tu conexión e inténtalo de nuevo.",
     "chan_err_pq_unreadable": "La clave de protección guardada en este dispositivo no se puede leer. Vuelve a confirmar este dispositivo.",
     "chan_err_pq_off": "Esta cuenta no tiene clave de protección, así que no hay nada que rehacer ni que transmitir."

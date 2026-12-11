@@ -17,6 +17,7 @@
   import { formatBytes } from '$lib/core/utils';
   import { storageOf } from '$lib/core/sync/storage';
   import DeviceList from '$lib/core/sync/DeviceList.svelte';
+  import SettingsNotices from '$lib/core/SettingsNotices.svelte';
   import { CUT_OFF_HREF, deviceCount } from '$lib/core/sync/devices';
   import {
     CLOUD_BACKEND, acceptCloudVault, acceptableManifest, asksForProfileFiles, fullestPool, loadCloud, usageTone, vaultWord, type CloudView,
@@ -366,6 +367,8 @@
   </div>
 
   <div class="m-body">
+  <!-- What a module asks the settings to say (the last step of the move to post-quantum protection). -->
+  <SettingsNotices />
   {#if error}
     <div class="m-error">{error}</div>
     {#if accept}
@@ -687,6 +690,7 @@
   .sub { font-size: var(--fs-sm); line-height: 1.35; color: var(--text-2); }
   /* A tablet: one column of 560, as the sheets (mobile.css). */
   @media (min-width: 640px) { .m-body { width: 100%; max-width: 560px; margin: 0 auto; } }
+  .m-body > :global(.settings-notices) { margin-top: var(--sp-3); }
   .device-card { flex-direction: column; align-items: stretch; gap: 2px; }
   .device-name { font-size: var(--fs-base); color: var(--text-1); }
   .device-own { font-size: var(--fs-xs); color: var(--text-3); }

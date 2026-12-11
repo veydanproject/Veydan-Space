@@ -457,8 +457,10 @@ pub struct MoveStatus {
     pub step: Option<String>,
     /// Objects and log files carried, counted from the book of the carry
     /// as each is written (the count a cut pass left included), and about
-    /// how many the old vault held at the end of the last round — the
-    /// second is no promise: devices keep writing into the old vault.
+    /// how many the old vault holds — listed before the first round copies
+    /// anything, then what the last round found, never below `done`; 0
+    /// while none is known. The second is no promise: devices keep writing
+    /// into the old vault.
     pub done: u64,
     pub total: u64,
     /// A word of [`paused`]; none while it goes.
@@ -2107,6 +2109,19 @@ async fn round(
         set_step(g.db(), step::COPYING).await;
     }
     let mut ledger = DbLedger { db: g.db(), halt: g.halt, writes: 0 };
+    // About how many the old vault holds, told before the first round
+    // copies anything: that round carries nearly everything (an hour for
+    // a vault of a few GB) and learns its own total only at its end, so
+    // the count said nothing of how long to wait (row 228 of §11 of
+    // internal/pq-plan.md). From the listings alone; a listing that fails
+    // leaves the total unknown, and the round says why.
+    if !after && c.total == 0 {
+        if let Ok(about) = carry::estimate(from, book).await {
+            c.total = about.max(c.done);
+            save(g.db(), c).await?;
+            progressed();
+        }
+    }
     // The log files carried before this round: a round counts only those
     // past them (`carry::Round::total`).
     let logs_before: u64 = book.carried.values().sum();
@@ -2955,7 +2970,9 @@ async fn status_of(db: &Pool<Sqlite>, c: Option<&Course>, of_old: bool) -> Optio
             stage: c.stage.clone(),
             step: step.filter(|_| c.stage == stage::MADE || c.stage == stage::CARRYING),
             done,
-            total: c.total.max(done),
+            // None known yet: 0, not the count itself, which a screen would
+            // show as «N of about N» (row 228 of §11).
+            total: if c.total == 0 { 0 } else { c.total.max(done) },
             // `not_verified` stays told until a check passes, also by the
             // passes between the daily tries (fifteenth review, L2-3).
             paused: match (c.paused.is_empty(), &unverified) {
@@ -3190,6 +3207,24 @@ fn to_cloud(e: AppError) -> CloudError {
 const RETRY: Duration = Duration::from_secs(3600);
 const DAY: u64 = 24 * 3600;
 
+/// The pass after one that left a course waiting for the network: its card
+/// says it goes on once the connection is back (`cloud_vault_paused_offline`),
+/// and the hour of [`RETRY`] kept a carry cut off by the network standing
+/// that long (the QA of rc.3, 2026-12-11).
+const OFFLINE_RETRY: Duration = Duration::from_secs(60);
+
+/// How long [`watch`] sleeps until its next pass: a minute while a course
+/// here, a re-creation or a start anew, waits for the network; the hour
+/// otherwise.
+pub(crate) async fn next_pass(db: &Pool<Sqlite>) -> Duration {
+    let here = load(db).await.ok().flatten().is_some_and(|c| c.paused == paused::OFFLINE);
+    if here || crate::anew::waits_for_network(db).await {
+        OFFLINE_RETRY
+    } else {
+        RETRY
+    }
+}
+
 fn drive_later(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         drive(&app).await;
@@ -3308,7 +3343,11 @@ pub fn watch(app: AppHandle) {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
             drive(&app).await;
-            tokio::time::sleep(RETRY).await;
+            let pause = match app.try_state::<Core>() {
+                Some(core) => next_pass(&core.db).await,
+                None => RETRY,
+            };
+            tokio::time::sleep(pause).await;
         }
     });
 }

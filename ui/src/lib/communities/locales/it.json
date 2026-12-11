@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "Il lettore riceverà il rifiuto con il tuo motivo. I suoi livelli non cambiano.",
     "chan_level_req_reason": "Motivo (facoltativo)",
     "chan_err_not_found": "Il file non è più disponibile sullo storage.",
-    "chan_err_pq_peer_key_unknown": "Non inviato: non è stato possibile verificare se questa persona ha la chiave di protezione. Il testo resta. Riprova quando la connessione tornerà.",
-    "chan_err_pq_own_key_unknown": "Non ancora inviato: la tua app non è riuscita a verificare la tua chiave di protezione con la rete. Il testo resta; riprova tra un momento.",
-    "chan_err_pq_needs_confirm": "Questo dispositivo non è ancora confermato. Confermalo da un altro dispositivo, con la copia di sicurezza della chiave o con le 12 parole.",
+    "chan_err_pq_peer_key_unknown": "Non inviato: la rete non ha ancora risposto; succede nei primi secondi dopo l'apertura dell'app. Il testo è ancora qui: invialo di nuovo tra qualche secondo.",
+    "chan_err_pq_own_key_unknown": "Non inviato: la rete non ha ancora risposto; succede nei primi secondi dopo l'apertura dell'app. Il testo è ancora qui: invialo di nuovo tra qualche secondo.",
+    "chan_err_pq_needs_confirm": "Questo dispositivo non è ancora confermato. Confermalo da un altro dispositivo, con la copia di sicurezza della chiave o con la frase di recupero.",
     "chan_err_pq_relays_unreachable": "Nessuna risposta dalla rete. Controlla la connessione e riprova.",
     "chan_err_pq_unreadable": "La chiave di protezione salvata su questo dispositivo non è leggibile. Conferma di nuovo questo dispositivo.",
     "chan_err_pq_off": "Questo account non ha una chiave di protezione, quindi non c'è nulla da rifare o da trasmettere."

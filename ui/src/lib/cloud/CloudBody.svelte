@@ -14,7 +14,9 @@
   A product on its own servers, or with no servers chosen, gets one plain
   explanation instead. `?delete=1` opens the deletion, `?section=<id>`
   opens the tab of a part of the page and scrolls to it (`plans`,
-  `recovery-key`, `delete`, `sync`, `web-sign-ins`), `?key=1`
+  `recovery-key`, `delete`, `sync`, `sync-vault` — the card of the vault, which
+  with `&start=1` asks the confirmation of a re-encryption at once: the
+  reminder of the settings —, `web-sign-ins`), `?key=1`
   opens the key of activation (the card of the bot about a plan that ends),
   `?key=<key>` opens it with that key filled in (the card of a purchase).
 -->
@@ -54,6 +56,8 @@
   const startDelete = query.get('delete') === '1';
   const section = query.get('section');
   const startKey = query.get('key') !== null;
+  /** `?start=1` with `section=sync-vault`: the reminder of the settings, the card of the vault asks its confirmation at once. */
+  const startMove = section === 'sync-vault' && query.get('start') === '1';
   /** A key the link carries, filled in the dialog; only one of the shape keys have. */
   let givenKey = $state(normalizeKey(query.get('key') ?? '') ?? '');
 
@@ -106,7 +110,7 @@
   type Tab = 'plan' | 'sync' | 'access' | 'web' | 'own';
   let ownLinks = $state(0);
   /** The tab that holds a part a link names (`?section=`, `?delete=1`). */
-  const SECTION_TAB: Record<string, Tab> = { plans: 'plan', sync: 'sync', 'recovery-key': 'access', 'web-sign-ins': 'web', delete: 'own' };
+  const SECTION_TAB: Record<string, Tab> = { plans: 'plan', sync: 'sync', 'sync-vault': 'sync', 'recovery-key': 'access', 'web-sign-ins': 'web', delete: 'own' };
   /** The ways into the account and the sign-ins to the web cabinet: where a host of the project answers for the identity. */
   const hasAccess = $derived(view === 'account' || view === 'no_account' || view === 'unreachable');
   const tabs = $derived<{ id: Tab; label: string }[]>([
@@ -225,7 +229,7 @@
 
     <div class="panel" role="tabpanel" id="cloud-panel-sync" aria-labelledby="cloud-tab-sync" hidden={tab !== 'sync'}>
       <!-- Sync is the core's: every product has it, with a cloud account or without. -->
-      <AccountSync anchor={refresh ? '' : 'sync'} onwords={() => (picked = 'access')} visible={tab === 'sync'} />
+      <AccountSync anchor={refresh ? '' : 'sync'} onwords={() => (picked = 'access')} visible={tab === 'sync'} askStart={startMove} />
     </div>
 
     {#if hasAccess}

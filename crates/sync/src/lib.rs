@@ -28,6 +28,7 @@ pub mod card;
 pub mod engine;
 pub mod envelope;
 pub mod escrow_note;
+mod flight;
 pub mod hlc;
 pub mod keys;
 pub mod large_files;

@@ -589,6 +589,7 @@ pub(crate) async fn survey(
                 forgotten: !is_own && key != DeviceKey::Confirmed && standing_forget,
                 held_fp: card.filter(|c| !is_own && c.held.is_some()).and_then(|c| c.held_fp.clone()),
                 copies: card.filter(|_| !is_own).and_then(|c| c.copies),
+                build: card.map(|c| c.build.trim()).filter(|b| !b.is_empty()).map(str::to_string),
             }
         })
         .collect();
@@ -1114,6 +1115,28 @@ mod tests {
         single.pq.made(Some(CardCopies { backup: Some(1), escrow: Some(1) }));
         assert_eq!(single.housekeeping().await, Vec::<String>::new());
         assert_eq!(account_copies(&single.core.db).await, CardCopies::default(), "its own copies are not another's");
+    }
+
+    /// The list says the product and version each card names, its own row
+    /// too: the settings tell by it whether every device of the vault runs
+    /// a version that follows a re-encryption (row 233 of §11 of
+    /// pq-plan.md). A device without a card, or whose card names none, has
+    /// no build.
+    #[tokio::test]
+    async fn the_list_says_the_build_each_card_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let me = device(folder.path(), Some(PqStanding::Holds(1))).await;
+        let at = now();
+        let named = |build: &str| DeviceCard::new(Some(1), 1, at, build, Vec::new());
+        other(folder.path(), "phone").write_device_card(&named("Veydan Space 5.2.4")).await.unwrap();
+        other(folder.path(), "laptop").write_device_card(&named("")).await.unwrap();
+        other(folder.path(), "silent").publish_device_name("an old phone").await.unwrap();
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        let list = me.listed().await;
+        assert_eq!(list["phone"].build.as_deref(), Some("Veydan Space 5.2.4"));
+        assert_eq!(list["laptop"].build, None, "a card that names no build");
+        assert_eq!(list["silent"].build, None, "no card");
+        assert_eq!(list[me.id()].build.as_deref(), Some("space 5.3.0"), "its own card");
     }
 
     /// The card of this device is written by the end of a cycle and reads

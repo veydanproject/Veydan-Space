@@ -448,12 +448,17 @@ async fn the_queue_goes_meta_first_then_newest_months_and_the_open_chat_first() 
     assert_eq!(a.dequeue(None).await.unwrap().unwrap().hash, "h3");
 
     // Parked and refused: outside the count, back by their own retries.
+    assert!(!a.is_parked(&id("dm/2026-11"), "h3").await.unwrap());
     a.park(&id("dm/2026-11"), "h3", REFUSED_GROUP_UNKNOWN).await.unwrap();
+    assert!(a.is_parked(&id("dm/2026-11"), "h3").await.unwrap());
+    assert!(!a.is_parked(&id("dm/2026-11"), "h1").await.unwrap(), "another version");
+    assert!(!a.is_parked(&id("dm/2026-10"), "h3").await.unwrap(), "another segment");
     assert_eq!(a.blocked().await.unwrap(), [id("dm/2026-11")]);
     assert_eq!(a.restoring_scopes().await.unwrap(), ["dm"]);
     assert_eq!(a.progress().await.unwrap().total, 4);
     assert_eq!(a.retry_failed().await.unwrap(), 0);
     assert_eq!(a.retry_parked().await.unwrap(), 1);
+    assert!(!a.is_parked(&id("dm/2026-11"), "h3").await.unwrap(), "put back");
     a.refuse(&id("dm/2026-11"), "h3", "version 2", "5.2.1").await.unwrap();
     assert_eq!(a.retry_refused("5.2.1").await.unwrap(), 0);
     assert_eq!(a.retry_refused("5.2.2").await.unwrap(), 1);

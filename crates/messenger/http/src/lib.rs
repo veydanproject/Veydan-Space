@@ -22,7 +22,9 @@
 //!
 //! - no connection is kept for a later request: each one takes the way the
 //!   rule says at that moment (requests here are few and large, a
-//!   connection more costs nothing worth keeping);
+//!   connection more costs nothing worth keeping). Requests that come in
+//!   runs to one host take a client of [`Kept`] instead, which keeps them
+//!   and is let go at every change of the rule;
 //! - a redirect may not lead a request that went through a bridge to a
 //!   host the rule sends directly;
 //! - a request under way when the way of its host changes is given up and
@@ -37,9 +39,11 @@
 //! How a request proves who is asking (NIP-98), for every server that asks
 //! it (a push server, the access API of a private server): [`nip98`].
 
+pub mod kept;
 pub mod nip98;
 pub mod target;
 
+pub use kept::Kept;
 pub use target::{is_public, Target};
 
 use messenger_core::{MessengerError, Result};

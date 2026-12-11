@@ -23,10 +23,13 @@
 //! `veydan_shell::seams` from the state of the app.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use messenger_core::MessengerError;
+use messenger_runtime::{MessengerRuntime, ServersMode};
 use nostr::nips::nip44;
 use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, PublicKey, Tag, Timestamp};
 use tauri::{AppHandle, Manager};
@@ -331,50 +334,145 @@ pub struct ManifestVaultHosts {
     app: AppHandle,
 }
 
+impl ManifestVaultHosts {
+    async fn servers(&self) -> Result<Servers, CloudError> {
+        ServersRead::global().of(&runtime_of(&self.app)?).await
+    }
+}
+
 impl VaultHosts for ManifestVaultHosts {
     fn storage_hosts(&self) -> SeamFuture<'_, Vec<StorageHost>> {
-        Box::pin(async move {
-            let runtime = self
-                .app
-                .state::<MessengerState>()
-                .runtime()
-                .map_err(|e| CloudError::new(code::MESSENGER_STOPPED, e.to_string()))?;
-            let relays = runtime.relays();
-            // The user's own servers: no host of the project. Servers not
-            // chosen yet (a clean install restoring by the Recovery Key,
-            // cloud-recovery.md §7, plan 4.4): the manifest in use, the
-            // embedded one at least.
-            let mode = relays.servers_mode().await.map_err(from_messenger)?;
-            if mode == Some(messenger_runtime::ServersMode::Own) {
-                return Ok(Vec::new());
-            }
-            let (manifest, _) = relays.current_manifest().await.map_err(from_messenger)?;
-            let region = relays.region().await.map_err(from_messenger)?;
-            Ok(manifest
-                .storage_for_region(&region)
-                .into_iter()
-                .map(|s| StorageHost {
-                    url: s.url.clone(),
-                    regions: s.regions.clone(),
-                    priority: s.priority,
-                })
-                .collect())
-        })
+        Box::pin(async move { Ok(self.servers().await?.storage) })
     }
 
     fn send(&self, request: HttpRequest) -> SeamFuture<'_, HttpResponse> {
         Box::pin(async move {
-            // Asked again for every request: a switch to the user's own
-            // servers stops the next one.
+            // The servers as they are now, read again after every change
+            // of them ([`ServersRead`]): a switch to the user's own servers
+            // stops the next request.
             let hosts: Vec<String> = self
-                .storage_hosts()
+                .servers()
                 .await?
+                .storage
                 .into_iter()
                 .map(|h| h.url)
                 .collect();
             let host = vault_target(&request.url, &hosts)?;
             send_limited(&request, &host, VAULT_LIMITS).await
         })
+    }
+}
+
+/// The runtime of the messenger, or `messenger_stopped`.
+fn runtime_of(app: &AppHandle) -> Result<Arc<MessengerRuntime>, CloudError> {
+    app.state::<MessengerState>()
+        .runtime()
+        .map_err(|e| CloudError::new(code::MESSENGER_STOPPED, e.to_string()))
+}
+
+/// What the seams read of the servers in use: whose they are and, unless
+/// they are the user's own, the hosts the manifest in use names for the
+/// region of the device. Servers not chosen yet (a clean install restoring
+/// by the Recovery Key, cloud-recovery.md §7, plan 4.4): the manifest in
+/// use, the embedded one at least.
+#[derive(Debug, Clone)]
+struct Servers {
+    mode: Option<ServersMode>,
+    /// `storage[]`: the hosts of the vault.
+    storage: Vec<StorageHost>,
+    /// The bases of `/cloud/` among the media servers ([`cloud_bases`]).
+    bases: Vec<String>,
+}
+
+impl Servers {
+    async fn read(rt: &MessengerRuntime) -> Result<Self, CloudError> {
+        let relays = rt.relays();
+        let mode = relays.servers_mode().await.map_err(from_messenger)?;
+        // The user's own servers: no host of the project.
+        if mode == Some(ServersMode::Own) {
+            return Ok(Self {
+                mode,
+                storage: Vec::new(),
+                bases: Vec::new(),
+            });
+        }
+        let (manifest, _) = relays.current_manifest().await.map_err(from_messenger)?;
+        let region = relays.region().await.map_err(from_messenger)?;
+        let storage = manifest
+            .storage_for_region(&region)
+            .into_iter()
+            .map(|s| StorageHost {
+                url: s.url.clone(),
+                regions: s.regions.clone(),
+                priority: s.priority,
+            })
+            .collect();
+        let media = manifest.media_for_region(&region);
+        let bases = cloud_bases(media.iter().map(|m| (m.kind.as_str(), m.url.as_str())));
+        Ok(Self {
+            mode,
+            storage,
+            bases,
+        })
+    }
+
+    fn reach(&self) -> CloudReach {
+        match self.mode {
+            None => CloudReach::Unchosen {
+                hosts: self.bases.clone(),
+            },
+            Some(ServersMode::Own) => CloudReach::Own,
+            Some(ServersMode::Veydan) => CloudReach::Veydan {
+                hosts: self.bases.clone(),
+            },
+        }
+    }
+}
+
+/// [`Servers`] read once for a runtime and a generation of its servers
+/// (`RelayService::generation`: a manifest applied, the region, whose
+/// servers, the key of the manifest, the signer), not at every request: the
+/// mode, the manifest in use (its signature checked at every read) and the
+/// region were read anew for each object of the vault (pq-plan §11, row
+/// 236). A restart of the messenger is another runtime, read anew.
+pub(crate) struct ServersRead {
+    /// The runtime it was read of, held weakly (its place is no other
+    /// runtime's while it is held), the generation then, what was read.
+    kept: tokio::sync::Mutex<Option<(Weak<MessengerRuntime>, u64, Servers)>>,
+    reads: AtomicUsize,
+}
+
+impl ServersRead {
+    fn new() -> Self {
+        Self {
+            kept: tokio::sync::Mutex::new(None),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// The one of the app: the seams `VaultHosts` and `Http`, and every
+    /// `ProjectHttp` of a report.
+    fn global() -> &'static ServersRead {
+        static GLOBAL: OnceLock<ServersRead> = OnceLock::new();
+        GLOBAL.get_or_init(ServersRead::new)
+    }
+
+    /// The servers of `rt` now. Requests that start together wait for one
+    /// read; a read that fails is not kept.
+    async fn of(&self, rt: &Arc<MessengerRuntime>) -> Result<Servers, CloudError> {
+        let mut kept = self.kept.lock().await;
+        // Taken before the read: a change while it goes moves the
+        // generation past the one kept with it.
+        let generation = rt.relays().generation();
+        if let Some((of, at, servers)) = kept.as_ref() {
+            if *at == generation && std::ptr::eq(of.as_ptr(), Arc::as_ptr(rt)) {
+                return Ok(servers.clone());
+            }
+        }
+        let servers = Servers::read(rt).await?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        *kept = Some((Arc::downgrade(rt), generation, servers.clone()));
+        Ok(servers)
     }
 }
 
@@ -779,14 +877,47 @@ pub struct Limits {
     pub max_answer: usize,
 }
 
-/// [`send_request`] under `limits`.
+/// Whose a request is, for the client it goes by: the key that signed its
+/// NIP-98 `Authorization`, empty when nobody signed it; `None` for an
+/// `Authorization` that does not read so.
+fn whose(request: &HttpRequest) -> Option<String> {
+    let Some((_, value)) = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    else {
+        return Some(String::new());
+    };
+    let encoded = value.strip_prefix("Nostr ")?;
+    let json = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let event: WireEvent = serde_json::from_slice(&json).ok()?;
+    Some(event.pubkey.to_ascii_lowercase())
+}
+
+/// [`send_request`] under `limits`. The client is the one kept for the
+/// host, the timeouts and the signer ([`messenger_http::Kept`]): its
+/// connections serve the requests that follow, which saves a TCP and TLS
+/// handshake for each (pq-plan §11, row 236); the way, the TLS and the
+/// timeouts are those of every client of the messenger. A request whose
+/// signer does not read goes by a client of its own, kept for nothing.
 pub async fn send_limited(
     request: &HttpRequest,
     host: &str,
     limits: Limits,
 ) -> Result<HttpResponse, CloudError> {
-    let client = messenger_http::client(limits.connect, limits.total).map_err(transport)?;
+    let whose = whose(request);
     let attempt = || async {
+        // Asked at every attempt: one made again because the way to the
+        // host changed takes a client of the new way.
+        let client = match &whose {
+            Some(whose) => {
+                messenger_http::Kept::global().client(host, limits.connect, limits.total, whose)
+            }
+            None => messenger_http::client(limits.connect, limits.total),
+        }
+        .map_err(transport)?;
         let builder = match request.method.as_str() {
             "GET" => client.get(&request.url),
             "POST" => client.post(&request.url),
@@ -844,37 +975,12 @@ impl ProjectHttp {
         Self { app }
     }
 
+    /// The servers in use, read again after every change of them
+    /// ([`ServersRead`]); the bases of `/cloud/` from the manifest in use
+    /// (the embedded one on a clean install), for the region of the device.
     async fn reach_now(&self) -> Result<CloudReach, CloudError> {
-        let runtime = self
-            .app
-            .state::<MessengerState>()
-            .runtime()
-            .map_err(|e| CloudError::new(code::MESSENGER_STOPPED, e.to_string()))?;
-        let relays = runtime.relays();
-        match relays.servers_mode().await.map_err(from_messenger)? {
-            None => Ok(CloudReach::Unchosen {
-                hosts: self.manifest_hosts().await?,
-            }),
-            Some(messenger_runtime::ServersMode::Own) => Ok(CloudReach::Own),
-            Some(messenger_runtime::ServersMode::Veydan) => Ok(CloudReach::Veydan {
-                hosts: self.manifest_hosts().await?,
-            }),
-        }
-    }
-
-    /// The bases of `/cloud/` from the manifest in use (the embedded one on
-    /// a clean install), for the region of the device.
-    async fn manifest_hosts(&self) -> Result<Vec<String>, CloudError> {
-        let runtime = self
-            .app
-            .state::<MessengerState>()
-            .runtime()
-            .map_err(|e| CloudError::new(code::MESSENGER_STOPPED, e.to_string()))?;
-        let relays = runtime.relays();
-        let (manifest, _) = relays.current_manifest().await.map_err(from_messenger)?;
-        let region = relays.region().await.map_err(from_messenger)?;
-        let media = manifest.media_for_region(&region);
-        Ok(cloud_bases(media.iter().map(|m| (m.kind.as_str(), m.url.as_str()))))
+        let rt = runtime_of(&self.app)?;
+        Ok(ServersRead::global().of(&rt).await?.reach())
     }
 }
 
@@ -885,10 +991,11 @@ impl Http for ProjectHttp {
 
     fn send(&self, request: HttpRequest) -> SeamFuture<'_, HttpResponse> {
         Box::pin(async move {
-            // Asked again for every request: a switch to the user's own
-            // servers stops the next one. Servers not chosen yet: a clean
-            // install recovering (the rendezvous of the trusted people, the
-            // close of a restore) reaches the project by the manifest in use.
+            // The servers as they are now: a switch to the user's own
+            // servers stops the next request. Servers not chosen yet: a
+            // clean install recovering (the rendezvous of the trusted
+            // people, the close of a restore) reaches the project by the
+            // manifest in use.
             let hosts = match self.reach_now().await? {
                 CloudReach::Veydan { hosts } => hosts,
                 CloudReach::Unchosen { hosts } => hosts,
@@ -908,7 +1015,6 @@ impl Http for ProjectHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use nostr::prelude::Event;
     use serde_json::{json, Map};
     use sha2::{Digest, Sha256};
@@ -1490,5 +1596,201 @@ mod tests {
                 .map_err(|e| e.code),
             Err(code::TRANSPORT.to_string())
         );
+    }
+
+    /// `Authorization` of NIP-98 as the module cloud and sync write it,
+    /// for the key `pubkey` (the signature is not what is read here).
+    fn signed_by(pubkey: &str) -> String {
+        let event = WireEvent {
+            id: "00".repeat(32),
+            pubkey: pubkey.into(),
+            created_at: 1,
+            kind: 27235,
+            tags: vec![vec!["method".into(), "GET".into()]],
+            content: String::new(),
+            sig: "00".repeat(64),
+        };
+        format!(
+            "Nostr {}",
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap())
+        )
+    }
+
+    fn get(url: String, authorization: Option<String>) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            url,
+            headers: authorization
+                .map(|a| vec![("Authorization".to_string(), a)])
+                .unwrap_or_default(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_request_is_whose_key_signed_it() {
+        let a = "AB".repeat(32);
+        assert_eq!(
+            whose(&get(URL.into(), Some(signed_by(&a)))),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(
+            whose(&get(URL.into(), None)),
+            Some(String::new()),
+            "nobody signed it"
+        );
+        for unread in ["Nostr e30=", "Nostr !!", "Basic dXNlcg=="] {
+            assert_eq!(
+                whose(&get(URL.into(), Some(unread.into()))),
+                None,
+                "{unread}"
+            );
+        }
+    }
+
+    /// An HTTP/1.1 server on loopback that keeps its connections: it
+    /// answers every request of a connection `ok` and counts the
+    /// connections it took.
+    async fn keeping_server() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        // A request without a body ends at its head.
+                        while let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            seen.drain(..end + 4);
+                            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            if socket.write_all(answer.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), taken)
+    }
+
+    /// The requests of one signer to a host go over the connection the
+    /// first one opened; those of another signer never do.
+    #[tokio::test]
+    async fn the_requests_of_a_signer_to_a_host_keep_their_connection() {
+        let (base, taken) = keeping_server().await;
+        let (a, b) = ("a1".repeat(32), "b2".repeat(32));
+        const RUN: usize = 4;
+        for n in 0..RUN {
+            let answer = send_request(
+                &get(format!("{base}/vault/v1/o/{n}"), Some(signed_by(&a))),
+                "127.0.0.1",
+            )
+            .await
+            .expect("answer");
+            assert_eq!(
+                (answer.status, answer.body.as_slice()),
+                (200, b"ok".as_slice())
+            );
+            // The connection goes back to the pool once the answer is read.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let one = taken.load(Ordering::SeqCst);
+        assert!(
+            (1..RUN).contains(&one),
+            "{one} connections for {RUN} requests"
+        );
+
+        let answer = send_request(
+            &get(format!("{base}/vault/v1/o/b"), Some(signed_by(&b))),
+            "127.0.0.1",
+        )
+        .await
+        .expect("answer");
+        assert_eq!(answer.status, 200);
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            one + 1,
+            "another account: a connection of its own"
+        );
+    }
+
+    /// The hosts are read once while the servers stay as they were, and
+    /// again after every change of them: a manifest with another host of
+    /// the vault, the user's own servers (no host at once), a restart of
+    /// the messenger.
+    #[tokio::test]
+    async fn the_servers_are_read_once_for_each_change_of_them() {
+        use crate::commands::report::tests::messenger;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(messenger(dir.path()).await.0);
+        let read = ServersRead::new();
+        let reads = || read.reads.load(Ordering::Relaxed);
+        let urls = |s: &Servers| s.storage.iter().map(|h| h.url.clone()).collect::<Vec<_>>();
+
+        let first = read.of(&rt).await.unwrap();
+        assert_eq!(first.mode, Some(ServersMode::Veydan));
+        assert!(
+            !first.storage.is_empty(),
+            "the built-in manifest names the vault"
+        );
+        assert!(matches!(first.reach(), CloudReach::Veydan { hosts } if hosts == first.bases));
+        for _ in 0..3 {
+            read.of(&rt).await.unwrap();
+        }
+        assert_eq!(reads(), 1, "nothing changed: read once");
+
+        // A newer manifest the project signs, with another host of the vault.
+        let keys = Keys::generate();
+        rt.relays().set_pinned(&keys.public_key().to_hex());
+        let (mut manifest, _) = rt.relays().current_manifest().await.unwrap();
+        manifest.serial += 1;
+        manifest.storage[0].url = "https://eu-9-media.example.com/vault".into();
+        read.of(&rt).await.unwrap();
+        assert_eq!(reads(), 2, "the key of the manifest moved it");
+        rt.relays()
+            .adopt_signed(&manifest.sign(&keys).unwrap(), "test", true)
+            .await
+            .unwrap();
+        let adopted = read.of(&rt).await.unwrap();
+        assert_eq!(reads(), 3);
+        assert!(
+            urls(&adopted).contains(&"https://eu-9-media.example.com/vault".to_string()),
+            "{:?}",
+            urls(&adopted)
+        );
+        assert!(!urls(&first).contains(&"https://eu-9-media.example.com/vault".to_string()));
+
+        rt.relays()
+            .set_servers_mode(ServersMode::Own)
+            .await
+            .unwrap();
+        let own = read.of(&rt).await.unwrap();
+        assert_eq!(reads(), 4);
+        assert_eq!(own.reach(), CloudReach::Own);
+        assert!(own.storage.is_empty() && own.bases.is_empty());
+        read.of(&rt).await.unwrap();
+        assert_eq!(reads(), 4);
+
+        let other = tempfile::tempdir().unwrap();
+        let restarted = Arc::new(messenger(other.path()).await.0);
+        assert_eq!(
+            read.of(&restarted).await.unwrap().mode,
+            Some(ServersMode::Veydan)
+        );
+        assert_eq!(reads(), 5, "another runtime");
+        rt.shutdown().await;
+        restarted.shutdown().await;
     }
 }

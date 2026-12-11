@@ -175,8 +175,8 @@ available on its own as
   passphrase joins your other devices.
 - **Veydan account and Cloud (optional)** — the account is a key, with no
   e-mail and no phone number. It comes with a free Veydan Cloud: 2 GB, sync
-  between your devices, and a way back into your data with 12 recovery
-  words or through people you trust. A larger plan is turned on with an
+  between your devices, and a way back into your data with your seed
+  phrase or through people you trust. A larger plan is turned on with an
   activation key.
 - **Backup** — full encrypted backups of all app data on a computer, by
   hand or on a schedule, and restore from them.

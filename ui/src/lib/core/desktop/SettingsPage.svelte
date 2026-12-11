@@ -30,6 +30,7 @@
   import { isWrongSecret } from '$lib/core/lock/secret';
   import DataConfirmFields from '$lib/core/DataConfirmFields.svelte';
   import SyncSettings from '$lib/core/sync/SyncSettings.svelte';
+  import SettingsNotices from '$lib/core/SettingsNotices.svelte';
   import BugReportDialog from '$lib/core/BugReportDialog.svelte';
   import HotkeySettings from '$lib/core/desktop/HotkeySettings.svelte';
   import ModulesSettings from '$lib/core/ModulesSettings.svelte';
@@ -121,7 +122,10 @@
       default: return $t('settings_section_about');
     }
   }
-  let activeSection = $state(blocksBetween(-Infinity, 20)[0]?.sections[0]?.id ?? (withModules ? 'modules' : 'language'));
+  /** The section the page opens on, its main page: it carries what the modules ask the settings to say, as Sync does. */
+  const FIRST = blocksBetween(-Infinity, 20)[0]?.sections[0]?.id ?? (withModules ? 'modules' : 'language');
+  let activeSection = $state(FIRST);
+  const noticesHere = $derived(activeSection === FIRST || activeSection === 'sync');
   let scrollEl = $state<HTMLElement | null>(null);
   const navItems = $derived(navGroups.flatMap((g) => g.items));
   const activeLabel = $derived(navItems.find((it) => it.id === activeSection)?.label ?? '');
@@ -386,6 +390,9 @@
   </header>
   <div class="pane-scroll" bind:this={scrollEl}>
   <div class="settings-main">
+
+  <!-- What a module asks the settings to say (the last step of the move to post-quantum protection): no id, never hidden with a section. -->
+  {#if noticesHere}<SettingsNotices />{/if}
 
   <!-- The modules' cards before the general block: the browser's Camoufox. -->
   {@render moduleCards(blocksBetween(-Infinity, 20))}

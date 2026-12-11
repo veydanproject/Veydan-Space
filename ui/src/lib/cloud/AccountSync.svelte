@@ -16,7 +16,8 @@
   import VaultCard from '$lib/cloud/VaultCard.svelte';
 
   /** The anchor of the block (`?section=sync` of the page «Account»); none inside the settings, whose own section is #sync. */
-  let { anchor = 'sync', onwords, visible = true }: { anchor?: string; onwords?: () => void; visible?: boolean } = $props();
+  /** `askStart`: the reminder of the settings led here, the card of the vault asks the confirmation of a re-encryption at once. */
+  let { anchor = 'sync', onwords, visible = true, askStart = false }: { anchor?: string; onwords?: () => void; visible?: boolean; askStart?: boolean } = $props();
 
   let status = $state<SyncStatus | null>(null);
   let cfg = $state<SyncConfig | null>(null);
@@ -94,4 +95,4 @@
   {/if}
 </RowList>
 
-<VaultCard {onwords} {visible} />
+<VaultCard {onwords} {visible} {askStart} />

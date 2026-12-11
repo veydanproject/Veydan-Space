@@ -382,6 +382,8 @@ export interface StorageDevice {
   carried?: boolean;
   /** A device forgot it and it has not written since. */
   forgotten?: boolean;
+  /** The product and its version its card names («Veydan Space 5.3.0»); none without a card or from a card without it. */
+  build?: string | null;
 }
 
 export interface SyncDebugEntry {

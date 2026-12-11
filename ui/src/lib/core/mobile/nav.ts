@@ -22,7 +22,7 @@ export type { NavItem };
 export function rootNav(): NavItem[] | null {
   const only = registry.only;
   if (!only) return null;
-  const settings: NavItem = { id: 'settings', title: 'app_settings', icon: 'settings', href: '/settings' };
+  const settings: NavItem = { id: 'settings', title: 'app_settings', icon: 'settings', href: '/settings', dot: () => registry.settingsAttention() };
   const home = registry.homeRoute(only);
   const own = home ? only.bar?.(new URL(home, 'http://app')) : undefined;
   if (own) return own;

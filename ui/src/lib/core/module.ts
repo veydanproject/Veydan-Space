@@ -61,6 +61,8 @@ export interface NavItem {
   visible?: () => boolean;
   /** Count on the entry (unread messages); nothing is shown for 0. */
   badge?: () => number;
+  /** A dot on the entry while true and no count stands: something waits there (Settings, `ModuleDef.settingsNotice`). */
+  dot?: () => boolean;
   /** The count is of what was missed (calls), not of what is new: it shows red. */
   danger?: boolean;
 }
@@ -269,6 +271,23 @@ export interface AccountSource {
   createHref: string;
   /** The rows of the owner on the page «Account»; none without an account. */
   links: () => Promise<AccountLink[]>;
+}
+
+/**
+ * What a module asks the settings to say at their top (`ModuleDef.settingsNotice`): the main page of the settings and
+ * the page of sync carry `component` while `shown()` is true, and the entry «Настройки» carries a dot meanwhile, on a
+ * computer and on a phone. The component draws its own plate (`core/ui/Notice`) and reaches the module's commands
+ * itself; the core names none of them. Veydan Cloud: the last step of the move to post-quantum protection, a vault
+ * made before 5.3.0 still to be re-encrypted (row 233 of §11 of internal/pq-plan.md).
+ */
+export interface SettingsNotice {
+  component: Component;
+  shown: () => boolean;
+  /**
+   * The settings were opened (their main page or the page of sync), whether the notice stands or not: a module that
+   * has heard nothing yet in this run may look now. Called once each time such a page is shown.
+   */
+  seen?: () => void;
 }
 
 /** A thing left to set up after the first start: a line of the card «Finish setting up». */
@@ -706,6 +725,8 @@ export interface ModuleDef {
   lockRecover?: LockRecoverWay;
   /** Desktop: the save of this device's data on the screen of an update the network asks for (14.8). */
   dataSave?: DataSave;
+  /** What the settings say at their top while it stands, with a dot on «Настройки» meanwhile. */
+  settingsNotice?: SettingsNotice;
 }
 
 /**

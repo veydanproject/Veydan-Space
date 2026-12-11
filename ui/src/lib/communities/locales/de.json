@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "Der Leser erhält die Absage mit deiner Begründung. Seine Stufen bleiben, wie sie sind.",
     "chan_level_req_reason": "Begründung (optional)",
     "chan_err_not_found": "Die Datei ist im Speicher nicht mehr verfügbar.",
-    "chan_err_pq_peer_key_unknown": "Nicht gesendet: Es ließ sich nicht prüfen, ob diese Person den Schutzschlüssel hat. Dein Text bleibt erhalten. Versuche es erneut, wenn die Verbindung wieder da ist.",
-    "chan_err_pq_own_key_unknown": "Noch nicht gesendet: deine App konnte deinen eigenen Schutzschlüssel nicht mit dem Netz abgleichen. Dein Text bleibt erhalten, versuche es gleich noch einmal.",
-    "chan_err_pq_needs_confirm": "Dieses Gerät ist noch nicht bestätigt. Bestätige es von einem anderen Gerät, mit der Schlüssel-Sicherung oder mit den 12 Wörtern.",
+    "chan_err_pq_peer_key_unknown": "Nicht gesendet: Das Netz hat noch nicht geantwortet – das passiert in den ersten Sekunden nach dem Öffnen der App. Dein Text ist noch da; sende ihn in ein paar Sekunden erneut.",
+    "chan_err_pq_own_key_unknown": "Nicht gesendet: Das Netz hat noch nicht geantwortet – das passiert in den ersten Sekunden nach dem Öffnen der App. Dein Text ist noch da; sende ihn in ein paar Sekunden erneut.",
+    "chan_err_pq_needs_confirm": "Dieses Gerät ist noch nicht bestätigt. Bestätige es von einem anderen Gerät, mit der Schlüssel-Sicherung oder mit der Seed-Phrase.",
     "chan_err_pq_relays_unreachable": "Keine Antwort vom Netz. Prüfe deine Verbindung und versuche es erneut.",
     "chan_err_pq_unreadable": "Der auf diesem Gerät gespeicherte Schutzschlüssel lässt sich nicht lesen. Bestätige dieses Gerät erneut.",
     "chan_err_pq_off": "Dieses Konto hat keinen Schutzschlüssel, deshalb gibt es nichts neu zu erstellen oder weiterzugeben."

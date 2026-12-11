@@ -653,9 +653,9 @@
     "chan_level_req_refuse_hint": "读者会收到拒绝通知和你的理由，其等级保持不变。",
     "chan_level_req_reason": "理由（选填）",
     "chan_err_not_found": "该文件在存储中已不可用。",
-    "chan_err_pq_peer_key_unknown": "未发送：无法确认对方是否有保护密钥。你的文字已保留。连接恢复后请重试。",
-    "chan_err_pq_own_key_unknown": "暂时无法发送：你的应用无法向网络确认你自己的保护密钥。文字已保留，请稍后再试。",
-    "chan_err_pq_needs_confirm": "此设备尚未确认。请从另一台设备、用密钥备份或用 12 个单词来确认。",
+    "chan_err_pq_peer_key_unknown": "未发送：网络还没有响应，打开应用后的头几秒常会这样。你的文字还在，请几秒后再发送一次。",
+    "chan_err_pq_own_key_unknown": "未发送：网络还没有响应，打开应用后的头几秒常会这样。你的文字还在，请几秒后再发送一次。",
+    "chan_err_pq_needs_confirm": "此设备尚未确认。请从另一台设备、用密钥备份或用助记词来确认。",
     "chan_err_pq_relays_unreachable": "网络没有响应。请检查网络连接后重试。",
     "chan_err_pq_unreadable": "无法读取此设备上保存的保护密钥。请重新确认此设备。",
     "chan_err_pq_off": "此账号没有保护密钥，因此没有可重新生成或转交的内容。"

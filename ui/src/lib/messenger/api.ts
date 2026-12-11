@@ -724,6 +724,24 @@ export interface PqStatus {
   enabling?: string | null;
   /** While `enabling` is `relay_silent`: the servers that did not answer. */
   enabling_relays?: string[];
+  /**
+   * The sync vault the archive of the chats goes into, as the module that keeps it told the messenger through its seam
+   * (`PqAccount::vault_noted`, cloud-recovery.md 14.6); absent or null before it told anything, and in a product
+   * without that module.
+   */
+  vault?: PqVault | null;
+}
+
+/** `vault` of `messenger_pq_status`. */
+export interface PqVault {
+  /** `none`, `own` (a storage of the person's), of Veydan Cloud `v1`, `rewrapped`, `v2`; `unknown`. */
+  vault: string;
+  /** Closed against whoever computes the nsec later. */
+  closed: boolean;
+  exposed?: string[];
+  /** This device is bound to that vault. */
+  bound?: boolean;
+  moved_at?: number;
 }
 
 /** The mark of a chat or of a group (`messenger_pq_chat_mark`, `_group_mark`). */

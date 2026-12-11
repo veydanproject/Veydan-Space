@@ -53,6 +53,19 @@ export function keptWhere(s: PqStatus, which: 'line' | 'words'): 'here' | 'elsew
   return elsewhereKept(s, s.escrow_elsewhere) ? 'elsewhere' : null;
 }
 
+/**
+ * The vault of Veydan Cloud this device syncs into was made before 5.3.0 and is not re-encrypted yet (row 233 of §11 of
+ * internal/pq-plan.md): the update only wrapped it again, under the key of the protection, and its data stays under the
+ * old key until the person re-encrypts it on the page of Veydan Cloud (cloud-recovery.md 14.8). What the module of the
+ * vault told the messenger (`vault`): `v1`, or `rewrapped` and not closed — the warnings `vault_v1`, `vault_rewrapped`
+ * of the card. Nothing for a vault made since, the person's own storage, no vault, or a product without Veydan Cloud.
+ */
+export function vaultStepLeft(s: PqStatus | null | undefined): boolean {
+  const v = s?.vault;
+  if (!v || v.bound === false || v.closed) return false;
+  return v.vault === 'v1' || v.vault === 'rewrapped';
+}
+
 /** The secret came to this device from elsewhere (another device, the 12 words, a key backup): its copies were made elsewhere, if at all. */
 export function broughtHere(s: PqStatus): boolean {
   return s.origin === 'link' || s.origin === 'words' || s.origin === 'backup';

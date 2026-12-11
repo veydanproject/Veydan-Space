@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use veydan_sync::carry::{self, kind, Book, Compare, Ledger, Name, NoLedger};
 use veydan_sync::keys::MANIFEST_KEY;
 use veydan_sync::log::fold_latest;
@@ -297,6 +298,32 @@ async fn carry_keeps_every_record() {
 
 /// A storage that dies: every write counts a step, and the write after
 /// the last step allowed fails, as every one after it.
+/// What the book counts once a round carried everything, told before the
+/// round from the listings alone, for the count of a re-encryption while
+/// its first round runs (row 228 of §11 of internal/pq-plan.md): a log
+/// with files after its snapshot, one folded whole into it, blobs, a large
+/// file.
+#[tokio::test]
+async fn the_estimate_is_what_the_book_counts_once_all_is_carried() {
+    let old = Old::new().await;
+    // Device b folds its log whole: only its snapshot is left.
+    old.engine("b").compact(&old.b).await.unwrap();
+    let from = old.engine("a");
+    assert!(from.storage().list("devices/b/log/").await.unwrap().is_empty());
+    let (new, dir) = (New::made(), tempfile::tempdir().unwrap());
+    let to = new.at(dir.path()).await;
+    let mut book = Book::default();
+    let told = carry::estimate(&from, &book).await.unwrap();
+    let round = no_tick(&from, &to, &mut book).await;
+    assert!(round.broken.is_empty() && round.unreadable.is_empty(), "{round:?}");
+    let counted =
+        book.names.values().filter(|n| n.kind != kind::FILE).count() as u64 + book.carried.values().sum::<u64>();
+    assert!(counted > 0);
+    assert_eq!(told, counted);
+    // Once all is carried, nothing more is told than the book holds.
+    assert_eq!(carry::estimate(&from, &book).await.unwrap(), counted);
+}
+
 struct Dying {
     inner: LocalDir,
     steps: Arc<AtomicI64>,
@@ -921,4 +948,186 @@ async fn a_carry_keeps_when_each_device_last_wrote_and_its_card() {
     // Without the marks every device of the new vault wrote at the carry.
     let plain = to.storage().list_dated("devices/").await.unwrap().unwrap();
     assert!(plain.iter().filter(|(k, _)| k.starts_with("devices/phone/")).all(|(_, at)| *at >= 100_000));
+}
+
+/// What the calls of the storages of a carry share ([`Slow`]): how many
+/// are under way at once and the most there were, and which write fails.
+#[derive(Default)]
+struct Calls {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+    /// Held across each call: one at a time, as the carry went before.
+    one_by_one: Option<futures_util::lock::Mutex<()>>,
+    /// The write (`put_if_absent`) that fails, counted from 1; 0 is none.
+    fail_at: usize,
+    writes: AtomicUsize,
+}
+
+/// A call under way, until it ends or is dropped.
+struct Going<'a>(&'a AtomicUsize);
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Calls {
+    async fn under_way<T>(&self, call: impl std::future::Future<Output = T>) -> T {
+        let _turn = match &self.one_by_one {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        let _going = Going(&self.now);
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        call.await
+    }
+}
+
+/// A storage over a folder whose every read and write takes a while, as
+/// a request of vstore does.
+struct Slow {
+    inner: LocalDir,
+    calls: Arc<Calls>,
+}
+
+#[async_trait]
+impl Storage for Slow {
+    async fn list(&self, prefix: &str) -> veydan_sync::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn get(&self, key: &str) -> veydan_sync::Result<Option<Vec<u8>>> {
+        self.calls.under_way(self.inner.get(key)).await
+    }
+    async fn put(&self, key: &str, data: &[u8]) -> veydan_sync::Result<()> {
+        self.calls.under_way(self.inner.put(key, data)).await
+    }
+    async fn delete(&self, key: &str) -> veydan_sync::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn exists(&self, key: &str) -> veydan_sync::Result<bool> {
+        self.calls.under_way(self.inner.exists(key)).await
+    }
+    async fn put_if_absent(&self, key: &str, data: &[u8]) -> veydan_sync::Result<bool> {
+        self.calls
+            .under_way(async {
+                if self.calls.writes.fetch_add(1, Ordering::SeqCst) + 1 == self.calls.fail_at {
+                    return Err(SyncError::Storage("the write failed".into()));
+                }
+                self.inner.put_if_absent(key, data).await
+            })
+            .await
+    }
+}
+
+/// [`Old`] with more of what goes several at once: blobs, the six chunks of
+/// a second large file, files of a log.
+async fn busy() -> Old {
+    let mut old = Old::new().await;
+    let a = old.engine("a");
+    let more: Vec<u8> = (0..5 * 1024 * 1024 + 99u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let lf = upload(&a, old.files.path(), "more.bin", &more).await;
+    let row = json!({ "note_id": "x", "name": "more.bin", "size": more.len(), "lf": lf, "lf_refs": [lf.manifest_id] });
+    a.push(&mut old.a, vec![put("note_attachment_v2", "x/more.bin", 90, "a", row)]).await.unwrap();
+    for n in 0..12u64 {
+        let blob = a.put_blob(format!("# Page {n}\n").as_bytes()).await.unwrap();
+        a.push(&mut old.a, vec![put("note", &format!("x{n}"), 100 + n, "a", json!({ "blob": blob, "parents": [] }))])
+            .await
+            .unwrap();
+    }
+    old
+}
+
+/// Both vaults behind [`Slow`] sharing `calls`; the new one in a folder of
+/// its own.
+fn slow_pair(old: &Old, new: &New, dir: &Path, calls: &Arc<Calls>) -> (Engine, Engine) {
+    let slow = |path: &Path| -> Box<dyn Storage> { Box::new(Slow { inner: LocalDir::new(path), calls: calls.clone() }) };
+    (Engine::with_key(slow(old.dir.path()), &old.vmk, &old.vault_id, "a"), new.over(slow(dir)))
+}
+
+async fn sorted_keys(engine: &Engine) -> Vec<String> {
+    let mut keys = engine.storage().list("").await.unwrap();
+    keys.sort();
+    keys
+}
+
+/// Row 234 of internal/pq-plan.md §11: the objects of a vault go several
+/// at once, never more than eight, and the new vault is what one object
+/// at a time made of the old one.
+#[tokio::test]
+async fn a_carry_has_several_objects_in_flight_and_ends_as_one_at_a_time() {
+    let old = busy().await;
+    let from = old.engine("a");
+    let new = New::made();
+    let mut carried = Vec::new();
+    for one_by_one in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        new.at(dir.path()).await;
+        let calls = Arc::new(Calls { one_by_one: one_by_one.then(Default::default), ..Calls::default() });
+        let (slow_from, slow_to) = slow_pair(&old, &new, dir.path(), &calls);
+        let mut book = Book::default();
+        let round = carry::round(&slow_from, &slow_to, &mut book, &mut NoLedger, &mut |_| {}).await.unwrap();
+        carried.push((round, book, dir, calls.peak.load(Ordering::SeqCst)));
+    }
+    let [(round, book, dir, peak), (serial, serial_book, serial_dir, one)] = <[_; 2]>::try_from(carried).ok().unwrap();
+    assert_eq!(one, 1);
+    assert!((2..=8).contains(&peak), "{peak} calls under way at most");
+    assert!(round.broken.is_empty() && round.unreadable.is_empty(), "{round:?}");
+    assert_eq!(round, serial);
+    assert_eq!(book, serial_book, "the same names and the same files of the logs");
+    let chunks = book.names.values().filter(|n| n.kind == kind::CHUNK).count();
+    assert_eq!((chunks, book.names.values().filter(|n| n.kind == kind::BLOB).count()), (9, 16));
+
+    let (to, to_serial) = (new.over(storage(dir.path())), new.over(storage(serial_dir.path())));
+    assert_eq!(sorted_keys(&to).await, sorted_keys(&to_serial).await);
+    for name in book.names.values().filter(|n| n.kind == kind::BLOB) {
+        assert_eq!(to.get_blob(&name.new).await.unwrap(), to_serial.get_blob(&name.new).await.unwrap());
+    }
+    let (ours, theirs) = (to.read_every_log().await.unwrap(), to_serial.read_every_log().await.unwrap());
+    assert_eq!(latest_by_row(&ours.ops), latest_by_row(&theirs.ops));
+    assert_eq!(carry::verify(&from, &to, &book, Compare::Same).await.unwrap(), Vec::<String>::new());
+    assert_eq!(no_tick(&from, &to, &mut book.clone()).await.written, 0);
+}
+
+/// A write into the new vault fails while others are in flight: the round
+/// ends with its error, the book (and the ledger) hold only what is there,
+/// and the next round finishes the carry.
+#[tokio::test]
+async fn a_write_that_fails_among_others_in_flight_leaves_a_book_of_what_is_there() {
+    let old = busy().await;
+    let from = old.engine("a");
+    let new = New::made();
+    let dir = tempfile::tempdir().unwrap();
+    new.at(dir.path()).await;
+    let calls = Arc::new(Calls { fail_at: 4, ..Calls::default() });
+    let (slow_from, slow_to) = slow_pair(&old, &new, dir.path(), &calls);
+    let disk = Arc::new(Mutex::new(Book::default()));
+    let mut kept = Kept { disk: disk.clone(), steps: Arc::new(AtomicI64::new(i64::MAX)) };
+    let mut book = Book::default();
+    let e = carry::round(&slow_from, &slow_to, &mut book, &mut kept, &mut |_| {}).await.unwrap_err();
+    assert!(e.to_string().contains("the write failed"), "{e}");
+    assert!(calls.peak.load(Ordering::SeqCst) > 1);
+    assert_eq!(*disk.lock().unwrap(), book, "the ledger heard of what the book holds, no more");
+    let chunks = |book: &Book| book.names.values().filter(|n| n.kind == kind::CHUNK).count();
+    assert!(chunks(&book) < 4, "the pass ended at the fourth write");
+    let to = new.over(storage(dir.path()));
+    for (was, name) in &book.names {
+        let key = match name.kind.as_str() {
+            kind::CHUNK => format!("large-files/v2/chunks/{}", name.new),
+            kind::MANIFEST => format!("large-files/v2/manifests/{}", name.new),
+            kind::BLOB => format!("blobs/{}", name.new),
+            _ => continue,
+        };
+        assert!(to.storage().exists(&key).await.unwrap(), "{was} is in the book, {key} is not there");
+    }
+
+    // The next round, with the book as it was kept, carries the rest.
+    let mut book = disk.lock().unwrap().clone();
+    let round = no_tick(&from, &to, &mut book).await;
+    assert!(round.broken.is_empty() && round.unreadable.is_empty(), "{round:?}");
+    assert_eq!(chunks(&book), 9);
+    assert_eq!(carry::verify(&from, &to, &book, Compare::Same).await.unwrap(), Vec::<String>::new());
+    assert_eq!(no_tick(&from, &to, &mut book).await.written, 0);
 }

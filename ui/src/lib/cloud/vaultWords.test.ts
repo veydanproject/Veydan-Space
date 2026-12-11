@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
-import { mockCommand } from '$lib/core/api';
+import { mockCommand, type StorageDevice } from '$lib/core/api';
 import { locale, t } from '$lib/core/i18n';
 import { product } from '$lib/core/product';
 import type { CloudAnew, CloudVaultMove, CloudVaultMoveStep, CloudVaultStatus } from '$lib/cloud/api';
@@ -13,7 +13,7 @@ import { deleteOldAnyway } from '$lib/cloud/anewActions';
 import {
   acceptableOf, vaultWordOf, EVERY_KIND, holdsEveryKind, typesUnknownKey, typesUnknownShown,
   anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, isStale, KNOWN_CODES, elsewhereKey, markLabel, oldBuild, pauseKey, pauseOffersWords, readOnShow, recreateConfirmKeys, refusalText, runningKey, sentenceKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
-  moveLineKey, moveRuns, notMovedHere, startChecks, stateKey,
+  moveCount, moveLineKey, moveRuns, notMovedHere, remedyOf, startChecks, stateKey, whyKey,
 } from '$lib/cloud/vaultWords';
 
 const status = (over: Partial<CloudVaultStatus> = {}): CloudVaultStatus => ({
@@ -128,6 +128,24 @@ describe('the card of the vault', () => {
     expect(canRecreate(status({ warning: 'vault_v1', remedy: 'reissue_words' }))).toBe(false);
     expect(canRecreate(status({ warning: 'vault_v1', remedy: 'recreate', move: { stage: 'carrying', done: 1, total: 4, paused: null, elsewhere: false, delete_at: null } }))).toBe(false);
   });
+
+  it('says where new words are issued on a device that keeps none, where it said nothing (row 230)', () => {
+    const exposed = status({ closed: false, exposed: ['escrow_shares'], warning: 'vault_exposed', remedy: 'reissue_words_elsewhere' });
+    expect(remedyOf(exposed)).toBe('reissue_words_elsewhere');
+    expect(canRecreate(exposed)).toBe(false);
+    expect(typesUnknownShown({ ...exposed, types_unknown: ['password'] })).toBe(false);
+    expect(remedyOf(status({ warning: 'vault_exposed', remedy: 'a_newer_word' as never }))).toBeNull();
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain("remedy === 'reissue_words_elsewhere'");
+    expect(card).toContain("$t('cloud_vault_remedy_reissue_elsewhere')");
+    for (const lang of ['en', 'ru'] as const) {
+      locale.set(lang);
+      expect(get(t)('cloud_vault_remedy_reissue_elsewhere')).not.toBe('cloud_vault_remedy_reissue_elsewhere');
+    }
+    locale.set('en');
+    // Words of an older build are taken as shared: the reason says so, not only «trusted people».
+    expect(get(t)('cloud_vault_exp_escrow_shares')).toContain('earlier version');
+  });
 });
 
 describe('a vault that keeps kinds of records this app does not hold (QA 2026-12-10, E1 and E2)', () => {
@@ -186,6 +204,34 @@ describe('a vault that keeps kinds of records this app does not hold (QA 2026-12
   });
 });
 
+// Row 229 (the owner, 2026-12-11): the texts of a re-encryption never said why.
+describe('why to re-encrypt a vault made before 5.3.0', () => {
+  it('is said under the old warnings and first in the confirmation, and nowhere else', () => {
+    for (const warning of ['vault_v1', 'vault_rewrapped'] as const) {
+      const old = status({ vault: warning === 'vault_v1' ? 'v1' : 'rewrapped', closed: false, warning, remedy: 'recreate' });
+      expect(whyKey(old), warning).toBe('cloud_vault_recreate_why');
+      expect(recreateConfirmKeys(old)[0]).toBe('cloud_vault_recreate_why');
+      expect(recreateConfirmKeys({ ...old, escrow_old_build: true })).toEqual(['cloud_vault_recreate_why', 'cloud_vault_recreate_confirm', 'cloud_vault_recreate_update', 'cloud_vault_old_build']);
+    }
+    // A vault made since (`born`), closed or exposed another way, has its own reasons and no such line.
+    const exposed = status({ closed: false, exposed: ['pq_reset'], warning: 'vault_exposed', remedy: 'recreate' });
+    expect(whyKey(exposed)).toBeNull();
+    expect(recreateConfirmKeys(exposed)).not.toContain('cloud_vault_recreate_why');
+    expect(whyKey(status())).toBeNull();
+    expect(whyKey(null)).toBeNull();
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain('{#if why}<span class="line">{$t(why)}</span>{/if}');
+    // Plain words: the post-quantum protection and the public key, the vault «сейф» in Russian.
+    locale.set('ru');
+    const ru = get(t)('cloud_vault_recreate_why');
+    expect(ru).toContain('постквантов');
+    expect(ru).toContain('сейф');
+    expect(ru).not.toContain('хранилищ');
+    locale.set('en');
+    expect(get(t)('cloud_vault_recreate_why')).toContain('post-quantum');
+  });
+});
+
 describe('an older build that still writes the copy under the words', () => {
   it('is said on the card only when the status names it', () => {
     expect(oldBuild(status({ escrow_old_build: true }))).toBe(true);
@@ -194,10 +240,19 @@ describe('an older build that still writes the copy under the words', () => {
     expect(oldBuild(null)).toBe(false);
   });
 
-  it('is named in the confirmation of a re-creation, which always asks to update the other devices first', () => {
+  it('is named in the confirmation of a re-creation, which asks to update the other devices only where it is due', () => {
+    // The list of the devices not known: the general line to update them first.
     expect(recreateConfirmKeys(status())).toEqual(['cloud_vault_recreate_confirm', 'cloud_vault_recreate_update']);
     expect(recreateConfirmKeys(null)).toEqual(['cloud_vault_recreate_confirm', 'cloud_vault_recreate_update']);
     expect(recreateConfirmKeys(status({ escrow_old_build: true }))).toEqual(['cloud_vault_recreate_confirm', 'cloud_vault_recreate_update', 'cloud_vault_old_build']);
+    // Every other device runs 5.3.0 or later: no line to update them (QA of rc.3, D2: it stood there all the same).
+    expect(recreateConfirmKeys(status(), { all: true })).toEqual(['cloud_vault_recreate_confirm']);
+    // Some do not: those, by name (the caller gives `{names}`).
+    const behind = [{ id: 'b9abd1d9', name: 'Pixel', own: false, build: '5.2.4' }] as unknown as StorageDevice[];
+    expect(recreateConfirmKeys(status({ escrow_old_build: true }), { all: false, behind })).toEqual(['cloud_vault_recreate_confirm', 'cloud_move_update_first', 'cloud_vault_old_build']);
+    // The card asks the list of the devices before it asks the person, as the reminder does.
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain('recreateConfirmKeys(status, others)');
   });
 
   it('a paused move offers new words only where its way out is new words', () => {
@@ -328,10 +383,10 @@ describe('a re-encryption as the card says it (QA 2026-12-10, R4-2, R4-4)', () =
     expect(steps.sort()).toEqual([...known].sort());
   });
 
-  it('says each step in words, and a count of what is copied without a total that moves', () => {
+  it('says each step in words, and a count of what is copied without a total while none is known', () => {
     expect(moveLineKey(move({ stage: 'made' }))).toBe('cloud_vault_move_preparing');
     expect(moveLineKey(move({ stage: 'made', step: 'preparing' }))).toBe('cloud_vault_move_preparing');
-    expect(moveLineKey(move({ step: 'copying', done: 12, total: 9 }))).toBe('cloud_vault_move_carrying');
+    expect(moveLineKey(move({ step: 'copying', done: 12 }))).toBe('cloud_vault_move_carrying');
     expect(moveLineKey(move({ step: 'verifying' }))).toBe('cloud_vault_move_verifying');
     expect(moveLineKey(move({ step: 'switching' }))).toBe('cloud_vault_move_switching');
     // Between two passes: what is copied stands, and it goes on by itself; a pause says its own line under it.
@@ -351,6 +406,33 @@ describe('a re-encryption as the card says it (QA 2026-12-10, R4-2, R4-4)', () =
       }
     }
     locale.set('en');
+  });
+
+  // Row 228 (the owner's rc.2, 2026-12-11): «Copied: 1200» for over an hour said nothing of how long to wait.
+  it('says of about how many once the total is known, never below what is copied', () => {
+    expect(moveCount(move({ step: 'copying', done: 252 }))).toEqual({ done: 252, total: null });
+    expect(moveCount(move({ step: 'copying', done: 252, total: 1900 }))).toEqual({ done: 252, total: 1900 });
+    // Devices kept writing into the old vault: the total shown is never below what is copied.
+    expect(moveCount(move({ step: 'copying', done: 1950, total: 1900 }))).toEqual({ done: 1950, total: 1950 });
+    expect(moveLineKey(move({ step: 'copying', done: 252, total: 1900 }))).toBe('cloud_vault_move_carrying_of');
+    expect(moveLineKey(move({ done: 252, total: 1900, paused: 'offline' }))).toBe('cloud_vault_move_carrying_of');
+    expect(moveLineKey(move({ done: 252, total: 1900 }))).toBe('cloud_vault_move_waiting_of');
+    // The other steps keep their own words.
+    expect(moveLineKey(move({ step: 'verifying', done: 1900, total: 1900 }))).toBe('cloud_vault_move_verifying');
+    expect(moveLineKey(move({ step: 'switching', done: 1900, total: 1900 }))).toBe('cloud_vault_move_switching');
+    for (const lang of ['en', 'ru'] as const) {
+      locale.set(lang);
+      for (const key of ['cloud_vault_move_carrying_of', 'cloud_vault_move_waiting_of']) {
+        const line = say(key, { done: '252', total: '1900' });
+        expect(line, `${lang} ${key}`).toContain('252');
+        expect(line, `${lang} ${key}`).toContain('1900');
+        expect(line, `${lang} ${key}`).not.toContain('{');
+      }
+    }
+    locale.set('en');
+    expect(say('cloud_vault_move_carrying_of', { done: '252', total: '1900' })).toContain('252 of about 1900');
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain('total: String(count?.total');
   });
 
   // RE-1 of the third QA of 2026-12-10: «The vault is re-encrypted.» twice, the line of this device and the line of
