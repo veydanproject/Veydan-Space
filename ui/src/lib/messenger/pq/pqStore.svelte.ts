@@ -4,14 +4,14 @@
 
 // The post-quantum protection as the screens see it (internal/pq-plan.md, task 2е): the state of
 // this device (`messenger_pq_status`), the marks of the chats and of the groups, and the events
-// `pq.state`, `pq.pending`, `pq.opened`, `pq.peer_word`, `pq.peer_seal`, `pq.key_changed`, `pq.copies`, `group.pq`. Nothing is
+// `pq.state`, `pq.pending`, `pq.opened`, `pq.peer_word`, `pq.peer_seal`, `pq.key_changed`, `pq.verified`, `pq.copies`, `group.pq`. Nothing is
 // sent by itself on a word of the relays: `peerWords` only tells a screen that its refused send
 // may be tried again.
 
 import { get } from 'svelte/store';
 import { t } from '$lib/core/i18n';
 import { toast } from '$lib/core/ui/toast.svelte';
-import { messengerApi, type MessengerUiEvent, type PqKeyChange, type PqMark, type PqStatus } from '../api';
+import { messengerApi, type MessengerUiEvent, type PqKeyChange, type PqMark, type PqStatus, type PqPeerView } from '../api';
 import { applyCopies, doneKey, isStatus, parseDone, requiredScreen, sameChange, type PqDone } from './logic';
 
 type Payload = Record<string, unknown>;
@@ -170,10 +170,46 @@ class PqStore {
     return this.chatMarks[peer] ?? null;
   }
 
+  /** What the block «Шифрование», the header and the warning of a chat read of a person (`messenger_pq_peer`, plan 7а):
+   *  asked once, read again on every event that can change it, by their hex key. */
+  peerViews = $state<Record<string, PqPeerView>>({});
+
+  peerView(peer: string | null | undefined): PqPeerView | null {
+    if (!peer) return null;
+    if (this.shouldAsk(`p:${peer}`)) void this.loadPeerView(peer);
+    return this.peerViews[peer] ?? null;
+  }
+
+  async loadPeerView(peer: string) {
+    const key = `p:${peer}`;
+    const epoch = this.epoch;
+    const read = (this.peerReads[peer] ?? 0) + 1;
+    this.peerReads[peer] = read;
+    this.asked.add(key);
+    try {
+      const view = await messengerApi.pq.peer(peer);
+      // Taken into the map of now (several reads run at once on `pq.state`), and only the newest read of this person,
+      // of this account: an answer that comes after a newer one, or after a reset, is dropped.
+      if (epoch !== this.epoch || this.peerReads[peer] !== read) return;
+      this.peerViews = { ...this.peerViews, [peer]: view };
+      this.failures.delete(key);
+    } catch {
+      if (epoch === this.epoch) this.failed(key);
+    }
+  }
+  /** The reads of each person, to keep the newest answer; `epoch` moves on a reset (another account). */
+  private peerReads: Record<string, number> = {};
+  private epoch = 0;
+
+  private reloadPeerView(peer: string) {
+    if (peer in this.peerViews) void this.loadPeerView(peer);
+  }
+
   async loadChatMark(peer: string) {
     this.asked.add(peer);
     try {
-      this.chatMarks = { ...this.chatMarks, [peer]: await messengerApi.pq.chatMark(peer) };
+      const mark = await messengerApi.pq.chatMark(peer);
+      this.chatMarks = { ...this.chatMarks, [peer]: mark };
       this.failures.delete(peer);
     } catch {
       this.failed(peer); /* no mark: none is drawn */
@@ -189,7 +225,8 @@ class PqStore {
     const key = `g:${id}`;
     this.asked.add(key);
     try {
-      this.groupMarks = { ...this.groupMarks, [id]: await messengerApi.pq.groupMark(id) };
+      const mark = await messengerApi.pq.groupMark(id);
+      this.groupMarks = { ...this.groupMarks, [id]: mark };
       this.failures.delete(key);
     } catch {
       this.failed(key);
@@ -212,9 +249,10 @@ class PqStore {
     this.retrying.clear();
     for (const peer of Object.keys(this.chatMarks)) void this.loadChatMark(peer);
     for (const id of Object.keys(this.groupMarks)) void this.loadGroupMark(id);
+    for (const peer of Object.keys(this.peerViews)) void this.loadPeerView(peer);
     // A mark that failed to load is asked afresh at its next open.
     for (const key of [...this.asked]) {
-      const known = key.startsWith('g:') ? key.slice(2) in this.groupMarks : key in this.chatMarks;
+      const known = key.startsWith('g:') ? key.slice(2) in this.groupMarks : key.startsWith('p:') ? key.slice(2) in this.peerViews : key in this.chatMarks;
       if (!known) this.asked.delete(key);
     }
   }
@@ -259,6 +297,7 @@ class PqStore {
           this.peerWords = { ...this.peerWords, [p.peer]: (this.peerWords[p.peer] ?? 0) + 1 };
           this.failures.delete(p.peer);
           void this.loadChatMark(p.peer);
+          this.reloadPeerView(p.peer);
         }
         break;
       case 'pq.key_changed':
@@ -267,10 +306,20 @@ class PqStore {
         if (typeof p.pubkey === 'string') {
           this.addChange(p.pubkey, { from_gen: Number(p.from_gen) || 0, to_gen: Number(p.to_gen) || 0, at: Number(p.at) || Math.floor(Date.now() / 1000) });
           if (p.pubkey in this.chatMarks) void this.loadChatMark(p.pubkey);
+          // The code is of the keys: a check made before the change is no longer the code of now.
+          this.reloadPeerView(p.pubkey);
         }
         break;
       case 'pq.peer_seal':
-        if (typeof p.peer === 'string') this.loadChatMark(p.peer);
+        if (typeof p.peer === 'string') {
+          this.loadChatMark(p.peer);
+          this.reloadPeerView(p.peer);
+        }
+        break;
+      case 'pq.verified':
+        // Checked or taken back here, a snapshot of another device of mine brought it, or their key was replaced quietly:
+        // what is on screen is read again; a person never asked is read when first shown.
+        if (typeof p.peer === 'string') this.reloadPeerView(p.peer);
         break;
       case 'group.pq': {
         const id = String(p.group_id ?? '');
@@ -294,6 +343,9 @@ class PqStore {
     this.postponedWait = null;
     this.keyChanges = {};
     this.chatMarks = {};
+    this.peerViews = {};
+    this.peerReads = {};
+    this.epoch++;
     this.groupMarks = {};
     this.groupApplies = {};
     this.peerWords = {};

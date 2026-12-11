@@ -220,8 +220,24 @@ pub mod code {
     /// (the escrow of the twelve words) may write the secret of this
     /// device over it.
     pub const YIELDS: &str = "pq_generation_yields";
+    /// A QR given for the check of the safety code of a pair is not the
+    /// code of now: another pair's, one of a key that changed since, or no
+    /// safety code at all (`MessengerRuntime::pq_verify`). Nothing was
+    /// written.
+    pub const CODE_MISMATCH: &str = "pq_code_mismatch";
+    /// There is no safety code to check: a protection key of the pair (the
+    /// person's, or the record of my account) is not here. Nothing was
+    /// written.
+    pub const NO_CODE: &str = "pq_no_code";
+    /// This device's protection is not ready (not `Ready`: no secret, a
+    /// record of my account it does not hold, or its own record not back
+    /// yet): my side of a safety code would be the record of my account as
+    /// the relays brought it, which whoever has my nsec can replace — the
+    /// code would vouch for their key. Confirm the device first. Nothing
+    /// was written.
+    pub const DEVICE_NOT_READY: &str = "pq_device_not_ready";
 
-    pub const ALL: [&str; 13] = [
+    pub const ALL: [&str; 16] = [
         NEEDS_CONFIRM,
         RELAYS_UNREACHABLE,
         OFF,
@@ -235,6 +251,9 @@ pub mod code {
         BACKUP_SECRET_FAILED,
         RELAY_SILENT,
         YIELDS,
+        CODE_MISMATCH,
+        NO_CODE,
+        DEVICE_NOT_READY,
     ];
 }
 

@@ -18,6 +18,7 @@
   import SocialLinks from '../contacts/SocialLinks.svelte';
   import { linkActions, openChat } from '../content/actions';
   import PeerChats from '../servers/PeerChats.svelte';
+  import PeerSecurity from '../pq/PeerSecurity.svelte';
   import ServerLabel from '../servers/ServerLabel.svelte';
   import type { ExternalUrl } from '../content/types';
   import { messengerStore } from '../store.svelte';
@@ -111,6 +112,7 @@
       {/if}
 
       {#if chat.peer_pubkey && !chat.bot}
+        <PeerSecurity peer={chat.peer_pubkey} name={chat.title} />
         <PeerChats pubkey={chat.peer_pubkey} current={chat.id} onopen={(id) => void openChat(id).catch(() => {})} />
       {/if}
 

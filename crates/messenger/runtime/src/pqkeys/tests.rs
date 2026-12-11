@@ -393,7 +393,12 @@ async fn peers_agree_on_one_of_two_keys_under_a_generation_in_either_order() {
     let (_d2, second) = offline().await;
     assert!(heard(&second, &of_other).await.is_empty());
     assert_eq!(second.pq_key_of(&who).await.unwrap(), Some((other.clone(), 1)));
-    assert!(heard(&second, &of_stands).await.is_empty(), "no «key changed» while the two devices settle");
+    // No «key changed» while the two devices settle; the page alone is
+    // told to read the safety code again, which is of the key of now
+    // (`pq.verified`, internal/pq-plan.md 7а).
+    let told = heard(&second, &of_stands).await;
+    let [Effect::Emit(ev)] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((ev.name.as_str(), &ev.payload), (crate::pqsafety::UI_EVENT_PQ_VERIFIED, &serde_json::json!({ "peer": who.as_hex() })));
     assert!(heard(&second, &of_other).await.is_empty(), "and the other one again changes nothing");
     for rt in [&first, &second] {
         assert_eq!(rt.pq_key_of(&who).await.unwrap(), Some((stands.clone(), 1)));
@@ -1875,6 +1880,7 @@ mod claim;
 mod enable;
 pub(crate) mod families;
 mod quorum;
+mod safety;
 mod session;
 mod vault;
 

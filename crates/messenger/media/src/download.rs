@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -54,26 +54,43 @@ pub trait BlobFetcher: Send + Sync {
         }
         Ok(out)
     }
+
+    /// Lets the connections kept for the requests before go: the next
+    /// account on the device opens its own.
+    fn forget_connections(&self) {}
 }
 
 /// The servers of an attachment are the sender's word: they are asked
 /// only over https and on the open internet, redirects included
 /// (`messenger_http::public_builder`).
+///
+/// Its connections serve the chunks that follow ([`messenger_http::Kept`]):
+/// a TCP and TLS connection of its own for each chunk cost two round trips
+/// and started the speed from nothing again every chunk, which a phone's
+/// long round trips paid most. The fetcher keeps its own: the media service
+/// of one account, one set of connections: the runtime lets them go when
+/// another account begins (`MediaService::forget_connections`).
 pub struct HttpFetcher {
-    http: reqwest::Client,
+    kept: messenger_http::Kept,
     /// Off only for the tests of a server on this machine.
     public_only: bool,
 }
 
 /// Redirects one chunk may follow.
 const MAX_REDIRECTS: usize = 10;
+/// The time to connect, and to read a whole chunk.
+const CONNECT: Duration = Duration::from_secs(10);
+const TOTAL: Duration = Duration::from_secs(600);
 
 impl HttpFetcher {
     pub fn new() -> Result<Self> {
-        let http = messenger_http::public_builder(Duration::from_secs(10), Duration::from_secs(600), MAX_REDIRECTS)?
-            .build()
-            .map_err(|e| MessengerError::Transport(e.to_string()))?;
-        Ok(Self { http, public_only: true })
+        Ok(Self { kept: messenger_http::Kept::public(MAX_REDIRECTS), public_only: true })
+    }
+
+    /// A fetcher that reaches a server on this machine over plain http
+    /// (tests and tools): the rules of the project's servers.
+    pub fn inside() -> Self {
+        Self { kept: messenger_http::Kept::own(), public_only: false }
     }
 }
 
@@ -96,6 +113,10 @@ impl BlobFetcher for HttpFetcher {
             .await
             .map_err(|e| MessengerError::Transport(format!("err.network: {e}")))?
     }
+
+    fn forget_connections(&self) {
+        self.kept.forget();
+    }
 }
 
 impl HttpFetcher {
@@ -105,7 +126,10 @@ impl HttpFetcher {
         if self.public_only {
             messenger_http::Target::parse(url)?;
         }
-        let mut resp = self.http.get(url).send().await.map_err(network)?;
+        // Asked at every attempt: one made again because the way to the
+        // host changed takes a client of the new way.
+        let http = self.kept.client(&crate::backend::host_of(url), CONNECT, TOTAL, "")?;
+        let mut resp = http.get(url).send().await.map_err(network)?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(None);
@@ -228,13 +252,42 @@ async fn have(part: &Path, c: &ChunkRef) -> bool {
     .unwrap_or(false)
 }
 
-async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &[String], c: &ChunkRef, got: &AtomicU64) -> Result<Vec<u8>> {
+/// The servers of one download, and those of them that did not answer a
+/// chunk (two tries, no answer): the chunks after it ask the others first
+/// and that one last, instead of each waiting out its timeout again (ten
+/// seconds a try to connect). One that answers again is asked first again.
+struct Servers<'a> {
+    list: &'a [String],
+    silent: Vec<AtomicBool>,
+}
+
+impl<'a> Servers<'a> {
+    fn new(list: &'a [String]) -> Self {
+        Self { list, silent: list.iter().map(|_| AtomicBool::new(false)).collect() }
+    }
+
+    /// The order for the next chunk: those that answer, as the sender
+    /// listed them, then those that did not.
+    fn order(&self) -> Vec<usize> {
+        let silent = |i: &usize| self.silent[*i].load(Ordering::Relaxed);
+        let all = 0..self.list.len();
+        all.clone().filter(|i| !silent(i)).chain(all.filter(silent)).collect()
+    }
+}
+
+async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &Servers<'_>, c: &ChunkRef, got: &AtomicU64) -> Result<Vec<u8>> {
     let mut last = MessengerError::Transport("err.not_found".into());
-    for server in servers {
-        let url = MediaDescriptor::chunk_url(server, &c.sha256);
+    for k in servers.order() {
+        let url = MediaDescriptor::chunk_url(&servers.list[k], &c.sha256);
+        let mut answered = false;
         // Two tries per server: a hiccup should not send us to a mirror.
         for _ in 0..2 {
-            match fetcher.fetch_counted(&url, c.size, got).await {
+            let fetched = fetcher.fetch_counted(&url, c.size, got).await;
+            if fetched.is_ok() {
+                answered = true;
+                servers.silent[k].store(false, Ordering::Relaxed);
+            }
+            match fetched {
                 Ok(Some(bytes)) => {
                     let want = c.clone();
                     let (ok, bytes) = blocking(move || (bytes.len() as u64 == want.size && sha256_hex(&bytes) == want.sha256, bytes)).await?;
@@ -250,6 +303,9 @@ async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &[String], c: &ChunkRef
                 }
                 Err(e) => last = e,
             }
+        }
+        if !answered {
+            servers.silent[k].store(true, Ordering::Relaxed);
         }
     }
     got.store(0, Ordering::Relaxed);
@@ -372,7 +428,7 @@ pub async fn will_check(cache_dir: &Path, d: &MediaDescriptor, live: &crate::pro
     !to_check(&tmp_dir(cache_dir, d), d, live).await.is_empty()
 }
 
-async fn fetch_and_join(
+pub(crate) async fn fetch_and_join(
     fetcher: &dyn BlobFetcher,
     d: &MediaDescriptor,
     servers: &[String],
@@ -413,7 +469,8 @@ async fn fetch_and_join(
     let missing: Vec<usize> = (0..d.chunks.len()).filter(|i| !ctx.live.is_done(*i)).collect();
     let next = AtomicUsize::new(0);
     let failed = watch::channel(false).0;
-    let workers = (0..ctx.workers.max(1)).map(|_| fetch_worker(fetcher, d, servers, tmp, ctx, &missing, &next, &failed, on_chunk));
+    let servers = Servers::new(servers);
+    let workers = (0..ctx.workers.max(1)).map(|_| fetch_worker(fetcher, d, &servers, tmp, ctx, &missing, &next, &failed, on_chunk));
     // The first chunk that fails for good stops the others; a chunk on its
     // way to the disk is written whole first.
     for result in futures_util::future::join_all(workers).await {
@@ -467,7 +524,7 @@ async fn fetch_and_join(
 async fn fetch_worker(
     fetcher: &dyn BlobFetcher,
     d: &MediaDescriptor,
-    servers: &[String],
+    servers: &Servers<'_>,
     tmp: &Path,
     ctx: &TransferCtx,
     missing: &[usize],
@@ -523,7 +580,7 @@ mod tests {
         let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         Mock::given(method("GET")).and(path("/blob")).respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone())).mount(&server).await;
         Mock::given(method("GET")).and(path("/gone")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
-        let fetcher = HttpFetcher { http: crate::backend::http_client().unwrap(), public_only: false };
+        let fetcher = HttpFetcher::inside();
         let url = format!("{}/blob", server.uri());
 
         let got = AtomicU64::new(12_345);

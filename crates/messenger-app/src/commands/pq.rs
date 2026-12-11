@@ -14,7 +14,10 @@
 //! A refusal reaches the page as a word and nothing else
 //! (`messenger_runtime::pqaccount::code`): `pq_needs_confirm`,
 //! `pq_relays_unreachable`, `pq_off`, `pq_reset_unconfirmed`,
-//! `pq_unreadable`, `pq_backup_other_account`, `pq_backup_no_secret`; a
+//! `pq_unreadable`, `pq_backup_other_account`, `pq_backup_no_secret`,
+//! and of the check of the safety code of a pair (internal/pq-plan.md
+//! §7а: `messenger_pq_peer`, `_verify`, `_unverify`) `pq_code_mismatch`,
+//! `pq_no_code`, `pq_device_not_ready`; a
 //! reset the store of secrets refused while a replaced key of the vault
 //! waits for the earlier PIN, `pq_reset_store_pin` ([`reset_refusal`]);
 //! a key backup under a wrong password or a string that is no backup,
@@ -23,7 +26,7 @@
 
 use messenger_core::MessengerError;
 use messenger_runtime::pqaccount::{self, PqAdopted, PqEnabled, PqMark, PqStatus};
-use messenger_runtime::{PqKeyChange, PqState};
+use messenger_runtime::{PqKeyChange, PqPeer, PqPeerKey, PqState, PqWay};
 use messenger_runtime::Identity;
 use serde::Serialize;
 use veydan_core::{AppError, CmdResult, Core};
@@ -164,6 +167,90 @@ pub async fn messenger_pq_key_changes(peer: String, messenger: tauri::State<'_, 
     let peer = super::parse_pubkey(&peer)?;
     let changes = messenger.runtime()?.pq_key_changes(&peer).await.map_err(map_err)?;
     Ok(changes.into_iter().map(PqKeyChangeView::from).collect())
+}
+
+/// The protection of the conversation with a person, for the block
+/// «Шифрование» of their panel and card (internal/pq-plan.md §7а;
+/// internal/messenger-wire.md §3, «Код безопасности»).
+#[derive(Serialize)]
+pub struct PqPeerView {
+    /// `hybrid`, `classical_no_key`, `classical_last`, `classical_device`.
+    pub way: PqWay,
+    /// `{generation, mark, first_seen_at, confirmed_at}`, `mark` the hex
+    /// SHA-256 of their ML-KEM key; null without a key of the person.
+    pub key: Option<PqPeerKey>,
+    /// As `messenger_pq_key_changes` gives them, oldest first.
+    pub changes: Vec<PqKeyChangeView>,
+    /// Twelve groups of five digits; null without both keys, and on a
+    /// device whose protection is not ready.
+    pub code: Option<Vec<String>>,
+    /// The mark of that code (hex SHA-256 of its `d`): sent back as
+    /// `shown` with «the codes match», so the word is on the code read.
+    pub code_mark: Option<String>,
+    /// The QR of the code, an SVG; null when there is no code.
+    pub qr: Option<String>,
+    /// When the codes were said to match, while the code is the one
+    /// checked; null otherwise.
+    pub verified_at: Option<i64>,
+    /// A check stands whose code is no longer the code of now.
+    pub verified_lost: bool,
+}
+
+impl From<PqPeer> for PqPeerView {
+    fn from(p: PqPeer) -> Self {
+        Self {
+            way: p.way,
+            key: p.key,
+            changes: p.changes.into_iter().map(PqKeyChangeView::from).collect(),
+            code: p.code,
+            code_mark: p.code_mark,
+            qr: p.qr,
+            verified_at: p.verified_at,
+            verified_lost: p.verified_lost,
+        }
+    }
+}
+
+/// The protection of the conversation with `peer` (64 hex): the way of the
+/// messages, their key as taken here and its changes, the safety code of
+/// the pair and my check of it (`MessengerRuntime::pq_peer`). A change of
+/// the check comes as `pq.verified {peer}`; of their key as
+/// `pq.key_changed`.
+#[tauri::command]
+pub async fn messenger_pq_peer(peer: String, messenger: tauri::State<'_, MessengerState>) -> CmdResult<PqPeerView> {
+    let peer = super::parse_pubkey(&peer)?;
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { messenger.runtime()?.pq_peer(&peer).await.map(PqPeerView::from).map_err(map_err) }).await
+}
+
+/// The codes of the pair match: by the scanned QR of the person's screen
+/// (`qr`, the text it carries), or, without it, on the word of the person
+/// who compared the digits shown — `shown`, the `code_mark` of the view
+/// they read. Kept, sent to my other devices with the snapshot of my
+/// relations, told as `pq.verified {peer}`. Refused as a word, nothing
+/// written: `pq_device_not_ready` (this device is not ready),
+/// `pq_no_code` (a key of the pair is missing), `pq_code_mismatch` (the
+/// QR is not the code of now or no safety code at all; the word is on a
+/// mark that is not the code of now, or on none).
+#[tauri::command]
+pub async fn messenger_pq_verify(
+    peer: String,
+    qr: Option<String>,
+    shown: Option<String>,
+    messenger: tauri::State<'_, MessengerState>,
+) -> CmdResult<()> {
+    let peer = super::parse_pubkey(&peer)?;
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { messenger.runtime()?.pq_verify(&peer, qr.as_deref(), shown.as_deref()).await.map_err(refusal) }).await
+}
+
+/// The check of the code with `peer` taken back, on every device of mine;
+/// `pq.verified {peer}`.
+#[tauri::command]
+pub async fn messenger_pq_unverify(peer: String, messenger: tauri::State<'_, MessengerState>) -> CmdResult<()> {
+    let peer = super::parse_pubkey(&peer)?;
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { messenger.runtime()?.pq_unverify(&peer).await.map_err(refusal) }).await
 }
 
 /// Turns the protection on for the account, on the word of the person:

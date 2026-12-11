@@ -144,6 +144,8 @@
   const pqApplies = $derived(isGroup ? pqGroup?.kind !== 'public' && pqStore.groupApplies[pqGroupId] !== false : true);
   /** The chat carries the mark: a message sealed without the layer in it is the one a quiet sign is for. */
   const pqMarked = $derived(!!pqMark?.shown && pqApplies);
+  /** The safety code of the person is checked and still the code of now: the tooltip of the mark says so (plan 7а). */
+  const pqVerified = $derived(!isGroup && !chat.bot && !!chat.peer_pubkey && chat.peer_pubkey !== messengerStore.identity?.pubkey && !!pqStore.peerView(chat.peer_pubkey)?.verified_at);
   let atBottom = $state(true);
   /** New messages from the others that came while the reader was up the conversation. */
   let unseen = $state(0);
@@ -1481,7 +1483,7 @@
     {#snippet identity()}
       <Avatar url={chat.picture} label={chat.title} seed={chat.peer_pubkey ?? chat.id} size={40} online={presence === 'online'} />
       <div class="who">
-        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}<PqMark mark={pqMark} applies={pqApplies} group={isGroup} />{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
+        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}<PqMark mark={pqMark} applies={pqApplies} group={isGroup} verified={pqVerified} />{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
         <div class="sub">
                     {#if chat.server_id && phone}<ServerLabel server={chat.server_id} size="icon" info />{/if}
           <span class="sub-text">{#if !sessionActive}{$t('msg_chat_locked')}

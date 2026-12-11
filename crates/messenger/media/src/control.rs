@@ -25,14 +25,36 @@ pub fn pauses(word: u8) -> bool {
     word == PAUSE || word == INTERRUPT
 }
 
-/// Chunks of one transfer in flight at once. A phone has less to spare.
-pub const WORKERS: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 2 } else { 4 };
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// Chunks of one transfer in flight at once, at most: on a phone too. Two
+/// there (before 5.3.0) left its line idle for most of a chunk: a phone's
+/// round trips are the longest, and a chunk is a request of its own.
+pub const WORKERS: usize = 4;
+/// On a phone, chunks this big or bigger go two at a time (`workers_for`).
+const PHONE_BIG_CHUNK: u64 = 16 << 20;
 /// Chunk requests of all transfers together, so several big files never
 /// open more than this many at once.
-pub const CHUNK_SLOTS: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 3 } else { 6 };
+pub const CHUNK_SLOTS: usize = if PHONE { 5 } else { 6 };
 /// Chunk slots large transfers never take: a photo sent beside a gigabyte
 /// starts at once instead of waiting for its chunks.
-pub const SMALL_RESERVED: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 1 } else { 2 };
+pub const SMALL_RESERVED: usize = if PHONE { 1 } else { 2 };
+
+/// Chunks of a transfer of `chunk_size` in flight at once: [`WORKERS`],
+/// but on a phone two when a chunk is of 16 MiB or more (a file over a
+/// gigabyte, `chunk_size_for`), so that what waits in its memory stays as
+/// much as four chunks of 8 MiB.
+pub fn workers_for(chunk_size: u64) -> usize {
+    workers_on(PHONE, chunk_size)
+}
+
+fn workers_on(phone: bool, chunk_size: u64) -> usize {
+    if phone && chunk_size >= PHONE_BIG_CHUNK {
+        2
+    } else {
+        WORKERS
+    }
+}
 
 /// Run, pause or cancel, and "retry now", of one transfer.
 #[derive(Clone)]
@@ -178,6 +200,22 @@ impl TransferCtx {
 mod tests {
     use super::*;
     use std::future::Future;
+
+    /// A phone takes four chunks at once as a computer does, two of 16 MiB
+    /// and more; a large transfer leaves a slot to small ones on both.
+    #[test]
+    fn a_phone_takes_four_chunks_at_once_and_two_of_the_biggest() {
+        const MIB: u64 = 1 << 20;
+        for chunk in [4 * MIB, 8 * MIB] {
+            assert_eq!(workers_on(true, chunk), 4, "{chunk}");
+            assert_eq!(workers_on(false, chunk), 4, "{chunk}");
+        }
+        for chunk in [16 * MIB, 64 * MIB] {
+            assert_eq!(workers_on(true, chunk), 2, "{chunk}");
+            assert_eq!(workers_on(false, chunk), 4, "{chunk}");
+        }
+        const { assert!(CHUNK_SLOTS - SMALL_RESERVED >= WORKERS) };
+    }
 
     /// Whether `f` is not done when polled now. A stop or a wake that is
     /// there resolves on the first poll, so pending at once is the check,

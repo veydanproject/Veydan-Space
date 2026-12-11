@@ -760,6 +760,35 @@ export interface PqKeyChange {
   at: number;
 }
 
+/**
+ * What this device knows of the protection of the conversation with a person (`messenger_pq_peer`,
+ * internal/pq-plan.md 7а): the way the messages go, the protection key of the person as it was taken, and the
+ * safety code of the pair with its check. Times in seconds.
+ */
+export interface PqPeerView {
+  /** `hybrid`: ML-KEM-768 with secp256k1; `classical_no_key`: the person has no protection key; `classical_last`: their newest message came without it. */
+  way: 'hybrid' | 'classical_no_key' | 'classical_last' | 'classical_device';
+  /** None without a key of the person. */
+  key?: {
+    generation: number;
+    /** hex SHA-256 of the ML-KEM-768 public key. */
+    mark: string;
+    first_seen_at: number;
+    confirmed_at: number;
+  } | null;
+  changes: PqKeyChange[];
+  /** The safety code of the pair, 12 groups of 5 digits, the same on both devices; none without both keys. */
+  code?: string[] | null;
+  /** The mark of that code: sent back with «the codes match», so that the check is of the code the person read. */
+  code_mark?: string | null;
+  /** The QR of the code, an SVG. */
+  qr?: string | null;
+  /** When the person said the codes match, while the code is still the one checked. */
+  verified_at?: number | null;
+  /** A code checked before no longer stands: a key changed since. */
+  verified_lost?: boolean;
+}
+
 /** The answer of `messenger_pq_take_backup`: `installed`, or why the record of the account refused the secret. */
 export interface PqTaken {
   pq: string;
@@ -1731,7 +1760,11 @@ const mockPqStatus: PqStatus = {
   backup_generation: 1, backup_predates: false, escrow_generation: null, escrow_predates: false,
   escrow_withheld: null, pending: 0, opened_earlier: 0,
 };
-const pqPreview = () => ((globalThis as { __pq?: { keyChanges?: PqKeyChange[]; status?: Partial<PqStatus>; chat?: PqMark; group?: PqMark; cloud?: boolean; cloudKept?: boolean; cloudDown?: boolean; sendError?: string; takeError?: string; takeAnswer?: string; resetError?: string } }).__pq ?? {});
+const pqPreview = () => ((globalThis as { __pq?: { keyChanges?: PqKeyChange[]; status?: Partial<PqStatus>; chat?: PqMark; group?: PqMark; peer?: Partial<PqPeerView>; cloud?: boolean; cloudKept?: boolean; cloudDown?: boolean; sendError?: string; takeError?: string; takeAnswer?: string; resetError?: string } }).__pq ?? {});
+/** The demo's check of the safety code, by peer: what `messenger_pq_verify` said, until `_unverify`. */
+const mockPqVerified = new Map<string, number>();
+const MOCK_SAFETY_MARK = 'c0de'.repeat(16);
+const MOCK_SAFETY_CODE = ['30218', '77460', '05193', '62847', '18305', '94621', '40778', '21956', '83014', '56290', '07431', '69852'];
 // The preview plays the events too: `window.__demoEmit('pq.peer_word', { peer, key: true })`.
 if (demo) (globalThis as { __demoEmit?: (name: string, payload: unknown) => void }).__demoEmit = (name, payload) => demoEmit(name, payload);
 
@@ -2211,6 +2244,32 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   messenger_pq_chat_mark: () => pqPreview().chat ?? { protected: true, shown: true },
   messenger_pq_group_mark: () => pqPreview().group ?? { protected: true, shown: true },
   messenger_pq_key_changes: () => pqPreview().keyChanges ?? [],
+  messenger_pq_peer: (a): PqPeerView => {
+    const day = 86400;
+    const now = Math.floor(Date.now() / 1000);
+    const verified = mockPqVerified.get(String(a?.peer));
+    return {
+      way: 'hybrid',
+      key: { generation: 1, mark: '9f3c2a7b51e04d68a2c1f7e9b3d5a8c0e6f1b2d4a7c9e0f3b5d8a1c4e7f0b2d6', first_seen_at: now - 6 * day, confirmed_at: now - 600 },
+      changes: pqPreview().keyChanges ?? [],
+      code: MOCK_SAFETY_CODE,
+      code_mark: MOCK_SAFETY_MARK,
+      qr: devMocks.messenger_group_link_qr() as string,
+      verified_at: verified ?? null,
+      verified_lost: false,
+      ...pqPreview().peer,
+    };
+  },
+  messenger_pq_verify: (a) => {
+    // As the app refuses: `{ code: 'other', message: <word> }`.
+    if (a?.qr !== undefined && a.qr !== null && !String(a.qr).startsWith('veydan:safety:1:')) throw { code: 'other', message: 'pq_code_mismatch' };
+    // The word is on the code shown, and only on it.
+    if ((a?.qr === undefined || a.qr === null) && a?.shown !== MOCK_SAFETY_MARK) throw { code: 'other', message: 'pq_code_mismatch' };
+    mockPqVerified.set(String(a?.peer), Math.floor(Date.now() / 1000));
+  },
+  messenger_pq_unverify: (a) => {
+    mockPqVerified.delete(String(a?.peer));
+  },
   messenger_pq_take_backup: () => {
     const p = pqPreview();
     if (p.takeError) throw { code: 'other', message: p.takeError };
@@ -2686,6 +2745,14 @@ export const messengerApi = {
     groupMark: (groupId: string) => invoke<PqMark>('messenger_pq_group_mark', { groupId }),
     /** The changes of the protection key of `peer`, oldest first. */
     keyChanges: (peer: string) => invoke<PqKeyChange[]>('messenger_pq_key_changes', { peer }),
+    /** The protection of the conversation with `peer`: the way, their key, the safety code and its check (7а). */
+    peer: (peer: string) => invoke<PqPeerView>('messenger_pq_peer', { peer }),
+    /** The codes match: by the scanned QR of the person (`qr`), or the person's word on the code shown (`shown`, its
+     *  `code_mark`). Refused as `pq_code_mismatch` (another code, or a key came while they compared),
+     *  `pq_no_code`, `pq_device_not_ready`. */
+    verify: (peer: string, qr: string | null, shown: string | null) => invoke<void>('messenger_pq_verify', { peer, qr, shown }),
+    /** The check taken back. */
+    unverify: (peer: string) => invoke<void>('messenger_pq_unverify', { peer }),
     /** The secret of the account from the backup line, on a device that has the account. */
     takeBackup: (secret: string, password: string) => invoke<PqTaken>('messenger_pq_take_backup', { secret, password }),
     /** The secret of the account from the 12 words, on a device that has the account (module Cloud). */

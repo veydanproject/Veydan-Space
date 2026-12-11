@@ -139,6 +139,9 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_pq_chat_mark", r2(crate::commands::pq::messenger_pq_chat_mark)));
     v.push(("messenger_pq_group_mark", r2(crate::commands::pq::messenger_pq_group_mark)));
     v.push(("messenger_pq_key_changes", r2(crate::commands::pq::messenger_pq_key_changes)));
+    v.push(("messenger_pq_peer", r2(crate::commands::pq::messenger_pq_peer)));
+    v.push(("messenger_pq_verify", r4(crate::commands::pq::messenger_pq_verify)));
+    v.push(("messenger_pq_unverify", r2(crate::commands::pq::messenger_pq_unverify)));
     v.push(("messenger_relays_list", r1(crate::commands::messenger_relays_list)));
     v.push(("messenger_relays_add", r3(crate::commands::messenger_relays_add)));
     v.push(("messenger_profile_get", r2(crate::commands::messenger_profile_get)));

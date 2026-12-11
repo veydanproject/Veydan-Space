@@ -169,8 +169,29 @@ fn check_content_type(ct: &str) -> BackendResult<()> {
     }
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client> {
-    messenger_http::client(Duration::from_secs(10), Duration::from_secs(600))
+/// The time to connect, and for a whole request.
+const CONNECT: Duration = Duration::from_secs(10);
+const TOTAL: Duration = Duration::from_secs(600);
+
+/// A request to `url` by the client kept for its host and for `whose`,
+/// who signs it ([`messenger_http::Kept`]): the chunks of an upload go one
+/// after another over the same connections, not a TCP and TLS handshake
+/// each. The client is asked at every attempt: one made again because the
+/// way to the host changed takes a client of the new way. The outer error:
+/// the way kept changing, or no client; the inner one is the request's.
+async fn send_kept(
+    url: &str,
+    whose: &str,
+    request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> BackendResult<std::result::Result<reqwest::Response, reqwest::Error>> {
+    let host = host_of(url);
+    let attempt = || async {
+        let client = messenger_http::Kept::global()
+            .client(&host, CONNECT, TOTAL, whose)
+            .map_err(|e| BackendError { status: None, message: e.to_string() })?;
+        Ok(request(&client).send().await)
+    };
+    messenger_http::following_route(&host, attempt).await.map_err(route_changed)?
 }
 
 /// The host of a URL, for [`messenger_http::following_route`].
@@ -270,7 +291,6 @@ impl std::fmt::Debug for S3Config {
 
 pub struct S3Backend {
     cfg: S3Config,
-    http: reqwest::Client,
 }
 
 impl S3Backend {
@@ -284,7 +304,7 @@ impl S3Backend {
         if !ok_bucket {
             return Err(MessengerError::Invalid("s3 bucket name must be 3-63 chars of a-z, 0-9, '-', '.'".into()));
         }
-        Ok(Self { cfg: S3Config { endpoint, ..cfg }, http: http_client()? })
+        Ok(Self { cfg: S3Config { endpoint, ..cfg } })
     }
 
     fn host(&self) -> String {
@@ -330,9 +350,9 @@ impl S3Backend {
             format!("?{}", q.join("&"))
         };
         let url = format!("{}{}{}", self.cfg.endpoint, sigv4::uri_encode(path, true), qs);
-        let host = host_of(&url);
-        messenger_http::following_route(&host, || {
-            let mut req = self.http.request(method.clone(), &url);
+        // Kept for the key that signs the requests.
+        send_kept(&url, &self.cfg.access_key, |client| {
+            let mut req = client.request(method.clone(), &url);
             for (k, v) in &headers {
                 if k != "host" {
                     req = req.header(k, v);
@@ -341,10 +361,9 @@ impl S3Backend {
             if let Some(b) = &body {
                 req = b.attach(req);
             }
-            req.send()
+            req
         })
-        .await
-        .map_err(route_changed)?
+        .await?
         .map_err(from_reqwest)
     }
 
@@ -454,7 +473,8 @@ const DELETE_AUTH_SECS: i64 = 60;
 pub struct BlossomBackend {
     base: String,
     keys: Keys,
-    http: reqwest::Client,
+    /// Who signs its requests (hex): the connections are kept for them.
+    whose: String,
     /// The app key of a private server, sent as `?key=` on an upload: its
     /// gate lets in only those who have the server's card. Never logged.
     app_key: Option<String>,
@@ -466,7 +486,8 @@ impl BlossomBackend {
         if !(base.starts_with("https://") || base.starts_with("http://")) {
             return Err(MessengerError::Invalid("blossom url must be http(s)".into()));
         }
-        Ok(Self { base, keys, http: http_client()?, app_key: None })
+        let whose = keys.public_key().to_hex();
+        Ok(Self { base, keys, whose, app_key: None })
     }
 
     /// Uploads carry `key` (an empty one is none).
@@ -497,10 +518,7 @@ impl BlossomBackend {
     /// the status and up to 4 KB of the answer.
     pub async fn gate_info(&self) -> BackendResult<(u16, Vec<u8>)> {
         let url = format!("{}/.well-known/veydan-media", self.base);
-        let resp = messenger_http::following_route(&host_of(&url), || self.http.get(&url).send())
-            .await
-            .map_err(route_changed)?
-            .map_err(from_reqwest)?;
+        let resp = send_kept(&url, &self.whose, |c| c.get(&url)).await?.map_err(from_reqwest)?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await.map_err(from_reqwest)?;
         Ok((status, body.iter().take(4096).copied().collect()))
@@ -510,9 +528,8 @@ impl BlossomBackend {
     /// with its app key (communities-wire §9.1): the status it answered.
     pub async fn revoke_upload_keys(&self, app_key: &str, label: &str, pubkey: &str) -> BackendResult<u16> {
         let url = format!("{}/.well-known/veydan-media/revoke?label={label}&pubkey={pubkey}", self.base);
-        let resp = messenger_http::following_route(&host_of(&url), || self.http.post(&url).header("x-api-key", app_key).send())
-            .await
-            .map_err(route_changed)?
+        let resp = send_kept(&url, &self.whose, |c| c.post(&url).header("x-api-key", app_key))
+            .await?
             // The request carries the app key: the error is told without it.
             .map_err(|e| from_reqwest(e.without_url()))?;
         Ok(resp.status().as_u16())
@@ -553,17 +570,15 @@ impl BlossomBackend {
         check_content_type(content_type)?;
         let url = self.upload_url();
         let auth = self.auth_header("upload", &body.sha256)?;
-        let resp = messenger_http::following_route(&host_of(&url), || {
-            let req = self
-                .http
+        let resp = send_kept(&url, &self.whose, |c| {
+            let req = c
                 .put(&url)
                 .header("authorization", &auth)
                 .header("content-type", content_type)
                 .header("x-sha-256", &body.sha256);
-            body.attach(req).send()
+            body.attach(req)
         })
-        .await
-        .map_err(route_changed)?
+        .await?
         // The url carries the app key: the error is told without it.
         .map_err(|e| from_reqwest(e.without_url()))?;
         if resp.status().is_success() {
@@ -586,10 +601,7 @@ impl BlobBackend for BlossomBackend {
     /// the server answers as it serves the blob to everybody.
     async fn exists(&self, sha256: &str) -> BackendResult<bool> {
         let url = format!("{}/{}", self.base, sha256);
-        let head = messenger_http::following_route(&host_of(&url), || self.http.head(&url).send())
-            .await
-            .map_err(route_changed)?
-            .map_err(from_reqwest)?;
+        let head = send_kept(&url, &self.whose, |c| c.head(&url)).await?.map_err(from_reqwest)?;
         match head.status().as_u16() {
             200 => return Ok(true),
             404 => return Ok(false),
@@ -597,11 +609,7 @@ impl BlobBackend for BlossomBackend {
         }
         // A server that ignores the range sends the whole blob: only the
         // status is read, and the body is dropped unread.
-        let resp =
-            messenger_http::following_route(&host_of(&url), || self.http.get(&url).header("range", "bytes=0-0").send())
-                .await
-                .map_err(route_changed)?
-                .map_err(from_reqwest)?;
+        let resp = send_kept(&url, &self.whose, |c| c.get(&url).header("range", "bytes=0-0")).await?.map_err(from_reqwest)?;
         match resp.status().as_u16() {
             200 | 206 => Ok(true),
             404 => Ok(false),
@@ -633,12 +641,10 @@ impl BlobBackend for BlossomBackend {
     async fn delete(&self, sha256: &str) -> BackendResult<()> {
         let url = self.delete_url(sha256);
         let auth = self.auth_header("delete", sha256)?;
-        let resp =
-            messenger_http::following_route(&host_of(&url), || self.http.delete(&url).header("authorization", &auth).send())
-                .await
-                .map_err(route_changed)?
-                // The url may carry the app key: the error is told without it.
-                .map_err(|e| from_reqwest(e.without_url()))?;
+        let resp = send_kept(&url, &self.whose, |c| c.delete(&url).header("authorization", &auth))
+            .await?
+            // The url may carry the app key: the error is told without it.
+            .map_err(|e| from_reqwest(e.without_url()))?;
         deleted(resp).await
     }
 }

@@ -134,6 +134,9 @@ fn told(applied: &Applied, start: bool) -> Vec<Effect> {
             }),
         }));
     }
+    // A check of the safety code made or taken back on another device of
+    // mine: the page reads the protection of that person again.
+    out.extend(applied.pq_verified.iter().map(|peer| Effect::Emit(crate::pqsafety::verified_told(peer))));
     out.extend(welcomes_wanted(&applied.groups_wanted).into_iter().map(Effect::Send));
     out
 }

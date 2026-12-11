@@ -38,7 +38,7 @@ pub const KEPT_TABLES: [&str; 7] = [
 ];
 
 /// The tables of the account, emptied by `wipe`.
-pub const ACCOUNT_TABLES: [&str; 53] = [
+pub const ACCOUNT_TABLES: [&str; 54] = [
     "msg_events_raw",
     "msg_outbox",
     "msg_sync_cursors",
@@ -92,6 +92,7 @@ pub const ACCOUNT_TABLES: [&str; 53] = [
     "msg_pq_keys",
     "msg_pq_key_changes",
     "msg_pq_pending",
+    "msg_pq_verified",
 ];
 
 /// The areas of the settings of the account (`<area>.<name>`): what the

@@ -39,8 +39,8 @@ use crate::service::{ChannelService, Outcome};
 use crate::state::{ChannelState, Content, MAX_PICTURE_CHARS, SCOPE_EVERYONE};
 use crate::wire::{self, Links};
 use messenger_core::{MessengerError, PubKey, Result, TextFormat};
-use messenger_media::control::{Control, TransferCtx, CANCEL, PAUSE, WORKERS};
-use messenger_media::descriptor::{mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
+use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE};
+use messenger_media::descriptor::{chunk_size_for, mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
 use messenger_media::download::{self, DownloadOutcome};
 use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
 pub use messenger_media::prepare::Poster;
@@ -1029,8 +1029,14 @@ impl ChannelService {
             };
             // The type of the chunks as the account keeps its media now.
             let content_type = self.media_chunk_type();
+            // As many chunks at once as their size allows on this device
+            // (`workers_for`): those of a state kept, or those of the file.
+            let chunk_size = match &resume {
+                Some(state) => state.chunk_size,
+                None => chunk_size_for(tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0)),
+            };
             let params = UploadParams { path: &path, caption: row.caption.clone(), batch: row.batch.clone(), resume, chunk_size: None, content_type };
-            let ctx = TransferCtx { control: control.clone(), slots: self.chunk_slots.clone(), lane: None, workers: WORKERS, live: meter.live().clone() };
+            let ctx = TransferCtx { control: control.clone(), slots: self.chunk_slots.clone(), lane: None, workers: workers_for(chunk_size), live: meter.live().clone() };
             let outcome = upload::upload(backend, params, &ctx, &on_chunk).await;
             drop(tx);
             let _ = writer.await;
@@ -1170,7 +1176,7 @@ impl ChannelService {
         let mut retries = 0usize;
         loop {
             meter.status("running", None);
-            let ctx = TransferCtx { control: control.clone(), slots: self.chunk_slots.clone(), lane: None, workers: WORKERS, live: meter.live().clone() };
+            let ctx = TransferCtx { control: control.clone(), slots: self.chunk_slots.clone(), lane: None, workers: workers_for(d.chunk_size), live: meter.live().clone() };
             let outcome = download::download(fetcher, d, hosts, dir, &ctx, &|_, _| {}).await;
             meter.poll();
             match outcome {

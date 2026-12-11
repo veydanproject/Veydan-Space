@@ -4,16 +4,17 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readable } from 'svelte/store';
-import type { PqMark, PqStatus } from '../api';
+import type { PqMark, PqPeerView, PqStatus } from '../api';
 
 const status = vi.fn<() => Promise<PqStatus>>();
 const chatMark = vi.fn<(peer: string) => Promise<PqMark>>();
 const groupMark = vi.fn<(id: string) => Promise<PqMark>>();
 const hasCloud = vi.fn<() => Promise<boolean>>();
 const keyChanges = vi.fn<(peer: string) => Promise<{ from_gen: number; to_gen: number; at: number }[]>>();
+const peerView = vi.fn<(peer: string) => Promise<PqPeerView>>();
 const info = vi.fn();
 vi.mock('../api', () => ({
-  messengerApi: { pq: { status: () => status(), chatMark: (p: string) => chatMark(p), groupMark: (g: string) => groupMark(g), hasCloud: () => hasCloud(), keyChanges: (p: string) => keyChanges(p) } },
+  messengerApi: { pq: { status: () => status(), chatMark: (p: string) => chatMark(p), groupMark: (g: string) => groupMark(g), hasCloud: () => hasCloud(), keyChanges: (p: string) => keyChanges(p), peer: (p: string) => peerView(p) } },
 }));
 vi.mock('$lib/core/ui/toast.svelte', () => ({ toast: { info: (m: string) => info(m) } }));
 vi.mock('$lib/core/i18n', () => ({ t: readable((key: string, p?: Record<string, string>) => `${key}:${p?.n ?? ''}`) }));
@@ -24,6 +25,7 @@ const ready: PqStatus = {
   escrow_withheld: null, pending: 0, opened_earlier: 0,
 };
 const PEER = 'a'.repeat(64);
+const VIEW: PqPeerView = { way: 'hybrid', key: { generation: 1, mark: 'f'.repeat(64), first_seen_at: 1, confirmed_at: 2 }, changes: [], code: Array(12).fill('00000'), qr: null, verified_at: null, verified_lost: false };
 
 function memoryStorage() {
   const kept = new Map<string, string>();
@@ -41,12 +43,13 @@ async function fresh() {
 describe('pqStore', () => {
   beforeEach(() => {
     memoryStorage();
-    for (const m of [status, chatMark, groupMark, hasCloud, info, keyChanges]) m.mockReset();
+    for (const m of [status, chatMark, groupMark, hasCloud, info, keyChanges, peerView]) m.mockReset();
     keyChanges.mockResolvedValue([]);
     status.mockResolvedValue(ready);
     hasCloud.mockResolvedValue(false);
     chatMark.mockResolvedValue({ protected: true, shown: true });
     groupMark.mockResolvedValue({ protected: true, shown: true });
+    peerView.mockResolvedValue(VIEW);
   });
 
   it('shows the mandatory screen from the status, and never again once finished, also after a restart', async () => {
@@ -194,6 +197,81 @@ describe('pqStore', () => {
     // The key of a person with no chat open is not asked for.
     store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: 'c'.repeat(64), from_gen: 1, to_gen: 2, at: 1 } });
     expect(chatMark).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads the view of a person once, and again on their check, a key change, their word or seal and pq.state; a person never asked waits', async () => {
+    const store = await fresh();
+    store.peerView(PEER);
+    await vi.waitFor(() => expect(store.peerView(PEER)).not.toBeNull());
+    expect(peerView).toHaveBeenCalledTimes(1);
+    peerView.mockResolvedValue({ ...VIEW, verified_at: 10 });
+    store.handleEvent({ name: 'pq.verified', payload: { peer: PEER } });
+    await vi.waitFor(() => expect(store.peerView(PEER)?.verified_at).toBe(10));
+    expect(peerView).toHaveBeenCalledTimes(2);
+    peerView.mockResolvedValue({ ...VIEW, verified_at: 10, verified_lost: true });
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: PEER, from_gen: 1, to_gen: 2, at: 3 } });
+    await vi.waitFor(() => expect(store.peerView(PEER)?.verified_lost).toBe(true));
+    expect(peerView).toHaveBeenCalledTimes(3);
+    store.handleEvent({ name: 'pq.peer_seal', payload: { peer: PEER } });
+    await vi.waitFor(() => expect(peerView).toHaveBeenCalledTimes(4));
+    store.handleEvent({ name: 'pq.peer_word', payload: { peer: PEER, key: true } });
+    await vi.waitFor(() => expect(peerView).toHaveBeenCalledTimes(5));
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready' } });
+    await vi.waitFor(() => expect(peerView).toHaveBeenCalledTimes(6));
+    // A person never asked is read when first shown: no event reads them.
+    const other = 'c'.repeat(64);
+    store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: other, from_gen: 1, to_gen: 2, at: 3 } });
+    store.handleEvent({ name: 'pq.peer_seal', payload: { peer: other } });
+    store.handleEvent({ name: 'pq.verified', payload: { peer: other } });
+    expect(peerView).toHaveBeenCalledTimes(6);
+    // A reset forgets them all.
+    store.reset();
+    expect(store.peerViews).toEqual({});
+  });
+
+  it('keeps every person read at once on pq.state, the newest answer of each, and nothing that answers after a reset', async () => {
+    const store = await fresh();
+    const other = 'c'.repeat(64);
+    store.peerView(PEER);
+    store.peerView(other);
+    await vi.waitFor(() => expect(Object.keys(store.peerViews)).toHaveLength(2));
+    // Both read again at once, answers in the opposite order: both are kept.
+    const answers: Record<string, (v: PqPeerView) => void> = {};
+    peerView.mockImplementation((p: string) => new Promise((resolve) => (answers[p] = resolve)));
+    store.handleEvent({ name: 'pq.state', payload: { state: 'ready' } });
+    await vi.waitFor(() => expect(Object.keys(answers)).toHaveLength(2));
+    answers[other]({ ...VIEW, verified_lost: true });
+    answers[PEER]({ ...VIEW, verified_lost: true });
+    await vi.waitFor(() => expect(store.peerViews[PEER]?.verified_lost && store.peerViews[other]?.verified_lost).toBe(true));
+    // An older read that answers after a newer one is dropped.
+    const slow: ((v: PqPeerView) => void)[] = [];
+    peerView.mockImplementation(() => new Promise((resolve) => slow.push(resolve)));
+    void store.loadPeerView(PEER);
+    void store.loadPeerView(PEER);
+    await vi.waitFor(() => expect(slow).toHaveLength(2));
+    slow[1]({ ...VIEW, verified_at: 7 });
+    await vi.waitFor(() => expect(store.peerViews[PEER]?.verified_at).toBe(7));
+    slow[0]({ ...VIEW, verified_at: 1 });
+    await Promise.resolve();
+    expect(store.peerViews[PEER]?.verified_at).toBe(7);
+    // A read in flight at a reset writes nothing of the account before.
+    void store.loadPeerView(PEER);
+    await vi.waitFor(() => expect(slow).toHaveLength(3));
+    store.reset();
+    slow[2]({ ...VIEW, verified_at: 9 });
+    await Promise.resolve();
+    expect(store.peerViews).toEqual({});
+  });
+
+  it('a failed read of a person shows nothing and is asked again once at the next look', async () => {
+    const store = await fresh();
+    peerView.mockRejectedValueOnce(new Error('unknown command'));
+    expect(store.peerView(PEER)).toBeNull();
+    await vi.waitFor(() => expect(peerView).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    store.peerView(PEER);
+    await vi.waitFor(() => expect(store.peerView(PEER)).not.toBeNull());
+    expect(peerView).toHaveBeenCalledTimes(2);
   });
 
   it('asks again once, at the next open of the chat, for a mark that failed', async () => {

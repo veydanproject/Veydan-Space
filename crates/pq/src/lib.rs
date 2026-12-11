@@ -17,6 +17,8 @@
 //! - [`record`]: the content of the key record a person publishes.
 //! - [`device`]: the secret and its generation as a device stores them,
 //!   and the secrets of earlier generations it keeps to open with.
+//! - [`safety`]: the safety code of two people, compared outside the
+//!   network to know each protection key is the other's.
 //!
 //! A hybrid seal is to a person, that is to two public keys: the npub
 //! (secp256k1, as NIP-44 uses it) and the ML-KEM-768 key. Whoever opens it
@@ -38,6 +40,7 @@ pub mod envelope;
 mod hybrid;
 pub mod kem;
 pub mod record;
+pub mod safety;
 pub mod secret;
 pub mod wrap;
 
@@ -50,6 +53,7 @@ pub use secp256k1;
 pub use device::{EarlierSecrets, PqIdentity};
 pub use kem::{KemKeyError, KemPublicKey, KemSecret};
 pub use record::{KeyRecord, RecordError};
+pub use safety::SafetyCode;
 pub use secret::{AccountSecret, Label};
 
 /// A hybrid seal did not open. One value for every cause — a content that

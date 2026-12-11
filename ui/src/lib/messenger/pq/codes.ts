@@ -34,6 +34,11 @@ export const PQ_CODES = [
   // that `cloud_recovery_take_secret` answers for a confirming are worded here.
   'escrow_other_account',
   'escrow_no_secret',
+  // The check of a safety code (internal/pq-plan.md 7а): another code (or a key came while the person compared), no code
+  // (a key of the pair missing), a device not ready (my side of the code would be a record I do not hold).
+  'pq_code_mismatch',
+  'pq_no_code',
+  'pq_device_not_ready',
 ] as const;
 
 export type PqCode = (typeof PQ_CODES)[number];

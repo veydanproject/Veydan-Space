@@ -1,0 +1,65 @@
+{
+  "about": "Golden vectors of the safety code of veydan-pq, version 1 (internal/messenger-wire.md §3, «Код безопасности»; crates/pq/src/safety.rs). Three people: the protection keys are made from the secrets pqs_hex (AccountSecret::from_bytes, then kem); carol is bob with another protection key, as after a replaced key record. A side is pubkey ‖ SHA-256(kem key); the two sides ascending; d = SHA-512(\"veydan-pq-safety/1\\0\" ‖ low ‖ high); twelve groups: d[5i..5i+5] big-endian mod 100000, five digits; qr = \"veydan:safety:1:\" ‖ hex(d); mark = hex(SHA-256(d)). check-safety.py computes them a second time.",
+  "label": "veydan-pq-safety/1\\0",
+  "people": {
+    "alice": {
+      "pubkey_hex": "24653eac434488002cc06bbfb7f10fe18991e35f9fe4302dbea6d2353dc0ab1c",
+      "pqs_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "kem_key_b64": "b5q9UtY6HVpH2kW8Gts2OWZk1nC7aMG4vuQD4pkajgbEpqUTLWhQ+qImN4RRJ7VlQbtAgmed1kAs3wKiE3YBKlU9Ydhu+9ujTSYx5lEbWAQQSGuGcsXEeZR/DPKImjC6gZtMWPGPFWU+DzNIpmIV63U3AarHhIZEj+VBBUa14+ZLIqS56VSNuCV0fLpzZ5gtmdtqAvp93htxWkpX7UhEWukn8PyZdGqoXThay8fKG3wk0LSw9egKZkIlLXqPJJYuorARqiyRdLeoRTWcE8tVd7WAWuNPsNWhCfFmDnGkMOE54vMzS0RrCGeWR1xcLas2a7a0/8knazY4NpzMDBuRaEQnqIFfbrs3T8Ia0JGlFRxiQ6IABTWbZLRWctEHNpbFmDWqMkNsVUpVcbt+ytkMcuFYvmBQwPcijaCthLmxf6c9MbKWTDo/phUM0NRrY/dJuTsdJLUbNEslD8luU1CjC/q3S5Za0gWRr7llQhGDeJevKluhd+Y5tvBIwhhxM0UwuXpR3aDCfNsWuAtbyaM+OyhKTPifD3mOWBbABxHCyAECQbl2gqa6x0Gz1Zl08OHIJzVEEox1OXREPKcMotiuX6cZL3GKunRCj+pmxIWs8dHMQHyAiugLfgp37ipGLhgPcOMQ/wl/5QY2HBCdAE1281PGSOCRrHdgOYAC5aapDYx1/FdBTZSfJYFZLIu1KPgYi3u4LZwVW6uDdRARv5FA4/HEL8V4mbGEBQqUg5oL9fsfW+STzmetOcTDpOWoctaFlwzPYBCO1TxCMkfBzKJH7tole8KN9fY8ODelPJuymxBNHjgH46ZNH2XGdJmU7jMuSCoFzIqIg+OsyHRjXzRuXikgnNtdTKgp7dYVJskUDQoD+rie0zxFQYcYqFqrsqpLGba/2DIKsZBUAkuy2/KI2eU6Vny5b/SdWhi186JfaHxW7UloJ1oeWZAjWVof5axiLcpW0BgAQHRQ46KvMoyd3WqQWua4zHEMz3wpDSCZyCkYcxeFmnZVWxcMMDhLvOCN6Ktu+7KNcEdBY2dRD4s5q4U8tmCh9xqf2SCnCyRv1JYfTfoqvIdd7vO2RlCAK9MpimG2pLtHu+czMElW1dI+y2Ee5RpwlntkcodMDJczxfZ+D4wuMaF/U6U9cbOZpFWo3VystVk15IBUNUt44idvl0a9WdUCWKl/NiWcxKQG7JKiWit+stvBx2p7rTbPncERXJOWsmqH+Om36AlMd0HIOJGPCfgoHiqCsJNYJ6BJ/hFP7ISuh4k0l3CYu6irdtVngBA2gpQ5E/ld4oqPD0HEeoq0OOIn28Vq5LjMZcKArMSSQkrNgSSn99KClGLKrsgpz7BJP5IAw6FuU9LErWWDdvAfyKAwrMelKrSAVScMaROz9RCJnqMFdKIDuMwcIjcyhBmGjqEtEWohaOZoMYgcS0I3uhTDZihAiRJpdVkQQqEWTMd2LPc5qOWyi/ORjwEcsqAIu1eUXxI2e7RCdNl86EIaLwpA4jIzomEC3IqiAJvJKtipieCmzOYtmkJ9bjm0qDaMgHj37n3HLCmxvhnZqeXDsy6OpRyn/Aw8jqpX2HM="
+    },
+    "bob": {
+      "pubkey_hex": "cea8c5859201cae256ebc4a9cc71540316c53dc66ae43288fb8807c2fb8d58c1",
+      "pqs_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "kem_key_b64": "SLQv/PQ9ohIW06JJ6RII6Mw40nx/n4unT6sQCFDPkRRGIjZ0CvOAX8opSKcCkHHKkFmH98oi7vW9w5kUXKEF67K3fZRfE2EgESccdohlnhobyjF21CVBlDMO+IR4pbo2MzySnpm+SCSpjCZd+ROpflu1kzfN3Vuwr7IbJjTKmrpGQxXMS0FJnnU4ettsasJ0rZsqc6kjralSq3O/QUJfX1hDo3AztpmeBkG05NMo9NeAopcBVryavYOkRYQ8gfAHO5eiXQKIJxer4dGFoAydO0sJCmqZRpNZ45whHAOSlnDLfjhq7RpW1bYpGBmcOFle4zwwKIt6SheoR0Grg/ZdudZTGuKmMsWp1aeCEzBxXywEz0AhMbRxJtOKMnRmb6O1WqO9vgCtGgfH/nEvcDGpJ3HNIituJkoniIhu8xvOFNlfJnRRI4fP/jkWUSYmNlISSkupwnWDo5oL6JpO5DO0HFV6omfJj3NEi3UPMfVfJhlbDmOnyfOJzFYxZmug1xpA4lKy5HSrJoabUDgEkAJYNLeS93RWrMxiblZ+hFaNhHQScxNjCigu2+i3pumcVQcLIAtwBjlYgBIgnua/TkY5ePJuaJsdoCx7Z/yjXLcPk0i4wSsM24gJfHVHchCei0WjAOqxV9tsUnRXwGWrJbVx3Ia0G2FB2ssfkHw9EXTHSrAjErw31lEBptHMGUVo3qJuEvJxZeAB2AiH+wA1v7xfZ/Q41UiIMLaTWTF09ES6FwJNDioG3yB/tguXQIhNikybkQAx1QFC2ycHv8uqK0tI78BjX+A3qodlgUaiX/eGEWATzuIZxDjDGeCHYyo2heNK0MUQetp0uFUHJHpzXMEb+1CCPWuZSOwYFTLMuPGlATg9mIAvjyR4GGFbUSAoz1YYIHNUK8DG8bk8NoAyvZNXtqulAoyoDsqoGXVHa+BniMgBedI9FnNyRsxXQ6l+zYu8eMK07pFzbXeoZbAS5aeWpKMIUtlqhiJJWhvFYiGki0bPE7OEtnGg3FG13Ao8rRhNKQQOqPO77YKa2eWmMTt9lIMrJTUdEjlH/fKKkQh3qVh6XaKTAhq+fViL3tkctRJjJwGK5mFR5hZEYKgA/PMPHHp7fEfBBKQmWglZi8JPwKGWhyNAAytBs7ijWLe3l/lSpRyABAYQIxl/dGwmrSx2A6UEtyxD/1O0A/NTkARsgMQfTTUt//QMvepV2pZuTRsplmMvaXOMPtBWzKgK9WyJNTN3t7URxPt91KZbKszKrQo6bmoYPYN7v+QcauwUrBl9RzVyj2OU7TjN4qfPY7x1+VsQH6kohOyFb2FoiFVOT4ubO0U4K6FSMqRs6mUOH9CaEhBg2SEuGIGoVNuiW+MIjNguNPKBI3GXLvdyJuoK/3w6aSIoaKwxX1K8JFyb3BBSzAuWv3pHWlelvAIzRCl0NvSv9nxx9ryhI0a99jcDbAgwrgCgBvcaAfhBP+B0bDQScgNTaOy8rashNDypG9lLWxprR2EY2dCquztQy/mKDCq1A5awKpqHiLRFdsB7pFlRCntsiJvAAU8RSB+FK47AgkSHQzJsrfrpdzhtYC8SVSc="
+    },
+    "carol": {
+      "pubkey_hex": "cea8c5859201cae256ebc4a9cc71540316c53dc66ae43288fb8807c2fb8d58c1",
+      "pqs_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "kem_key_b64": "QgMAg1dgUIynd5XLbwZCjwCQdJGFRLLGSOcH5IedTJFdLxhX+fCWLOKIrbuUbcmgcujEqpQz7Glh7oV3qXuFimqVooZFMcl7+4dSJfMCKcljkQeFhoiuSwQbLcEIdruvUgxNTnqAzAICsPQDGSF0sXt5V9EvIOgBcRCSEchS4/oKcjmWKqRL26mN3EOZx3SM3TB2RTJAz0Mw/Txn62xVXrIo8PSHqLc11bU4dcibBDWIV/yAwrRAzvAn/BAEqzYb6JqK2ySI40lDfisAjsu8YyolLlg1onljyzNOx4m2HRhxGKSzDEwaDxgGGudFdQwCz3LMz+BUL4FYnfNVFsi5cOyTD1u2gYbBGTZL91mxxngpisSUaMVUDDBBbqvCi/oEV1GEbBcs4RQoMALC5Vpd2OxMSICeAdoklbMfIixWgwQtM4UqMgo9lPXLlWF5xJkPXzh8R8N/NQGuvwq+vQdVMtcDfjqwbFZjxxG5O0UxEiKuJ8NFGsipiVRze9JMnGeg0Am90Tu5vAJDmpknjKwPz4kLlbSAA0UzLywtXbbNxPDIrvmPxpswmJSh5xgD1EMB72qOOFCN0CSn1qasbbRdJVKQHTdxTHZoSdNwA0oaAENzg2a0W2WwvYIzxekMpsK96TyKmuGwa6Up16hOE0YPxYU6iuMacLiZ6SXIYioI2yIdFIEtL/iZlloxE7LHiiyz4LW8BYsZQLqEq0SMHFGBYryNohghsFNjxAlqEqMe/PhdkdAlWjWtSJtiiHOqD/V7Kaye8UZbcKV6KwoAYoIzL9vFk5mWgSHBwVA6l5KEx4NTu5ejalghGAPOmvKLtMmZvOKbw7iYKiKNTLCpyeSmRhB2vyLH8UpNIap5NyMP4cGcSdggRXPFT+QYx5GCkISWwNYzsykoyGilpYpoZOcuH2NUq+xwcDhv/LwpKUMB4DqWJ8YFqSwe53SUXPpZpDGSkVmlN6lxbXUv4rjE5DBmVNc/VfN+E1woL0ENQ7AvuKCpx0wa5qPHfVULgcuE5WYq7vwODYuZzPouYPjFwyml3kqwkagIxkNkIeQWoywVd3YaVXqKJlsWrTNhgTcWqhjE9ucewTNLBFNNdBdP/eXHItcNDfkweJw1Q/aR1GXGQaEkXEpp7NY3GLcqHisrGMVWF9xYOCsr2pWAgLi2bMZP0HumVStZyvtrbRWCKeaKflK6TRsepJGk1lTIj0o3cvipyrSYO4UIY0csojKrkCOc6SbFRSiy9QofbJCcnCgSbozP3xKd0KQbfMAjl+u4S0m4TniVTLYUUZlz9rWsf8XOzEYGy8K/9BQLzPJgfNcLVAS7VMuD6HCXZPYJRRNon6pCh0JSZsB87JMcoVRsajV8r4CFjpplBkaAz8Fal8dXGuIfXvGOMaVeBGu2zWqPe1McD6B9cgMWmeKXKBGq/UQ5a6gDNteV7TAOt4IV2Ji3/RUL1Ro1VgUPGyAuKjeKIsq0paRPszdoleWbbIpYY+Su8UZ79Bo6A9QPfFyLG9Rq67kDvEMMaGpHDoQ2Pwe8VqqYkhylIHQdO1XfUjma8jAuhCwHKAwMYk3MIBYiJWZbHrw="
+    }
+  },
+  "pairs": [
+    {
+      "a": "alice",
+      "b": "bob",
+      "d_hex": "1a1a4e784180b8655df3bf855fc7a693fc9d7b4c87778fb0bc4882a14716b2a01a90a294eca4da66f2f07da6c285bd56525e2406a47f0f0d69880fec76d96d27",
+      "groups": [
+        "99905",
+        "64819",
+        "00294",
+        "71660",
+        "90556",
+        "52886",
+        "74210",
+        "86598",
+        "52162",
+        "01374",
+        "66383",
+        "99500"
+      ],
+      "qr": "veydan:safety:1:1a1a4e784180b8655df3bf855fc7a693fc9d7b4c87778fb0bc4882a14716b2a01a90a294eca4da66f2f07da6c285bd56525e2406a47f0f0d69880fec76d96d27",
+      "mark": "6faaa8227238232a66614ad3124ea28cddb38010a5c23c90e1c662455cb094f0"
+    },
+    {
+      "a": "alice",
+      "b": "carol",
+      "d_hex": "3b5d4bd32fcb6d0ebe870fc6056063a5ba66d3e2f7f6c7795b7525570f4ca0eab7fa3960d29145b9e725f2f96a95c5491815d486143767e25c73477b038e92aa",
+      "groups": [
+        "20815",
+        "43911",
+        "50563",
+        "04930",
+        "89979",
+        "36172",
+        "93049",
+        "96345",
+        "25930",
+        "28949",
+        "38599",
+        "67707"
+      ],
+      "qr": "veydan:safety:1:3b5d4bd32fcb6d0ebe870fc6056063a5ba66d3e2f7f6c7795b7525570f4ca0eab7fa3960d29145b9e725f2f96a95c5491815d486143767e25c73477b038e92aa",
+      "mark": "97275bbcbebf0d3eef58126c7ac1995612cc12ed908c0daa863733b769d74944"
+    }
+  ]
+}

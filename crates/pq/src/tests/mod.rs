@@ -29,6 +29,7 @@ mod kat;
 mod nip44;
 mod record;
 mod seals;
+mod safety;
 mod secret;
 
 pub(crate) fn unhex(text: &str) -> Vec<u8> {

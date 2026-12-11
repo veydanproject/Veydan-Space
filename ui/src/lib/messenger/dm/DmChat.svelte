@@ -12,6 +12,7 @@
   import type { MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
   import ChatWindow from './ChatWindow.svelte';
   import PeerInfo from './PeerInfo.svelte';
+  import KeyChangedBanner from '../pq/KeyChangedBanner.svelte';
   import CallButton from '../calls/CallButton.svelte';
   import WithInfo from '../shared/WithInfo.svelte';
   import { onPhone } from '../shared/phone';
@@ -51,8 +52,12 @@
   <CallButton bind:this={callButton} {chat} videoInMenu={phone} />
 {/snippet}
 
+{#snippet banner()}
+  {#if chat.peer_pubkey && !chat.bot}<KeyChangedBanner peer={chat.peer_pubkey} name={chat.title} />{/if}
+{/snippet}
+
 {#snippet window()}
-  <ChatWindow {chat} {onback} {actions} leadEntries={lead} menuWidth={288} ontitle={() => (info = !info)} />
+  <ChatWindow {chat} {onback} {actions} {banner} leadEntries={lead} menuWidth={288} ontitle={() => (info = !info)} />
 {/snippet}
 
 {#snippet panel()}

@@ -309,6 +309,9 @@ messenger_pq_take_backup messenger all
 messenger_pq_chat_mark messenger all
 messenger_pq_group_mark messenger all
 messenger_pq_key_changes messenger all
+messenger_pq_peer messenger all
+messenger_pq_verify messenger all
+messenger_pq_unverify messenger all
 messenger_link_incoming messenger all
 messenger_link_preview messenger all
 messenger_links_inspect messenger all

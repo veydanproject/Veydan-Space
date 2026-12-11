@@ -1905,6 +1905,11 @@ impl PqKeys {
                 name: UI_EVENT_PQ_KEY_CHANGED.into(),
                 payload: serde_json::json!({ "pubkey": author.as_hex(), "from_gen": record.generation, "to_gen": record.generation, "at": at }),
             }),
+            // Quiet: no line in the chat, but the safety code of the pair is
+            // of the key that stands now, and a check made in those minutes
+            // is no longer the code of now; the page reads the person again
+            // (internal/pq-plan.md 7а, the review in two lenses, 3).
+            Ratchet::Outranked { quiet: true } => Some(crate::pqsafety::verified_told(author)),
             _ => None,
         })
     }

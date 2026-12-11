@@ -35,8 +35,8 @@
 //! encrypted, stored whole on as many of the enabled servers as asked.
 
 use crate::backend::{valid_content_type, BackendError, BackendResult, BlobBackend, BlossomBackend, S3Backend, S3Config, CHUNK_TYPE};
-use crate::control::{pauses, Control, TransferCtx, CANCEL, CHUNK_SLOTS, INTERRUPT, PAUSE, SMALL_RESERVED, WORKERS};
-use crate::descriptor::{mime_for, safe_name, MediaDescriptor};
+use crate::control::{pauses, workers_for, Control, TransferCtx, CANCEL, CHUNK_SLOTS, INTERRUPT, PAUSE, SMALL_RESERVED, WORKERS};
+use crate::descriptor::{chunk_size_for, mime_for, safe_name, MediaDescriptor};
 use crate::download::{self, BlobFetcher, DownloadOutcome, DownloadState, HttpFetcher};
 use crate::progress::{Live, ProgressMeter, HEARTBEAT, UNDER_WAY};
 pub use crate::progress::{Progress, ProgressSink, TransferStage};
@@ -498,6 +498,13 @@ impl MediaService {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    /// Another account begins on the device: the connections kept for the
+    /// downloads of the one before go, and no request of the next goes
+    /// over them.
+    pub fn forget_connections(&self) {
+        self.fetcher.forget_connections();
     }
 
     /// Call once at start-up: a transfer that was under way when its
@@ -996,13 +1003,14 @@ impl MediaService {
         }
     }
 
-    /// What the workers of a transfer of `size` bytes share.
-    fn ctx(&self, control: &Control, live: &Arc<Live>, size: u64) -> TransferCtx {
+    /// What the workers of a transfer of `size` bytes in chunks of
+    /// `chunk_size` share.
+    fn ctx(&self, control: &Control, live: &Arc<Live>, size: u64, chunk_size: u64) -> TransferCtx {
         TransferCtx {
             control: control.clone(),
             slots: self.chunk_slots.clone(),
             lane: (size > SMALL_BYTES).then(|| self.large_chunks.clone()),
-            workers: self.workers,
+            workers: self.workers.min(workers_for(chunk_size)),
             live: live.clone(),
         }
     }
@@ -1577,7 +1585,8 @@ impl MediaService {
             // The type of the chunks as the account keeps its media now.
             let content_type = self.chunk_type().await;
             let params = UploadParams { path: &path, caption: caption.clone(), batch: None, resume, chunk_size: self.chunk_size, content_type };
-            let ctx = self.ctx(control, meter.live(), row.size.max(0) as u64);
+            let size = row.size.max(0) as u64;
+            let ctx = self.ctx(control, meter.live(), size, self.chunk_size.unwrap_or_else(|| chunk_size_for(size)));
             let outcome = tokio::select! {
                 outcome = upload::upload(backend.as_ref(), params, &ctx, &on_chunk) => outcome,
                 never = meter.run() => match never {},
@@ -1808,7 +1817,7 @@ impl MediaService {
             let on_chunk = move |done: u64, chunks: u32| {
                 let _ = tx.send((done, chunks));
             };
-            let ctx = self.ctx(control, meter.live(), d.size);
+            let ctx = self.ctx(control, meter.live(), d.size, d.chunk_size);
             let outcome = tokio::select! {
                 outcome = download::download(self.fetcher.as_ref(), d, &mirrors, &self.cache_dir, &ctx, &on_chunk) => outcome,
                 never = meter.run() => match never {},
@@ -2253,6 +2262,11 @@ mod tests {
         /// Fetches under way now, and the most there ever were at once.
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
+        /// Urls under this prefix never answer, and how often they were asked.
+        silent: Mutex<Option<String>>,
+        silent_calls: AtomicUsize,
+        /// How often its kept connections were let go.
+        forgets: AtomicUsize,
     }
 
     impl MemFetcher {
@@ -2267,6 +2281,9 @@ mod tests {
                 gate: Mutex::new(None),
                 in_flight: Arc::default(),
                 max_in_flight: Arc::default(),
+                silent: Mutex::new(None),
+                silent_calls: AtomicUsize::new(0),
+                forgets: AtomicUsize::new(0),
             }
         }
     }
@@ -2281,6 +2298,10 @@ mod tests {
 
     #[async_trait]
     impl BlobFetcher for MemFetcher {
+        fn forget_connections(&self) {
+            self.forgets.fetch_add(1, Ordering::SeqCst);
+        }
+
         async fn fetch(&self, url: &str, _max: u64) -> Result<Option<Vec<u8>>> {
             *self.calls.lock().unwrap() += 1;
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2297,6 +2318,10 @@ mod tests {
                 }
             }
             let down = || Err(MessengerError::Transport("err.network: connection reset".into()));
+            if self.silent.lock().unwrap().as_deref().is_some_and(|prefix| url.starts_with(prefix)) {
+                self.silent_calls.fetch_add(1, Ordering::SeqCst);
+                return Err(MessengerError::Transport("err.timeout: no answer".into()));
+            }
             {
                 let mut fail = self.fail.lock().unwrap();
                 if *fail > 0 {
@@ -2668,6 +2693,105 @@ mod tests {
         for (n, d) in copies.iter().enumerate() {
             assert!(svc.cached(d).await.is_some(), "copy {n} is on this device");
         }
+    }
+
+    /// A server that did not answer a chunk is asked by the chunks after it
+    /// only when the others fail: they no longer wait out its timeout one
+    /// after another (ten seconds a try to connect).
+    #[tokio::test]
+    async fn a_server_that_did_not_answer_is_asked_last_by_the_chunks_after() {
+        let mut r = rig().await;
+        r.svc.chunk_size = Some(CHUNK as u64);
+        let path = file(&r, "many.bin", 12 * CHUNK).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let (svc, mut dd, fetch) = https(&r, &d);
+        dd.servers = vec!["https://silent.example/x".into(), "https://mem.example/a".into()];
+        *fetch.silent.lock().unwrap() = Some("https://silent.example/".into());
+
+        let out = svc.run_download("m", "chat", &dd, false, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(tokio::fs::read(out).await.unwrap(), content(12 * CHUNK));
+        let asked = fetch.silent_calls.load(Ordering::SeqCst);
+        assert!(asked <= 2 * WORKERS, "{asked} requests to the server that never answered, for 12 chunks");
+    }
+
+    /// The service lets the kept connections of its fetcher go when told
+    /// (another account begins on the device).
+    #[tokio::test]
+    async fn the_service_lets_the_connections_of_its_fetcher_go() {
+        let r = rig().await;
+        let fetch = Arc::new(MemFetcher::new(r.backend.clone()));
+        let svc = r.svc.clone().with_backend(Arc::new(r.backend.clone()), fetch.clone());
+        svc.forget_connections();
+        assert_eq!(fetch.forgets.load(Ordering::SeqCst), 1);
+    }
+
+    /// Serves the blobs of `backend` over plain HTTP/1.1 with keep-alive
+    /// and counts the connections it took.
+    async fn serve_blobs(backend: MemoryBackend) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let backend = backend.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = tokio::io::BufReader::new(read);
+                    loop {
+                        let mut line = String::new();
+                        if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        loop {
+                            let mut header = String::new();
+                            if read.read_line(&mut header).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if header == "\r\n" {
+                                break;
+                            }
+                        }
+                        let answer = match backend.get(path.rsplit('/').next().unwrap_or("")) {
+                            Some(body) => [format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes(), body].concat(),
+                            None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec(),
+                        };
+                        if write.write_all(&answer).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/a"), connections)
+    }
+
+    /// The chunks of a download go over the kept connections of the real
+    /// fetcher: as many as go at once, not one each (a TCP and TLS
+    /// handshake and a start from nothing every chunk, which a phone's long
+    /// round trips paid most).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_chunks_of_a_download_share_kept_connections() {
+        let mut r = rig().await;
+        r.svc.chunk_size = Some(CHUNK as u64);
+        let path = file(&r, "many.bin", 12 * CHUNK).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let (base, connections) = serve_blobs(r.backend.clone()).await;
+
+        let cache = r.dir.path().join("kept-cache");
+        let tmp = cache.join("tmp").join("kept");
+        let ctx = TransferCtx::standalone(WORKERS);
+        let fetcher = HttpFetcher::inside();
+        let out = crate::download::fetch_and_join(&fetcher, &d, &[base], &cache, &tmp, &ctx, &|_, _| {}).await.unwrap();
+        let crate::download::DownloadOutcome::Done(out) = out else { panic!("{out:?}") };
+        assert_eq!(tokio::fs::read(out).await.unwrap(), content(12 * CHUNK));
+        let opened = connections.load(Ordering::SeqCst);
+        assert!((1..=WORKERS).contains(&opened), "{opened} connections for 12 chunks, {WORKERS} at once");
     }
 
     #[tokio::test]

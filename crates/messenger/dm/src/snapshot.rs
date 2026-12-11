@@ -195,6 +195,9 @@ pub struct Applied {
     /// (`groups::forget_copy`): the runtime lets go of what it holds of
     /// them outside the store.
     pub groups_forgotten: Vec<String>,
+    /// The people whose check of the safety code another device of mine
+    /// made or took back was taken here (`messenger_store::pq_verified::merge`).
+    pub pq_verified: Vec<PubKey>,
 }
 
 /// `[hex, my_contact, blocked, decided_at]`, compact: `my_contact` is one
@@ -342,6 +345,16 @@ struct Header {
     /// one back nowhere, and a device that still has it lets it go.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups_forgotten: Vec<(String, i64)>,
+    /// My checks of the safety code of a pair, `[peer, mark, at]`
+    /// (`messenger_store::pq_verified`; an empty mark is a check taken
+    /// back), the newest `PQ_VERIFIED_MAX` first. Read entry by entry, so
+    /// one this build cannot read costs nothing else, and of an entry its
+    /// first three elements alone: a later build may add more. Written
+    /// always, empty when there are none: `None` is a header of a build of
+    /// before, which says nothing of them and over which the checks kept
+    /// here are said again (`apply`).
+    #[serde(default)]
+    pq_verified: Option<Vec<serde_json::Value>>,
     peers: Vec<Entry>,
 }
 
@@ -359,6 +372,33 @@ pub const UI_EVENT_GROUPS_WANTED: &str = "groups.wanted";
 
 /// The groups the header names at most, the latest touched first.
 pub const GROUPS_MAX: usize = 200;
+
+/// The checks of the safety code the header carries at most, the newest
+/// first (internal/messenger-wire.md §3, «Код безопасности»): some 15 KB
+/// of its 60.
+pub const PQ_VERIFIED_MAX: usize = 100;
+
+/// The checks of the safety code kept here, as the header carries them.
+async fn pq_verified_entries(store: &messenger_store::Store) -> Result<Vec<serde_json::Value>> {
+    Ok(messenger_store::pq_verified::newest(store, PQ_VERIFIED_MAX)
+        .await?
+        .into_iter()
+        .map(|r| serde_json::json!([r.peer, r.mark, r.at]))
+        .collect())
+}
+
+/// One check of a header as this build reads it: the person (64 hex),
+/// the mark (64 hex, or empty for a check taken back) and a time, the
+/// first three elements of the entry; elements after them are a later
+/// build's and are let be. Anything else is skipped alone.
+fn pq_verified_of(v: &serde_json::Value) -> Option<(PubKey, String, i64)> {
+    let entry = v.as_array()?;
+    let (peer, mark, at) = (entry.first()?.as_str()?, entry.get(1)?.as_str()?, entry.get(2)?.as_i64()?);
+    if !is_hex64(peer) || !(mark.is_empty() || is_hex64(mark)) || at <= 0 {
+        return None;
+    }
+    Some((PubKey::parse(peer)?, mark.to_string(), at))
+}
 
 /// A group of mine another device is in and this one is not: the welcome
 /// to myself that brings it, to be fetched by its id from my inbox (the
@@ -551,13 +591,6 @@ fn paginate(home: Vec<Entry>, private: Vec<serde_json::Value>) -> (Vec<PageEntri
     (pages, placed_home == home_count)
 }
 
-/// The header cut to `HEADER_MAX_BYTES`, when it is over: whole entries
-/// from the end of the invitations (the ones that ended are last), then
-/// of the servers, then of the relations of private chats; only after
-/// them the removals of servers, the groups forgotten, the deletions and
-/// the choices of chats —
-/// a deletion or a choice left out stays undone on my other devices,
-/// where a server left out is only not brought. What was cut is logged.
 /// The author of the group's `create` in the journal stored here (hex),
 /// read from the signed operations as they are kept: this crate does not
 /// see the groups crate.
@@ -579,11 +612,22 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The header cut to `HEADER_MAX_BYTES`, when it is over: whole entries
+/// from the end of the checks of safety codes first (the oldest first: a
+/// check left out is only not brought, and the device that made it keeps
+/// it), then of the invitations (the ones that ended are last), the wills,
+/// the groups, then of the servers, then of the relations of private
+/// chats; only after them the removals of servers, the groups forgotten,
+/// the deletions and the choices of chats — a deletion or a choice left
+/// out stays undone on my other devices, where a server left out is only
+/// not brought. What was cut is logged.
 fn fit_header(header: &mut Header) -> Result<String> {
     let mut plain = serde_json::to_string(&*header)?;
-    let mut cut = [0usize; 9];
+    let mut cut = [0usize; 10];
     while plain.len() > HEADER_MAX_BYTES {
-        let which = if header.invites.pop().is_some() {
+        let which = if header.pq_verified.as_mut().and_then(Vec::pop).is_some() {
+            9
+        } else if header.invites.pop().is_some() {
             0
         } else if header.wills.pop().is_some() {
             6
@@ -608,10 +652,10 @@ fn fit_header(header: &mut Header) -> Result<String> {
         plain = serde_json::to_string(&*header)?;
     }
     if cut.iter().any(|n| *n > 0) {
-        let [invites, servers, private, removed, deleted, chats, wills, groups, forgotten] = cut;
+        let [invites, servers, private, removed, deleted, chats, wills, groups, forgotten, verified] = cut;
         eprintln!(
-            "messenger relations: the header was over {HEADER_MAX_BYTES} bytes; cut {invites} invitations, {wills} wills of peers, \
-             {groups} groups, {forgotten} forgotten groups, \
+            "messenger relations: the header was over {HEADER_MAX_BYTES} bytes; cut {verified} checks of safety codes, \
+             {invites} invitations, {wills} wills of peers, {groups} groups, {forgotten} forgotten groups, \
              {servers} servers, {private} relations of private chats, {removed} removals of servers, {deleted} deletions, \
              {chats} choices of chats"
         );
@@ -746,6 +790,7 @@ impl DmService {
         let (my_servers, servers_removed) = servers::entries(&self.store).await?;
         let (groups, group_creators) = self.group_entries().await?;
         let groups_forgotten = messenger_store::groups::forgotten(&self.store).await?;
+        let pq_verified = pq_verified_entries(&self.store).await?;
         let nothing_to_say = rows.is_empty()
             && private_rows.is_empty()
             && settings_at == 0
@@ -755,7 +800,8 @@ impl DmService {
             && my_servers.is_empty()
             && servers_removed.is_empty()
             && groups.is_empty()
-            && groups_forgotten.is_empty();
+            && groups_forgotten.is_empty()
+            && pq_verified.is_empty();
         if rev == 1 && nothing_to_say {
             return Ok((0, vec![]));
         }
@@ -783,6 +829,7 @@ impl DmService {
                     groups: groups.clone(),
                     group_creators: group_creators.clone(),
                     groups_forgotten: groups_forgotten.clone(),
+                    pq_verified: Some(pq_verified.clone()),
                     peers,
                 };
                 fit_header(&mut header)?
@@ -994,7 +1041,28 @@ impl DmService {
         let mut servers_changed = false;
         let mut groups_wanted = Vec::new();
         let mut groups_forgotten = Vec::new();
+        let mut pq_verified = Vec::new();
         if let Some(h) = header {
+            // My checks of the safety codes, each by its time: a check
+            // missing from the list takes nothing away here.
+            match &h.pq_verified {
+                Some(list) => {
+                    for v in list {
+                        let Some((peer, mark, at)) = pq_verified_of(v) else { continue };
+                        if messenger_store::pq_verified::merge(&self.store, peer.as_hex(), &mark, at).await?
+                            && !pq_verified.contains(&peer)
+                        {
+                            pq_verified.push(peer);
+                        }
+                    }
+                }
+                // A build of before published over my checks: they are not
+                // in the list on the relay now, say them again.
+                None if !messenger_store::pq_verified::newest(&self.store, 1).await?.is_empty() => {
+                    self.mark_relations_owed().await?;
+                }
+                None => {}
+            }
             // My private servers, before the relations of their chats: a
             // removal newer than the server here takes it and its chats, a
             // server this device lacks comes (absence is no word).
@@ -1090,7 +1158,10 @@ impl DmService {
         if rev > get_i64(&self.store, KEY_REV).await?.max(0) as u64 {
             settings::set(&self.store, KEY_REV, &rev.to_string()).await?;
         }
-        Ok((Applied { rev: Some(rev), complete, changed, settings_changed, chats_changed, servers_changed, groups_wanted, groups_forgotten }, effects))
+        Ok((
+            Applied { rev: Some(rev), complete, changed, settings_changed, chats_changed, servers_changed, groups_wanted, groups_forgotten, pq_verified },
+            effects,
+        ))
     }
 }
 
@@ -1810,6 +1881,7 @@ mod tests {
             groups: Vec::new(),
             group_creators: Vec::new(),
             groups_forgotten: Vec::new(),
+            pq_verified: Some(Vec::new()),
             peers: home(2),
         };
         let plain = serde_json::to_value(header()).unwrap();
@@ -1856,6 +1928,7 @@ mod tests {
             groups: Vec::new(),
             group_creators: Vec::new(),
             groups_forgotten: Vec::new(),
+            pq_verified: Some(Vec::new()),
             peers: home(HEADER_ENTRIES),
         };
         // Fits: nothing is cut.
@@ -1922,7 +1995,9 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD.decode(&ev.content).unwrap();
         assert_eq!(bytes[0], 2, "a NIP-44 v2 payload, nothing before it");
         let plain = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ev.content).unwrap();
-        assert_eq!(plain, PLAIN_OF_BEFORE);
+        // The one field added since: the checks of safety codes, written
+        // always, empty here (pq-plan §7а), which a build of before skips.
+        assert_eq!(plain, PLAIN_OF_BEFORE.replace(r#","peers":"#, r#","pq_verified":[],"peers":"#));
     }
 
     /// A device whose clock runs an hour fast blocks; the other device
@@ -1993,5 +2068,268 @@ mod tests {
         assert!(ev.created_at.as_secs() as i64 > at, "dated after the frame");
         let plain = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ev.content).unwrap();
         assert!(plain.contains(peer(1).as_hex()), "the list goes out whole");
+    }
+
+    // The checks of the safety codes (internal/messenger-wire.md §3, «Код
+    // безопасности»; internal/pq-plan.md §7а).
+
+    /// The check of `peer(n)` kept on `dm`: `(mark, at)`.
+    async fn check(dm: &DmService, n: usize) -> Option<(String, i64)> {
+        messenger_store::pq_verified::get(dm.store(), peer(n).as_hex()).await.unwrap().map(|r| (r.mark, r.at))
+    }
+
+    /// My word on `dm`, as the runtime writes it.
+    async fn verified(dm: &DmService, n: usize, mark: &str, now: i64) -> i64 {
+        messenger_store::pq_verified::put(dm.store(), peer(n).as_hex(), mark, now).await.unwrap()
+    }
+
+    /// A header of mine whose plain text is `plain`, dated `at`.
+    fn header_piece(keys: &Keys, plain: &str, at: i64) -> Piece {
+        let content = nip44::encrypt(keys.secret_key(), &keys.public_key(), plain, nip44::Version::V2).unwrap();
+        let event = EventBuilder::new(Kind::from(KIND_RELATIONS), content)
+            .tag(Tag::identifier(relations_d(0)))
+            .custom_created_at(Timestamp::from_secs(at as u64))
+            .finalize(keys)
+            .unwrap();
+        Piece::of_json(&serde_json::to_value(&event).unwrap(), &keys.public_key()).unwrap()
+    }
+
+    /// The plain text of the header among `events`.
+    fn header_plain(keys: &Keys, events: &[WireEvent]) -> serde_json::Value {
+        let content = events[0].json["content"].as_str().unwrap();
+        serde_json::from_str(&nip44::decrypt(keys.secret_key(), &keys.public_key(), content).unwrap()).unwrap()
+    }
+
+    /// Checked on the computer, checked on the phone: the check goes by
+    /// its time, the taking back travels too, of one time the greater mark
+    /// stands on both in whatever order the lists came, and an older check
+    /// undoes no newer one. A copy is no word of this device: nothing owed.
+    #[tokio::test]
+    async fn the_checks_of_safety_codes_reach_my_other_device_by_their_time() {
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let (a, b) = (device(&keys).await, device(&keys).await);
+        let (m1, m2, m3) = ("11".repeat(32), "22".repeat(32), "33".repeat(32));
+
+        verified(&a, 1, &m1, 1_000).await;
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!(events.len(), 1, "a check alone is a list to give");
+        assert_eq!(header_plain(&keys, &events)["pq_verified"], serde_json::json!([[peer(1).as_hex(), m1, 1_000]]));
+        let (applied, effects) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert_eq!((applied.pq_verified, effects.len()), (vec![peer(1)], 0));
+        assert_eq!(check(&b, 1).await, Some((m1.clone(), 1_000)));
+        assert!(!b.relations_owed().await.unwrap(), "a copy is no word of this device");
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert!(applied.pq_verified.is_empty(), "the same list again changes nothing");
+
+        // Taken back in the same second: dated after the check, and it
+        // reaches the phone.
+        assert_eq!(verified(&a, 1, "", 1_000).await, 1_001);
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert_eq!(applied.pq_verified, vec![peer(1)]);
+        assert_eq!(check(&b, 1).await, Some((String::new(), 1_001)));
+
+        // Two checks of one second, each list taken by the other device:
+        // the greater mark, on both.
+        verified(&a, 2, &m2, 5_000).await;
+        verified(&b, 2, &m3, 5_000).await;
+        let (_, from_a) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        let (_, from_b) = b.build_relations_snapshot(&keys, now()).await.unwrap();
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&from_a, &me)).await.unwrap();
+        assert!(applied.pq_verified.is_empty(), "the smaller mark is not taken");
+        let (applied, _) = a.apply_relations_snapshot(&keys, &pieces(&from_b, &me)).await.unwrap();
+        assert_eq!(applied.pq_verified, vec![peer(2)], "the greater mark is");
+        assert_eq!(check(&a, 2).await, Some((m3.clone(), 5_000)));
+        assert_eq!(check(&b, 2).await, Some((m3, 5_000)));
+
+        // An older check than the one here is left.
+        verified(&b, 3, &m1, 9_000).await;
+        verified(&a, 3, &m2, 8_000).await;
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert!(applied.pq_verified.is_empty());
+        assert_eq!(check(&b, 3).await, Some((m1, 9_000)));
+    }
+
+    /// A list without the field — of a build before it — or with it empty —
+    /// of a device that holds no check — takes no check away: only what a
+    /// list names is applied, and absence is no word.
+    #[tokio::test]
+    async fn a_list_without_the_checks_takes_none_away() {
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let (a, b) = (device(&keys).await, device(&keys).await);
+        let mark = "44".repeat(32);
+        verified(&b, 1, &mark, 1_000).await;
+
+        let (applied, _) = b.apply_relations_snapshot(&keys, &[header_piece(&keys, PLAIN_OF_BEFORE, now())]).await.unwrap();
+        assert_eq!((applied.rev, applied.pq_verified.len()), (Some(1), 0), "the list of before is taken");
+        assert_eq!(check(&b, 1).await, Some((mark.clone(), 1_000)));
+
+        decided(&a, &peer(2), MyContact::Approved, false, now()).await;
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!(header_plain(&keys, &events)["pq_verified"], serde_json::json!([]), "no check here: the field is written empty");
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert!(applied.rev.is_some() && applied.pq_verified.is_empty());
+        assert_eq!(check(&b, 1).await, Some((mark, 1_000)));
+    }
+
+    /// A build of before publishes its list, without the field, over the
+    /// one that carried my checks: the device that keeps checks owes the
+    /// list again, and the list it gives names them. A device without a
+    /// check, or a list of this build with the field empty, owes nothing.
+    #[tokio::test]
+    async fn an_older_build_over_my_checks_has_them_said_again() {
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let (a, b, fresh) = (device(&keys).await, device(&keys).await, device(&keys).await);
+        let mark = "77".repeat(32);
+        verified(&b, 1, &mark, 1_000).await;
+        assert!(!b.relations_owed().await.unwrap());
+
+        let old = header_piece(&keys, PLAIN_OF_BEFORE, now());
+        let (applied, _) = fresh.apply_relations_snapshot(&keys, std::slice::from_ref(&old)).await.unwrap();
+        assert!(applied.rev.is_some());
+        assert!(!fresh.relations_owed().await.unwrap(), "no check here, nothing to say");
+        let (applied, _) = b.apply_relations_snapshot(&keys, &[old]).await.unwrap();
+        assert!(applied.rev.is_some());
+        assert!(b.relations_owed().await.unwrap(), "the checks are said again");
+        assert_eq!(check(&b, 1).await, Some((mark.clone(), 1_000)), "and kept");
+
+        // A list of this build with no check in it: no word on mine.
+        b.relations_settled().await.unwrap();
+        decided(&a, &peer(2), MyContact::Approved, false, now()).await;
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!(header_plain(&keys, &events)["pq_verified"], serde_json::json!([]));
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert!(applied.rev.is_some());
+        assert!(!b.relations_owed().await.unwrap(), "a list of this build owes nothing");
+
+        let (_, events) = b.build_relations_snapshot(&keys, now()).await.unwrap();
+        assert_eq!(header_plain(&keys, &events)["pq_verified"], serde_json::json!([[peer(1).as_hex(), mark, 1_000]]));
+    }
+
+    /// The header carries the newest `PQ_VERIFIED_MAX` checks, the newest
+    /// first; the older ones stay where they are and do not travel.
+    #[tokio::test]
+    async fn the_header_carries_the_newest_hundred_checks() {
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let (a, b) = (device(&keys).await, device(&keys).await);
+        for n in 1..=150 {
+            verified(&a, n, &format!("{n:064x}"), 1_000 + n as i64).await;
+        }
+        let (_, events) = a.build_relations_snapshot(&keys, now()).await.unwrap();
+        let plain = header_plain(&keys, &events);
+        let list = plain["pq_verified"].as_array().unwrap();
+        assert_eq!(list.len(), PQ_VERIFIED_MAX);
+        assert_eq!(list[0], serde_json::json!([peer(150).as_hex(), format!("{:064x}", 150), 1_150]));
+        assert_eq!(list[PQ_VERIFIED_MAX - 1], serde_json::json!([peer(51).as_hex(), format!("{:064x}", 51), 1_051]));
+        assert!(list.windows(2).all(|w| w[0][2].as_i64() > w[1][2].as_i64()), "the newest first");
+
+        let (applied, _) = b.apply_relations_snapshot(&keys, &pieces(&events, &me)).await.unwrap();
+        assert_eq!(applied.pq_verified.len(), PQ_VERIFIED_MAX);
+        assert_eq!(check(&b, 51).await, Some((format!("{:064x}", 51), 1_051)));
+        assert_eq!(check(&b, 50).await, None, "past the hundred newest");
+    }
+
+    /// A check this build cannot read — not a person, not a mark, no
+    /// time — is skipped alone, and the rest of the header is taken; of an
+    /// entry of a later build with more in it the first three elements are
+    /// read.
+    #[tokio::test]
+    async fn a_check_that_does_not_read_is_skipped_alone() {
+        let keys = Keys::generate();
+        let b = device(&keys).await;
+        let good = "5a".repeat(32);
+        let plain = serde_json::json!({
+            "v": 1, "rev": 1, "at": 1, "pages": 1, "complete": true, "dm_from": "anyone", "keep_days": 7,
+            "peers": [[peer(9).as_hex(), "n", 1, 1_000]],
+            "pq_verified": [
+                [peer(1).as_hex(), good, 100],
+                [peer(2).as_hex(), "XYZ", 100],
+                [peer(3).as_hex(), good.to_uppercase(), 100],
+                ["not a key", good, 100],
+                [peer(4).as_hex(), good, 0],
+                [peer(5).as_hex(), good, 100, "a field of later"],
+                "garbage",
+                [peer(6).as_hex(), "", 100],
+            ],
+        });
+        let (applied, _) = b.apply_relations_snapshot(&keys, &[header_piece(&keys, &plain.to_string(), now())]).await.unwrap();
+        assert_eq!(applied.pq_verified, vec![peer(1), peer(5), peer(6)]);
+        assert_eq!(check(&b, 1).await, Some((good.clone(), 100)));
+        assert_eq!(check(&b, 5).await, Some((good, 100)), "a later entry: its first three");
+        assert_eq!(check(&b, 6).await, Some((String::new(), 100)));
+        for n in 2..=4 {
+            assert_eq!(check(&b, n).await, None, "{n}");
+        }
+        assert!(relation(&b, &peer(9)).await.1, "the rest of the header is taken");
+    }
+
+    /// Over the bytes of a header the checks go first, the oldest first:
+    /// a check left out is only not brought, and the device that made it
+    /// keeps it. The invitations, the groups and the servers stay whole
+    /// while a check is left to cut; past the checks the cut goes on in its
+    /// order.
+    #[test]
+    fn the_checks_are_cut_first_when_the_header_is_over() {
+        let checks: Vec<serde_json::Value> =
+            (0..PQ_VERIFIED_MAX).map(|i| serde_json::json!([format!("{i:064x}"), "66".repeat(32), 1_700_000_000 - i as i64])).collect();
+        let header = |chats: usize, pq_verified: &[serde_json::Value]| Header {
+            v: SNAPSHOT_VERSION,
+            rev: 1,
+            at: 1,
+            pages: 1,
+            complete: true,
+            dm_from: "everyone".into(),
+            keep_days: 30,
+            settings_at: 0,
+            invites: (0..20).map(|i| serde_json::json!([format!("{i:064x}"), "x".repeat(200)])).collect(),
+            chats: (0..chats).map(|i| ChatEntry(format!("dm:{i:064x}"), 1_700_000_000, 0, 0)).collect(),
+            deleted: Vec::new(),
+            servers: Some((0..32).map(|i| serde_json::json!({ "id": format!("{i:016x}"), "relay_url": "x".repeat(300) })).collect()),
+            servers_removed: Vec::new(),
+            private_peers: Vec::new(),
+            wills: Vec::new(),
+            groups: (0..10).map(|i| serde_json::json!([format!("{i:064x}"), format!("{i:064x}"), ""])).collect(),
+            group_creators: Vec::new(),
+            groups_forgotten: Vec::new(),
+            pq_verified: Some(pq_verified.to_vec()),
+            peers: home(HEADER_ENTRIES),
+        };
+        let bytes = |h: &Header| serde_json::to_string(h).unwrap().len();
+        // The choices of chats fill the header to some 5 KB short of its
+        // bytes; the hundred checks, some 15 KB, take it over.
+        let mut chats = 0;
+        while bytes(&header(chats, &[])) < HEADER_MAX_BYTES - 5_000 {
+            chats += 10;
+        }
+        let mut h = header(chats, &checks);
+        assert!(bytes(&h) > HEADER_MAX_BYTES);
+        let plain = fit_header(&mut h).unwrap();
+        assert!(plain.len() <= HEADER_MAX_BYTES);
+        let left = h.pq_verified.clone().unwrap();
+        assert!(!left.is_empty() && left.len() < PQ_VERIFIED_MAX, "the checks first: {} left", left.len());
+        assert_eq!(left[..], checks[..left.len()], "the newest stay");
+        assert_eq!(
+            (h.invites.len(), h.groups.len(), h.servers.as_ref().unwrap().len(), h.chats.len()),
+            (20, 10, 32, chats),
+            "the invitations, the groups, the servers and the chats stay whole"
+        );
+
+        // Over without the checks too: all of them go, then the
+        // invitations, and the groups and the servers stay.
+        let mut more = chats;
+        while bytes(&header(more, &[])) <= HEADER_MAX_BYTES {
+            more += 10;
+        }
+        let mut h = header(more, &checks);
+        let plain = fit_header(&mut h).unwrap();
+        assert!(plain.len() <= HEADER_MAX_BYTES);
+        assert_eq!(h.pq_verified, Some(Vec::new()), "every check went");
+        assert!(!h.invites.is_empty() && h.invites.len() < 20, "then the invitations: {} left", h.invites.len());
+        assert_eq!((h.groups.len(), h.servers.as_ref().unwrap().len(), h.chats.len()), (10, 32, more));
     }
 }

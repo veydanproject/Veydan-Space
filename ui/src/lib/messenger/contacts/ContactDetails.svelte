@@ -24,6 +24,7 @@
   import SocialLinks from './SocialLinks.svelte';
   import Avatar from './Avatar.svelte';
   import PeerChats from '../servers/PeerChats.svelte';
+  import PeerSecurity from '../pq/PeerSecurity.svelte';
 
   interface Props {
     contact: MessengerContact;
@@ -138,6 +139,8 @@
       <button class="icon" onclick={copyKey} title={$t('common_copy')} aria-label={$t('common_copy')}><Icon name="copy" size={18} /></button>
     </div>
   </section>
+
+  <PeerSecurity peer={contact.pubkey} {name} />
 
   <section class="block card">
     <h3>{$t('msg_contacts_book')}</h3>

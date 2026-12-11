@@ -47,6 +47,7 @@ pub mod privacy;
 /// The post-quantum key record of an account: mine published, the others' kept.
 pub mod pqaccount;
 pub mod pqkeys;
+pub mod pqsafety;
 pub mod push;
 pub mod reactions;
 pub mod receipts;
@@ -114,6 +115,7 @@ pub use calls::{
 pub use privacy::PrivacySettings;
 pub use pqkeys::{PqKeyChange, PqState, UI_EVENT_PQ_KEY_CHANGED, UI_EVENT_PQ_STATE};
 pub use pqaccount::UI_EVENT_PQ_COPIES;
+pub use pqsafety::{PqPeer, PqPeerKey, PqWay, UI_EVENT_PQ_VERIFIED};
 /// The post-quantum key of an account, as `pq_key_of` gives it.
 pub use veydan_pq::KemPublicKey;
 /// The gift wrap of the messenger, for a host that lends its keys to a
@@ -1283,6 +1285,9 @@ impl MessengerRuntime {
             return Ok(false);
         }
         self.stop_session().await;
+        // The connections kept for the downloads of the one before carry
+        // no request of the next (`MediaService::forget_connections`).
+        self.media.forget_connections();
         // The pool binds its authenticator at construction: rebuild it.
         self.relays.set_signer(signer.clone()).await?;
         if let Some(keys) = signer {

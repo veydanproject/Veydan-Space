@@ -24,6 +24,11 @@
 //!   [`IDLE_PER_HOST`] of them per host, so that nothing is held open on a
 //!   phone between runs. A client no request asked for in [`UNUSED`] goes
 //!   at the next request.
+//! - **The rules of an address someone else wrote.** The clients of
+//!   [`Kept::public`] are built as [`crate::public_builder_on`] builds one:
+//!   names that resolve to the open internet alone, at most so many
+//!   redirects, each of them to the open internet (the chunks of a file,
+//!   fetched from the servers its sender listed).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,6 +71,9 @@ struct Entry {
 /// The kept clients of one rule of the way ([`Net`]).
 pub struct Kept {
     net: Net,
+    /// `Some(redirects)`: clients for addresses someone else wrote
+    /// ([`Kept::public`]).
+    public: Option<usize>,
     clients: Mutex<HashMap<Key, Entry>>,
     built: AtomicUsize,
 }
@@ -81,12 +89,35 @@ impl Kept {
         GLOBAL.get_or_init(|| Kept::on(Net::global().clone()))
     }
 
+    /// Kept clients of their own under the rule of the process: their
+    /// owner keeps them, not the process.
+    pub fn own() -> Self {
+        Self::on(Net::global().clone())
+    }
+
     /// Kept clients of their own, following the rule `net`.
     pub fn on(net: Net) -> Self {
         Self {
             net,
+            public: None,
             clients: Mutex::new(HashMap::new()),
             built: AtomicUsize::new(0),
+        }
+    }
+
+    /// Kept clients of their own for addresses someone else wrote, under
+    /// the rule of the process: the open internet alone, at most
+    /// `max_redirects` redirects ([`crate::public_builder_on`]). Their
+    /// owner keeps them (one account, one set), not the process.
+    pub fn public(max_redirects: usize) -> Self {
+        Self::public_on(Net::global().clone(), max_redirects)
+    }
+
+    /// The same, following the rule `net`.
+    pub fn public_on(net: Net, max_redirects: usize) -> Self {
+        Self {
+            public: Some(max_redirects),
+            ..Self::on(net)
         }
     }
 
@@ -125,7 +156,11 @@ impl Kept {
                 return Ok(entry.client.clone());
             }
         }
-        let client = crate::builder_on(self.net.clone(), connect, total)?
+        let builder = match self.public {
+            Some(max) => crate::public_builder_on(self.net.clone(), connect, total, max)?,
+            None => crate::builder_on(self.net.clone(), connect, total)?,
+        };
+        let client = builder
             .pool_max_idle_per_host(IDLE_PER_HOST)
             .pool_idle_timeout(IDLE)
             .build()
@@ -141,6 +176,13 @@ impl Kept {
             },
         );
         Ok(client)
+    }
+
+    /// Lets every kept client go: the next request takes a new one, with
+    /// new connections and no TLS session of before (another account
+    /// begins on the device).
+    pub fn forget(&self) {
+        guard(&self.clients).clear();
     }
 
     /// How many clients were built: what was not kept.
@@ -208,5 +250,41 @@ mod tests {
         );
         kept.client("vault.example", SECOND, SECOND, "a1").unwrap();
         assert_eq!(kept.built(), 4, "and kept again");
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_client_is_built_anew() {
+        let kept = Kept::public_on(Net::new(), 3);
+        kept.client("media.example", SECOND, SECOND, "").unwrap();
+        kept.client("media.example", SECOND, SECOND, "").unwrap();
+        assert_eq!(kept.built(), 1);
+        kept.forget();
+        kept.client("media.example", SECOND, SECOND, "").unwrap();
+        assert_eq!(kept.built(), 2, "nothing of before serves the next request");
+    }
+
+    /// A kept client for addresses someone else wrote keeps their rules:
+    /// a name of this machine is not reached, a redirect inside is not
+    /// followed.
+    #[tokio::test]
+    async fn a_public_kept_client_reaches_nothing_inside() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("inside"))
+            .mount(&server)
+            .await;
+        let url = format!("http://localhost:{}/blob", server.address().port());
+
+        let kept = Kept::public_on(Net::new(), 3);
+        let client = kept.client("localhost", SECOND, 5 * SECOND, "").unwrap();
+        let err = client.get(&url).send().await.expect_err("localhost is this machine");
+        assert!(format!("{err:?}").contains("preview_private_host"), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // The client of the project's rules reaches it, as before.
+        let ours = Kept::on(Net::new()).client("localhost", SECOND, 5 * SECOND, "").unwrap();
+        assert_eq!(ours.get(&url).send().await.unwrap().text().await.unwrap(), "inside");
     }
 }

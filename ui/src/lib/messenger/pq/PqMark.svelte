@@ -20,15 +20,18 @@
     /** Of a group: `applies` as `group.pq` told it; a public group passes false. */
     applies?: boolean;
     group?: boolean;
+    /** Of a chat with a person: the safety code is checked and is the code of now (plan 7а). */
+    verified?: boolean;
   }
-  let { mark, applies = true, group = false }: Props = $props();
+  let { mark, applies = true, group = false, verified = false }: Props = $props();
+  const title = $derived($t(group ? 'msg_pq_mark_group' : verified ? 'msg_pq_mark_chat_verified' : 'msg_pq_mark_chat'));
 
   const shown = $derived(markShown(mark, applies));
   const why = $derived(!shown && !group && !!mark?.peer_classical);
 </script>
 
 {#if shown}
-  <span class="pq" title={$t(group ? 'msg_pq_mark_group' : 'msg_pq_mark_chat')} aria-label={$t(group ? 'msg_pq_mark_group' : 'msg_pq_mark_chat')} role="img">
+  <span class="pq" {title} aria-label={title} role="img">
     <Icon name="shield-check" size={14} />
   </span>
 {:else if why}
