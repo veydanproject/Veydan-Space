@@ -17,39 +17,73 @@ function needed(s: PqStatus): number {
   return Math.max(s.generation ?? 0, s.record_generation ?? 0);
 }
 
-/** What another device of the account says its copy carries counts when it carries the secret of now. */
+/**
+ * What another device of the account says its copy carries counts when it carries the secret of now. Those marks are
+ * set on the word of a person there (the tick «I have saved it», №1 of the review of 2026-12-12) and say «without the
+ * secret» while that device keeps a secret the account does not stand for (№23): they count as a copy made here does.
+ */
 function elsewhereKept(s: PqStatus, generation: number | null | undefined): boolean {
   return (generation ?? 0) > 0 && (generation ?? 0) >= needed(s);
 }
 
 /**
- * A key backup carries the secret of now: one issued here (its generation known and not before the secret), or one
+ * This device holds a secret the account does not stand for: it is to be confirmed and keeps one of its own (two devices
+ * made one each under one generation, and the other's stands; or an older one). The copies it made carry that secret,
+ * never the account's, whatever their number (№23 of the review of 2026-12-12).
+ */
+export function foreignSecret(s: PqStatus): boolean {
+  return s.state === 'needs_confirm' && s.holds_secret;
+}
+
+/** A key backup kept from this device carries the secret of now: its generation known, not before the secret, and of the account's secret. */
+function lineHere(s: PqStatus): boolean {
+  return (s.backup_generation ?? 0) > 0 && !s.backup_predates && !foreignSecret(s);
+}
+
+/**
+ * What this device knows of the one escrow of the 12 words: they carry the secret of now (`kept`), they do not (`not`),
+ * or nothing that decides (`null`: none known here, one of an older generation, or one written by a device that keeps a
+ * secret the account does not stand for — another device that wrote them since may know better).
+ */
+function wordsHere(s: PqStatus): 'kept' | 'not' | null {
+  const g = s.escrow_generation;
+  if (g == null || foreignSecret(s)) return null;
+  if (g > 0 && g < needed(s)) return null;
+  return g > 0 && !s.escrow_predates ? 'kept' : 'not';
+}
+
+/**
+ * A key backup carries the secret of now: one kept from here (its generation known and not before the secret), or one
  * another device of the account issued, as its card in the sync vault says (`backup_elsewhere`). Backups are strings
  * of their own: any one that carries the secret is a copy.
  */
 export function lineKept(s: PqStatus): boolean {
-  const here = (s.backup_generation ?? 0) > 0 && !s.backup_predates;
-  return here || elsewhereKept(s, s.backup_elsewhere);
+  return lineHere(s) || elsewhereKept(s, s.backup_elsewhere);
 }
 
 /**
  * The 12 words in force carry the secret of now: words issued before it (5.2 and earlier) do not, and are issued anew.
  * There is one escrow of the words for the account: what this device wrote or read of it decides; a device that knows
- * nothing of it here takes what another device of the account says it wrote (`escrow_elsewhere`, its card).
+ * nothing of it here, or knows only words of an older generation, takes what another device of the account says it
+ * wrote (`escrow_elsewhere`, its card): words of the secret of now were written after those. A device whose words were
+ * replaced on another one knows nothing of the words in force: the messenger drops its note (`escrow_generation` null),
+ * and the card of the device that issued them decides (№3 of the review of 2026-12-12, the review of the seams).
  */
 export function wordsKept(s: PqStatus | null | undefined): boolean {
   if (!s) return false;
-  if (s.escrow_generation != null) return s.escrow_generation > 0 && !s.escrow_predates;
+  const here = wordsHere(s);
+  if (here) return here === 'kept';
   return elsewhereKept(s, s.escrow_elsewhere);
 }
 
 /** Where a copy that carries the secret of now is known from: this device (`here`), another device of the account (`elsewhere`), or none. */
 export function keptWhere(s: PqStatus, which: 'line' | 'words'): 'here' | 'elsewhere' | null {
   if (which === 'line') {
-    if ((s.backup_generation ?? 0) > 0 && !s.backup_predates) return 'here';
+    if (lineHere(s)) return 'here';
     return elsewhereKept(s, s.backup_elsewhere) ? 'elsewhere' : null;
   }
-  if (s.escrow_generation != null) return s.escrow_generation > 0 && !s.escrow_predates ? 'here' : null;
+  const here = wordsHere(s);
+  if (here) return here === 'kept' ? 'here' : null;
   return elsewhereKept(s, s.escrow_elsewhere) ? 'elsewhere' : null;
 }
 
@@ -100,14 +134,29 @@ export type CopyOffer = 'msg_pq_reissue_words' | 'msg_pq_reissue_line' | 'msg_pq
 
 /**
  * What the row of a copy offers (row 24; F2/D4 of the second QA of 2026-12-10): a copy known to be there without the
- * protection key (`old`, `withheld`) is made «again»; where none is known (`none`: this device made the secret and has
- * heard of no copy) one is made — not «again», as nothing says there was one; nothing over a copy that carries the key,
- * nor where this device cannot know (`unknown`).
+ * protection key (`old`) is made «again»; where none is known (`none`: this device made the secret and has heard of no
+ * copy) one is made — not «again», as nothing says there was one; nothing over a copy that carries the key, nor where
+ * this device cannot know (`unknown`), nor over words whose parts trusted people hold (`withheld`): new words would go
+ * to them without the key again (rows 276, 277 of §11 of internal/pq-plan.md; the card leads to the steps instead,
+ * `withheldFix`).
  */
 export function copyOffer(row: CopyRow | null, which: 'line' | 'words'): CopyOffer | null {
-  if (row === 'old' || row === 'withheld') return which === 'words' ? 'msg_pq_reissue_words' : 'msg_pq_reissue_line';
+  if (row === 'old') return which === 'words' ? 'msg_pq_reissue_words' : 'msg_pq_reissue_line';
   if (row === 'none') return which === 'words' ? 'msg_pq_save_words' : 'msg_pq_line_make';
   return null;
+}
+
+/**
+ * The row of the key backup on the card of the copies (PqCopies; №2 of the review of 2026-12-12): what it says, whether
+ * the backup being made stands under it (`form`), and what it offers. A backup being made stays on the card until the
+ * person says it is kept (`making` ends then), whatever the status says meanwhile — a card of another device that comes,
+ * or the word itself: it was hidden the moment the making counted as a copy, before it could be copied. The row says the
+ * copy carries the key only from the status, which counts a backup made here only after that word. No offer while one
+ * is being made.
+ */
+export function lineRow(s: PqStatus, making: boolean): { row: CopyRow; form: boolean; offer: CopyOffer | null } {
+  const row = copyRow(s, 'line');
+  return { row, form: making, offer: making ? null : copyOffer(row, 'line') };
 }
 
 /**
@@ -117,6 +166,31 @@ export function copyOffer(row: CopyRow | null, which: 'line' | 'words'): CopyOff
  */
 export function oldCopyNote(rows: (CopyRow | null)[]): boolean {
   return rows.includes('old');
+}
+
+/**
+ * New 12 words would carry no protection key either (rows 276, 277 of §11 of internal/pq-plan.md, the live check of
+ * 2026-12-12): the module of Cloud says `shares` only while the trusted people in place would get their parts without
+ * it again, and says it before any words are issued. The mandatory screen then goes the way of the key backup at once,
+ * and nothing offers new words; the words in force carrying the key settle it.
+ */
+export function wordsWithheld(s: PqStatus | null | undefined): boolean {
+  return !!s && s.escrow_withheld === 'shares' && !wordsKept(s);
+}
+
+/** The card of the vault of Veydan Cloud, on the page of the module. */
+export const VAULT_STEPS_HREF = '/cloud?section=sync-vault';
+
+/**
+ * Whether the card of the copies leads from words whose parts trusted people hold (`withheld`) to the card of the vault
+ * of Veydan Cloud (`VAULT_STEPS_HREF`), which says the four steps that end it (turn them off, a new seed phrase, the
+ * re-encryption, add them again): only where this device is bound to such a vault, as the module of the vault told the
+ * messenger (`vault`); not for the person's own storage, no vault, or nothing told yet — the card there has no steps.
+ */
+export function withheldFix(s: PqStatus | null | undefined): boolean {
+  const v = s?.vault;
+  if (!s || !v || v.bound === false || copyRow(s, 'words') !== 'withheld') return false;
+  return v.vault === 'v1' || v.vault === 'rewrapped' || v.vault === 'v2';
 }
 
 /**
@@ -139,6 +213,8 @@ export function withheldNote(s: PqStatus | null | undefined): 'msg_pq_words_with
  * have them (F2 of the QA of 2026-12-10: no warning says «no copy» of an account that has one).
  */
 export function goneCopy(s: PqStatus | null | undefined): 'kept' | 'none' | null {
+  // A device that keeps a secret the account does not stand for: its own copies carry that one (`lineKept`, `wordsKept`
+  // leave them out), and only a copy another device told of is of the account's key (№23 of the review of 2026-12-12).
   if (!isStatus(s) || !s.holds_secret) return null;
   if (copyKept(s)) return 'kept';
   return copyRow(s, 'line') === 'unknown' && copyRow(s, 'words') === 'unknown' ? null : 'none';
@@ -194,29 +270,40 @@ export function requiredScreen(s: PqStatus | null | undefined, done: PqDone | nu
   if (needsConfirm(s)) return 'confirm';
   if (s.state === 'off') return null;
   // A device that took another secret by itself (the same generation, other words): the copies it knew are forgotten,
-  // so what was done before covers nothing. Both marks missing after «Done» ask again, whatever the done flag says.
-  if (copiesForgotten(s) && !!done) return 'copy';
+  // so what was done before covers nothing — unless a copy of the secret of now is known all the same (another device of
+  // the account told of one). The status says the marks were forgotten (`copies_forgotten`): a device that never noted a
+  // copy of its own and closed the screen on a copy made on another device is done like any other (№3 of the review of
+  // 2026-12-12: the screen came back after «Done», and after every restart).
+  if (copiesForgotten(s) && !!done && !copyKept(s)) return 'copy';
   if (hints.origin === 'link' || hints.origin === 'words' || hints.origin === 'backup') return null;
   return isDone(s, done) ? null : 'copy';
 }
 
-/** Neither a key backup nor the 12 words known to this device: «none known» both (`null`; 0 is «without the secret»). */
+/**
+ * The copies this device had noted were forgotten when another secret took the place of its own under the same
+ * generation, and none was noted since: the status says so (`copies_forgotten`). Never inferred from missing marks: a
+ * device that never noted a copy (its copy was made on another device) has forgotten nothing.
+ */
 export function copiesForgotten(s: PqStatus): boolean {
-  return s.backup_generation == null && s.escrow_generation == null;
+  return s.copies_forgotten === true;
 }
 
 /**
- * What `pq.copies` (`{backup_generation, escrow_generation}`) tells, put into the status without reading it whole: a copy
- * of a generation not below the secret of now no longer «predates» it. A generation not told stays as it was.
+ * What `pq.copies` (`{backup_generation, escrow_generation, copies_forgotten}`) tells, put into the status without reading
+ * it whole: a copy of a generation not below the secret of now no longer «predates» it — unless this device keeps a
+ * secret the account does not stand for (`foreignSecret`): its copies carry that one. A field not told stays as it was.
+ * An escrow told as none (`null`: none noted here, or the words of this device were replaced on another one) has no word
+ * of why it went without the secret either: the messenger drops the two together.
  */
 export function applyCopies(s: PqStatus, p: Record<string, unknown>): PqStatus {
   const gen = (v: unknown): number | null | undefined => (v === null ? null : typeof v === 'number' && Number.isFinite(v) ? v : undefined);
   const backup = gen(p.backup_generation);
   const escrow = gen(p.escrow_generation);
+  const foreign = foreignSecret(s);
   const predates = (g: number | null | undefined, was: boolean): boolean => {
     if (g === null) return false;
     if (g === undefined || g === 0 || s.generation == null) return was;
-    return g < s.generation;
+    return foreign || g < s.generation;
   };
   return {
     ...s,
@@ -224,6 +311,8 @@ export function applyCopies(s: PqStatus, p: Record<string, unknown>): PqStatus {
     backup_predates: predates(backup, s.backup_predates),
     escrow_generation: escrow === undefined ? s.escrow_generation : escrow,
     escrow_predates: predates(escrow, s.escrow_predates),
+    escrow_withheld: escrow === null ? null : s.escrow_withheld,
+    copies_forgotten: typeof p.copies_forgotten === 'boolean' ? p.copies_forgotten : s.copies_forgotten,
   };
 }
 
@@ -283,6 +372,16 @@ export function mayExport(s: PqStatus | null | undefined): boolean {
 /** The person may close the screen: this device holds the secret, a copy of it is kept and, for a line, the person said so (`kept`). */
 export function mayFinish(s: PqStatus | null, kept = true): boolean {
   return !!s && kept && !needsConfirm(s) && s.state !== 'off' && copyKept(s);
+}
+
+/**
+ * The step of the copy on the mandatory screen (PqRequired; №1 of the review of 2026-12-12): «Saved» and an open «Done»
+ * only on a copy of the secret of now the status counts — and it counts a key backup made here only once the person said
+ * it is kept (`messenger_pq_backup_kept`), never when it is made — with nothing on the screen that waits for that word
+ * (`waits`: a backup shown and not ticked, words on their card). A screen left before the tick comes back with neither.
+ */
+export function copyStep(s: PqStatus | null, waits: boolean): { saved: boolean; finishable: boolean } {
+  return { saved: !!s && copyKept(s) && !waits, finishable: mayFinish(s, !waits) };
 }
 
 /**

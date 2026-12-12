@@ -53,6 +53,8 @@ pub mod reactions;
 pub mod receipts;
 pub mod relations;
 pub mod relays;
+/// A copy of a message queued under NIP-44, sealed anew before it leaves.
+mod reseal;
 /// A report of a person to the moderators of the project, with the proofs
 /// of the messages it attaches (messenger-evidence).
 pub mod report;
@@ -113,7 +115,7 @@ pub use calls::{
     UI_EVENT_GROUP_CALL_STARTED, UI_EVENT_GROUP_CALL_STATE,
 };
 pub use privacy::PrivacySettings;
-pub use pqkeys::{PqKeyChange, PqState, UI_EVENT_PQ_KEY_CHANGED, UI_EVENT_PQ_STATE};
+pub use pqkeys::{PqKeyChange, PqState, UI_EVENT_PQ_KEY_CHANGED, UI_EVENT_PQ_PEER_KEY, UI_EVENT_PQ_STATE};
 pub use pqaccount::UI_EVENT_PQ_COPIES;
 pub use pqsafety::{PqPeer, PqPeerKey, PqWay, UI_EVENT_PQ_VERIFIED};
 /// The post-quantum key of an account, as `pq_key_of` gives it.
@@ -382,6 +384,10 @@ impl MessengerRuntime {
         // device knows of the post-quantum keys (`pqkeys::Directory`): the
         // DM service and all its clones (groups, calls) share the directory.
         dm.set_pq(Arc::new(pqkeys::Directory(pq.clone())));
+        // And a copy of a message that waits in the queue under NIP-44 is
+        // sealed anew before it leaves, once the key of its receiver is
+        // here (`DmService::reseal_queued`).
+        outbox.set_reseal(Arc::new(reseal::DmReseal(dm.clone())));
         // The keys of private groups are sealed to the post-quantum keys
         // of their holders (`messenger_groups::pq`).
         group_service.set_pq(Some(Arc::new(groups::GroupPqBridge::new(pq.clone(), identity.clone()))));
@@ -812,7 +818,8 @@ impl MessengerRuntime {
         let local_id = self.enqueue_copy(p.to_peer, p.expiring).await?;
         self.dm.attach_outbox(&p.tracking_id, &local_id).await?;
         if let Some(own) = p.to_self {
-            self.enqueue_copy(own, p.expiring).await?;
+            let own_id = self.enqueue_copy(own, p.expiring).await?;
+            self.dm.attach_outbox_self(&p.tracking_id, &own_id).await?;
         }
         // A request: the accept goes out after the text, and the peer
         // joins the address book.
@@ -1085,10 +1092,21 @@ impl MessengerRuntime {
         messenger_groups::qr::link_svg(&link)
     }
 
-    /// Put a failed message back in front of the queue.
+    /// Put a failed message back in front of the queue. What its copies
+    /// carry is looked at as they leave: one sealed under NIP-44 to
+    /// somebody whose key came since goes sealed anew, hybrid
+    /// (`DmService::reseal_queued`).
     pub async fn dm_retry(&self, message_id: &str) -> Result<()> {
         let local_id = self.dm.outbox_id_for_retry(message_id).await?;
         self.outbox.retry_now(&local_id).await?;
+        // My own copy, when it was given up with the peer's: my other
+        // devices get the message too.
+        if let Some(own) = self.dm.outbox_self_of(message_id).await? {
+            let given_up = messenger_store::outbox::get(&self.store, &own).await?.is_some_and(|r| r.state == messenger_store::outbox::STATE_ABANDONED);
+            if given_up {
+                self.outbox.retry_now(&own).await?;
+            }
+        }
         self.outbox.kick();
         for ev in self.dm.sync_statuses().await? {
             let _ = self.ui.send(ev);

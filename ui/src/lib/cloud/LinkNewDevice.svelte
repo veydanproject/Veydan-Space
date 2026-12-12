@@ -11,7 +11,7 @@
   import { appLock } from '$lib/core/lock/store.svelte';
   import { holdArchiveGate } from '$lib/core/ui/archiveGate';
   import { qrPicture } from '$lib/core/ui/qrPicture';
-  import { leavePage, linkErrorKey, linkOfPage, linkScreen, openChatsAfterLink, storageWaits } from '$lib/cloud/link.svelte';
+  import { doneOutcome, leavePage, linkErrorKey, linkOfPage, linkScreen, newCodeHelps, openChatsAfterLink, storageWaits } from '$lib/cloud/link.svelte';
   import Actions from '$lib/cloud/Actions.svelte';
   import Countdown from '$lib/cloud/Countdown.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
@@ -30,6 +30,8 @@
   /** The notes and passwords of this product wait for the storage: said on the done page, only where it is so. */
   let waits = $state(false);
   const confirming = $derived(linkScreen.confirming);
+  /** What the done page says, by what the backend answered: «confirmed» only with the protection key in place (task 11). */
+  const outcome = $derived(link.done ? doneOutcome(link.done, confirming) : null);
 
   /** The code as the app shows every code, the logo in it; null while it is drawn. */
   let qr = $state<string | null>(null);
@@ -121,9 +123,23 @@
   }
 </script>
 
-{#if link.phase === 'done'}
-  <StateView tone="ok" title={confirming ? $t('cloud_link_confirm_done_title') : $t('cloud_link_done_title')}>
-    <p>{confirming ? $t('cloud_link_confirm_done_text') : $t('cloud_link_done_text')}</p>
+{#if link.phase === 'done' && (outcome === 'key_missing' || outcome === 'key_refused')}
+  <!-- The account is here and the key is not: the other device is to be confirmed or updated first; a new code then,
+       or another way on the screen of the confirmation (task 11 of the review of 2026-12-12). -->
+  <StateView tone="warn" title={outcome === 'key_refused' ? $t('cloud_link_key_refused_title') : $t('cloud_link_key_missing_title')}>
+    <p>{outcome === 'key_refused' ? $t('cloud_link_key_refused_text') : $t('cloud_link_key_missing_text')}</p>
+    {#if waits}<p>{$t('cloud_link_done_vault')}</p>{/if}
+    {#snippet actions()}
+      <Actions>
+        <button class="btn btn-ghost" type="button" onclick={openChats}>{$t('cloud_link_other_way')}</button>
+        <button class="btn btn-primary" type="button" onclick={begin}>{$t('cloud_link_new_code')}</button>
+      </Actions>
+    {/snippet}
+  </StateView>
+{:else if link.phase === 'done'}
+  <StateView tone="ok" title={outcome === 'confirmed' ? $t('cloud_link_confirm_done_title') : $t('cloud_link_done_title')}>
+    <p>{outcome === 'confirmed' ? $t('cloud_link_confirm_done_text') : $t('cloud_link_done_text')}</p>
+    {#if outcome === 'signed_in_unconfirmed'}<p>{$t('cloud_link_done_unconfirmed')}</p>{/if}
     {#if waits}<p>{$t('cloud_link_done_vault')}</p>{/if}
     {#snippet actions()}
       <Actions><button class="btn btn-primary" type="button" onclick={openChats}>{$t('cloud_link_open_chats')}</button></Actions>
@@ -183,7 +199,14 @@
   <StateView tone={errorText ? 'danger' : 'info'} title={errorText ? $t('cloud_link_failed_title') : $t('cloud_link_expired_title')}>
     {#if errorText}<p>{errorText}</p>{/if}
     {#snippet actions()}
-      <Actions><button class="btn btn-primary" type="button" onclick={begin}>{$t('cloud_link_new_code')}</button></Actions>
+      <!-- A new code cures nothing the servers in use refuse (own servers: task 10): back, not «New code». -->
+      <Actions>
+        {#if newCodeHelps(link.error)}
+          <button class="btn btn-primary" type="button" onclick={begin}>{$t('cloud_link_new_code')}</button>
+        {:else}
+          <a class="btn btn-primary" href="/messenger">{$t('common_back')}</a>
+        {/if}
+      </Actions>
     {/snippet}
   </StateView>
 {:else if link.shown}

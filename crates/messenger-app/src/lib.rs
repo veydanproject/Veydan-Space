@@ -65,6 +65,7 @@ pub fn module() -> Module {
                 commands::pq::messenger_pq_enable,
                 commands::pq::messenger_pq_reset,
                 commands::pq::messenger_pq_take_backup,
+                commands::pq::messenger_pq_backup_kept,
                 commands::pq::messenger_pq_chat_mark,
                 commands::pq::messenger_pq_group_mark,
                 commands::pq::messenger_pq_key_changes,

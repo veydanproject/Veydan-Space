@@ -15,7 +15,7 @@
 //! stopped, as its row says, until this run knows better: once it is past
 //! checking, or starts the file over, it tells what it really has.
 
-use messenger_store::media::{ST_CANCELLED, ST_DONE, ST_FAILED, ST_PAUSED, ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY};
+use messenger_store::media::{ST_CANCELLED, ST_DONE, ST_FAILED, ST_GONE, ST_PAUSED, ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -47,7 +47,7 @@ const IN_FLIGHT_SHARE: u64 = 950;
 /// Statuses of a transfer under way.
 pub(crate) const UNDER_WAY: [&str; 3] = [ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY];
 /// Statuses a run ends with before the file is done.
-const ENDED: [&str; 3] = [ST_PAUSED, ST_FAILED, ST_CANCELLED];
+const ENDED: [&str; 4] = [ST_PAUSED, ST_FAILED, ST_CANCELLED, ST_GONE];
 
 /// Where a transfer is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -106,8 +106,9 @@ pub struct Progress {
     /// `up` | `down`
     #[ts(type = "\"up\" | \"down\"")]
     pub direction: String,
-    /// queued | running | waiting_retry | paused | done | failed | cancelled
-    #[ts(type = "\"queued\" | \"running\" | \"waiting_retry\" | \"paused\" | \"done\" | \"failed\" | \"cancelled\"")]
+    /// queued | running | waiting_retry | paused | done | failed | cancelled |
+    /// gone (a download whose file no server holds any more, `err.gone`)
+    #[ts(type = "\"queued\" | \"running\" | \"waiting_retry\" | \"paused\" | \"done\" | \"failed\" | \"cancelled\" | \"gone\"")]
     pub status: String,
     /// Plaintext bytes: confirmed chunks and part of those in flight. A
     /// run starts where the last one stopped until it knows better (it
@@ -470,7 +471,8 @@ impl<'a> ProgressMeter<'a> {
 
     /// A new status, told at once. Leaving `running` stops the clock of
     /// the speed; leaving `waiting_retry` forgets its time. A cancelled
-    /// transfer keeps nothing, and tells so.
+    /// transfer keeps nothing, and tells so; so does a download whose file
+    /// is gone.
     pub fn status(&self, status: &str, reason: Option<&str>) {
         let now = Instant::now();
         let mut st = self.lock();
@@ -485,8 +487,9 @@ impl<'a> ProgressMeter<'a> {
         if status != ST_WAITING_RETRY {
             st.p.retry_at_ms = None;
         }
-        if status == ST_CANCELLED {
-            // A cancel removes what was stored: nothing of it is told.
+        if status == ST_CANCELLED || status == ST_GONE {
+            // A cancel removes what was stored, and so does the end of a
+            // file no server holds: nothing of it is told.
             let live = &self.live;
             live.start_over(live.chunks_total.load(Ordering::SeqCst), live.chunk_size.load(Ordering::SeqCst));
         }

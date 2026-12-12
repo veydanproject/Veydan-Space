@@ -237,6 +237,9 @@ impl Device {
     fn make_old(&self) {
         self.old.store(true, Ordering::SeqCst);
     }
+    fn make_new(&self) {
+        self.old.store(false, Ordering::SeqCst);
+    }
     fn me(&self) -> String {
         self.me.clone().unwrap_or_default()
     }
@@ -449,15 +452,32 @@ async fn serve_trustee(device: Arc<Device>) -> TrusteeSide {
 }
 
 /// The post-quantum secret of an owner's account, held on its device: the
-/// wraps of its shares are asked of the relays before they leave.
-struct Held;
+/// wraps of its shares are asked of the relays before they leave. Off: the
+/// account before the protection came (an app of 5.2), none held.
+struct Held(AtomicBool);
+
+impl Held {
+    fn on() -> Self {
+        Held(AtomicBool::new(true))
+    }
+    fn off() -> Self {
+        Held(AtomicBool::new(false))
+    }
+    /// The protection comes: the app was updated and made the secret.
+    fn turn_on(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 impl PqAccount for Held {
     fn account(&self) -> SeamFuture<'_, String> {
         Box::pin(async { Ok(String::new()) })
     }
     fn held(&self) -> SeamFuture<'_, PqHeld> {
-        Box::pin(async {
+        Box::pin(async move {
+            if !self.0.load(Ordering::SeqCst) {
+                return Ok(PqHeld::None);
+            }
             Ok(PqHeld::Secret(PqCarried {
                 generation: 1,
                 secret: Zeroizing::new([0x51; 32]),
@@ -474,6 +494,9 @@ impl PqAccount for Held {
         Box::pin(async { Ok(mpsc::channel(1).1) })
     }
     fn escrow_noted<'a>(&'a self, _: u32, _: Option<&'a str>) -> SeamFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
     // It gives no marks: answered as `settled`.
@@ -704,7 +727,10 @@ async fn stage() -> Stage {
 }
 
 /// [`stage`] where the trusted people marked in `records` have a key
-/// record, and the owner holds the post-quantum secret with `held`.
+/// record, and the owner holds the post-quantum secret with `held` — from
+/// before the setup, or, for a set with someone without a record, from
+/// right after it (dealt before the protection came: variant A refuses it
+/// after).
 async fn stage_with(records: [bool; 3], held: bool) -> Stage {
     stage_on(records, held, false).await
 }
@@ -741,11 +767,17 @@ async fn stage_on(records: [bool; 3], held: bool, older: bool) -> Stage {
     escrow::mark_shares(owner.boxed.as_ref(), &escrow::address_of_key(&rk).expect("address"), false)
         .await
         .expect("never");
-    let pq: Option<Arc<dyn PqAccount>> = if held { Some(Arc::new(Held)) } else { None };
+    // A set with someone without a key record is never dealt on an account
+    // with the protection (variant A, `trustee_needs_update`): such a set
+    // was dealt before the protection came, and the protection came after.
+    let before = held && records.contains(&false);
+    let protection = Arc::new(if before { Held::off() } else { Held::on() });
+    let pq: Option<Arc<dyn PqAccount>> = if held { Some(protection.clone()) } else { None };
     let social = serve_owner_with(owner.clone(), api.clone(), pq).await;
     let people = owner.approved().await.expect("approved");
     assert_eq!(people.len(), 3);
     let status = social.setup(2, people.clone(), &people).await.expect("setup");
+    protection.turn_on();
     // Every setup is a deal of its own, above the generation of the issue.
     assert!(status.configured && status.k == 2 && status.n == 3 && status.generation == 2);
     assert_eq!(fake.config().map(|c| c["k"].as_u64()), Some(Some(2)));
@@ -1143,9 +1175,11 @@ async fn a_reissue_without_enough_acks_fails_in_time() {
 /// Decision D25 at the one place a share is made: of a Recovery Key
 /// under which an escrow with the post-quantum secret of the account ever
 /// stood (this device wrote one, or read one) no share leaves — a first
-/// setup, a setup over an older one and a share sent again alike answer
-/// `recovery_reissue_first`, send no note, mark nothing and leave the set
-/// as it was.
+/// setup, a setup over an older one and a share sent again alike send no
+/// note, mark nothing and leave the set as it was. Such a key is of an
+/// account with the protection, so people without a key record are named
+/// first (`trustee_needs_update`, variant A); `recovery_reissue_first`
+/// stands behind it where the messenger cannot tell the wrap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_share_leaves_of_a_key_whose_escrow_carried_the_secret() {
     let stage = stage().await;
@@ -1166,7 +1200,11 @@ async fn no_share_leaves_of_a_key_whose_escrow_carried_the_secret() {
     let people = eve.approved().await.expect("approved");
     assert_eq!(people.len(), 3);
     let sent = stage.world.sent(social::T_SHARE);
+    assert_eq!(refused(social.setup(2, people.clone(), &people).await).as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    // A messenger that cannot tell the wrap: D25 itself.
+    eve.make_old();
     assert_eq!(refused(social.setup(2, people.clone(), &people).await).as_deref(), Some(escrow::words::REISSUE_FIRST));
+    eve.make_new();
     assert_eq!(stage.world.sent(social::T_SHARE), sent, "no share left");
     assert!(social::load(eve.boxed.as_ref()).await.expect("load").is_none(), "no set is kept");
     assert_eq!(escrow::shares_of(eve.boxed.as_ref(), &address).await.expect("shares"), escrow::Shares::Never);
@@ -1190,6 +1228,10 @@ async fn no_share_leaves_of_a_key_whose_escrow_carried_the_secret() {
     let sent = stage.world.sent(social::T_SHARE);
     let before = social::load(stage.owner.boxed.as_ref()).await.expect("load").expect("a set");
     let again = stage.social.setup(3, stage.people.clone(), &stage.people).await;
+    assert_eq!(refused(again).as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    stage.owner.make_old();
+    let again = stage.social.setup(3, stage.people.clone(), &stage.people).await;
+    stage.owner.make_new();
     assert_eq!(refused(again).as_deref(), Some(escrow::words::REISSUE_FIRST));
     assert_eq!(stage.world.sent(social::T_SHARE), sent);
     let after = social::load(stage.owner.boxed.as_ref()).await.expect("load").expect("a set");
@@ -1243,6 +1285,7 @@ impl Issuing {
                 signer: self.signer.as_ref(),
                 pq: Some(pq),
                 api: None,
+                notes: None,
             },
             store: &self.store,
             boxed: stage.owner.boxed.as_ref(),
@@ -1481,8 +1524,10 @@ async fn forms_of(stage: &Stage) -> Vec<Option<bool>> {
 }
 
 /// Point 1. A share goes hybrid to every trusted person with a key record
-/// and classically only to one without (D5); the device keeps how each
-/// left, and the key is marked by the set: all hybrid, or classical.
+/// and classically only to one without (D5) — a set dealt before the
+/// protection came, as no other can be since variant A; the device keeps
+/// how each left, and the key is marked by the set: all hybrid, or
+/// classical.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_share_leaves_hybrid_to_whoever_has_a_key_record() {
     let stage = stage_with([true, true, false], true).await;
@@ -1580,7 +1625,8 @@ async fn the_form_of_a_reissue_waits_on_the_relays_only_for_an_account_with_the_
 
 /// Point 1, what is never sent. Under a key whose escrow carried the
 /// secret a set with one person without a key record is refused before
-/// any share leaves (D25), and a set all hybrid goes. A share decided
+/// any share leaves (D25; since variant A, naming them:
+/// `trustee_needs_update`), and a set all hybrid goes. A share decided
 /// hybrid whose seal fails, or whose person lost the record since, does
 /// not leave at all — not in a NIP-44 wrap either. Relays that do not
 /// answer whether someone has a record send nothing.
@@ -1626,11 +1672,13 @@ async fn no_share_leaves_classically_to_someone_whose_key_is_held_and_a_failed_s
     stage.social.settle().await.expect("settled");
     assert!(stage.world.wraps_to(social::T_SHARE, &cid.me()).iter().all(|h| *h), "never a NIP-44 wrap to Cid");
 
-    // Without his record now: under this key the set is refused (D25),
-    // nothing sent.
+    // Without his record now: he is not made a trusted person of this
+    // account (variant A), and is named; nothing sent.
     let sent_now = stage.world.sent(social::T_SHARE);
     let refused = stage.social.setup(2, stage.people.clone(), &stage.people).await;
-    assert_eq!(word(refused).as_deref(), Some(escrow::words::REISSUE_FIRST));
+    let e = refused.expect_err("refused");
+    assert_eq!(e.code, social::words::TRUSTEE_NEEDS_UPDATE);
+    assert!(e.message.contains(&cid.me()) && !e.message.contains(&ann.me()), "{e}");
     assert_eq!(stage.world.sent(social::T_SHARE), sent_now);
     assert!(sent_now > sent);
 
@@ -1656,6 +1704,138 @@ async fn without_the_protection_nothing_is_asked_of_the_relays() {
         .expect("no question, no wait");
     assert_eq!(status.k, 3);
     assert_eq!(forms_of(&world_silent).await, [Some(false); 3]);
+}
+
+/// An owner beside the stage, under the account of the fake: words issued
+/// here by this build (no share of them out yet), the three people of the
+/// stage approved, the post-quantum secret of the account held when
+/// `protected`.
+async fn owner_beside(stage: &Stage, nsec: [u8; 32], protected: bool) -> (Arc<Device>, Social, String) {
+    let eve = Device::new(&stage.world, Some(nsec), "Eve");
+    for t in &stage.trustees {
+        stage.world.befriend(&eve.me(), &t.me());
+    }
+    let rk = RecoveryKey::generate().expect("rk");
+    let address = escrow::address_of_key(&rk).expect("address");
+    escrow::save_rk(eve.boxed.as_ref(), &rk, 1).await.expect("rk kept");
+    escrow::note_top(eve.boxed.as_ref(), 1).await.expect("top");
+    escrow::mark_shares(eve.boxed.as_ref(), &address, false).await.expect("made here");
+    let pq: Option<Arc<dyn PqAccount>> = protected.then(|| Arc::new(Held::on()) as Arc<dyn PqAccount>);
+    let social = serve_owner_with(eve.clone(), stage.api.clone(), pq).await;
+    (eve, social, address)
+}
+
+/// Row 262 of §11 of internal/pq-plan.md, the owner's variant A
+/// (2026-12-12): on an account with the protection someone without a key
+/// record — an app from before it — is not made a trusted person. The
+/// setup, its forms asked or given (`set_form`, then `setup_formed`, as the
+/// command goes), refuses with `trustee_needs_update` before anything is
+/// taken or written: no share, no set, no mark of the key, no generation,
+/// no config on vcloud. The screen names them by `need_update`, in the
+/// order of the set, and only by the relays' answer «no record»: relays
+/// that do not answer name nobody, and the setup says
+/// `trustee_key_unknown` as before. Once the person updates, the set goes
+/// with every share hybrid and nothing of the words within reach of the
+/// shares. Through the real deal and the relay of the tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn someone_without_a_key_record_is_named_and_not_made_a_trusted_person_of_a_protected_account() {
+    let stage = stage().await;
+    let (ann, ben, cid) = (&stage.trustees[0], &stage.trustees[1], &stage.trustees[2]);
+    stage.world.record(&ann.me());
+    stage.world.record(&ben.me());
+    let (eve, social, address) = owner_beside(&stage, [0x55; 32], true).await;
+    let people = eve.approved().await.expect("approved");
+    let keys: Vec<String> = people.iter().map(|p| p.pubkey.clone()).collect();
+    let word = |r: Result<social::TrusteesStatus, CloudError>| r.err().map(|e| e.code);
+
+    assert_eq!(social.need_update(&keys).await.expect("asked"), [cid.me()]);
+    let (kept, config, sent) = (eve.boxed.kept(), stage.fake.config(), stage.world.sent(social::T_SHARE));
+    let refused = social.setup(2, people.clone(), &people).await.expect_err("refused");
+    assert_eq!(refused.code, social::words::TRUSTEE_NEEDS_UPDATE);
+    assert!(refused.message.contains(&cid.me()) && !refused.message.contains(&ann.me()), "{refused}");
+    // The first step of the command, and the forms it gives the setup.
+    assert_eq!(social.set_form(&people).await.err().map(|e| e.code).as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    let given = Some(people.iter().map(|p| p.pubkey != cid.me()).collect());
+    assert_eq!(word(social.setup_formed(2, people.clone(), &people, given).await).as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    assert_eq!(stage.world.sent(social::T_SHARE), sent, "no share left");
+    assert_eq!(eve.boxed.kept(), kept, "nothing written in the box: no set, no mark, no generation");
+    assert_eq!(stage.fake.config(), config, "no config on vcloud");
+    assert_eq!(escrow::shares_of(eve.boxed.as_ref(), &address).await.expect("shares"), escrow::Shares::Never);
+    assert!(!escrow::shares_reach(eve.boxed.as_ref(), &address).await.expect("reach"));
+
+    // Not known is not «none»: silent relays name nobody, and the setup
+    // says that the wrap is not known, as before.
+    stage.world.silence(true);
+    assert_eq!(social.need_update(&keys).await.expect("asked"), Vec::<String>::new());
+    assert_eq!(word(social.setup(2, people.clone(), &people).await).as_deref(), Some(social::words::TRUSTEE_KEY_UNKNOWN));
+    stage.world.silence(false);
+    assert_eq!(eve.boxed.kept(), kept);
+
+    // Cid updates: his record is there, and the set goes, all hybrid.
+    stage.world.record(&cid.me());
+    assert_eq!(social.need_update(&keys).await.expect("asked"), Vec::<String>::new());
+    let status = social.setup(2, people.clone(), &people).await.expect("everyone has a key");
+    assert!(status.configured && status.people.iter().all(|p| p.hybrid == Some(true)));
+    for t in [ann, ben, cid] {
+        assert_eq!(stage.world.wraps_to(social::T_SHARE, &t.me()).last(), Some(&true), "hybrid to {}", t.me());
+    }
+    assert!(escrow::shares_hybrid(eve.boxed.as_ref(), &address).await.expect("hybrid"));
+    assert!(!escrow::shares_reach(eve.boxed.as_ref(), &address).await.expect("reach"), "no share rebuilds the words");
+}
+
+/// Variant A touches the accounts with the protection alone: without it a
+/// set with someone without a key record is dealt as before — their share
+/// classical, nothing asked of the relays, nobody named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_protection_someone_without_a_key_record_is_dealt_as_before() {
+    let stage = stage().await;
+    let (ann, cid) = (&stage.trustees[0], &stage.trustees[2]);
+    stage.world.record(&ann.me());
+    let (eve, social, address) = owner_beside(&stage, [0x56; 32], false).await;
+    let people = eve.approved().await.expect("approved");
+    let keys: Vec<String> = people.iter().map(|p| p.pubkey.clone()).collect();
+    assert_eq!(social.need_update(&keys).await.expect("nothing asked"), Vec::<String>::new());
+    stage.world.silence(true);
+    assert_eq!(social.need_update(&keys).await.expect("nothing asked"), Vec::<String>::new());
+    stage.world.silence(false);
+    let status = social.setup(2, people.clone(), &people).await.expect("dealt as before");
+    assert!(status.configured);
+    assert_eq!(stage.world.wraps_to(social::T_SHARE, &ann.me()).last(), Some(&true));
+    assert_eq!(stage.world.wraps_to(social::T_SHARE, &cid.me()).last(), Some(&false), "classical, as before");
+    assert_eq!(
+        escrow::shares_withhold(eve.boxed.as_ref(), &address).await.expect("withhold"),
+        Some(escrow::WITHHELD_SHARES)
+    );
+}
+
+/// The command of the setup, as the screen calls it: on an account with
+/// the protection the person without a key record is refused before the
+/// escrow is looked at or written with the numbers of the set, and the
+/// command the picker asks first names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_command_of_the_setup_names_who_must_update_before_the_escrow() {
+    let stage = stage().await;
+    let cid = &stage.trustees[2];
+    for t in &stage.trustees[..2] {
+        stage.world.record(&t.me());
+    }
+    let app = tauri::test::mock_app();
+    let handle = app.handle().clone();
+    veydan_shell::provide::<dyn PeerNotes, _, _>(&handle, stage.owner.clone() as Arc<dyn PeerNotes>);
+    veydan_shell::provide::<dyn Contacts, _, _>(&handle, stage.owner.clone() as Arc<dyn Contacts>);
+    veydan_shell::provide::<dyn LockBox, _, _>(&handle, stage.owner.boxed.clone() as Arc<dyn LockBox>);
+    veydan_shell::provide::<dyn CloudApi, _, _>(&handle, stage.api.clone());
+    veydan_shell::provide::<dyn veydan_shell::seams::Signer, _, _>(&handle, escrow::testing::signer([0x3f; 32]));
+    veydan_shell::provide::<dyn PqAccount, _, _>(&handle, Arc::new(Held::on()) as Arc<dyn PqAccount>);
+    let keys: Vec<String> = stage.people.iter().map(|p| p.pubkey.clone()).collect();
+    let named = social::cloud_trustees_need_update(keys, handle.clone()).await.expect("asked");
+    assert_eq!(named, [cid.me()]);
+    let (kept, config, sent) = (stage.owner.boxed.kept(), stage.fake.config(), stage.world.sent(social::T_SHARE));
+    let e = social::cloud_trustees_setup(2, stage.people.clone(), handle.clone()).await.err().map(|e| e.code);
+    assert_eq!(e.as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    assert_eq!((stage.owner.boxed.kept(), stage.fake.config(), stage.world.sent(social::T_SHARE)), (kept, config, sent));
+    let bad = social::cloud_trustees_need_update(vec!["not a key".into()], handle).await.err().map(|e| e.code);
+    assert_eq!(bad.as_deref(), Some(code::BAD_REQUEST));
 }
 
 /// Answers forged by whoever reads the request: the owner's npub and the
@@ -3740,8 +3920,15 @@ async fn a_set_owing_a_deal_writes_no_hash() {
     let mut set = serde_json::to_value(social::load(stage.owner.boxed.as_ref()).await.expect("load")).expect("json");
     set["hashed"] = Value::Bool(false);
     stage.owner.boxed.put(social::KEY_TRUSTEES, &serde_json::to_vec(&set).expect("json")).await.expect("kept");
+    // Cid updated: a setup on an account with the protection takes only
+    // people with a key record (variant A); then no relay answers of him,
+    // and the deal cannot be made.
+    let cid = stage.trustees[2].me();
+    stage.world.record(&cid);
     stage.fake.lose_config_answers(2);
-    assert!(stage.social.setup(2, stage.people.clone(), &stage.people).await.is_err(), "no answer");
+    let refused = stage.social.setup(2, stage.people.clone(), &stage.people).await.err().map(|e| e.code);
+    assert!(refused.is_some_and(|c| c != social::words::TRUSTEE_NEEDS_UPDATE), "no answer");
+    guard(&stage.world.relay).records.remove(&cid);
     stage.world.silence(true);
     let _ = stage.social.check(true).await;
     let set = social::load(stage.owner.boxed.as_ref()).await.expect("load").expect("a set");
@@ -4800,7 +4987,7 @@ impl OwnerApp {
         let boxed = veydan_shell::seams::lock_box(&handle, escrow::BOX);
         let shares = social::social_of(&handle).await.expect("social").impatient();
         let env = reissue::Env {
-            sources: escrow::Sources { lock: lock.inner(), db: &self.pool, signer: self.signer.as_ref(), pq: None, api: None },
+            sources: escrow::Sources { lock: lock.inner(), db: &self.pool, signer: self.signer.as_ref(), pq: None, api: None, notes: None },
             store: &self.store,
             boxed: boxed.as_ref(),
             shares: &shares,
@@ -4971,7 +5158,8 @@ async fn a_setup_of_the_people_gives_up_words_that_only_wait() {
 }
 
 /// Round 3 of the review, M2: a setup of the people that fails before its
-/// write — vcloud does not answer, the key is one whose escrow carried the
+/// write — vcloud does not answer, someone has no key record on an account
+/// with the protection (variant A), the key is one whose escrow carried the
 /// secret (D25) — gives up nothing: the words that wait still wait, and
 /// their confirmation puts them in force. Only a setup that reaches its
 /// write gives them up.
@@ -4995,6 +5183,12 @@ async fn a_setup_that_fails_before_its_write_leaves_the_words_that_wait() {
     let marks = stage.owner.boxed.get(escrow::KEY_SHARES).await.expect("marks");
     escrow::mark_carried(stage.owner.boxed.as_ref(), &address).await.expect("carried");
     let e = stage.social.setup(3, stage.people.clone(), &stage.people).await.err().map(|e| e.code);
+    assert_eq!(e.as_deref(), Some(social::words::TRUSTEE_NEEDS_UPDATE));
+    assert!(waits().await, "a setup refused for people without a key record gave nothing up");
+    // A messenger that cannot tell the wrap: D25 itself refuses.
+    stage.owner.make_old();
+    let e = stage.social.setup(3, stage.people.clone(), &stage.people).await.err().map(|e| e.code);
+    stage.owner.make_new();
     assert_eq!(e.as_deref(), Some(escrow::words::REISSUE_FIRST));
     assert!(waits().await, "a setup refused for its key gave nothing up");
     match marks {

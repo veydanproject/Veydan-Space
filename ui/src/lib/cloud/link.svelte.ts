@@ -45,6 +45,14 @@ export interface LinkTarget {
 export interface LinkSent {
   t_pub: string;
   expires_at: number;
+  /** What went: `account` (the app sends nothing else), or `confirm`. */
+  purpose?: 'account' | 'confirm';
+  /** The protection key of the account went with it. */
+  pq_sent?: boolean;
+  /** The other device showed a one-time key (an app of now); false: an app from before 5.3.0. */
+  sealed?: boolean;
+  /** The account has a protection key that did not go: the other device is left to be confirmed. */
+  needs_confirm?: boolean;
 }
 
 /** The new device took the account over (`cloud_link_receive`). */
@@ -52,6 +60,49 @@ export interface LinkDone {
   npub: string;
   done_sent: boolean;
   vault_joined: boolean;
+  /** The protection key of the account came and is this device's now. */
+  pq_installed?: boolean;
+  /** Why a key that came was not taken (`pq_generation_stale`, `pq_generation_conflict`, `pq_unsealed`, a failure here). */
+  pq_refused?: string | null;
+  /** The device is left to be confirmed: the account has a key under this generation, and this device does not hold it. */
+  unconfirmed?: number | null;
+  /** No key came and the servers did not say whether the account has one. */
+  unconfirmed_unknown?: boolean;
+}
+
+/**
+ * What the done page of the new device says (task 11 of the review of 2026-12-12): «confirmed» only when the protection
+ * key is in place. A device that had the account already (`confirming`, the page «Подтвердите это устройство») is told
+ * the key did not come (`key_missing`: the other device is itself to be confirmed, or runs an app from before 5.3.0) or
+ * did not fit (`key_refused`: the other device holds an earlier key); with neither said, it is only signed in, as the
+ * backend tells nothing of a key. A new device is signed in, and told when it is left to be confirmed
+ * (`signed_in_unconfirmed`); servers that did not answer say nothing (S17).
+ */
+export type DoneOutcome = 'confirmed' | 'key_missing' | 'key_refused' | 'signed_in' | 'signed_in_unconfirmed';
+
+/** The words of a key that came and that the record of the account disowns: the sender holds an earlier one. */
+const KEY_REFUSED = ['pq_generation_stale', 'pq_generation_conflict'];
+
+export function doneOutcome(done: LinkDone, confirming: boolean): DoneOutcome {
+  if (done.pq_installed) return confirming ? 'confirmed' : 'signed_in';
+  const left = done.unconfirmed != null || !!done.pq_refused;
+  if (!confirming) return left ? 'signed_in_unconfirmed' : 'signed_in';
+  if (done.pq_refused && KEY_REFUSED.includes(done.pq_refused)) return 'key_refused';
+  return left || done.unconfirmed_unknown ? 'key_missing' : 'signed_in';
+}
+
+/**
+ * What the sending device says of the protection key (task 11): it went (`with_key`); it did not, because this device
+ * is itself to be confirmed (`no_key_here`: the other device is of now and showed its one-time key) or because the
+ * other one runs an app from before 5.3.0 (`no_key_old`); or the account has none (`plain`).
+ */
+export type SentOutcome = 'with_key' | 'no_key_here' | 'no_key_old' | 'plain';
+
+export function sentOutcome(sent: LinkSent | null): SentOutcome {
+  if (!sent) return 'plain';
+  if (sent.pq_sent) return 'with_key';
+  if (sent.needs_confirm) return sent.sealed ? 'no_key_here' : 'no_key_old';
+  return 'plain';
 }
 
 export const linkApi = {
@@ -83,6 +134,9 @@ export type LinkErrorKey =
   | 'cloud_link_err_other_account'
   | 'cloud_link_err_forged'
   | 'cloud_link_err_unsealed'
+  | 'cloud_link_err_needs_confirm'
+  | 'cloud_link_err_pq_off'
+  | 'cloud_link_key_refused_text'
   | 'cloud_vault_unreachable'
   | 'cloud_restore_not_clean'
   | 'cloud_err_storage';
@@ -103,6 +157,11 @@ const ERROR_KEYS: Record<string, LinkErrorKey> = {
   link_other_account: 'cloud_link_err_other_account',
   link_code_forged: 'cloud_link_err_forged',
   pq_unsealed: 'cloud_link_err_unsealed',
+  // A confirmation this device cannot give (`cloud_link_approve`), and a key the other one refused (crates/cloud/src/link.rs).
+  pq_needs_confirm: 'cloud_link_err_needs_confirm',
+  pq_off: 'cloud_link_err_pq_off',
+  pq_generation_stale: 'cloud_link_key_refused_text',
+  pq_generation_conflict: 'cloud_link_key_refused_text',
   [VAULT_UNREACHABLE]: 'cloud_vault_unreachable',
   not_clean: 'cloud_restore_not_clean',
   storage: 'cloud_err_storage',
@@ -114,6 +173,27 @@ const VAULT_REFUSALS = [VAULT_UNREACHABLE, 'not_clean'];
 /** The key of the text for an error, or null: then its own message is shown. */
 export function linkErrorKey(error: CloudError | null): LinkErrorKey | null {
   return error ? (ERROR_KEYS[error.code] ?? null) : null;
+}
+
+/**
+ * The refusals of a start that a new code does not cure (task 10 of the review of 2026-12-12): the user's own servers
+ * (`no_host`: linking goes over the servers of Veydan only), no messenger, a product that cannot link. «New code» is
+ * not offered for them.
+ */
+const NO_CURE = ['no_host', 'messenger_stopped', 'not_supported'];
+
+export function newCodeHelps(error: CloudError | null): boolean {
+  return !error || !NO_CURE.includes(error.code);
+}
+
+/**
+ * Where «Back» of a page leads (task 17): the page the person came from in the app, else `fallback` (the page was
+ * opened directly, or came after a reload). The page itself and anything of another origin are no way back.
+ */
+export function cameFrom(from: URL | null | undefined, here: string, fallback: string): string {
+  if (!from || from.pathname === here) return fallback;
+  if (typeof location !== 'undefined' && from.origin !== location.origin) return fallback;
+  return `${from.pathname}${from.search}${from.hash}`;
 }
 
 /** Minutes and seconds left until `expiresAt`, as `m:ss`. */
@@ -363,6 +443,8 @@ export class OldDeviceLink {
    * (`taken`); a device closed in the middle of the link gives none, and the wrap ends `unanswered`.
    */
   sent = $state<SentState>('waiting');
+  /** What went, as the backend answered (`cloud_link_approve`): whether the protection key went with it. */
+  sentAs = $state<LinkSent | null>(null);
   /** When it went (`Date.now()`): the screen's own clock of the wait. */
   private sentAt = 0;
   /** The backend said its last word of it (`taken`, or `unanswered` when the wrap ended): nothing more to ask. */
@@ -371,6 +453,7 @@ export class OldDeviceLink {
   /** The QR code or the 8 words lead to the new device. */
   async resolve(input: string): Promise<void> {
     this.error = null;
+    this.sentAs = null;
     if (!input.trim()) {
       this.error = { code: 'link_code', message: 'empty', request_id: null };
       return;
@@ -390,7 +473,7 @@ export class OldDeviceLink {
     this.error = null;
     this.phase = 'sending';
     try {
-      await linkApi.approve(password);
+      this.sentAs = await linkApi.approve(password);
       this.sent = 'waiting';
       this.sentAt = Date.now();
       this.settled = false;
@@ -438,6 +521,7 @@ export class OldDeviceLink {
       this.target = null;
       this.error = null;
       this.sent = 'waiting';
+      this.sentAs = null;
       this.settled = false;
     } else {
       await this.end();

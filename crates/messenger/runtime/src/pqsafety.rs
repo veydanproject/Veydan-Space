@@ -49,14 +49,24 @@ pub enum PqWay {
     /// ML-KEM-768 beside secp256k1: the chat is protected
     /// ([`crate::MessengerRuntime::pq_chat_protected`]).
     Hybrid,
-    /// The person has no protection key here.
+    /// The person has no protection key here, and the relays said so
+    /// (once, whenever: `PqKeys::none_ever`).
     ClassicalNoKey,
+    /// The person has no protection key here, and no relay has said yet
+    /// whether they have one: not known (№5 of the review of 2026-12-12;
+    /// a lookup runs behind the question, `pq.peer_key` tells its end).
+    Unknown,
     /// Their key is here and this device is ready, and their newest
     /// message came under NIP-44 alone (`DmService::peer_classical`).
     ClassicalLast,
     /// Their key is here, and the protection of this device is not ready
-    /// (not [`PqState::Ready`]).
+    /// (not [`PqState::Ready`]) and not waiting to be confirmed.
     ClassicalDevice,
+    /// Their key is here, and this device is to be confirmed
+    /// ([`PqState::NeedsConfirm`]): what it sends goes under both seals,
+    /// what comes to it waits for the secret, and the code is checked
+    /// once it is confirmed (№9 of the review of 2026-12-12).
+    Unconfirmed,
 }
 
 /// The protection key of a person, as this device took it.
@@ -93,11 +103,18 @@ pub struct PqPeer {
     /// `veydan:safety:1:<hex d>`; `None` without both keys.
     pub qr: Option<String>,
     /// When the codes were said to match, while the code is still the
-    /// one checked.
+    /// one checked, on a device that is ready.
     pub verified_at: Option<i64>,
-    /// A check stands here whose code is no longer the code of now: a key
-    /// changed since. `false` without a code now.
+    /// A check stands here whose code is no longer the code of the keys
+    /// kept: a key changed since. Told on a device that is not ready too
+    /// (№9 of the review of 2026-12-12, point 3), where no code is shown:
+    /// the comparison only says the keys are not those checked, it never
+    /// vouches for one. `false` without both keys.
     pub verified_lost: bool,
+    /// With `verified_lost`: when the check that no longer stands was
+    /// made. The changes of their key after it are what the warning of
+    /// the chat tells, in place of their quiet lines (№26).
+    pub lost_check_at: Option<i64>,
 }
 
 /// The x-only key of an account, its 32 bytes.
@@ -126,6 +143,14 @@ impl crate::MessengerRuntime {
         if self.pq.state(me).await? != PqState::Ready {
             return Ok(None);
         }
+        self.pq_code_of_kept(me, peer).await
+    }
+
+    /// The code of the two keys kept here, whatever the state of this
+    /// device: shown and checked only on a ready one
+    /// ([`Self::pq_safety_code`]); on another, compared with a check that
+    /// stands, to tell that the keys are no longer those checked.
+    async fn pq_code_of_kept(&self, me: &PubKey, peer: &PubKey) -> Result<Option<SafetyCode>> {
         let (Some(mine), Some(theirs)) = (pq_keys::get(&self.store, me.as_hex()).await?, pq_keys::get(&self.store, peer.as_hex()).await?) else {
             return Ok(None);
         };
@@ -137,16 +162,26 @@ impl crate::MessengerRuntime {
     /// messages, their key as taken here and its changes, the safety code
     /// of the pair with its QR, and my check of it (`verified_at` while
     /// the mark of the check is the mark of the code of now,
-    /// `verified_lost` when a check stands whose code is gone).
+    /// `verified_lost` when a check stands whose code is gone). Without a
+    /// key of the person their key is asked for behind the answer, and the
+    /// way says whether the relays ever said they have none.
     pub async fn pq_peer(&self, peer: &PubKey) -> Result<PqPeer> {
         let me = self.pq_me().await?;
         let row = pq_keys::get(&self.store, peer.as_hex()).await?;
         let kem = row.as_ref().and_then(kem_of);
+        let state = self.pq.state(&me).await?;
+        let ready = state == PqState::Ready;
         let way = if self.pq_chat_protected(peer).await? {
             PqWay::Hybrid
         } else if kem.is_none() {
-            PqWay::ClassicalNoKey
-        } else if self.pq.state(&me).await? != PqState::Ready {
+            if self.pq.none_ever(peer).await? {
+                PqWay::ClassicalNoKey
+            } else {
+                PqWay::Unknown
+            }
+        } else if matches!(state, PqState::NeedsConfirm { .. }) {
+            PqWay::Unconfirmed
+        } else if !ready {
             PqWay::ClassicalDevice
         } else {
             PqWay::ClassicalLast
@@ -157,13 +192,20 @@ impl crate::MessengerRuntime {
             }
             _ => None,
         };
-        let now = self.pq_safety_code(&me, peer).await?;
+        let kept = self.pq_code_of_kept(&me, peer).await?;
         let check = pq_verified::get(&self.store, peer.as_hex()).await?.filter(|c| !c.mark.is_empty());
-        let (verified_at, verified_lost) = match (&now, check) {
-            (Some(now), Some(check)) if check.mark == now.mark() => (Some(check.at), false),
-            (Some(_), Some(_)) => (None, true),
-            _ => (None, false),
+        let (verified_at, verified_lost, lost_check_at) = match (&kept, check) {
+            (Some(kept), Some(check)) if check.mark == kept.mark() => (ready.then_some(check.at), false, None),
+            (Some(_), Some(check)) => (None, true, Some(check.at)),
+            _ => (None, false, None),
         };
+        let now = kept.filter(|_| ready);
+        // Nothing held of the person: their key is asked for behind the
+        // answer (at most once an hour, `PqKeys::ensure_behind`), as the
+        // opening of their chat does; its end is told as `pq.peer_key`.
+        if kem.is_none() && peer != &me && self.session_pubkey().await.is_some() && self.pq_asked_at_home(peer).await? {
+            self.pq.ensure_behind(peer, None, &me);
+        }
         Ok(PqPeer {
             way,
             key,
@@ -173,7 +215,23 @@ impl crate::MessengerRuntime {
             code_mark: now.as_ref().map(SafetyCode::mark),
             verified_at,
             verified_lost,
+            lost_check_at,
         })
+    }
+
+    /// Whether the home set may be asked for the key of `peer`: not for a
+    /// person known here only by a chat on a private server — the question
+    /// would tell the home set whom I talk to there (as their profile and
+    /// inbox list: `Meta::peers`, internal/messenger-wire.md, «собеседник
+    /// только частного чата дома не спрашивается»); the opening of that
+    /// chat asks its server. A contact, the peer of a home chat and a
+    /// person of no chat at all are asked for.
+    async fn pq_asked_at_home(&self, peer: &PubKey) -> Result<bool> {
+        if self.contacts.is_contact(peer).await? || self.dm.chat(&messenger_dm::DmPeer::home(peer.clone()).chat_id()).await?.is_some() {
+            return Ok(true);
+        }
+        let private = self.dm.list_chats(true).await?.into_iter().any(|c| c.server_id.is_some() && c.peer_pubkey.as_deref() == Some(peer.as_hex()));
+        Ok(!private)
     }
 
     /// The codes match: by the QR of the person's screen (`qr`, its text),

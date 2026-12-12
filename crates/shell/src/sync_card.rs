@@ -146,6 +146,9 @@ mod tests {
         fn escrow_noted<'a>(&'a self, _: u32, _: Option<&'a str>) -> SeamFuture<'a, ()> {
             refused()
         }
+        fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+            refused()
+        }
         // Up: it issued a key backup of generation 3 and wrote the words
         // without the secret.
         fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {

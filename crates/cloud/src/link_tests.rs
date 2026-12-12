@@ -522,6 +522,9 @@ impl PqAccount for Device {
     fn escrow_noted<'a>(&'a self, _: u32, _: Option<&'a str>) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn adopt(&self, pq: PqCarried) -> SeamFuture<'_, PqAdopted> {
         Box::pin(async move { Ok(self.take(&pq)) })
     }
@@ -2177,4 +2180,111 @@ async fn the_sender_says_the_other_device_is_in_only_on_its_word() {
     drop(c);
     world.later(LINK_TTL_SECS + 1);
     until_sent(&a, SentState::Unanswered).await;
+}
+
+/// «Подтвердите это устройство» in the app (task 11 of the review of
+/// 2026-12-12): a device that has the account starts the link of the
+/// account, and it is confirmed only when the secret came — from a sender
+/// that holds it. From a sender that is itself to be confirmed the account
+/// comes alone: the sender is told the key did not go (`needs_confirm`,
+/// sealed: the other device is of now), the new one that it is still to
+/// be confirmed (`unconfirmed`), and nothing says it is confirmed.
+#[tokio::test]
+async fn a_device_signed_in_already_is_confirmed_by_a_link_only_when_the_key_comes() {
+    for sender_holds in [true, false] {
+        let world = World::new();
+        let (old, new) = (
+            Device::new(&world, Some(NSEC), None),
+            Device::new(&world, Some(NSEC), None),
+        );
+        if sender_holds {
+            old.hold(1, PQS);
+        } else {
+            // Another device made the secret; neither of these holds it.
+            world.relay().records.insert(key_of(&NSEC), (1, PQS));
+        }
+        assert!(matches!(new.held().await, Ok(PqHeld::Unconfirmed { record_generation: 1 })));
+        let (a, b) = (old.linker(), new.linker());
+        assert!(b.confirms_here(LinkPurpose::Account).await, "a device with the account is being confirmed");
+        let shown = b.start(LinkPurpose::Account).await.expect("start");
+        let found = a.resolve(&shown.uri).await.expect("resolve");
+        assert_eq!((found.purpose, found.sealed), (LinkPurpose::Account, true));
+        let sent = a.approve(None).await.expect("approve");
+        assert_eq!(
+            (sent.pq_sent, sent.sealed, sent.needs_confirm),
+            (sender_holds, true, !sender_holds),
+            "the sender's page knows whether the key went"
+        );
+        let got = until_state(&b, LinkState::Received).await;
+        assert_eq!(got.carries_pq, sender_holds);
+        let done = b.receive(None, Vault::Join).await.expect("receive");
+        assert_eq!(new.me(), old.me(), "the account is the same");
+        assert_eq!(done.pq_refused, None);
+        assert!(!done.unconfirmed_unknown);
+        if sender_holds {
+            assert_eq!((done.pq_installed, done.unconfirmed), (true, None));
+            assert_eq!(new.secret(), Some((1, PQS)));
+        } else {
+            assert_eq!(
+                (done.pq_installed, done.unconfirmed),
+                (false, Some(1)),
+                "the page is told the device is still to be confirmed"
+            );
+            assert_eq!(new.secret(), None);
+            assert!(matches!(new.held().await, Ok(PqHeld::Unconfirmed { .. })));
+        }
+    }
+}
+
+/// Which start of a link is a confirmation of this device (AL-1): a
+/// confirmation, and a link of the account on a device that has the
+/// account; a device without one takes an account and confirms nothing,
+/// and so does a product whose messenger keeps no secret.
+#[tokio::test]
+async fn a_link_confirms_the_device_that_has_the_account() {
+    let world = World::new();
+    let (signed_in, fresh) = (Device::new(&world, Some(NSEC), None), Device::new(&world, None, None));
+    assert!(signed_in.linker().confirms_here(LinkPurpose::Account).await);
+    assert!(signed_in.linker().confirms_here(LinkPurpose::Confirm).await);
+    assert!(!fresh.linker().confirms_here(LinkPurpose::Account).await);
+    let without_pq = Linker::new(signed_in.clone(), signed_in.clone(), None, Arc::default());
+    assert!(!without_pq.confirms_here(LinkPurpose::Account).await);
+}
+
+/// The command the page calls (`cloud_link_start`, no purpose: the link of
+/// the account) notes the confirmation under way on a device that has the
+/// account, on its data file, until the end of the code and of what comes
+/// to it; a cancel ends it. A device without an account notes nothing.
+/// The seams are the fakes of the messenger; the command, the linker and
+/// the setting are the app's (the guard of the escrow reads the same
+/// setting, `reissue::tests::a_link_confirmation_reads_no_escrow`).
+#[tokio::test]
+async fn the_start_of_a_link_on_a_device_with_the_account_notes_a_confirmation() {
+    use veydan_core::{db, Core, Directory};
+    for has_account in [true, false] {
+        let world = World::new();
+        let device = Device::new(&world, has_account.then_some(NSEC), None);
+        let dir = tempfile::tempdir().expect("dir");
+        let pool = db::open(&dir.path().join(db::DB_FILE), &[veydan_core::SCHEMA]).await.expect("db");
+        let app = tauri::test::mock_app();
+        app.manage(Core::new(pool.clone(), dir.path().to_owned(), Directory::default()));
+        app.manage(Arc::new(Sessions::default()));
+        let notes: Arc<dyn PeerNotes> = device.clone();
+        let link: Arc<dyn DeviceLink> = device.clone();
+        let pq: Arc<dyn PqAccount> = device.clone();
+        veydan_shell::provide::<dyn PeerNotes, _, _>(app.handle(), notes);
+        veydan_shell::provide::<dyn DeviceLink, _, _>(app.handle(), link);
+        veydan_shell::provide::<dyn PqAccount, _, _>(app.handle(), pq);
+
+        let shown = cloud_link_start(app.handle().clone(), None).await.expect("start");
+        assert_eq!(shown.purpose, LinkPurpose::Account, "the page starts the link of the account");
+        assert_eq!(confirming(&pool).await, has_account);
+        if has_account {
+            let until = veydan_core::settings::get(&pool, CONFIRMING_KEY).await.expect("noted");
+            assert_eq!(until, (shown.expires_at + LINK_TTL_SECS).to_string());
+        }
+        cloud_link_cancel(app.handle().clone()).await.expect("cancel");
+        assert!(!confirming(&pool).await, "a cancel ends it");
+        pool.close().await;
+    }
 }

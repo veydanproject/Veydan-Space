@@ -4,14 +4,14 @@
 
 // The post-quantum protection as the screens see it (internal/pq-plan.md, task 2е): the state of
 // this device (`messenger_pq_status`), the marks of the chats and of the groups, and the events
-// `pq.state`, `pq.pending`, `pq.opened`, `pq.peer_word`, `pq.peer_seal`, `pq.key_changed`, `pq.verified`, `pq.copies`, `group.pq`. Nothing is
+// `pq.state`, `pq.pending`, `pq.opened`, `pq.peer_word`, `pq.peer_seal`, `pq.peer_key`, `pq.key_changed`, `pq.verified`, `pq.copies`, `group.pq`. Nothing is
 // sent by itself on a word of the relays: `peerWords` only tells a screen that its refused send
 // may be tried again.
 
 import { get } from 'svelte/store';
 import { t } from '$lib/core/i18n';
 import { toast } from '$lib/core/ui/toast.svelte';
-import { messengerApi, type MessengerUiEvent, type PqKeyChange, type PqMark, type PqStatus, type PqPeerView } from '../api';
+import { messengerApi, type MessengerUiEvent, type PqBackupMade, type PqKeyChange, type PqMark, type PqStatus, type PqPeerView } from '../api';
 import { applyCopies, doneKey, isStatus, parseDone, requiredScreen, sameChange, type PqDone } from './logic';
 
 type Payload = Record<string, unknown>;
@@ -146,6 +146,29 @@ class PqStore {
     this.take(isStatus(status) ? status : this.status);
   }
 
+  /**
+   * A key backup was made and the screen it stood on was left before the person said it is kept (№1 of the review of
+   * 2026-12-12): it is no copy, and it cannot be shown again. A screen that makes one says so and offers a new one. For
+   * this run of the app: gone once a backup is said to be kept, and with the account.
+   */
+  lineUnkept = $state(false);
+
+  /** A key backup made (`messenger_identity_export`): the line and what names it. Nothing counts yet. */
+  makeLine(password: string): Promise<PqBackupMade> {
+    return messengerApi.identity.export(password);
+  }
+
+  /**
+   * The person says a key backup is kept: the messenger is told by the names its making gave it (never by what the status
+   * says now), notes it and tells `pq.copies`; the status is read again. A refusal (`pq_backup_stale`: the key changed
+   * since it was made) is thrown, and nothing counts.
+   */
+  async keepLine(made: Pick<PqBackupMade, 'generation' | 'mark'>): Promise<void> {
+    await messengerApi.pq.backupKept(made.generation, made.mark);
+    this.lineUnkept = false;
+    await this.reload().catch(() => {});
+  }
+
   /** The person dealt with the screen of D30: it does not come back. */
   finish() {
     this.doneFlag = { generation: this.status?.generation ?? 0 };
@@ -199,6 +222,7 @@ class PqStore {
   }
   /** The reads of each person, to keep the newest answer; `epoch` moves on a reset (another account). */
   private peerReads: Record<string, number> = {};
+  private markReads: Record<string, number> = {};
   private epoch = 0;
 
   private reloadPeerView(peer: string) {
@@ -206,9 +230,15 @@ class PqStore {
   }
 
   async loadChatMark(peer: string) {
+    const epoch = this.epoch;
+    const read = (this.markReads[peer] ?? 0) + 1;
+    this.markReads[peer] = read;
     this.asked.add(peer);
     try {
       const mark = await messengerApi.pq.chatMark(peer);
+      // Only the newest read of this person, of this account: an answer asked before an event that changed it, which
+      // comes after the answer asked on that event, is dropped.
+      if (epoch !== this.epoch || this.markReads[peer] !== read) return;
       this.chatMarks = { ...this.chatMarks, [peer]: mark };
       this.failures.delete(peer);
     } catch {
@@ -279,10 +309,18 @@ class PqStore {
         // The marks follow the state: what was asked before may read otherwise now.
         this.refreshMarks();
         break;
-      case 'pq.copies':
-        // A copy was made or forgotten: the marks are put in without a full reading.
+      case 'pq.copies': {
+        // A copy was said to be kept, taken, written or forgotten: the marks are put in without a full reading.
+        const dropped = p.escrow_generation === null && this.status?.escrow_generation != null;
         if (this.status) this.take(applyCopies(this.status, p));
+        // The note of the escrow went (the words of this device were replaced on another one, or the copies were
+        // forgotten): what decides the words now is what the cards of the other devices say (`escrow_elsewhere`), which the
+        // event does not carry and which may have come after the status was read — the look that learnt of the
+        // replacement is woken by such a card. The status is read whole (№3 of the review of 2026-12-12, the review of
+        // the seams).
+        if (dropped) this.reload().catch(() => {});
         break;
+      }
       case 'pq.pending':
         if (this.status) this.status = { ...this.status, pending: Number(p.count) || 0 };
         break;
@@ -308,6 +346,15 @@ class PqStore {
           if (p.pubkey in this.chatMarks) void this.loadChatMark(p.pubkey);
           // The code is of the keys: a check made before the change is no longer the code of now.
           this.reloadPeerView(p.pubkey);
+        }
+        break;
+      case 'pq.peer_key':
+        // The first key of the person came, or the first word that they have none (№5 of the review of 2026-12-12): the
+        // mark of their chat and their block read again, asked or in flight. No line in the chat: no key changed.
+        if (typeof p.peer === 'string') {
+          this.failures.delete(p.peer);
+          if (this.asked.has(p.peer)) void this.loadChatMark(p.peer);
+          if (this.asked.has(`p:${p.peer}`)) void this.loadPeerView(p.peer);
         }
         break;
       case 'pq.peer_seal':
@@ -341,10 +388,12 @@ class PqStore {
     this.retried = false;
     this.postponed = false;
     this.postponedWait = null;
+    this.lineUnkept = false;
     this.keyChanges = {};
     this.chatMarks = {};
     this.peerViews = {};
     this.peerReads = {};
+    this.markReads = {};
     this.epoch++;
     this.groupMarks = {};
     this.groupApplies = {};

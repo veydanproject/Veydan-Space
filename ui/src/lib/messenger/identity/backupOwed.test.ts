@@ -72,10 +72,18 @@ describe('the copy of a new key owed', () => {
     await store.remakeBackup('another long password');
     expect(shown()?.pubkey).toBe(pubkey);
     expect(shown()?.ncryptsec).toBeTruthy();
-    // An ncryptsec carries no protection key: the screen of the protection is not dealt with by it.
-    expect(shown()?.pqGeneration).toBeNull();
+    // The demo account holds the protection key: the new copy carries it and names it as the making named it
+    // (№1 of the review of 2026-12-12: made is not kept, the tick below is what counts it).
+    expect(shown()?.pqGeneration).toBe(1);
+    expect(shown()?.pqMark).toBeTruthy();
+    const shownMark = shown()?.pqMark;
     expect(store.backupOwed).toBe(false);
-    store.ackBackup();
+    const { messengerApi } = await import('../api');
+    const kept = vi.spyOn(messengerApi.pq, 'backupKept');
+    await store.ackBackup();
+    expect(kept).toHaveBeenCalledWith(1, shownMark);
+    expect((await messengerApi.pq.status()).backup_generation).toBe(1);
+    kept.mockRestore();
     expect(isOwed(pubkey)).toBe(false);
     expect(store.backupOwed).toBe(false);
     await store.refresh();

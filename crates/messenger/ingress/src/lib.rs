@@ -15,7 +15,8 @@
 //!   ordering rules (one DM peer at a time, historical/live flag) and runs
 //!   the returned effects through an `EffectSink`.
 //! - `outbox`: persistent queue of `Outbound` requests with backoff; a retry
-//!   republishes the same signed event.
+//!   republishes the same signed event, or what the runtime sealed anew in
+//!   its place (`Reseal`).
 //! - `filters`: the relay filters the runtime subscribes with.
 //! - `push_inbox`: events the push handler showed, left for the app.
 //! - `r#loop`: `IngressLoop`, the task that ties the above to a transport;
@@ -32,5 +33,5 @@ pub mod typing;
 
 pub use classify::{classify, classify_noting_earlier, classify_sealed, Classified};
 pub use dispatch::{Dispatcher, EffectSink, Fanout};
-pub use outbox::Outbox;
+pub use outbox::{Outbox, Reseal};
 pub use r#loop::{is_transient, Ingress, IngressLoop, IngressStats, Kept, KeptSink, Processed, Retried, TRANSIENT_KINDS};

@@ -137,6 +137,30 @@ mod tests {
         assert_eq!(kept(&s).await, ("a".into(), 101));
     }
 
+    /// Row 24 of the review of 2026-12-12: a device whose clock is a year
+    /// ahead made a check. Its `at` is taken as it is, not as now: my word
+    /// after it is dated past it and stands on both devices. Were it taken
+    /// as now here, the taking back would be dated before the row the
+    /// other device keeps, left there, and undone here by its next copy.
+    #[tokio::test]
+    async fn a_word_after_a_row_dated_ahead_stands_on_every_device() {
+        let right = Store::open_in_memory().await.unwrap();
+        let fast = Store::open_in_memory().await.unwrap();
+        let now = 1_800_000_000;
+        let year = 365 * 86_400;
+        let at = put(&fast, P, "m", now + year).await.unwrap();
+        assert!(merge(&right, P, "m", at).await.unwrap());
+        assert_eq!(kept(&right).await, ("m".into(), now + year), "a time ahead is kept as it came");
+        // Taken back here on a right clock: dated after the row kept.
+        let back = put(&right, P, "", now + 10).await.unwrap();
+        assert_eq!(back, now + year + 1);
+        assert!(merge(&fast, P, "", back).await.unwrap(), "the device ahead takes it");
+        assert_eq!(kept(&fast).await, kept(&right).await);
+        // Its next copy changes nothing here.
+        assert!(!merge(&right, P, "m", at).await.unwrap());
+        assert_eq!(kept(&right).await, ("".into(), now + year + 1));
+    }
+
     #[tokio::test]
     async fn the_newest_come_first_and_no_more_than_asked() {
         let s = Store::open_in_memory().await.unwrap();

@@ -227,13 +227,78 @@ pub async fn drop_shared_folders(cache_dir: &Path) {
     }
 }
 
+/// Folders a download left empty under `<cache>/tmp` (it failed before a
+/// chunk was stored, by a build that kept them): each one goes. Only
+/// names of ours, only empty ones; one a download works in now is left.
+pub async fn drop_empty_folders(cache_dir: &Path) {
+    let Ok(mut dir) = tokio::fs::read_dir(cache_dir.join("tmp")).await else { return };
+    while let Ok(Some(entry)) = dir.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| ours(n)) else { continue };
+        let tmp = cache_dir.join("tmp").join(name);
+        let lock = folder_lock(&tmp);
+        if let Ok(_guard) = lock.try_lock() {
+            // Removes a folder only while it is empty.
+            let _ = tokio::fs::remove_dir(&tmp).await;
+        };
+    }
+}
+
 /// The file when it is already in the cache and intact in size.
+///
+/// The cache is keyed by the plaintext hash, so the same bytes received
+/// under another name (a photo sent again, a file renamed) lie in the same
+/// folder under the first name. Such a file is found too, and its own name
+/// is made beside it (a hard link, a copy where links are refused), so
+/// whatever reads the name of the path (the extension a "save as" gives,
+/// what opens it) reads this name.
 pub async fn cached(cache_dir: &Path, d: &MediaDescriptor) -> Option<PathBuf> {
     let p = cached_path(cache_dir, d);
     match tokio::fs::metadata(&p).await {
-        Ok(m) if m.is_file() && m.len() == d.size => Some(p),
-        _ => None,
+        Ok(m) if m.is_file() && m.len() == d.size => return Some(p),
+        // Not a file of this size: never written over.
+        Ok(_) => return None,
+        Err(_) => {}
     }
+    let size = d.size;
+    blocking(move || under_another_name(&p, size)).await.ok().flatten()
+}
+
+/// Where a copy is written before it takes its name: in the folder of the
+/// file, a name no file of the cache has (`safe_name` drops leading dots).
+const COPYING: &str = ".copying-";
+
+/// `want` made from another file of `size` bytes in its folder, if there
+/// is one; see `cached`. A file that appears at `want` meanwhile (a
+/// download of the same bytes ends) is never written over: it is taken
+/// when its size is right.
+fn under_another_name(want: &Path, size: u64) -> Option<PathBuf> {
+    let dir = want.parent()?;
+    let source = std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let name = name.to_str()?;
+        // `file_type` does not follow a link: a regular file only.
+        let file = e.file_type().ok()?.is_file() && !name.starts_with('.');
+        (file && e.metadata().ok()?.len() == size).then(|| e.path())
+    })?;
+    let taken = || std::fs::metadata(want).ok().filter(|m| m.is_file() && m.len() == size).map(|_| want.to_path_buf());
+    match std::fs::hard_link(&source, want) {
+        Ok(()) => return Some(want.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return taken(),
+        Err(_) => {}
+    }
+    // No links here (a phone may refuse them): a copy, under a name of its
+    // own until it is whole.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let copy = dir.join(format!("{COPYING}{stamp:x}-{}", std::process::id()));
+    let made = std::fs::copy(&source, &copy).is_ok_and(|n| n == size);
+    // The rename would replace a file that appeared since the look: only
+    // the same bytes ever take this name, yet it is not done.
+    let placed = made && std::fs::symlink_metadata(want).is_err() && std::fs::rename(&copy, want).is_ok();
+    if !placed {
+        let _ = std::fs::remove_file(&copy);
+    }
+    taken()
 }
 
 /// Blocking work off the async threads.
@@ -275,11 +340,22 @@ impl<'a> Servers<'a> {
     }
 }
 
+/// The chunk from the first server that has it. When every server of the
+/// list said it has no such chunk (a 404 on its last try), the file is
+/// gone for good (`err.gone`): a server keeps a file for a while after its
+/// last download, and old history outlives it. A server that failed
+/// otherwise (unreachable, an error, a chunk that did not match) might
+/// still have it: then the failure is the last server's, as before
+/// (`err.not_found` when that one said it has none).
 async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &Servers<'_>, c: &ChunkRef, got: &AtomicU64) -> Result<Vec<u8>> {
     let mut last = MessengerError::Transport("err.not_found".into());
+    // Every server asked so far said it has no such chunk.
+    let mut none_has_it = !servers.list.is_empty();
     for k in servers.order() {
         let url = MediaDescriptor::chunk_url(&servers.list[k], &c.sha256);
         let mut answered = false;
+        // How the last try of this server ended: it has no such chunk.
+        let mut absent = false;
         // Two tries per server: a hiccup should not send us to a mirror.
         for _ in 0..2 {
             let fetched = fetcher.fetch_counted(&url, c.size, got).await;
@@ -287,6 +363,7 @@ async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &Servers<'_>, c: &Chunk
                 answered = true;
                 servers.silent[k].store(false, Ordering::Relaxed);
             }
+            absent = matches!(fetched, Ok(None));
             match fetched {
                 Ok(Some(bytes)) => {
                     let want = c.clone();
@@ -304,11 +381,15 @@ async fn fetch_chunk(fetcher: &dyn BlobFetcher, servers: &Servers<'_>, c: &Chunk
                 Err(e) => last = e,
             }
         }
+        none_has_it &= absent;
         if !answered {
             servers.silent[k].store(true, Ordering::Relaxed);
         }
     }
     got.store(0, Ordering::Relaxed);
+    if none_has_it {
+        return Err(MessengerError::Transport(messenger_store::media::REASON_GONE.into()));
+    }
     Err(last)
 }
 
@@ -321,6 +402,11 @@ async fn remove_tmp(tmp: &Path) {
     }
 }
 
+/// A name of a folder of ours under `<cache>/tmp` (`tmp_name`).
+fn ours(name: &str) -> bool {
+    name.len() == 64 + 1 + 16 && name.bytes().enumerate().all(|(i, b)| if i == 64 { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
 /// Remove what a download of `d` keeps on disk to resume from, unless
 /// another download works in that folder now.
 pub async fn discard(cache_dir: &Path, d: &MediaDescriptor) {
@@ -330,9 +416,7 @@ pub async fn discard(cache_dir: &Path, d: &MediaDescriptor) {
 /// `discard` by the name of the folder (`DownloadState::folder`). A name
 /// that is not one of ours is left alone.
 pub async fn discard_folder(cache_dir: &Path, name: &str) {
-    let ours = name.len() == 64 + 1 + 16
-        && name.bytes().enumerate().all(|(i, b)| if i == 64 { b == b'-' } else { b.is_ascii_hexdigit() });
-    if !ours {
+    if !ours(name) {
         return;
     }
     let tmp = cache_dir.join("tmp").join(name);
@@ -396,7 +480,16 @@ pub async fn download(
             }
             Ok(stopped(stop))
         }
-        done = work => done,
+        done = work => {
+            // A failure before any chunk was stored leaves nothing to go on
+            // from: no empty folder stays behind (one per file of an old
+            // history the servers no longer hold). Still under the lock of
+            // the folder; one with chunks in it is not removed.
+            if done.is_err() {
+                let _ = tokio::fs::remove_dir(&tmp).await;
+            }
+            done
+        }
     }
 }
 
@@ -619,5 +712,82 @@ mod tests {
             assert!(text.contains("preview_not_https") || text.contains("preview_private_host"), "{url}: {text}");
         }
         assert!(server.received_requests().await.unwrap().is_empty(), "nothing reached the server");
+    }
+
+    /// The address of a port nothing listens on: a connection is refused.
+    fn refused() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Through the real fetcher: a chunk is gone only when every server
+    /// answered 404. A server that could not be reached, or that failed
+    /// otherwise, may still have it, whatever the others said, and in
+    /// either order: the failure is an ordinary one.
+    #[tokio::test]
+    async fn a_chunk_is_gone_only_when_every_server_says_it_has_none() {
+        let empty = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&empty).await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&other).await;
+        let broken = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&broken).await;
+        let (empty, other, broken, refused) = (empty.uri(), other.uri(), broken.uri(), refused());
+        let c = ChunkRef { sha256: "ab".repeat(32), size: 100 };
+        let fetcher = HttpFetcher::inside();
+        let reason = async |list: &[&String]| {
+            let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+            let e = fetch_chunk(&fetcher, &Servers::new(&list), &c, &AtomicU64::new(0)).await.unwrap_err();
+            crate::service::short_reason(&e)
+        };
+
+        assert_eq!(reason(&[&empty]).await, "err.gone");
+        assert_eq!(reason(&[&empty, &other]).await, "err.gone", "every mirror says so");
+        for list in [[&refused, &empty], [&empty, &refused]] {
+            let r = reason(&list).await;
+            assert!(r != "err.gone" && ["err.not_found", "err.network"].contains(&r.as_str()), "{list:?}: {r}");
+        }
+        for list in [[&broken, &empty], [&empty, &broken]] {
+            let r = reason(&list).await;
+            assert!(r != "err.gone" && ["err.not_found", "err.server"].contains(&r.as_str()), "{list:?}: {r}");
+        }
+        let none = fetch_chunk(&fetcher, &Servers::new(&[]), &c, &AtomicU64::new(0)).await.unwrap_err();
+        assert_eq!(crate::service::short_reason(&none), "err.not_found", "no server at all is not proof");
+    }
+
+    /// The same bytes under another name: found by their size in the folder
+    /// of their hash, and given this name beside them. A file that took the
+    /// name meanwhile is never written over: one of the right size is
+    /// taken, another one refused.
+    #[test]
+    fn the_same_bytes_under_another_name_are_found_and_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("f".repeat(64));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("first.png"), b"0123456789").unwrap();
+        std::fs::write(folder.join(".copying-1-2"), b"0123456789").unwrap();
+
+        let want = folder.join("second.jpg");
+        assert_eq!(under_another_name(&want, 10).as_deref(), Some(want.as_path()));
+        assert_eq!(std::fs::read(&want).unwrap(), b"0123456789");
+        assert_eq!(under_another_name(&folder.join("x.bin"), 11), None, "no file of that size");
+
+        // A download of the same bytes ended first: its file stays.
+        let raced = folder.join("third.gif");
+        std::fs::write(&raced, b"9876543210").unwrap();
+        assert_eq!(under_another_name(&raced, 10).as_deref(), Some(raced.as_path()));
+        assert_eq!(std::fs::read(&raced).unwrap(), b"9876543210", "not written over");
+        let short = folder.join("short.gif");
+        std::fs::write(&short, b"12").unwrap();
+        assert_eq!(under_another_name(&short, 10), None, "a file of another size is no copy");
+        assert_eq!(std::fs::read(&short).unwrap(), b"12");
+
+        // Only the copy under way is skipped: nothing else in the folder starts with a dot.
+        let lone = dir.path().join("e".repeat(64));
+        std::fs::create_dir_all(&lone).unwrap();
+        std::fs::write(lone.join(".copying-1-2"), b"0123456789").unwrap();
+        assert_eq!(under_another_name(&lone.join("a.png"), 10), None, "a copy under way is no source");
     }
 }

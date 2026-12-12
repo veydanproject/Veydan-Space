@@ -83,8 +83,11 @@ class MessengerStore {
   /** Phones contacts sent me in their own cards, by hex key, as far as asked (`contactPhone`). */
   contactPhones = $state<Record<string, string | null>>({});
   private phonesAsked = new Set<string>();
-  /** One-time encrypted backup of a freshly created key, until the user confirms it is saved; with what the protection needs of it then. */
-  pendingBackup = $state<{ npub: string; ncryptsec: string; pubkey?: string; pqGeneration?: number | null } | null>(null);
+  /**
+   * One-time encrypted backup of a freshly created key, until the user confirms it is saved; with what the protection needs
+   * of it then: the generation and the mark of the protection key it carries, which name it when it is said to be kept.
+   */
+  pendingBackup = $state<{ npub: string; ncryptsec: string; pubkey?: string; pqGeneration?: number | null; pqMark?: string | null } | null>(null);
   /**
    * The account whose new key's copy was shown and never said to be kept: the app closed on it (F1 of the second QA of
    * 2026-12-10). Kept on this device (identity/backupOwed.ts) and read with the identity.
@@ -602,6 +605,7 @@ class MessengerStore {
       ncryptsec: created.ncryptsec,
       pubkey: created.identity.pubkey,
       pqGeneration: created.pq_generation ?? null,
+      pqMark: created.pq_mark ?? null,
     };
     this.identity = created.identity;
     await this.refresh();
@@ -611,30 +615,43 @@ class MessengerStore {
   /**
    * The person kept the backup of the new key. One that carries the protection key is the copy the screen of the
    * protection asks for, and a new account has no other device to confirm: that screen is dealt with for it (F1 of the
-   * QA of 2026-12-10, pq-plan D38).
+   * QA of 2026-12-10, pq-plan D38). It counts as a copy from this word on, and not before (№1 of the review of
+   * 2026-12-12): the word is given to the messenger by the generation and the mark the backup was made with
+   * (`pq.backupKept`), and the screen is dealt with only once it took it — a word it refused (the protection key changed
+   * meanwhile) leaves the screen to ask for a copy.
    */
-  ackBackup() {
+  async ackBackup() {
     const kept = this.pendingBackup;
-    this.pendingBackup = null;
+    if (kept?.pubkey && kept.pqGeneration) {
+      try {
+        await pqStore.keepLine({ generation: kept.pqGeneration, mark: kept.pqMark ?? null });
+        pqStore.doneAt(kept.pubkey, kept.pqGeneration);
+      } catch {
+        /* Not counted: the screen of the protection asks for a copy of the key of now. */
+      }
+    }
+    if (this.pendingBackup === kept) this.pendingBackup = null;
     clearOwed(kept?.pubkey);
     if (kept?.pubkey === this.owedFor) this.owedFor = null;
-    if (kept?.pubkey && kept.pqGeneration) pqStore.doneAt(kept.pubkey, kept.pqGeneration);
   }
 
   /**
    * The copy of the key, made again where the app closed before the person said the first one was kept (F1 of the
    * second QA of 2026-12-10): a new password, a new backup, shown as at the first start (`pendingBackup`) and kept by
-   * the same «I have saved it» (`ackBackup`). With the protection key this device holds it carries that one too, and the
-   * screen of the protection is dealt with for it as for a new account.
+   * the same «I have saved it» (`ackBackup`). With the protection key this device holds it carries that one too, named as
+   * the making named it, and the screen of the protection is dealt with for it as for a new account.
    */
   async remakeBackup(password: string) {
     const identity = this.identity;
     if (!identity) return;
-    const line = await messengerApi.identity.export(password);
-    await pqStore.reload().catch(() => {});
-    const pq = pqStore.status;
-    const carries = line.startsWith('vbackup1') && !!pq?.holds_secret && (pq.generation ?? 0) > 0;
-    this.pendingBackup = { npub: identity.npub, ncryptsec: line, pubkey: identity.pubkey, pqGeneration: carries ? pq?.generation : null };
+    const made = await messengerApi.identity.export(password);
+    this.pendingBackup = {
+      npub: identity.npub,
+      ncryptsec: made.line,
+      pubkey: identity.pubkey,
+      pqGeneration: made.generation > 0 ? made.generation : null,
+      pqMark: made.mark,
+    };
   }
 
   async importIdentity(kind: IdentityImportKind, secret: string, password?: string) {
@@ -643,9 +660,6 @@ class MessengerStore {
     return this.identity;
   }
 
-  exportIdentity(password: string) {
-    return messengerApi.identity.export(password);
-  }
 
   /** `force`: removed though the last sync of the account did not end (`sync_account_unsynced`). */
   async deleteIdentity(force = false) {

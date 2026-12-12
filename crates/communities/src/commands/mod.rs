@@ -269,11 +269,8 @@ pub async fn channel_storage_plan(app: tauri::AppHandle) -> CmdResult<StoragePla
 /// an account of Veydan Cloud or without the module, `None` when it could
 /// not say.
 pub(crate) async fn media_retention_days(app: &tauri::AppHandle) -> Option<u64> {
-    let free = veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS;
-    match veydan_shell::seams::seam::<dyn veydan_shell::seams::CloudPlan, _, _>(app) {
-        Some(plan) => plan.media_retention_days().await.ok().map(|days| days.unwrap_or(free)),
-        None => Some(free),
-    }
+    // One reading with the chats of the messenger (`PlanChunkTypes`).
+    veydan_shell::seams::media_retention_days(app).await
 }
 
 /// The type the chunks of a file of mine go with, by `media_retention_days`

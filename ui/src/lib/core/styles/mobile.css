@@ -97,7 +97,10 @@ html.scanning, html.scanning body, html.scanning .shell, html.scanning .screen {
 /* A scanner over the whole screen (core/ui/QrScanner) lives outside the shell:
    the shell goes while it scans, and only the camera and the scanner's own
    frame are left. */
-html.scan-cover .shell { visibility: hidden; opacity: 0; } /* opacity: buttons with `transition: all` carry the visibility through their 0.15 s */
+html.scan-cover .shell { visibility: hidden; opacity: 0; }
+/* The sheets and their dim stand on the body, outside the shell (core/mobile/BottomSheet): they go with it while the camera shoots
+   and come back after the shot or a cancel (the safety code opens the scanner from a sheet). */
+html.scan-cover .m-sheet, html.scan-cover .m-dim { visibility: hidden; opacity: 0; } /* opacity: buttons with `transition: all` carry the visibility through their 0.15 s */
 
 /* ── Page frame ── */
 .m-page {

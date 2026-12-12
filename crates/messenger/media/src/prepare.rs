@@ -114,3 +114,38 @@ pub fn smaller_photo(path: &Path) -> Option<(Vec<u8>, (u32, u32))> {
     let size = messenger_avatar::upright_size(&jpeg)?;
     ((jpeg.len() as u64) < len).then_some((jpeg, size))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same photo made smaller twice is the same file, byte for byte:
+    /// nothing of the time or the run goes into it, so the same picture
+    /// sent again is found by its hash and goes as the chunks of the first
+    /// (`reuse`).
+    #[test]
+    fn the_same_photo_made_smaller_twice_is_the_same_file() {
+        // Noise, which no JPEG makes small.
+        let (w, h) = (1400u32, 1050u32);
+        let mut x: u32 = 0x9E37_79B9;
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                [x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]
+            })
+            .collect();
+        // A camera's JPEG of it: no alpha, larger than what is sent.
+        let png = messenger_avatar::png_of_rgba(w, h, &rgba).unwrap();
+        let photo = messenger_avatar::photo_jpeg(&messenger_avatar::decode(&png).unwrap(), w, 95);
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.jpg"), dir.path().join("b.jpg"));
+        std::fs::write(&a, &photo).unwrap();
+        std::fs::write(&b, &photo).unwrap();
+        let (first, size) = smaller_photo(&a).expect("made smaller");
+        assert_eq!(size, (PHOTO_SIDE, PHOTO_SIDE * h / w));
+        assert_eq!(smaller_photo(&a).map(|(j, _)| j), Some(first.clone()), "again");
+        assert_eq!(smaller_photo(&b).map(|(j, _)| j), Some(first), "the same picture under another name");
+    }
+}

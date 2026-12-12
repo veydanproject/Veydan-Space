@@ -35,6 +35,20 @@ describe('whether the settings remind of the re-encryption', () => {
     expect(reminderOf(status({ remedy: 'reissue_words_elsewhere' }))).toBe('words_elsewhere');
   });
 
+  it('say the four steps of the trusted people in place of new words or the re-encryption, not the last one (№12)', () => {
+    expect(reminderOf(status({ remedy: 'reissue_words', trusted_step: 1 }))).toBe('steps');
+    expect(reminderOf(status({ remedy: 'reissue_words', trusted_step: 2 }))).toBe('steps');
+    expect(reminderOf(status({ remedy: 'recreate', trusted_step: 3 }))).toBe('steps');
+    expect(reminderOf(status({ remedy: 'recreate' }))).toBe('recreate');
+    // Closed: the card says the last step; the settings do not call for it.
+    expect(reminderOf(status({ vault: 'v2', closed: true, exposed: [], warning: null, remedy: null, trusted_step: 4 }))).toBeNull();
+    // Not while a re-encryption runs.
+    expect(reminderOf(status({ remedy: 'recreate', trusted_step: 3, move: move({ stage: 'carrying' }) }))).toBeNull();
+    const reminder = readFileSync(new URL('./VaultReminder.svelte', import.meta.url), 'utf8');
+    expect(reminder).toContain('<TrustedSteps {step} ongo={() => goto(HREFS[stepWay(step)])} />');
+    expect(reminder).toContain('trustees: TRUSTEES_HREF, words: WORDS_HREF, recreate: MOVE_HREF');
+  });
+
   it('say nothing where this device can do nothing: to be confirmed first, or no remedy', () => {
     expect(reminderOf(status({ remedy: 'confirm_device' }))).toBeNull();
     expect(reminderOf(status({ remedy: null }))).toBeNull();

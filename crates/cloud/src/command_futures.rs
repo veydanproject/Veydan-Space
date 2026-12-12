@@ -86,6 +86,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("cloud_trustees_status", r1(crate::social::cloud_trustees_status::<tauri::Wry>)));
     v.push(("cloud_contacts_approved", r1(crate::social::cloud_contacts_approved::<tauri::Wry>)));
     v.push(("cloud_trustees_setup", r3(crate::social::cloud_trustees_setup::<tauri::Wry>)));
+    v.push(("cloud_trustees_need_update", r2(crate::social::cloud_trustees_need_update::<tauri::Wry>)));
     v.push(("cloud_trustees_disable", r1(crate::social::cloud_trustees_disable::<tauri::Wry>)));
     v.push(("cloud_trustees_check", r1(crate::social::cloud_trustees_check::<tauri::Wry>)));
     v.push(("cloud_help_lookup", r2(crate::trustee::cloud_help_lookup::<tauri::Wry>)));

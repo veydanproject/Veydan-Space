@@ -62,6 +62,14 @@ fn now() -> i64 {
     SystemClock.now().secs()
 }
 
+/// A key backup made on `rt` under «a password» and said by the person to
+/// be kept, by the names the making gave it: the string.
+async fn kept_backup(rt: &MessengerRuntime) -> String {
+    let made = rt.pq_backup_export("a password").await.unwrap();
+    rt.pq_backup_kept(made.generation, made.mark.as_deref()).await.unwrap();
+    made.line
+}
+
 /// Flow A. The person turns the protection on: the relays are asked,
 /// nothing is there, the secret is made and its record published; a
 /// second call makes nothing.
@@ -433,7 +441,14 @@ async fn a_new_account_is_protected_from_its_first_moment() {
     assert_eq!(created.pq_generation, Some(1));
     let s = rt.pq_status().await.unwrap();
     assert_eq!((s.holds_secret, s.generation, s.origin), (true, Some(1), Some("created")));
-    assert_eq!((s.backup_generation, s.backup_predates), (Some(1), false), "the backup shown is the copy");
+    // №1 of the review of 2026-12-12: the backup shown is no copy until
+    // the person says it is kept, by the names the answer gave it.
+    assert_eq!((s.backup_generation, s.backup_predates), (None, true), "shown, not yet kept");
+    let mark = created.pq_mark.clone().expect("the backup of a new account is named");
+    assert_eq!(mark, crate::pqaccount::key_mark(&secret_of(&rt).await.1));
+    rt.pq_backup_kept(1, Some(&mark)).await.unwrap();
+    let s = rt.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.backup_predates), (Some(1), false), "the backup kept is the copy");
     go(&rt).await;
     until("the record of the new account published", || state_is(&rt, PqState::Ready)).await;
     assert_eq!(record_ids(&url, &created.identity.pubkey).await.len(), 1);
@@ -465,7 +480,7 @@ async fn the_key_backup_carries_the_secret_and_the_device_knows_what_it_issued()
     messenger_ingress::earlier::note(a.store(), &me, 1_700_000_000).await.unwrap();
     assert_eq!(a.pq_status().await.unwrap().opened_earlier, 1);
     assert_eq!(serde_json::to_value(a.pq_status().await.unwrap()).unwrap()["opened_earlier"], 1);
-    let plain = a.pq_backup_export("a password").await.unwrap();
+    let plain = kept_backup(&a).await;
     assert!(plain.starts_with("ncryptsec1"), "no secret, the backup an account always got");
     let s = a.pq_status().await.unwrap();
     assert_eq!((s.backup_generation, s.backup_predates), (Some(0), false));
@@ -475,7 +490,7 @@ async fn the_key_backup_carries_the_secret_and_the_device_knows_what_it_issued()
     assert_eq!((s.holds_secret, s.generation, s.record_generation), (true, Some(1), Some(1)));
     assert!(s.backup_predates, "the backup issued before lacks the secret");
     assert_eq!(serde_json::to_value(&s).unwrap()["state"], "ready");
-    let first = a.pq_backup_export("a password").await.unwrap();
+    let first = kept_backup(&a).await;
     assert!(first.starts_with("vbackup1"));
     let s = a.pq_status().await.unwrap();
     assert_eq!((s.backup_generation, s.backup_predates), (Some(1), false));
@@ -484,7 +499,7 @@ async fn the_key_backup_carries_the_secret_and_the_device_knows_what_it_issued()
     let (_, k2) = my_key(&a).await;
     let s = a.pq_status().await.unwrap();
     assert_eq!((s.generation, s.backup_generation, s.backup_predates), (Some(2), Some(1), true));
-    let second = a.pq_backup_export("a password").await.unwrap();
+    let second = kept_backup(&a).await;
     assert!(!a.pq_status().await.unwrap().backup_predates);
     let ids = record_ids(&url, &me).await;
 
@@ -505,7 +520,7 @@ async fn the_key_backup_carries_the_secret_and_the_device_knows_what_it_issued()
     let s = c.pq_status().await.unwrap();
     assert_eq!((s.holds_secret, s.record_generation, s.backup_generation, s.backup_predates), (false, Some(2), None, true));
     // What a device to be confirmed issues is the key alone, and it says so.
-    assert!(c.pq_backup_export("a password").await.unwrap().starts_with("ncryptsec1"));
+    assert!(kept_backup(&c).await.starts_with("ncryptsec1"));
     let s = c.pq_status().await.unwrap();
     assert_eq!((s.backup_generation, s.backup_predates), (Some(0), true));
 
@@ -755,7 +770,7 @@ async fn a_reset_never_ignores_the_record_and_replaces_a_secret_that_does_not_re
     assert_eq!(s.state, PqState::NeedsConfirm { record_gen: 3 });
     assert_eq!(refused(c.pq_enable().await), Some(code::UNREADABLE));
     assert!(matches!(c.pq_holding().await.unwrap(), PqHolding::Unconfirmed { record_gen: 3 }), "it hands on nothing");
-    assert!(c.pq_backup_export("a password").await.unwrap().starts_with("ncryptsec1"));
+    assert!(c.pq_backup_export("a password").await.unwrap().line.starts_with("ncryptsec1"));
     c.pq_reset_account(RESET_WORD).await.unwrap();
     assert_eq!(secret_of(&c).await.0, 4, "above the record, the stored form replaced");
     let s = c.pq_status().await.unwrap();
@@ -815,8 +830,10 @@ async fn the_device_tells_what_copies_of_the_secret_it_made() {
     // tells nothing.
     a.pq_escrow_noted(1, None).await.unwrap();
     assert!(copies().is_empty());
-    a.pq_backup_export("a password").await.unwrap();
-    assert_eq!(copies(), vec![(Some(1), Some(1))], "a key backup was issued");
+    let made = a.pq_backup_export("a password").await.unwrap();
+    assert!(copies().is_empty(), "a key backup only made tells nothing");
+    a.pq_backup_kept(made.generation, made.mark.as_deref()).await.unwrap();
+    assert_eq!(copies(), vec![(Some(1), Some(1))], "a key backup was said to be kept");
     let s = a.pq_status().await.unwrap();
     assert_eq!((s.holds_secret, s.generation, s.state), (true, Some(1), PqState::Ready));
     assert_eq!((s.escrow_generation, s.escrow_predates, s.backup_generation, s.backup_predates), (Some(1), false, Some(1), false));
@@ -845,6 +862,72 @@ async fn the_device_tells_what_copies_of_the_secret_it_made() {
     // And a mark of another secret says nothing of this one.
     settings::set(a.store(), "pq.origin", r#"{"fp":"1|00","origin":"link"}"#).await.unwrap();
     assert_eq!(a.pq_status().await.unwrap().origin, Some("unknown"));
+    a.shutdown().await;
+}
+
+/// №3 of the review of 2026-12-12, the review of the seams: the module that
+/// writes the escrow tells that the words of this device were replaced on
+/// another device (`PqAccount::escrow_replaced`). The note of the escrow
+/// goes — the status says none and no word of why, the card tells the other
+/// devices of none (`escrow_carried`, what the seam of the card reads) —
+/// the page is told once, the key backup known here stays, and nothing
+/// says a copy was forgotten. The same word again tells nothing; a note
+/// that comes later (the escrow of this device stands again) is kept as
+/// any. Nothing of it reaches another account.
+#[tokio::test]
+async fn words_replaced_on_another_device_leave_nothing_known_of_the_escrow_here() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let me_keys = Keys::generate();
+    let (_a_dir, a) = linked(&url, &nsec_of(&me_keys)).await;
+    let mut ui = a.ui_events();
+    // What the page is told of the copies (`pq.copies`), in order, by the
+    // names `pq_copies_told` gives and the page reads.
+    let mut copies = move || {
+        let mut told = Vec::new();
+        while let Ok(ev) = ui.try_recv() {
+            if ev.name == crate::pqaccount::UI_EVENT_PQ_COPIES {
+                let p = &ev.payload;
+                told.push((p["backup_generation"].as_u64(), p["escrow_generation"].as_u64(), p["copies_forgotten"].as_bool()));
+            }
+        }
+        told
+    };
+    assert_eq!(a.pq_enable().await.unwrap().state, PqState::Ready);
+    kept_backup(&a).await;
+    // The words of 5.2, written again without the secret it made.
+    a.pq_escrow_noted(0, Some("shares_unknown")).await.unwrap();
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.escrow_generation, s.escrow_predates, s.escrow_withheld.as_deref()), (Some(0), true, Some("shares_unknown")));
+    assert_eq!(s.escrow_carried(), Some(0), "the card says: words without the secret");
+    copies();
+
+    a.pq_escrow_replaced().await.unwrap();
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.escrow_generation, s.escrow_predates, s.escrow_withheld.clone()), (None, false, None));
+    assert_eq!((s.escrow_carried(), s.backup_carried()), (None, Some(1)), "the card tells of no escrow, the backup stays");
+    assert!(!s.copies_forgotten, "no copy of the secret was lost here");
+    assert_eq!(copies(), vec![(Some(1), None, Some(false))], "told once");
+    a.pq_escrow_replaced().await.unwrap();
+    assert!(copies().is_empty(), "the same word again tells nothing");
+    // The escrow of this device stands again: noted as any.
+    a.pq_escrow_noted(0, Some("shares_unknown")).await.unwrap();
+    assert_eq!(a.pq_status().await.unwrap().escrow_generation, Some(0));
+    assert_eq!(copies(), vec![(Some(1), Some(0), Some(false))]);
+
+    // Another account comes to the device: nothing of the first one's is
+    // there, and the word tells nothing of an escrow it never noted.
+    a.pq_escrow_replaced().await.unwrap();
+    a.pq_escrow_noted(1, None).await.unwrap();
+    a.identity().delete().await.unwrap();
+    let other = Keys::generate();
+    a.identity().import_nsec(&nsec_of(&other)).await.unwrap();
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.escrow_generation, s.escrow_withheld.clone(), s.backup_generation, s.copies_forgotten), (None, None, None, false));
+    copies();
+    a.pq_escrow_replaced().await.unwrap();
+    assert!(copies().is_empty());
+    assert_eq!(a.pq_status().await.unwrap().escrow_generation, None);
     a.shutdown().await;
 }
 
@@ -1109,7 +1192,7 @@ async fn a_secret_brought_under_the_generation_of_this_device_is_settled_by_the_
     let (_dir, a) = linked(&url, &nsec_of(&me_keys)).await;
     assert_eq!(a.pq_enable().await.unwrap().state, PqState::Ready);
     a.pq_escrow_noted(1, None).await.unwrap();
-    a.pq_backup_export("a password").await.unwrap();
+    kept_backup(&a).await;
     let (_, mine) = secret_of(&a).await;
     let (_, my) = my_key(&a).await;
 
@@ -1408,4 +1491,150 @@ async fn settled_is_answered_of_the_secret_it_is_asked_about() {
     );
     assert!(a.pq_settled_as(&other).await.unwrap());
     a.shutdown().await;
+}
+
+/// №1 and №2 of the review of 2026-12-12: a key backup made here is no
+/// copy until the person says it is kept. The making notes nothing and
+/// tells the page nothing; the word of the person, by the generation and
+/// the mark the making named, notes that very generation, never whatever
+/// the device holds at the moment of the word; a backup of a secret the
+/// device no longer holds (made anew, or another one taken under the same
+/// generation) is refused and nothing is noted.
+#[tokio::test]
+async fn a_key_backup_counts_only_once_the_person_says_it_is_kept() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let (_dir, a) = linked(&url, &nsec_of(&Keys::generate())).await;
+    assert_eq!(a.pq_enable().await.unwrap().state, PqState::Ready);
+    let mut ui = a.ui_events();
+    let mut copies = move || {
+        let mut told = Vec::new();
+        while let Ok(ev) = ui.try_recv() {
+            if ev.name == crate::pqaccount::UI_EVENT_PQ_COPIES {
+                told.push(ev.payload);
+            }
+        }
+        told
+    };
+
+    // Made: the line and what names it; nothing noted, nothing told.
+    let made = a.pq_backup_export("a password").await.unwrap();
+    assert!(made.line.starts_with("vbackup1"));
+    assert_eq!((made.generation, made.mark.clone()), (1, Some(crate::pqaccount::key_mark(&secret_of(&a).await.1))));
+    assert!(!format!("{made:?}").contains(&made.line), "the string is never in a log");
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.backup_predates, s.copies_forgotten), (None, true, false), "made, not kept: no copy");
+    assert!(copies().is_empty(), "the page is told nothing of a line only made");
+
+    // A word that does not name this backup notes nothing.
+    let other = crate::pqaccount::key_mark(&[0x21; 32]);
+    assert_eq!(refused(a.pq_backup_kept(1, Some(&other)).await), Some(code::BACKUP_STALE));
+    assert_eq!(refused(a.pq_backup_kept(1, None).await), Some(code::BACKUP_STALE));
+    assert_eq!(refused(a.pq_backup_kept(2, made.mark.as_deref()).await), Some(code::BACKUP_STALE));
+    assert_eq!(refused(a.pq_backup_kept(0, None).await), Some(code::BACKUP_STALE), "the device holds a secret the line would lack");
+    assert_eq!(a.pq_status().await.unwrap().backup_generation, None);
+    assert!(copies().is_empty());
+
+    // The word of the person: now it counts, and the page is told.
+    a.pq_backup_kept(made.generation, made.mark.as_deref()).await.unwrap();
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.backup_predates), (Some(1), false));
+    assert_eq!(
+        copies(),
+        vec![serde_json::json!({ "backup_generation": 1, "escrow_generation": null, "copies_forgotten": false })]
+    );
+
+    // A line made, then the secret made anew before the word: the word on
+    // the old line is refused, and the new generation is not noted for it.
+    let before = a.pq_backup_export("a password").await.unwrap();
+    assert_eq!(a.pq_reset_account(RESET_WORD).await.unwrap().state, PqState::Ready);
+    assert_eq!(refused(a.pq_backup_kept(before.generation, before.mark.as_deref()).await), Some(code::BACKUP_STALE));
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.generation, s.backup_generation, s.backup_predates), (Some(2), Some(1), true), "the copy of before is all there is");
+    let now = a.pq_backup_export("a password").await.unwrap();
+    assert_eq!(now.generation, 2);
+    a.pq_backup_kept(now.generation, now.mark.as_deref()).await.unwrap();
+    assert_eq!(a.pq_status().await.unwrap().backup_generation, Some(2));
+    a.shutdown().await;
+}
+
+/// The backup of a line made under one secret, said to be kept after
+/// another secret took its place under the very generation (two devices
+/// made one each; the brought one stands): refused by its mark, though
+/// the number is the same. The copies of before are forgotten and the
+/// status says so ([`crate::pqaccount::PqStatus::copies_forgotten`]) until
+/// a copy of the secret of now is noted.
+#[tokio::test]
+async fn a_backup_of_a_secret_replaced_under_its_generation_is_no_copy_of_the_new_one() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let (_dir, a) = linked(&url, &nsec_of(&Keys::generate())).await;
+    assert_eq!(a.pq_enable().await.unwrap().state, PqState::Ready);
+    kept_backup(&a).await;
+    let late = a.pq_backup_export("a password").await.unwrap();
+    assert!(!a.pq_status().await.unwrap().copies_forgotten, "a copy is noted");
+
+    let (_, my) = my_key(&a).await;
+    let stands = drawn(&my, true);
+    assert_eq!(a.pq_adopt_from(&stands, 1, PqOrigin::Words).await.unwrap(), PqAdopted::Installed { generation: 1 });
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.escrow_generation, s.copies_forgotten), (None, None, true), "forgotten, and said so");
+    assert_eq!(late.generation, 1);
+    assert_eq!(refused(a.pq_backup_kept(late.generation, late.mark.as_deref()).await), Some(code::BACKUP_STALE), "the same number, another key");
+    assert!(a.pq_status().await.unwrap().copies_forgotten);
+
+    let line = kept_backup(&a).await;
+    assert!(line.starts_with("vbackup1"));
+    let s = a.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.backup_predates, s.copies_forgotten), (Some(1), false, false));
+    // A device that never noted a copy was never «forgotten».
+    let (_b_dir, b) = linked(&url, &nsec_of(&Keys::generate())).await;
+    assert_eq!(b.pq_enable().await.unwrap().state, PqState::Ready);
+    assert!(!b.pq_status().await.unwrap().copies_forgotten);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// №23 of the review of 2026-12-12: two devices made a secret each at
+/// once; the one that turned out to yield made a key backup and wrote the
+/// escrow while it believed it was the holder. While it waits for its
+/// confirmation, those copies carry its own secret and not the account's:
+/// its status says they predate (a sign-out there says no copy of the key
+/// is kept), and what its card tells the other devices is «without the
+/// secret» (`0`), whatever the number. A line made before and said to be
+/// kept now is refused. The device whose key stands is not touched.
+#[tokio::test]
+async fn the_copies_of_a_device_whose_secret_yields_are_none_of_the_account() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let keys = Keys::generate();
+    let me = pk(&keys);
+    let [(_s_dir, stands), (_y_dir, yields)] = two_made(&url, &nsec_of(&keys)).await;
+    go(&yields).await;
+    until("the first is the holder while it is alone", || state_is(&yields, PqState::Ready)).await;
+    kept_backup(&yields).await;
+    yields.pq_escrow_noted(1, None).await.unwrap();
+    let late = yields.pq_backup_export("a password").await.unwrap();
+    let s = yields.pq_status().await.unwrap();
+    assert_eq!((s.backup_generation, s.backup_predates, s.escrow_predates), (Some(1), false, false), "a holder, as it believes");
+    assert_eq!((s.backup_carried(), s.escrow_carried(), s.holds_foreign()), (Some(1), Some(1), false));
+
+    go(&stands).await;
+    settled(&url, &me, &stands, &yields).await;
+    let s = yields.pq_status().await.unwrap();
+    assert_eq!((s.state, s.holds_secret, s.generation), (PqState::NeedsConfirm { record_gen: 1 }, true, Some(1)));
+    assert!(s.holds_foreign());
+    assert_eq!((s.backup_generation, s.escrow_generation), (Some(1), Some(1)), "what was made is remembered");
+    assert_eq!((s.backup_predates, s.escrow_predates), (true, true), "and carries nothing of the account's key");
+    assert_eq!((s.backup_carried(), s.escrow_carried()), (Some(0), Some(0)), "the card says «without the secret»");
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!((&json["backup_predates"], &json["escrow_predates"]), (&serde_json::json!(true), &serde_json::json!(true)));
+    assert_eq!(refused(yields.pq_backup_kept(late.generation, late.mark.as_deref()).await), Some(code::BACKUP_STALE));
+    assert_eq!(yields.pq_status().await.unwrap().backup_generation, Some(1));
+
+    let s = stands.pq_status().await.unwrap();
+    assert!(!s.holds_foreign());
+    assert_eq!((s.state, s.backup_generation, s.backup_carried()), (PqState::Ready, None, None));
+    stands.shutdown().await;
+    yields.shutdown().await;
 }

@@ -570,6 +570,24 @@ impl Linker {
         })
     }
 
+    /// Whether a link that starts here with `purpose` confirms this device
+    /// ([`CONFIRMING_KEY`], AL-1): `confirm`, and `account` on a device
+    /// that has the account already. The page «Подтвердите это устройство»
+    /// starts the link of the account, not the confirmation: the vault the
+    /// other device is bound to comes with the secret (QA 2026-12-10, F16),
+    /// and an app of 5.2.x that scans the code is answered (its version 1
+    /// is taken and the device is left to be confirmed, where a
+    /// confirmation would refuse it as `link_kind` and wait). So the device
+    /// tells, not the page: a device without an account, or a product whose
+    /// messenger keeps no secret, confirms nothing.
+    pub async fn confirms_here(&self, purpose: LinkPurpose) -> bool {
+        match (purpose, &self.pq) {
+            (LinkPurpose::Confirm, _) => true,
+            (LinkPurpose::Account, Some(pq)) => pq.account().await.is_ok(),
+            (LinkPurpose::Account, None) => false,
+        }
+    }
+
     /// The proof of a code event ([`devicelink::offer_mac`]) over T, the
     /// one-time key `kem` (base64, as the event shows it) and `purpose`,
     /// under the key of the code: B writes it, A compares.
@@ -1191,8 +1209,9 @@ impl Linker {
 
 /// A confirmation of this device by a link is under way: until when, unix
 /// seconds (`app_settings`, never synced) — the end of the code and of
-/// what comes to it. Set when B starts a confirmation and cleared when it
-/// is taken or cancelled. Its looks at the escrow of the twelve words do
+/// what comes to it. Set when B starts a confirmation — a link of either
+/// purpose on a device that has the account ([`Linker::confirms_here`]) —
+/// and cleared when it is taken or cancelled. Its looks at the escrow of the twelve words do
 /// not read the escrow for the secret the link brings
 /// ([`crate::escrow`], `may_open`): every read is a card «someone has your
 /// 12 words» on every other device of the owner (QA 2026-12-10, AL-1).
@@ -1254,7 +1273,9 @@ fn linker<R: Runtime>(app: &AppHandle<R>) -> Result<Linker, CloudError> {
 /// B: a new T and code, the QR, the words and the fingerprint. `purpose`:
 /// `account` (the default: a device without an account takes one) or
 /// `confirm` (a device that has the account takes its post-quantum
-/// secret, «подтвердить это устройство»).
+/// secret). The app's «подтвердить это устройство» is `account` on a device
+/// that has the account: it takes the secret and the vault of the other
+/// device, and counts as a confirmation under way (AL-1).
 #[tauri::command]
 pub async fn cloud_link_start<R: Runtime>(
     app: AppHandle<R>,
@@ -1267,11 +1288,16 @@ pub async fn cloud_link_start<R: Runtime>(
             return Err(CloudError::new(code::BAD_REQUEST, format!("a link is for an account or a confirmation, not {other:?}")))
         }
     };
-    let started = linker(&app)?.start(purpose).await?;
+    let linker = linker(&app)?;
+    // Asked before the start: whether this device had the account when
+    // its link began (the app starts the link of the account from «confirm
+    // this device»; `Linker::confirms_here`).
+    let confirms = linker.confirms_here(purpose).await;
+    let started = linker.start(purpose).await?;
     // While B waits for the secret the link brings, its looks at the
     // escrow do not read it for that secret (AL-1); any other start ends
     // a confirmation that was under way.
-    let until = (purpose == LinkPurpose::Confirm).then_some(started.expires_at + LINK_TTL_SECS);
+    let until = confirms.then_some(started.expires_at + LINK_TTL_SECS);
     confirming_in(&app, until).await;
     Ok(started)
 }

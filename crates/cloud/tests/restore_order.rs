@@ -577,6 +577,9 @@ impl PqAccount for TestPq {
         self.noted.lock().unwrap().push((generation, withheld.map(str::to_string)));
         Box::pin(async { Ok(()) })
     }
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     // It gives no marks: answered as `settled`.
     fn settled_as<'a>(&'a self, _mark: &'a str) -> SeamFuture<'a, bool> {
         self.settled()
@@ -1560,7 +1563,7 @@ async fn a_vault_the_storage_does_not_hold_leaves_the_account_restored_to_join_w
         // The binding writes the escrow again (`watch`): under the same
         // words, naming the vault joined, its key and where it lives.
         let signer = MemorySigner::new(Zeroizing::new(NSEC)).unwrap();
-        let sources = escrow::Sources { lock: b.lock(), db: &b.core.db, signer: &signer, pq: None, api: None };
+        let sources = escrow::Sources { lock: b.lock(), db: &b.core.db, signer: &signer, pq: None, api: None, notes: None };
         assert!(escrow::refresh(&sources, account.store.as_ref(), &boxed, false).await.expect("written"));
         let written = escrow::open(&rk, account.store.get(&rk.escrow_auth().unwrap()).await.unwrap()).await.unwrap();
         assert_eq!((written.sync.vault_id.as_str(), written.sync.vmk), (other_id.as_str(), other_vmk.0));

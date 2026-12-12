@@ -20,6 +20,8 @@ export const PQ_CODES = [
   'pq_backup_other_account',
   'pq_backup_no_secret',
   'pq_backup_secret_failed',
+  // A key backup said to be kept no longer carries what this device holds (the key changed since it was made).
+  'pq_backup_stale',
   'pq_generation_stale',
   'pq_generation_conflict',
   // The secret brought is another one than the device's, and the device's stands: nothing was taken.
@@ -108,17 +110,32 @@ export function backupRefusal(e: unknown, tr: (key: string) => string): string |
 }
 
 /**
+ * The refusals of the way to Veydan Cloud the 12 words go over (`cloud_recovery_take_secret`; task 22 of the review of
+ * 2026-12-12), each with a sentence that offers the same try again: no network on the way (`transport`), no host of it
+ * known here or one that failed (`no_host`, `internal`), too many tries (`rate_limited`), a clock the server does not
+ * take (`auth_expired`). Nothing was taken. By the code alone: the commands of the messenger answer none of these.
+ */
+export const PQ_NETWORK: Readonly<Record<string, string>> = {
+  transport: 'msg_pq_err_offline',
+  no_host: 'msg_pq_err_no_host',
+  internal: 'msg_pq_err_no_host',
+  rate_limited: 'msg_pq_err_rate_limited',
+  auth_expired: 'msg_pq_err_clock',
+};
+
+/**
  * A sentence for anything that went wrong in the flows of the protection (a key backup or the 12 words
- * taken, a line made, the key made again): the words of the protection first, then the words of the
- * escrow and of the backup the commands answer, and a generic sentence for the rest. The raw text of an
- * error is never the answer: `messenger_stopped`, an unknown command and the English of Rust all end
- * in a sentence.
+ * taken, a line made, the key made again): the words of the protection first, then the words of the way
+ * to Veydan Cloud, of the escrow and of the backup the commands answer, and a generic sentence for the
+ * rest. The raw text of an error is never the answer: `messenger_stopped`, an unknown command and the
+ * English of Rust all end in a sentence.
  */
 export function pqFlowRefusal(e: unknown, tr: (key: string) => string): string {
   const pq = pqRefusal(e, tr);
   if (pq) return pq;
   const code = codeOf(e);
   const text = textOf(e);
+  if (Object.hasOwn(PQ_NETWORK, code)) return tr(PQ_NETWORK[code]);
   if (code === 'bad_words') return tr('msg_pq_words_bad');
   if (code === 'not_found') return tr('msg_pq_words_not_found');
   if (code === 'escrow_invalid') return tr('msg_pq_words_invalid');

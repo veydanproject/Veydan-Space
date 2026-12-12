@@ -6,7 +6,12 @@
 //! `pump` sends everything that is due and records the outcome. A relay
 //! that accepted counts as published; anything else is retried with
 //! backoff 5 / 15 / 30 / 60 / 120 s. The stored request holds the signed
-//! event, so every retry republishes the same event id.
+//! event, so every retry republishes the same event id — but for a gift
+//! wrap of a message sealed under NIP-44 to a receiver whose post-quantum
+//! key this device holds by now: that one is sealed anew before it leaves,
+//! hybrid, for the same rumor, and takes the place of the old one in the
+//! row ([`Reseal`]; internal/messenger-wire.md §0, «Очередь и новый
+//! ключ»).
 //!
 //! A message the user wrote (`enqueue_message`) is tried for an hour, then
 //! given up; a relay that refuses it outright gives it up sooner. A network
@@ -57,6 +62,24 @@ pub struct Outbox {
     /// Nothing is given up for its deadline before this time: the app was
     /// off or the device slept, and the relays are only coming back.
     hold_until: Arc<AtomicI64>,
+    /// What looks at a request before each try and may put another in its
+    /// place ([`Self::set_reseal`]). One for every clone of the outbox.
+    reseal: Arc<std::sync::RwLock<Option<Arc<dyn Reseal>>>>,
+}
+
+/// What may put another request in the place of a queued one before it
+/// leaves: the runtime's, which seals anew, hybrid, a gift wrap of a
+/// message sealed under NIP-44 to a receiver whose post-quantum key this
+/// device holds by now (`messenger_dm::DmService::reseal_queued`). The
+/// queue itself holds signed events and knows nothing of keys.
+#[async_trait::async_trait]
+pub trait Reseal: Send + Sync {
+    /// `Some`: what leaves in the place of `out`, the request of the row
+    /// `local_id`; the row keeps it from then on, its state, tries and
+    /// deadline as they were. `None`: the row leaves as it is. An error:
+    /// neither leaves this time, and the row is tried again as after a
+    /// network that was down, within its deadline.
+    async fn reseal(&self, local_id: &str, out: &Outbound) -> Result<Option<Outbound>>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,7 +104,19 @@ enum Outcome {
 
 impl Outbox {
     pub fn new(store: Store, clock: Arc<dyn Clock>) -> Self {
-        Self { store, clock, kick: Arc::new(tokio::sync::Notify::new()), hold_until: Arc::new(AtomicI64::new(0)) }
+        Self {
+            store,
+            clock,
+            kick: Arc::new(tokio::sync::Notify::new()),
+            hold_until: Arc::new(AtomicI64::new(0)),
+            reseal: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Every request is shown to `reseal` before each try from now on, by
+    /// this outbox and all its clones ([`Reseal`]).
+    pub fn set_reseal(&self, reseal: Arc<dyn Reseal>) {
+        *self.reseal.write().unwrap() = Some(reseal);
     }
 
     /// Ask the background pump to run now. Callers do not wait for relays:
@@ -180,10 +215,15 @@ impl Outbox {
             }
         }
         repo::mark_publishing(&self.store, &row.local_id).await?;
-        let outcome = match transport.send(out).await {
-            Ok(ack) if ack.is_delivered() || is_non_publish(row) => Outcome::Published,
-            Ok(ack) => verdict(&ack),
-            Err(e) => Outcome::Unreached(e.to_string()),
+        let outcome = match self.resealed(&row.local_id, out).await {
+            Ok(out) => match transport.send(out).await {
+                Ok(ack) if ack.is_delivered() || is_non_publish(row) => Outcome::Published,
+                Ok(ack) => verdict(&ack),
+                Err(e) => Outcome::Unreached(e.to_string()),
+            },
+            // Neither sealed anew nor sent as it was: a wrap that would go
+            // under NIP-44 to a key held is not sent, and is tried again.
+            Err(e) => Outcome::Unreached(format!("not sealed anew: {e}")),
         };
         // The deadline is looked at after a try: one past it gets its last.
         let expired = row.expires_at.is_some_and(|at| now >= at.max(self.hold_until.load(Ordering::Relaxed)));
@@ -214,7 +254,23 @@ impl Outbox {
         Ok(None)
     }
 
+    /// `out`, or what [`Reseal`] puts in its place, stored in the row
+    /// first: a later try, after a restart too, sends what was stored, and
+    /// the hook finds nothing more to do with it.
+    async fn resealed(&self, local_id: &str, out: Outbound) -> Result<Outbound> {
+        let hook = self.reseal.read().unwrap().clone();
+        let Some(hook) = hook else { return Ok(out) };
+        match hook.reseal(local_id, &out).await? {
+            None => Ok(out),
+            Some(new) => {
+                repo::replace(&self.store, local_id, &new).await?;
+                Ok(new)
+            }
+        }
+    }
+
     /// The user asked: due now, counters reset, a message gets a fresh hour.
+    /// What it sends is shown to [`Reseal`] at the try, as at every try.
     pub async fn retry_now(&self, local_id: &str) -> Result<()> {
         repo::retry_now(&self.store, local_id, self.clock.now().secs(), MESSAGE_TTL_SECS).await
     }
@@ -659,6 +715,101 @@ mod tests {
         assert_eq!(outbox.pump(&t).await.unwrap().failed, 1, "a message's hour is not its time");
         *clock.0.lock().unwrap() = 1_000 + 86_400;
         assert_eq!(outbox.pump(&t).await.unwrap().abandoned, 1);
+    }
+
+    /// A hook that puts the event `to` in the place of the event `from`,
+    /// fails while `fails` holds, and counts what it was shown.
+    struct Swap {
+        from: String,
+        to: String,
+        fails: Mutex<bool>,
+        shown: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl Reseal for Swap {
+        async fn reseal(&self, _local_id: &str, out: &Outbound) -> Result<Option<Outbound>> {
+            *self.shown.lock().unwrap() += 1;
+            if *self.fails.lock().unwrap() {
+                return Err(MessengerError::Invalid("the keys of the session are not here".into()));
+            }
+            let Outbound::PublishOwn { event } = out else { return Ok(None) };
+            Ok((event.id.as_hex() == self.from).then(|| own(&self.to)))
+        }
+    }
+
+    fn queued_id(r: &repo::OutboxRow) -> String {
+        let Outbound::PublishOwn { event } = r.outbound().unwrap() else { panic!("a publish") };
+        event.id.as_hex().to_string()
+    }
+
+    fn own(id: &str) -> Outbound {
+        Outbound::PublishOwn { event: WireEvent { id: EventId::parse(id).unwrap(), json: serde_json::json!({ "id": id }) } }
+    }
+
+    /// Row 6 of the review of 2026-12-12: what the hook gives leaves in the
+    /// place of what was queued and is the row's request from then on — a
+    /// later try, after a restart too, sends it as stored, and the hook
+    /// leaves it as it is. What the hook passes leaves unchanged.
+    #[tokio::test]
+    async fn a_request_sealed_anew_leaves_in_the_place_of_the_queued_one_and_stays_so() {
+        let (clock, made) = setup();
+        let (store, outbox) = made.await;
+        let (old, new, other) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
+        let swap = Arc::new(Swap { from: old.clone(), to: new.clone(), fails: Mutex::new(false), shown: Mutex::new(0) });
+        outbox.set_reseal(swap.clone());
+        let id = outbox.enqueue_message(own(&old)).await.unwrap();
+        let passed = outbox.enqueue_message(own(&other)).await.unwrap();
+        // The network is down for the first try.
+        let t = Picky { accepts: Mutex::new(Some(vec![])), sent: Mutex::new(vec![]) };
+        assert_eq!(outbox.pump(&t).await.unwrap().failed, 2);
+        let mut sent = t.sent.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, [new.clone(), other.clone()], "the old event never left");
+        let r = row(&store, &id).await;
+        assert_eq!(queued_id(&r), new);
+        assert_eq!((r.state.as_str(), r.attempts, r.expires_at), ("failed", 1, Some(1_000 + MESSAGE_TTL_SECS)), "its tries and hour as they were");
+        assert_eq!(queued_id(&row(&store, &passed).await), other);
+        // Started again over the same store: the stored one leaves.
+        drop(outbox);
+        *clock.0.lock().unwrap() += 30;
+        let outbox = Outbox::new(store.clone(), clock.clone());
+        outbox.set_reseal(swap.clone());
+        let t = Picky { accepts: Mutex::new(None), sent: Mutex::new(vec![]) };
+        assert_eq!(outbox.pump(&t).await.unwrap().published, 2);
+        let mut sent = t.sent.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, [new, other]);
+        assert_eq!(*swap.shown.lock().unwrap(), 4, "shown before every try");
+    }
+
+    /// The hook could not tell (the keys of the session are not here):
+    /// nothing leaves, the row is tried again as after a network that was
+    /// down, and its hour still holds.
+    #[tokio::test]
+    async fn a_request_the_hook_could_not_look_at_does_not_leave_and_keeps_its_hour() {
+        let (clock, made) = setup();
+        let (store, outbox) = made.await;
+        let old = "1".repeat(64);
+        let swap = Arc::new(Swap { from: old.clone(), to: "2".repeat(64), fails: Mutex::new(true), shown: Mutex::new(0) });
+        outbox.set_reseal(swap.clone());
+        let id = outbox.enqueue_message(own(&old)).await.unwrap();
+        let t = Picky { accepts: Mutex::new(None), sent: Mutex::new(vec![]) };
+        assert_eq!(outbox.pump(&t).await.unwrap().failed, 1);
+        assert!(t.sent.lock().unwrap().is_empty(), "neither the old nor a new one left");
+        let r = row(&store, &id).await;
+        assert_eq!((r.state.as_str(), r.rejections), ("failed", 0), "no refusal: {r:?}");
+        assert!(r.last_error.as_deref().unwrap().starts_with("not sealed anew"));
+        assert_eq!(queued_id(&r), old);
+        // Past its hour it is given up as any message is.
+        *clock.0.lock().unwrap() = 1_000 + MESSAGE_TTL_SECS;
+        assert_eq!(outbox.pump(&t).await.unwrap().abandoned, 1);
+        assert!(row(&store, &id).await.last_error.unwrap().starts_with("expired: not sealed anew"));
+        // The user's retry, once the hook can tell: the new one leaves.
+        *swap.fails.lock().unwrap() = false;
+        outbox.retry_now(&id).await.unwrap();
+        assert_eq!(outbox.pump(&t).await.unwrap().published, 1);
+        assert_eq!(*t.sent.lock().unwrap(), ["2".repeat(64)]);
     }
 
     #[tokio::test]

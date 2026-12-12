@@ -27,7 +27,7 @@ use messenger_media::{
     Cancelled, MediaDescriptor, MediaKind, MediaServerInput, MediaServerView, MediaService, Paused, Progress, ProgressSink, Publishing,
     TransferStage, TransferView,
 };
-use messenger_store::media::{DIR_DOWN, DIR_UP, REASON_INTERRUPTED, ST_FAILED, ST_PAUSED, ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY};
+use messenger_store::media::{DIR_DOWN, DIR_UP, REASON_GONE, REASON_INTERRUPTED, ST_FAILED, ST_PAUSED, ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY};
 use crate::relays::ServersMode;
 use nostr::key::Keys;
 use std::collections::HashSet;
@@ -220,13 +220,30 @@ struct FetchJob {
 }
 
 impl FetchJob {
-    /// Fetch the attachment of a message; its row learns where the file is.
+    /// Fetch the attachment of a message; its row learns where the file is
+    /// (and loses the mark of a file gone, `FIELD_GONE`). A file no server
+    /// holds any more (`err.gone`) marks the row so: the bubble says it,
+    /// and nothing fetches it by itself again.
     async fn run(self, message_id: String, chat_id: String, d: MediaDescriptor, manual: bool) -> Result<Option<PathBuf>> {
         let sink = UiSink(self.ui.clone());
-        let path = self.media.run_download(&message_id, &chat_id, &d, manual, &sink).await?;
+        let path = match self.media.run_download(&message_id, &chat_id, &d, manual, &sink).await {
+            Ok(path) => path,
+            Err(e) => {
+                if short_reason(&e) == REASON_GONE && self.dm.media_set_gone(&message_id, true).await.unwrap_or(false) {
+                    let _ = self.ui.send(updated_event(&chat_id, &message_id));
+                }
+                return Err(e);
+            }
+        };
         if let Some(p) = &path {
             self.dm.media_set_local_path(&message_id, &p.to_string_lossy()).await?;
             let _ = self.ui.send(updated_event(&chat_id, &message_id));
+            // The same file sent from here goes as these chunks within the
+            // window of the shortest retention, counted from the message:
+            // its chunks live by the retention of whoever put them up.
+            if let Ok(Some(m)) = messenger_store::messages::get(self.dm.store(), &message_id).await {
+                self.media.know_fetched(&d, m.created_at).await;
+            }
         }
         Ok(path)
     }
@@ -581,7 +598,9 @@ impl UploadJob {
                                 let _ = self.dm.attach_outbox(&p.tracking_id, &local_id).await;
                             }
                             if let Some(own) = p.to_self {
-                                let _ = self.outbox.enqueue_message(own).await;
+                                if let Ok(own_id) = self.outbox.enqueue_message(own).await {
+                                    let _ = self.dm.attach_outbox_self(&p.tracking_id, &own_id).await;
+                                }
                             }
                             self.outbox.kick();
                             if let Ok(events) = self.dm.sync_statuses().await {
@@ -625,6 +644,12 @@ impl UploadJob {
             }
         }
     }
+}
+
+/// The descriptor of the attachment of a message.
+fn descriptor_in(m: &MessageView) -> Result<MediaDescriptor> {
+    let fields = m.media.as_ref().ok_or_else(|| MessengerError::Invalid("the message has no attachment".into()))?;
+    MediaDescriptor::from_fields(fields)
 }
 
 /// `dest` with the extension of `src` when it has none of its own.
@@ -1029,8 +1054,7 @@ impl MessengerRuntime {
 
     async fn descriptor_of(&self, message_id: &str) -> Result<(MessageView, MediaDescriptor)> {
         let m = self.dm.message(message_id).await?.ok_or_else(|| MessengerError::Invalid("unknown message".into()))?;
-        let fields = m.media.clone().ok_or_else(|| MessengerError::Invalid("the message has no attachment".into()))?;
-        let d = MediaDescriptor::from_fields(&fields)?;
+        let d = descriptor_in(&m)?;
         Ok((m, d))
     }
 
@@ -1038,7 +1062,12 @@ impl MessengerRuntime {
     /// file for what we sent, the cache for what we received.
     pub async fn media_local_path(&self, message_id: &str) -> Result<Option<PathBuf>> {
         let Some(m) = self.dm.message(message_id).await? else { return Ok(None) };
-        let Some(fields) = m.media else { return Ok(None) };
+        self.local_path_of(&m).await
+    }
+
+    /// `media_local_path` of a message read already.
+    async fn local_path_of(&self, m: &MessageView) -> Result<Option<PathBuf>> {
+        let Some(fields) = &m.media else { return Ok(None) };
         if let Some(p) = fields.get("local_path").and_then(|v| v.as_str()) {
             // What we received is only ever in the cache: a path elsewhere
             // came from the sender's envelope (rows kept before it was
@@ -1048,10 +1077,19 @@ impl MessengerRuntime {
                 return Ok(Some(PathBuf::from(p)));
             }
         }
-        match MediaDescriptor::from_fields(&fields) {
+        match MediaDescriptor::from_fields(fields) {
             Ok(d) => Ok(self.media.cached(&d).await),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The file of `m` is here after all (in the cache, maybe under another
+    /// name): a mark that it is gone goes, and the bubble is told.
+    async fn found_here(&self, m: &MessageView) -> Result<()> {
+        if m.media.as_ref().is_some_and(messenger_dm::media::is_gone) && self.dm.media_set_gone(&m.id, false).await? {
+            let _ = self.ui.send(updated_event(&m.chat_id, &m.id));
+        }
+        Ok(())
     }
 
     /// Every server of `d` is one of the project's (a host of its manifest,
@@ -1083,11 +1121,18 @@ impl MessengerRuntime {
     /// automatic path: it respects the size limit, earlier failures and a
     /// previous cancel, takes only the servers of the project and mine
     /// (`known_servers`), and answers `None` when it decides not to start.
+    /// It never asks again for a file the servers no longer hold (the mark
+    /// `FIELD_GONE` of the message); the user's own download does.
     pub async fn media_download(&self, message_id: &str, manual: bool) -> Result<Option<PathBuf>> {
-        if let Some(p) = self.media_local_path(message_id).await? {
+        let m = self.dm.message(message_id).await?.ok_or_else(|| MessengerError::Invalid("unknown message".into()))?;
+        if let Some(p) = self.local_path_of(&m).await? {
+            self.found_here(&m).await?;
             return Ok(Some(p));
         }
-        let (m, d) = self.descriptor_of(message_id).await?;
+        if !manual && m.media.as_ref().is_some_and(messenger_dm::media::is_gone) {
+            return Ok(None);
+        }
+        let d = descriptor_in(&m)?;
         if !manual {
             if d.size > AUTO_DOWNLOAD_BYTES || !self.media.may_auto_download(message_id).await? {
                 return Ok(None);
@@ -1261,10 +1306,11 @@ impl MessengerRuntime {
     /// user asked for it: only the chunks not on disk yet are fetched. Its
     /// progress and its end are told by its events.
     async fn download_again(&self, message_id: &str) -> Result<()> {
-        if self.media_local_path(message_id).await?.is_some() {
-            return Ok(());
+        let m = self.dm.message(message_id).await?.ok_or_else(|| MessengerError::Invalid("unknown message".into()))?;
+        if self.local_path_of(&m).await?.is_some() {
+            return self.found_here(&m).await;
         }
-        let (m, d) = self.descriptor_of(message_id).await?;
+        let d = descriptor_in(&m)?;
         let job = self.fetch_job();
         let message_id = message_id.to_string();
         tokio::spawn(async move {
@@ -1337,11 +1383,15 @@ impl MessengerRuntime {
     /// "Retry all": every transfer of the list that failed, or that the
     /// closing of the app paused, starts again (uploads whose message has
     /// not gone out, and downloads as if the user asked); one waiting for
-    /// its next attempt makes it now. A pause the user made stays. How
-    /// many.
-    pub async fn media_retry_failed(&self) -> Result<u32> {
+    /// its next attempt makes it now. A pause the user made stays. Only
+    /// those of `chat_id` when one is named (the button stands in the panel
+    /// of one chat), else those of every chat. How many.
+    pub async fn media_retry_failed(&self, chat_id: Option<&str>) -> Result<u32> {
         let mut n = 0;
         for t in self.media_transfers().await? {
+            if chat_id.is_some_and(|c| t.chat_id.as_deref() != Some(c)) {
+                continue;
+            }
             let interrupted = t.status == ST_PAUSED && t.failure_reason.as_deref() == Some(REASON_INTERRUPTED);
             let started = if t.status == ST_WAITING_RETRY {
                 self.media.retry_now(&t.id)
@@ -1902,6 +1952,127 @@ mod tests {
         rt.shutdown().await;
     }
 
+    /// A blob server of mine of the home set at the address of `backend`:
+    /// a file of a home chat found there goes again as its chunks.
+    async fn mine_at(rt: &MessengerRuntime, backend: &MemoryBackend) {
+        let row = transfers::ServerRow {
+            id: "mine".into(),
+            kind: transfers::KIND_BLOSSOM.into(),
+            url: backend.base.clone(),
+            bucket: None,
+            region: None,
+            access_key: None,
+            priority: 1,
+            enabled: true,
+            source: "user".into(),
+            created_at: 0,
+            updated_at: 0,
+            server_id: None,
+        };
+        transfers::upsert_server(&rt.store, &row).await.unwrap();
+    }
+
+    /// The same file picked again, under another name and with words of
+    /// its own, goes as a new message of the chunks the server holds: the
+    /// upload of the app (`dm_send_file`, its job, the message out) sends
+    /// nothing, the message names the same chunks, key and server under the
+    /// name of the file picked, and nothing is removed.
+    #[tokio::test]
+    async fn the_same_file_picked_again_goes_as_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        mine_at(&rt, &backend).await;
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let film = dir.path().join("film.mp4");
+        std::fs::write(&film, (0..300_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
+
+        let ph = rt.dm_send_file(&peer, &film, None, None, false).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let first = sent(&rt, &t).await;
+        let puts = *backend.put_calls.lock().unwrap();
+        assert!(puts > 0);
+
+        let again = dir.path().join("again.mp4");
+        std::fs::copy(&film, &again).unwrap();
+        let ph = rt.dm_send_file(&peer, &again, Some("once more"), None, false).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let second = sent(&rt, &t).await;
+        assert_eq!(*backend.put_calls.lock().unwrap(), puts, "nothing went up");
+        for field in ["chunks", "key", "iv", "servers", "sha256", "size"] {
+            assert_eq!(second[field], first[field], "{field}");
+        }
+        assert_eq!((second["name"].as_str(), second["caption"].as_str()), (Some("again.mp4"), Some("once more")));
+        assert_eq!(*backend.delete_calls.lock().unwrap(), 0);
+        rt.shutdown().await;
+    }
+
+    /// A file fetched from another's message is known from the time of that
+    /// message: the same bytes sent from here go as its chunks.
+    #[tokio::test]
+    async fn a_file_fetched_from_a_message_goes_again_as_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        mine_at(&rt, &backend).await;
+        with_session(&rt).await;
+        let keys = rt.identity().load_keys().await.unwrap();
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+        // Their upload: stored, and named by no message of mine.
+        let theirs = dir.path().join("theirs.src");
+        std::fs::write(&theirs, &bytes).unwrap();
+        let blob = rt.media.queue_upload(&theirs, "dm:x", "x").await.unwrap();
+        let mut d = rt.media.run_upload(&blob.id, &keys, None, &UiSink(rt.ui.clone())).await.unwrap().unwrap();
+        d.name = "theirs.bin".into();
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 3600;
+        let m = NewMessage {
+            id: "in-1".into(),
+            chat_id: chat,
+            wire_id: None,
+            direction: messages::DIR_IN.into(),
+            status: messages::STATUS_RECEIVED.into(),
+            content_type: messages::CT_MEDIA.into(),
+            text: None,
+            envelope_json: "{}".into(),
+            sender_pubkey: "b".repeat(64),
+            reply_to_id: None,
+            target_id: None,
+            created_at: at,
+            is_hidden: false,
+            outbox_local_id: None,
+            media_json: Some(serde_json::to_string(&d).unwrap()),
+        };
+        messages::insert(&rt.store, &m).await.unwrap();
+        let none = transfers::known_files(&rt.store, d.size as i64, 0, 0).await.unwrap();
+        assert!(none.is_empty(), "not known before it is fetched");
+
+        rt.media_download("in-1", true).await.unwrap().unwrap();
+        let fetched = transfers::known_files(&rt.store, d.size as i64, i64::MAX, at).await.unwrap();
+        assert_eq!(fetched.len(), 1, "known as fetched, from the time of its message");
+        assert!(transfers::known_files(&rt.store, d.size as i64, i64::MAX, at + 1).await.unwrap().is_empty());
+
+        let puts = *backend.put_calls.lock().unwrap();
+        let mine = dir.path().join("mine.bin");
+        std::fs::write(&mine, &bytes).unwrap();
+        let peer = Keys::generate().public_key().to_hex();
+        let ph = rt.dm_send_file(&peer, &mine, None, None, false).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let out = sent(&rt, &t).await;
+        assert_eq!(*backend.put_calls.lock().unwrap(), puts, "nothing went up");
+        assert_eq!(out["chunks"], serde_json::to_value(&d.chunks).unwrap());
+        assert_eq!(out["name"].as_str(), Some("mine.bin"));
+        rt.shutdown().await;
+    }
+
     /// The message that took the place of the placeholder of `transfer`.
     async fn sent(rt: &MessengerRuntime, transfer: &str) -> serde_json::Value {
         let id = rt.media.transfer(transfer).await.unwrap().unwrap().message_id.unwrap();
@@ -2201,7 +2372,7 @@ mod tests {
         assert_eq!(status_of(&rt, &down[1].1).await, "paused", "started by itself, it waits to be seen");
 
         // "Retry all" takes up what the closing paused, never the user's pause.
-        assert_eq!(rt.media_retry_failed().await.unwrap(), 1);
+        assert_eq!(rt.media_retry_failed(None).await.unwrap(), 1);
         until(async || status_of(&rt, &down[1].1).await == "done").await;
         assert_eq!(status_of(&rt, &up[1].1).await, "paused");
         let listed: Vec<String> = rt.media_transfers().await.unwrap().into_iter().map(|t| t.id).collect();
@@ -2485,7 +2656,7 @@ mod tests {
         assert_eq!(status_of(&rt, &up).await, "cancelled");
         assert_eq!(status_of(&rt, "down-0").await, "cancelled");
         assert!(listed().await.is_empty());
-        assert_eq!(rt.media_retry_failed().await.unwrap(), 0);
+        assert_eq!(rt.media_retry_failed(None).await.unwrap(), 0);
         rt.shutdown().await;
     }
 
@@ -2540,8 +2711,209 @@ mod tests {
         // a job only for what it counts: nothing runs that could change the
         // row, now or later.
         assert_eq!(rt.resume_interrupted().await.unwrap(), 0);
-        assert_eq!(rt.media_retry_failed().await.unwrap(), 0);
+        assert_eq!(rt.media_retry_failed(None).await.unwrap(), 0);
         assert_eq!(status_of(&rt, &id).await, "paused");
+        rt.shutdown().await;
+    }
+
+    /// `MemFetch` that counts every request.
+    struct Counted(MemoryBackend, Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl messenger_media::download::BlobFetcher for Counted {
+        async fn fetch(&self, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MemFetch(self.0.clone()).fetch(url, max).await
+        }
+    }
+
+    /// Its files go to `backend` and come from there, every request counted.
+    fn use_counted(rt: &mut MessengerRuntime, backend: &MemoryBackend) -> Arc<std::sync::atomic::AtomicUsize> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        rt.dm().set_gate(false);
+        rt.media = rt.media.clone().with_backend(Arc::new(backend.clone()), Arc::new(Counted(backend.clone(), calls.clone())));
+        calls
+    }
+
+    /// A file of `bytes` uploaded to the backend of `rt`, and received in
+    /// `chat` as `id` under `name` from the server of the project: what
+    /// the automatic path fetches by itself.
+    async fn received_file(rt: &MessengerRuntime, dir: &Path, id: &str, chat: &str, name: &str, bytes: &[u8]) -> MediaDescriptor {
+        let keys = rt.identity().load_keys().await.unwrap();
+        let (manifest, _) = rt.relays.current_manifest().await.unwrap();
+        let project = manifest.media.first().expect("the manifest names a media server").url.clone();
+        let theirs = dir.join(format!("{id}.src"));
+        tokio::fs::write(&theirs, bytes).await.unwrap();
+        let blob = rt.media.queue_upload(&theirs, "dm:x", "x").await.unwrap();
+        let mut d = rt.media.run_upload(&blob.id, &keys, None, &UiSink(rt.ui.clone())).await.unwrap().unwrap();
+        d.servers = vec![format!("{project}/b")];
+        d.name = name.into();
+        let m = NewMessage {
+            id: id.into(),
+            chat_id: chat.into(),
+            wire_id: None,
+            direction: messages::DIR_IN.into(),
+            status: messages::STATUS_RECEIVED.into(),
+            content_type: messages::CT_MEDIA.into(),
+            text: None,
+            envelope_json: "{}".into(),
+            sender_pubkey: "b".repeat(64),
+            reply_to_id: None,
+            target_id: None,
+            created_at: 1,
+            is_hidden: false,
+            outbox_local_id: None,
+            media_json: Some(serde_json::to_string(&d).unwrap()),
+        };
+        messages::insert(&rt.store, &m).await.unwrap();
+        d
+    }
+
+    /// Whether `events` holds the news that the message `id` changed.
+    fn told_updated(events: &mut broadcast::Receiver<UiEvent>, id: &str) -> bool {
+        let mut told = false;
+        while let Ok(ev) = events.try_recv() {
+            told |= ev.name == messenger_dm::UI_EVENT_DM_UPDATED && ev.payload["message_id"] == id;
+        }
+        told
+    }
+
+    /// The servers no longer hold a file: its message is marked gone, the
+    /// bubble is told, and nothing asks for it by itself again (neither
+    /// the automatic path nor "retry all"); its row is not listed. The
+    /// user's own download asks again and, the file back, ends done and
+    /// takes the mark away.
+    #[tokio::test]
+    async fn a_file_the_servers_lost_is_marked_and_asked_for_only_by_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        let calls = use_counted(&mut rt, &backend);
+        crate::testing::log_in(&rt).await;
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        received_file(&rt, dir.path(), "in-1", &chat, "lost.bin", &[5u8; 2_000]).await;
+        let kept = std::mem::take(&mut *backend.blobs.lock().unwrap());
+        let mut events = rt.ui.subscribe();
+        let gone = async || rt.dm.message("in-1").await.unwrap().unwrap().media.as_ref().is_some_and(messenger_dm::media::is_gone);
+
+        let e = rt.media_download("in-1", false).await.unwrap_err();
+        assert_eq!(short_reason(&e), REASON_GONE, "{e}");
+        let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(asked > 0);
+        assert!(gone().await, "the message says it");
+        assert!(told_updated(&mut events, "in-1"), "the bubble hears it");
+        let t = rt.media.transfer_for_message("in-1", DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.failure_reason.as_deref()), ("gone", Some(REASON_GONE)));
+        assert!(rt.media_transfers().await.unwrap().is_empty(), "not listed");
+
+        assert_eq!(rt.media_download("in-1", false).await.unwrap(), None, "not by itself");
+        assert_eq!(rt.media_retry_failed(None).await.unwrap(), 0);
+        assert_eq!(rt.media_retry_failed(Some(chat.as_str())).await.unwrap(), 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), asked, "nothing more was asked");
+
+        // The file is back; the user asks for it.
+        *backend.blobs.lock().unwrap() = kept;
+        assert!(rt.media_download("in-1", true).await.unwrap().is_some());
+        assert!(!gone().await, "the mark went");
+        assert!(told_updated(&mut events, "in-1"));
+        assert_eq!(status_of(&rt, &t.id).await, "done");
+        rt.shutdown().await;
+    }
+
+    /// The same bytes are in the cache under another name: a message
+    /// marked gone gets them with no request, and loses the mark.
+    #[tokio::test]
+    async fn a_file_marked_gone_but_here_under_another_name_comes_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        let calls = use_counted(&mut rt, &backend);
+        crate::testing::log_in(&rt).await;
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        let d = received_file(&rt, dir.path(), "in-1", &chat, "first.bin", &[6u8; 2_000]).await;
+        let first = rt.media_download("in-1", false).await.unwrap().unwrap();
+        let asked = calls.load(std::sync::atomic::Ordering::SeqCst);
+        // The same file sent again under another name, and found gone
+        // before (the servers dropped it meanwhile).
+        let mut again = serde_json::to_value(&d).unwrap();
+        again["name"] = "second.bin".into();
+        let m = NewMessage {
+            id: "in-2".into(),
+            chat_id: chat.clone(),
+            wire_id: None,
+            direction: messages::DIR_IN.into(),
+            status: messages::STATUS_RECEIVED.into(),
+            content_type: messages::CT_MEDIA.into(),
+            text: None,
+            envelope_json: "{}".into(),
+            sender_pubkey: "b".repeat(64),
+            reply_to_id: None,
+            target_id: None,
+            created_at: 2,
+            is_hidden: false,
+            outbox_local_id: None,
+            media_json: Some(again.to_string()),
+        };
+        messages::insert(&rt.store, &m).await.unwrap();
+        assert!(rt.dm.media_set_gone("in-2", true).await.unwrap());
+        backend.blobs.lock().unwrap().clear();
+        let mut events = rt.ui.subscribe();
+
+        let second = rt.media_download("in-2", false).await.unwrap().expect("from the cache");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), asked, "no request");
+        assert_ne!(second, first);
+        assert!(second.ends_with("second.bin"));
+        assert_eq!(tokio::fs::read(&second).await.unwrap(), tokio::fs::read(&first).await.unwrap());
+        let fields = rt.dm.message("in-2").await.unwrap().unwrap().media.unwrap();
+        assert!(!messenger_dm::media::is_gone(&fields), "{fields}");
+        assert!(told_updated(&mut events, "in-2"));
+        rt.shutdown().await;
+    }
+
+    /// "Retry all" in the panel of one chat starts the downloads of that
+    /// chat only; without a chat, those of every chat.
+    #[tokio::test]
+    async fn retry_all_of_one_chat_leaves_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        crate::testing::log_in(&rt).await;
+        let mut failed = Vec::new();
+        for (n, peer) in ["b", "c"].into_iter().enumerate() {
+            let chat = messenger_store::chats::ensure_dm(&rt.store, &peer.repeat(64), None).await.unwrap().id;
+            let id = format!("in-{n}");
+            let d = received_file(&rt, dir.path(), &id, &chat, "f.bin", &[n as u8; 2_000]).await;
+            let row = transfers::TransferRow {
+                id: format!("down-{n}"),
+                direction: DIR_DOWN.into(),
+                message_id: Some(id),
+                chat_id: Some(chat.clone()),
+                local_path: None,
+                file_name: d.name.clone(),
+                mime: d.mime.clone(),
+                size: d.size as i64,
+                sha256: Some(d.sha256.clone()),
+                status: transfers::ST_FAILED.into(),
+                done_bytes: 0,
+                attempts: 3,
+                failure_reason: Some("err.network".into()),
+                state_json: "{}".into(),
+                created_at: 0,
+                updated_at: 0,
+            };
+            transfers::insert_transfer(&rt.store, &row).await.unwrap();
+            failed.push((chat, row.id));
+        }
+
+        assert_eq!(rt.media_retry_failed(Some(failed[0].0.as_str())).await.unwrap(), 1);
+        until(async || status_of(&rt, &failed[0].1).await == "done").await;
+        assert_eq!(status_of(&rt, &failed[1].1).await, "failed", "another chat");
+        assert_eq!(rt.media_retry_failed(None).await.unwrap(), 1);
+        until(async || status_of(&rt, &failed[1].1).await == "done").await;
         rt.shutdown().await;
     }
 

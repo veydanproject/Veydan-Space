@@ -126,10 +126,14 @@ pub mod remedy {
     /// for a vault whose line this device can tell (eleventh review, 4).
     pub const RECREATE: &str = "recreate";
     /// Issue the twelve words anew without trusted people first: shares of
-    /// the words in force are, or may be, out (`escrow_shares`), and a
-    /// vault made anew before that is exposed again from its first minute
-    /// (14.5). Once the words in force have no share out, the remedy is
-    /// [`RECREATE`] (eleventh review, 2).
+    /// the words in force that may rebuild them are, or may be, out
+    /// (`escrow_shares`; a set all hybrid is none, №12 of the review of
+    /// 2026-12-12), and a vault made anew before that is exposed again
+    /// from its first minute (14.5). Once the words in force have no such
+    /// share out, the remedy is [`RECREATE`] (eleventh review, 2). With
+    /// trusted people set up on this device the words issued anew go to
+    /// them again: the status leads through the four steps then
+    /// ([`VaultStatus::trusted_step`]).
     pub const REISSUE_WORDS: &str = "reissue_words";
     /// [`REISSUE_WORDS`] told to a device that keeps no twelve words, or
     /// none it knows the shares of: it cannot tell whether shares are out,
@@ -137,6 +141,9 @@ pub mod remedy {
     /// written down (twelfth review, 3). The person is told to issue them
     /// on the device that keeps the words; nothing is done here. The card
     /// said nothing at all before (row 230 of §11 of internal/pq-plan.md).
+    /// Where that device is gone, words issued here make the vault anew
+    /// here too, when nothing else stops the start
+    /// ([`VaultStatus::reissue_here`], №13 of the review of 2026-12-12).
     pub const REISSUE_WORDS_ELSEWHERE: &str = "reissue_words_elsewhere";
     /// Confirm this device first: it holds no secret of the account and
     /// can make nothing anew (eleventh review, 3).
@@ -198,6 +205,16 @@ const REPLACED_KEY: &str = "cloud_vault_words_replaced";
 /// Whether the account has trusted people configured, as the account the
 /// box keeps says (`recovery.configured`, [`note_trusted`]): "1" or "0".
 const TRUSTED_KEY: &str = "cloud_vault_trusted";
+/// Whether trusted people are set up on this device, as its box says
+/// ([`note_trusted_here`]): "1" or "0". Their set gets the shares of words
+/// issued anew here, so a reissue here does not lift
+/// [`remedy::REISSUE_WORDS`] while it stands (№12 of the review of
+/// 2026-12-12).
+const TRUSTED_HERE_KEY: &str = "cloud_vault_trusted_here";
+/// The four steps of [`VaultStatus::trusted_step`] were begun on this
+/// device: "1" from the look that gave the first one until the trusted
+/// people are set up here again beside a closed vault.
+const STEPS_KEY: &str = "cloud_vault_trusted_steps";
 /// A vault under the passphrase of before joined while the relays were
 /// silent ([`Unverified`], fourth review, C3).
 const UNVERIFIED_KEY: &str = config::PQ_UNVERIFIED_KEY;
@@ -1910,12 +1927,12 @@ struct SharesOut {
 }
 
 /// Notes whether shares of the twelve words at `address`, those in force
-/// on this device, are, or may be, out (`escrow::shares_of` is not
-/// [`Shares::Never`]): the escrow after its look and its write, a reissue
-/// and a restore tell it, and the status reads it for its remedy
-/// (eleventh review, 2; twelfth review, 1, 2). Best effort.
-///
-/// [`Shares::Never`]: crate::escrow::Shares::Never
+/// on this device, that may rebuild them are, or may be, out
+/// ([`crate::escrow::shares_reach`]: some went, or may have gone, not
+/// hybrid; a set all hybrid is not «out» here, №12 of the review of
+/// 2026-12-12): the escrow after its look and its write, a reissue and a
+/// restore tell it, and the status reads it for its remedy (eleventh
+/// review, 2; twelfth review, 1, 2). Best effort.
 pub async fn note_shares(db: &Pool<Sqlite>, address: &str, out: bool) {
     note_words(db, Some(address)).await;
     let kept = SharesOut { address: address.to_string(), out };
@@ -1962,11 +1979,29 @@ pub(crate) async fn note_trusted(db: &Pool<Sqlite>, trusted: Option<bool>) {
     }
 }
 
+/// Notes whether trusted people are set up on this device
+/// ([`TRUSTED_HERE_KEY`]), as its box keeps their set (a stale one too:
+/// it holds the shares of the words back as well,
+/// [`crate::escrow::shares_of`]). A box that does not read now leaves what
+/// was noted.
+pub(crate) async fn note_trusted_here(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::seams::LockBox) {
+    let Ok(set) = crate::social::load(boxed).await else {
+        return;
+    };
+    let word = if set.is_some() { "1" } else { "0" };
+    if settings::get(db, TRUSTED_HERE_KEY).await.as_deref() != Some(word) {
+        let _ = settings::set(db, TRUSTED_HERE_KEY, word).await;
+    }
+}
+
 /// What was noted of the trusted people is of another account (the box
-/// keeps the account of the identity before until the server answers).
+/// keeps the account of the identity before until the server answers),
+/// and so are the four steps begun for them.
 async fn forget_trusted(db: &Pool<Sqlite>) {
-    if settings::get(db, TRUSTED_KEY).await.is_some() {
-        let _ = settings::delete(db, TRUSTED_KEY).await;
+    for key in [TRUSTED_KEY, TRUSTED_HERE_KEY, STEPS_KEY] {
+        if settings::get(db, key).await.is_some() {
+            let _ = settings::delete(db, key).await;
+        }
     }
 }
 
@@ -2053,7 +2088,7 @@ pub fn signer_changes() -> u64 {
 
 /// The words in force on this device, as its box keeps them, noted for the
 /// remedy ([`note_words`]); and, while nothing is noted of their shares,
-/// what the box tells of them ([`crate::escrow::shares_of`]; words of a
+/// what the box tells of them ([`crate::escrow::shares_reach`]; words of a
 /// build before the count of the shares are taken as shared). Only an
 /// escrow written or looked at, a reissue or a restore noted the shares:
 /// a device updated since had words and no note, and the status of a vault
@@ -2077,8 +2112,8 @@ pub(crate) async fn note_words_of(db: &Pool<Sqlite>, boxed: &dyn veydan_shell::s
             note_replaced(db, replaced.then_some(address.as_str())).await;
             note_words(db, Some(&address)).await;
             if shares_out(db).await.is_none() {
-                if let Ok(shares) = crate::escrow::shares_of(boxed, &address).await {
-                    note_shares(db, &address, shares != crate::escrow::Shares::Never).await;
+                if let Ok(out) = crate::escrow::shares_reach(boxed, &address).await {
+                    note_shares(db, &address, out).await;
                 }
             }
         }
@@ -2120,7 +2155,7 @@ pub(crate) async fn shares_out(db: &Pool<Sqlite>) -> Option<bool> {
 /// heard for it goes too: an account made next here is asked at once
 /// (fourteenth review, 4).
 pub async fn forget_shares(db: &Pool<Sqlite>) {
-    for key in [SHARES_KEY, WORDS_KEY, REPLACED_KEY, SILENT_KEY, TRUSTED_KEY] {
+    for key in [SHARES_KEY, WORDS_KEY, REPLACED_KEY, SILENT_KEY, TRUSTED_KEY, TRUSTED_HERE_KEY, STEPS_KEY] {
         if settings::get(db, key).await.is_some() {
             let _ = settings::delete(db, key).await;
         }
@@ -2402,6 +2437,29 @@ pub struct VaultStatus {
     /// there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub types_unknown: Vec<String>,
+    /// The first of four steps not done yet, for trusted people set up on
+    /// this device whose set stands in the way of the vault (№12 of the
+    /// review of 2026-12-12; the steps are the owner's word of that day):
+    /// 1 — turn them off (their set gets the shares of words issued anew
+    /// here, and [`remedy::REISSUE_WORDS`] would stand again); 2 — issue
+    /// the twelve words anew; 3 — make the vault anew; 4 — set the trusted
+    /// people up again. 0: no steps — none begun on this device, done, or
+    /// not a vault of Veydan Cloud ([`trusted_step`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trusted_step: u8,
+    /// With [`remedy::REISSUE_WORDS_ELSEWHERE`]: nothing but the words
+    /// stops a re-creation started here — a vault of Veydan Cloud whose
+    /// line the start can tell, no course here or on another device, no
+    /// kind of record this app does not own, this device the holder — so
+    /// twelve words issued here, where the device that keeps them is gone,
+    /// make the vault anew here next (№13 of the review of 2026-12-12).
+    /// False otherwise: the screen says which device makes it anew.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reissue_here: bool,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl VaultStatus {
@@ -2427,6 +2485,8 @@ impl VaultStatus {
             rewrap_waits_copy: false,
             anew: None,
             types_unknown: Vec::new(),
+            trusted_step: 0,
+            reissue_here: false,
         }
     }
 
@@ -2578,7 +2638,12 @@ async fn finish(
         shares => shares,
     };
     let mut remedy = status.warning.as_ref().and_then(|_| status.remedy_of(standing, shares, trusted, startable));
-    if remedy == Some(remedy::RECREATE) {
+    // Words issued on this device, where the device that keeps them is
+    // gone, lead to the re-creation here only where nothing else stops its
+    // start: the same questions, and the line and the storage that
+    // `remedy_of` asks of `recreate` (№13 of the review of 2026-12-12).
+    let elsewhere = remedy == Some(remedy::REISSUE_WORDS_ELSEWHERE);
+    if remedy == Some(remedy::RECREATE) || elsewhere {
         // The start refuses while a course runs, here or on another device,
         // and on a device the relays do not name the holder now (twelfth
         // review, 4): it is not offered then.
@@ -2589,18 +2654,23 @@ async fn finish(
         // Nor where the vault keeps kinds no part of this app owns: the start
         // refuses them at once (`types_unknown`, 14.3 «Кто начинает»).
         let foreign = !status.types_unknown.is_empty();
-        let offered = !busy
+        let line = !elsewhere || (status.storage == "cloud" && startable);
+        let offered = line
+            && !busy
             && !foreign
             && match (heard, keys_of(sources).await.ok().and_then(|k| k.current.map(|key| key.generation))) {
                 (Some(heard), _) => heard,
                 (None, Some(generation)) => holder_unless_silent(sources, generation).await,
                 (None, None) => false,
             };
-        if !offered {
+        if elsewhere {
+            status.reissue_here = offered;
+        } else if !offered {
             remedy = None;
         }
     }
     status.remedy = remedy.map(str::to_string);
+    status.trusted_step = trusted_step(sources.db, &status).await;
     status.escrow_old_build = status.storage == "cloud" && escrow_old_build(sources.db).await;
     // `moved_at` is not kept (the messenger's alone): not a change.
     let kept = settings::get_json::<VaultStatus>(sources.db, STATUS_KEY).await;
@@ -2618,6 +2688,50 @@ async fn finish(
         }
     }
     Ok(status)
+}
+
+/// The first of the four steps of [`VaultStatus::trusted_step`] not done
+/// yet, by the status of this look and what this device noted. They begin
+/// where the remedy is to issue the words anew and trusted people are set
+/// up on this device: their set would get the shares of the new words, and
+/// the same remedy would stand again — the circle of №12 of the review of
+/// 2026-12-12. They end once trusted people are set up here again beside a
+/// closed vault (whose shares, if they leave classically, expose it again
+/// and begin the steps anew: that is the truth). Only for a vault of
+/// Veydan Cloud: a storage of the user's own is never made anew. Step 3
+/// stands while the start waits for what the status names (kinds of
+/// record this app does not own, the holder) and while the course runs,
+/// until this device is in the vault made anew.
+async fn trusted_step(db: &Pool<Sqlite>, status: &VaultStatus) -> u8 {
+    if status.storage != "cloud" {
+        return 0;
+    }
+    let here = settings::get(db, TRUSTED_HERE_KEY).await.as_deref() == Some("1");
+    let remedy = status.remedy.as_deref();
+    let begun = settings::get(db, STEPS_KEY).await.is_some();
+    if remedy == Some(remedy::REISSUE_WORDS) && here {
+        if !begun {
+            let _ = settings::set(db, STEPS_KEY, "1").await;
+        }
+        return 1;
+    }
+    if !begun {
+        return 0;
+    }
+    if status.closed {
+        if here {
+            let _ = settings::delete(db, STEPS_KEY).await;
+            return 0;
+        }
+        return 4;
+    }
+    let runs = status.course.as_ref().is_some_and(|m| m.stage != "ended" && m.stage != crate::recreate::DELETED);
+    match remedy {
+        Some(remedy::REISSUE_WORDS) => 2,
+        Some(remedy::RECREATE) => 3,
+        None if status.warning.is_some() || runs => 3,
+        _ => 0,
+    }
 }
 
 /// The answer of the last [`settle`], when there was one.
@@ -2670,6 +2784,9 @@ pub async fn known_status(db: &Pool<Sqlite>) -> Option<VaultStatus> {
     let busy = status.course.as_ref().is_some_and(|m| m.stage != "ended" && m.stage != crate::recreate::DELETED);
     if busy && status.remedy.as_deref() == Some(remedy::RECREATE) {
         status.remedy = None;
+    }
+    if busy {
+        status.reissue_here = false;
     }
     Some(status)
 }
@@ -3422,6 +3539,10 @@ async fn settle_app_with<R: Runtime>(app: &AppHandle<R>, asked: bool) -> Result<
             Err(_) => {}
         }
     }
+    // Whether trusted people are set up on this device, for the four steps
+    // (№12 of the review of 2026-12-12): read from the box at each look,
+    // so the step after turning them off follows at once.
+    note_trusted_here(&core.db, crate::account::boxed(app).as_ref()).await;
     let _lane = LANE.lock().await;
     match asked {
         true => settle_asked(&sources, || config::build_storage(&cfg)).await,

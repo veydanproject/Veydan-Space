@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { messengerApi } from '../api';
 import { messengerTranslations } from '../i18n';
-import { PQ_CODES, pqCode, pqFlowRefusal, pqKey, pqRefusal, pqResetRefusal, pqWaits, silentRelays } from './codes';
+import { PQ_CODES, PQ_NETWORK, pqCode, pqFlowRefusal, pqKey, pqRefusal, pqResetRefusal, pqWaits, silentRelays } from './codes';
 
 describe('the words of the post-quantum protection', () => {
   it('are found in the text of an error, in its code, and in the text of a channel', () => {
@@ -69,6 +69,26 @@ describe('the sentence of anything that went wrong in the flows of the protectio
     }
     // A word inside a longer text is not the word.
     expect(pqFlowRefusal({ code: 'other', message: 'backup_wrong_password: x' }, tr)).toBe('[msg_pq_err_generic]');
+  });
+
+  it('words the way to Veydan Cloud failing with its own sentence, which offers to try again (task 22 of 2026-12-12)', () => {
+    // What `cloud_recovery_take_secret` answers when the escrow is not reached (crates/cloud/src/escrow.rs, api.rs).
+    expect(pqFlowRefusal({ code: 'transport', message: 'error sending request', request_id: null }, tr)).toBe('[msg_pq_err_offline]');
+    expect(pqFlowRefusal({ code: 'no_host', message: 'no host of the vault of Veydan Cloud is known on this device' }, tr)).toBe('[msg_pq_err_no_host]');
+    expect(pqFlowRefusal({ code: 'internal', message: 'the server answered 502' }, tr)).toBe('[msg_pq_err_no_host]');
+    expect(pqFlowRefusal({ code: 'rate_limited', message: 'the server answered 429' }, tr)).toBe('[msg_pq_err_rate_limited]');
+    expect(pqFlowRefusal({ code: 'auth_expired', message: "the clock of this device differs from the server's by 900 s" }, tr)).toBe('[msg_pq_err_clock]');
+    // By the code alone: the same word as the text of an error of the messenger is no failure of the way.
+    expect(pqFlowRefusal({ code: 'other', message: 'transport' }, tr)).toBe('[msg_pq_err_generic]');
+    expect(pqFlowRefusal({ code: 'toString', message: 'x' }, tr)).toBe('[msg_pq_err_generic]');
+    // Every sentence is in English and in Russian, offers to try again, and is not the generic one.
+    const en = messengerTranslations.en as Record<string, string>;
+    const ru = messengerTranslations.ru as Record<string, string>;
+    for (const key of Object.values(PQ_NETWORK)) {
+      expect(en[key], key).toMatch(/try again/i);
+      expect(ru[key], key).toMatch(/попробуйте/i);
+      expect(en[key]).not.toBe(en.msg_pq_err_generic);
+    }
   });
 
   it('is a generic sentence for the rest: never the raw text of the error', () => {

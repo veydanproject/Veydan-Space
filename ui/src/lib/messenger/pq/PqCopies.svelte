@@ -6,10 +6,14 @@
   Where the copies of the secret of the account stand (internal/pq-plan.md row 24, D30): the 12 words of Veydan
   Cloud and the backup line, each as `messenger_pq_status` tells it (`escrow_*`, `backup_*`), and the two ways
   to issue them again. A copy that does not carry the secret of now restores the key and not the protection:
-  it is said so, and the way to make it anew is one tap away. Shown on a device that holds the secret.
+  it is said so, and the way to make it anew is one tap away — except words whose parts trusted people hold: new ones
+  would go to them without the key too, and the row leads to the steps on the card of the vault (rows 276, 277 of §11).
+  Shown on a device that holds the secret.
   The copies are the account's, not the device's (F2 of the QA of 2026-12-10): one made on another device of the
   account counts as its card in the sync vault tells it (`*_elsewhere`), and on a device the secret was brought to
   nothing is said to be missing that this device cannot know of (`copyRow` `unknown`): no reissue is offered there.
+  A backup being made stays on the card until the person says it is kept, and only then does the row say the key is in it
+  (№2 of the review of 2026-12-12: it was hidden the moment it was made, before it could be copied; `lineRow`).
   Where this device made the secret and knows of no copy (`none`) it says just that, quietly, never «not made»: another
   device's card may come with the next cycles of sync, and a backup of before the protection may be there; the button
   makes a copy, «again» only over one known to be there without the key, and the line on copies of before the
@@ -20,14 +24,16 @@
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import { pqStore } from './pqStore.svelte';
-  import { copyOffer, copyRow, needsConfirm, oldCopyNote, type CopyRow } from './logic';
+  import { copyOffer, copyRow, lineRow, needsConfirm, oldCopyNote, VAULT_STEPS_HREF, withheldFix, type CopyRow } from './logic';
   import PqLine from './PqLine.svelte';
 
   const s = $derived(pqStore.status);
   const live = $derived(!!s && !needsConfirm(s) && s.state !== 'off');
   const words = $derived<CopyRow | null>(s ? copyRow(s, 'words') : null);
-  const line = $derived<CopyRow | null>(s ? copyRow(s, 'line') : null);
   let making = $state(false);
+  /** The row of the key backup: a backup being made stays under it until the person says it is kept (№2 of the review of 2026-12-12). */
+  const lineState = $derived(s ? lineRow(s, making) : null);
+  const line = $derived<CopyRow | null>(lineState?.row ?? null);
   // Read anew when shown: what the other devices said of their copies comes with the cycles of sync, not by an event;
   // and whether the account has Cloud, which the row of the words follows (R1 of the second QA of 2026-12-10).
   onMount(() => {
@@ -46,7 +52,9 @@
   const kept = (row: CopyRow | null) => row === 'ok' || row === 'ok_elsewhere';
   /** Made again where a copy is known not to carry the protection, made where none is known; never over one this device cannot know of. */
   const wordsOffer = $derived(copyOffer(words, 'words'));
-  const lineOffer = $derived(copyOffer(line, 'line'));
+  /** Words whose parts trusted people hold: no new words (they would go the same way), the steps of the vault instead (row 277). */
+  const wordsFix = $derived(withheldFix(s));
+  const lineOffer = $derived(lineState?.offer ?? null);
   /** The line on copies of before the protection, only where one is known (F2/D4 of the second QA of 2026-12-10). */
   const note = $derived(oldCopyNote([pqStore.cloud ? words : null, line]));
 </script>
@@ -60,7 +68,8 @@
       <div class="row">
         <span class="tile"><Icon name="file-text" size={16} /></span>
         <div class="what"><b>{$t('msg_pq_step_words')}</b><small class:ok={kept(words)} class:quiet={words === 'unknown' || words === 'none'}>{$t(TEXT[words])}</small></div>
-        {#if wordsOffer}<a class="btn btn-ghost" href="/cloud">{$t(wordsOffer)}</a>{/if}
+        {#if wordsOffer}<a class="btn btn-ghost" href="/cloud">{$t(wordsOffer)}</a>
+        {:else if wordsFix}<a class="btn btn-ghost" href={VAULT_STEPS_HREF}>{$t('msg_pq_copy_withheld_fix')}</a>{/if}
       </div>
     {/if}
 
@@ -68,9 +77,10 @@
       <div class="row">
         <span class="tile"><Icon name="key" size={16} /></span>
         <div class="what"><b>{$t('msg_pq_step_line')}</b><small class:ok={kept(line)} class:quiet={line === 'unknown' || line === 'none'}>{$t(TEXT[line])}</small></div>
-        {#if lineOffer && !making}<button class="btn btn-ghost" onclick={() => (making = true)}>{$t(lineOffer)}</button>{/if}
+        {#if lineOffer}<button class="btn btn-ghost" onclick={() => (making = true)}>{$t(lineOffer)}</button>{/if}
       </div>
-      {#if making && !kept(line)}<PqLine onkept={() => (making = false)} />{/if}
+      <!-- The backup stays until the person says it is kept: the row turns to «carries the protection» after that word. -->
+      {#if lineState?.form}<PqLine onkept={() => (making = false)} />{/if}
     {/if}
   </div>
 {/if}

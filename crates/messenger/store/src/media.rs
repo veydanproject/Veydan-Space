@@ -22,9 +22,17 @@ pub const ST_CANCELLED: &str = "cancelled";
 /// Failed for a reason that may pass; the next attempt starts by itself
 /// after a pause, or at once when the user asks.
 pub const ST_WAITING_RETRY: &str = "waiting_retry";
+/// A download whose file no server holds any more: every server asked
+/// answered that it has no such chunk (`REASON_GONE`). It is over: never
+/// started by itself, not in the list of transfers, nothing of it kept on
+/// disk. A download the user starts takes it up again (a server may have
+/// the file back).
+pub const ST_GONE: &str = "gone";
 /// Why a transfer is paused that was under way when its process ended or
 /// its service stopped (the app closed). A pause the user made has none.
 pub const REASON_INTERRUPTED: &str = "err.interrupted";
+/// Why a download is `ST_GONE`.
+pub const REASON_GONE: &str = "err.gone";
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct ServerRow {
@@ -377,6 +385,58 @@ pub async fn pause_interrupted_one(store: &Store, id: &str) -> Result<bool> {
     Ok(res.rows_affected() == 1)
 }
 
+// ─── Files known on the servers ─────────────────────────────────────────────
+
+/// What a file was stored as on the servers (its descriptor as JSON, with
+/// the key of the file, as `msg_messages.media_json` holds it), by its
+/// plaintext hash and size, and whether it went up from here (`mine`) or
+/// was fetched; the latest store is kept (its chunks live longest; of two
+/// in the same second, the one told last), its time and whose it is with
+/// it.
+pub async fn put_known_file(store: &Store, sha256: &str, size: i64, descriptor_json: &str, stored_at: i64, mine: bool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO msg_known_files (sha256, size, descriptor_json, stored_at, mine) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(sha256, size) DO UPDATE SET descriptor_json = excluded.descriptor_json, stored_at = excluded.stored_at, mine = excluded.mine
+         WHERE excluded.stored_at >= msg_known_files.stored_at",
+    )
+    .bind(sha256)
+    .bind(size)
+    .bind(descriptor_json)
+    .bind(stored_at)
+    .bind(mine)
+    .execute(store.pool())
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// The files known of `size`, those that went up from here stored since
+/// `mine_since`, the others since `others_since`, the latest first:
+/// (sha256, descriptor JSON).
+pub async fn known_files(store: &Store, size: i64, mine_since: i64, others_since: i64) -> Result<Vec<(String, String)>> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT sha256, descriptor_json FROM msg_known_files
+         WHERE size = ? AND stored_at >= CASE WHEN mine != 0 THEN ? ELSE ? END ORDER BY stored_at DESC",
+    )
+    .bind(size)
+    .bind(mine_since)
+    .bind(others_since)
+    .fetch_all(store.pool())
+    .await
+    .map_err(storage)
+}
+
+/// The files stored before `before` are forgotten: no window sends them
+/// again, and the keys of old files do not pile up.
+pub async fn forget_known_files(store: &Store, before: i64) -> Result<u64> {
+    let res = sqlx::query("DELETE FROM msg_known_files WHERE stored_at < ?")
+        .bind(before)
+        .execute(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(res.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +560,86 @@ mod tests {
         assert_eq!(transfer(&s, "2").await.unwrap().unwrap().attempts, -1);
     }
 
+    /// Migration 056 on a database of the build before it: a download that
+    /// ended `err.not_found` is gone, and its message carries the mark,
+    /// unless its file is here or its fields are no JSON object. An upload,
+    /// a download that failed otherwise and their messages stay as they
+    /// were.
+    #[tokio::test]
+    async fn downloads_not_found_before_are_gone_after_migration_056() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let options = SqliteConnectOptions::from_str("sqlite::memory:").unwrap().foreign_keys(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await.unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        migrator.run_to(55, &pool).await.unwrap();
+        let s = Store { pool };
+
+        let messages = [
+            ("lost", r#"{"kind":"image","name":"a.png"}"#),
+            ("here", r#"{"kind":"image","name":"b.png","local_path":"/cache/b.png"}"#),
+            ("broken", r#"{"kind":"file","name":"c.bin"}"#),
+            ("odd", r#"{"kind":"file","name":"d.bin"}"#),
+            ("mine", r#"{"kind":"file","name":"e.bin"}"#),
+        ];
+        for (n, (id, media)) in messages.iter().enumerate() {
+            let m = crate::messages::NewMessage {
+                id: id.to_string(),
+                chat_id: "dm:x".into(),
+                wire_id: None,
+                direction: "in".into(),
+                status: "received".into(),
+                content_type: "media".into(),
+                text: None,
+                envelope_json: "{}".into(),
+                sender_pubkey: "b".repeat(64),
+                reply_to_id: None,
+                target_id: None,
+                created_at: n as i64,
+                is_hidden: false,
+                outbox_local_id: None,
+                media_json: Some(media.to_string()),
+            };
+            crate::messages::insert(&s, &m).await.unwrap();
+        }
+        // A row whose fields were never JSON: the migration reads past it.
+        sqlx::query("UPDATE msg_messages SET media_json = 'not json' WHERE id = 'odd'").execute(s.pool()).await.unwrap();
+
+        let rows = [
+            ("t-lost", DIR_DOWN, "lost", "err.not_found"),
+            ("t-here", DIR_DOWN, "here", "err.not_found"),
+            ("t-broken", DIR_DOWN, "broken", "err.network"),
+            ("t-odd", DIR_DOWN, "odd", "err.not_found"),
+            ("t-mine", DIR_UP, "mine", "err.not_found"),
+        ];
+        for (id, dir, message, reason) in rows {
+            insert_transfer(&s, &t(id, dir, Some(message))).await.unwrap();
+            set_status(&s, id, ST_FAILED, Some(reason)).await.unwrap();
+        }
+
+        migrator.run(s.pool()).await.unwrap();
+
+        let row = async |id: &str| {
+            let r = transfer(&s, id).await.unwrap().unwrap();
+            (r.status, r.failure_reason.unwrap_or_default())
+        };
+        let gone = (ST_GONE.to_string(), REASON_GONE.to_string());
+        assert_eq!(row("t-lost").await, gone);
+        assert_eq!(row("t-here").await, gone, "the runtime finds its file first");
+        assert_eq!(row("t-odd").await, gone);
+        assert_eq!(row("t-broken").await, (ST_FAILED.into(), "err.network".into()), "another reason stays");
+        assert_eq!(row("t-mine").await, (ST_FAILED.into(), "err.not_found".into()), "an upload stays");
+
+        let media = async |id: &str| crate::messages::get(&s, id).await.unwrap().unwrap().media_json.unwrap();
+        let fields = |json: String| serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        let lost = fields(media("lost").await);
+        assert_eq!((lost["gone"].as_bool(), lost["name"].as_str()), (Some(true), Some("a.png")), "{lost}");
+        for id in ["here", "broken", "mine"] {
+            assert!(fields(media(id).await).get("gone").is_none(), "{id}");
+        }
+        assert_eq!(media("odd").await, "not json");
+    }
+
     /// The file of an upload changes only while nothing of it was sent.
     #[tokio::test]
     async fn the_file_of_an_upload_changes_before_it_is_sent() {
@@ -520,5 +660,30 @@ mod tests {
         insert_transfer(&s, &t("3", DIR_DOWN, Some("m"))).await.unwrap();
         assert!(!set_file(&s, "3", "/tmp/y.jpg", "y.jpg", "image/jpeg", 3).await.unwrap(), "a download keeps its file");
         assert_eq!(transfer(&s, "1").await.unwrap().unwrap().file_name, "x.jpg");
+    }
+
+    /// A file known on the servers keeps its latest store; it is found by
+    /// its size within the window of whose it is, and forgotten once older
+    /// than the longest one.
+    #[tokio::test]
+    async fn files_known_on_the_servers_keep_their_latest_store() {
+        let s = Store::open_in_memory().await.unwrap();
+        put_known_file(&s, "aa", 10, "mine-1", 100, true).await.unwrap();
+        put_known_file(&s, "aa", 10, "older", 50, false).await.unwrap();
+        assert_eq!(known_files(&s, 10, 0, 0).await.unwrap(), [("aa".to_string(), "mine-1".to_string())], "an older store does not win");
+        put_known_file(&s, "aa", 10, "mine-2", 100, true).await.unwrap();
+        assert_eq!(known_files(&s, 10, 0, 0).await.unwrap(), [("aa".to_string(), "mine-2".to_string())], "one of the same second does");
+        put_known_file(&s, "aa", 10, "fetched", 120, false).await.unwrap();
+        assert_eq!(known_files(&s, 10, 0, 0).await.unwrap(), [("aa".to_string(), "fetched".to_string())], "a newer one does, whose it is too");
+        assert!(known_files(&s, 10, 0, 121).await.unwrap().is_empty(), "another's, outside its window");
+        put_known_file(&s, "bb", 10, "mine-2", 110, true).await.unwrap();
+        put_known_file(&s, "cc", 11, "other size", 110, true).await.unwrap();
+        let found = known_files(&s, 10, 105, 105).await.unwrap();
+        assert_eq!(found.iter().map(|(sha, _)| sha.as_str()).collect::<Vec<_>>(), ["aa", "bb"], "the latest first");
+        assert_eq!(known_files(&s, 10, 111, 0).await.unwrap().len(), 1, "mine, outside my window");
+
+        assert_eq!(forget_known_files(&s, 115).await.unwrap(), 2);
+        assert_eq!(known_files(&s, 10, 0, 0).await.unwrap().len(), 1);
+        assert!(known_files(&s, 11, 0, 0).await.unwrap().is_empty());
     }
 }

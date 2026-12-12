@@ -88,7 +88,8 @@ export interface PqWordsForm {
  * they stand (`waitingLine`), the button shows them once more («Issue anew» where only that helps). Words shown and not
  * confirmed: they wait. A reissue: why new words (the words of now restore the account but not the protection; words
  * the trusted people hold parts of are said by the screen of the messenger itself, `msg_pq_words_withheld`) and that
- * the old words work until the new ones are confirmed. A first setup: the vault of sync it turns on, or the storage of
+ * the old words work until the new ones are confirmed; none where new words would carry no key either
+ * (`new_words_withheld`: the trusted people would get their parts without it again, rows 276, 277), only why. A first setup: the vault of sync it turns on, or the storage of
  * the person's own to connect first (then no button: the key backup is the way on this screen). A first setup that
  * would join the vault of the account (QA 2026-12-10, D1, D2): a lock on this device that refuses the join is said
  * first, with no field and no button (the key backup is the way); a vault still locked the old way is said calmly,
@@ -114,6 +115,10 @@ export function pqWordsForm(
     });
   } else if (status?.words_prepared) {
     lines.push({ key: waitingLine(null), tone: 'info' });
+  } else if (what === 'reissue' && status?.new_words_withheld === 'shares') {
+    // New words would carry no protection key either (rows 276, 277): why, and no button — the screen's key backup is the way.
+    lines.push({ key: 'cloud_escrow_withheld_steps_note', tone: 'info' });
+    return { lines, after, button: null, secret: false, accept: false };
   } else if (what === 'reissue') {
     if (!status?.escrow_pq_withheld) lines.push({ key: 'cloud_escrow_withheld_note', tone: 'info' });
     lines.push({ key: 'cloud_recovery_reissue_hint', tone: 'warn' });

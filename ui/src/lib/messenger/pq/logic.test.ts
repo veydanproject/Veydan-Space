@@ -7,7 +7,8 @@ import type { MessengerMessage, PqStatus } from '../api';
 import {
   classicalInProtected, copyKept, editKeeping, goneCopy, isDone, markShown, mayExport, mayFinish, parseDone, replyKeeping, requiredScreen, restoresText,
   unconfirmedStrip, unpublishedStrip, keyLinePeer, withKeyLines, KEY_LINE_TEXT, applyCopies, copiesForgotten, enablingRelays, mayPostponeWait, waitKey, waitStrip, waitTitle, watchHeard, watchRefused, watchStart, wordsKept,
-  copyOffer, copyRow, copyWaits, keptWhere, lineKept, oldCopyNote, requiredOpen, withheldNote, vaultStepLeft, type CopyRow, type RequiredOpenWhy,
+  copyOffer, copyRow, copyStep, copyWaits, foreignSecret, keptWhere, lineKept, lineRow, oldCopyNote, requiredOpen, withheldNote, vaultStepLeft, type CopyRow, type RequiredOpenWhy,
+  withheldFix, wordsWithheld,
 } from './logic';
 
 const ready: PqStatus = {
@@ -233,7 +234,8 @@ describe('what the card of the copies offers and warns of', () => {
   it('makes a copy again only over one known to be there without the key, makes one where none is known, else nothing', () => {
     expect(copyOffer('old', 'line')).toBe('msg_pq_reissue_line');
     expect(copyOffer('old', 'words')).toBe('msg_pq_reissue_words');
-    expect(copyOffer('withheld', 'words')).toBe('msg_pq_reissue_words');
+    // Words whose parts trusted people hold: new ones would go to them without the key too (row 277).
+    expect(copyOffer('withheld', 'words')).toBeNull();
     // None known: made, not «again».
     expect(copyOffer('none', 'line')).toBe('msg_pq_line_make');
     expect(copyOffer('none', 'words')).toBe('msg_pq_save_words');
@@ -270,6 +272,36 @@ describe('what the card of the copies offers and warns of', () => {
     expect(oldCopyNote([copyRow(made, 'words'), copyRow(made, 'line')])).toBe(false);
     // The card of the other device came: made elsewhere.
     expect(copyRow({ ...made, backup_elsewhere: 2 }, 'line')).toBe('ok_elsewhere');
+  });
+});
+
+// Rows 276, 277 of §11 of internal/pq-plan.md (the live check of 2026-12-12): an account updated from 5.2.4 with trusted
+// people was led to issue a seed phrase that carried no key, and «Копии для восстановления» offered the same circle.
+describe('words that new words would not mend', () => {
+  it('turns the screen to the key backup only while new words would carry no key either', () => {
+    expect(wordsWithheld(status({ escrow_generation: 0, escrow_withheld: 'shares' }))).toBe(true);
+    // Any other word: new words carry the key, and the screen offers them.
+    for (const why of ['shares_unknown', 'answers', 'set_before_protection', null]) {
+      expect(wordsWithheld(status({ escrow_generation: 0, escrow_withheld: why })), String(why)).toBe(false);
+    }
+    // Words in force that carry the key settle it. What this device noted of them decides over another device's card,
+    // as `wordsKept` reads it.
+    expect(wordsWithheld(status({ escrow_generation: 2, escrow_withheld: 'shares' }))).toBe(false);
+    expect(wordsWithheld(status({ escrow_generation: 0, escrow_withheld: 'shares', escrow_elsewhere: 2 }))).toBe(true);
+    expect(wordsWithheld(status({ escrow_generation: null, escrow_withheld: null, escrow_elsewhere: 2 }))).toBe(false);
+    expect(wordsWithheld(null)).toBe(false);
+  });
+
+  it('leads the row to the steps of the vault only where this device is bound to a vault of Veydan Cloud', () => {
+    const vault = (v: string, bound = true) => ({ vault: v, closed: false, exposed: ['escrow_shares'], bound, moved_at: 0 });
+    const withheld = (v: ReturnType<typeof vault> | null) => status({ escrow_generation: 0, escrow_withheld: 'shares', vault: v });
+    for (const v of ['v1', 'rewrapped', 'v2']) expect(withheldFix(withheld(vault(v))), v).toBe(true);
+    // The person's own storage and no vault have no steps; a device bound to none, or told nothing yet, neither.
+    for (const v of ['own', 'none', 'unknown']) expect(withheldFix(withheld(vault(v))), v).toBe(false);
+    expect(withheldFix(withheld(vault('v2', false)))).toBe(false);
+    expect(withheldFix(withheld(null))).toBe(false);
+    // Only for that row: words of before are issued anew as ever.
+    expect(withheldFix(status({ escrow_generation: 0, escrow_withheld: 'shares_unknown', vault: vault('v2') }))).toBe(false);
   });
 });
 
@@ -509,13 +541,145 @@ describe('the copies the events tell', () => {
   it('asks for the copy screen again when a secret taken by itself forgot both copies', () => {
     const kept = status({ backup_generation: 2 });
     expect(requiredScreen(kept, done2)).toBeNull();
-    const forgotten = applyCopies(kept, { backup_generation: null, escrow_generation: null });
+    // As the runtime tells it (`pq_copies_forgotten`): both marks gone, and said to be forgotten.
+    const forgotten = applyCopies(kept, { backup_generation: null, escrow_generation: null, copies_forgotten: true });
     expect(copiesForgotten(forgotten)).toBe(true);
     expect(requiredScreen(forgotten, done2)).toBe('copy');
     // Whatever way the secret came: both copies gone after «Done» is a screen again.
     expect(requiredScreen(forgotten, done2, { origin: 'words' })).toBe('copy');
     // `0` is «a copy without the secret», not «none known».
     expect(copiesForgotten(status({ backup_generation: 0 }))).toBe(false);
+    // A copy noted again: the flag goes with it.
+    const again = applyCopies(forgotten, { backup_generation: 2, escrow_generation: null, copies_forgotten: false });
+    expect(copiesForgotten(again)).toBe(false);
+    expect(requiredScreen(again, done2)).toBeNull();
+  });
+
+  // №3 of the review of 2026-12-12, the review of the seams: the messenger drops the note and its word together.
+  it('takes the word of why away with an escrow told as none, and keeps it with one told', () => {
+    const withheld = status({ escrow_generation: 0, escrow_predates: true, escrow_withheld: 'shares_unknown', escrow_elsewhere: 2 });
+    expect(wordsKept(withheld)).toBe(false);
+    const replaced = applyCopies(withheld, { backup_generation: null, escrow_generation: null, copies_forgotten: false });
+    expect(replaced.escrow_withheld).toBeNull();
+    expect(withheldNote(replaced)).toBeNull();
+    expect(wordsKept(replaced)).toBe(true);
+    expect(applyCopies(withheld, { escrow_generation: 0 }).escrow_withheld).toBe('shares_unknown');
+    expect(applyCopies(withheld, { backup_generation: 2 }).escrow_withheld).toBe('shares_unknown');
+  });
+
+  it('does not ask again after «Done» when the forgotten copies are made up for by one another device told of', () => {
+    const forgotten = status({ copies_forgotten: true, backup_elsewhere: 2 });
+    expect(requiredScreen(forgotten, done2)).toBeNull();
+    expect(requiredScreen(status({ copies_forgotten: true }), done2)).toBe('copy');
+  });
+
+  it('never reads missing marks as forgotten: only the runtime says so', () => {
+    // A device that never noted a copy of its own (it was made on another device) has forgotten nothing.
+    expect(copiesForgotten(ready)).toBe(false);
+    expect(copiesForgotten(status({ copies_forgotten: false }))).toBe(false);
+    // An event of an older side says nothing of it: what the status said stays.
+    expect(applyCopies(status({ copies_forgotten: true }), { backup_generation: null }).copies_forgotten).toBe(true);
+  });
+});
+
+// №1 of the review of 2026-12-12: a key backup made and not ticked counted as «Saved» once the screen was left and came
+// back (another device confirmed, a call, the lock, the words): `lineWaiting` lived on the screen, and the mark of the
+// copy was set when the line was made. The runtime counts it only after the tick now; the screen reads that alone.
+describe('the step of the copy on the mandatory screen', () => {
+  it('is not «Saved» and «Done» stays shut while the backup made waits for the tick', () => {
+    // The backup is made: the runtime notes nothing, so the status is the status of before; the line is on the screen.
+    expect(copyStep(ready, copyWaits(ready, true, false))).toEqual({ saved: false, finishable: false });
+  });
+
+  it('comes back with neither when the screen was left before the tick: the line is gone, the status has no copy', () => {
+    const reopened = copyWaits(ready, false, false);
+    expect(reopened).toBe(false);
+    expect(copyStep(ready, reopened)).toEqual({ saved: false, finishable: false });
+    expect(requiredScreen(ready, null, { origin: 'created' })).toBe('copy');
+  });
+
+  it('is «Saved» with «Done» open once the runtime counts the backup the person said is kept', () => {
+    const kept = status({ backup_generation: 2 });
+    expect(copyStep(kept, false)).toEqual({ saved: true, finishable: true });
+    // Another line shown and not ticked holds both, whatever the status says.
+    expect(copyStep(kept, true)).toEqual({ saved: false, finishable: false });
+    expect(copyStep(null, false)).toEqual({ saved: false, finishable: false });
+  });
+});
+
+// №2 of the review of 2026-12-12: «Make the key backup» on the card of the copies showed the line under `making &&
+// !kept(line)`, and the mark set at the making hid it at once.
+describe('the row of the key backup on the card of the copies', () => {
+  it('keeps the backup being made under it until the person says it is kept, and says no copy is there before that', () => {
+    const made = status({ origin: 'created' });
+    expect(lineRow(made, false)).toEqual({ row: 'none', form: false, offer: 'msg_pq_line_make' });
+    // Made, not ticked: the status is what it was, the form stays, nothing more is offered.
+    expect(lineRow(made, true)).toEqual({ row: 'none', form: true, offer: null });
+    // A card of another device comes meanwhile: the row says so, and the backup being made is not taken away.
+    expect(lineRow({ ...made, backup_elsewhere: 2 }, true)).toEqual({ row: 'ok_elsewhere', form: true, offer: null });
+    // Ticked: the runtime counts it; the card closes the form (`onkept`) and the row carries the key.
+    expect(lineRow({ ...made, backup_generation: 2 }, false)).toEqual({ row: 'ok', form: false, offer: null });
+  });
+});
+
+// №3 of the review of 2026-12-12: «Saved» and «Done» counted a copy made on another device, the rule of the screen did not
+// — it saw only this device's own marks, and the screen came back after «Done», also after a restart.
+describe('a copy made on another device', () => {
+  it('closes the screen as one made here, and it does not come back', () => {
+    for (const told of [{ escrow_elsewhere: 2 }, { backup_elsewhere: 2 }]) {
+      const s = status({ origin: 'created', ...told });
+      expect(requiredScreen(s, null, { origin: 'created' })).toBe('copy');
+      expect(copyStep(s, false)).toEqual({ saved: true, finishable: true });
+      // «Done» stores the generation; the screen is read again, and at the next start with the same flag.
+      expect(requiredScreen(s, { generation: 2 }, { origin: 'created' })).toBeNull();
+      expect(requiredScreen(s, parseDone(JSON.stringify({ generation: 2 })), { origin: 'created' })).toBeNull();
+    }
+  });
+
+  it('counts the words written elsewhere over words of an older generation known here', () => {
+    // This device wrote the words before the key of now; the phone issued new ones since, with the key.
+    const s = status({ escrow_generation: 1, escrow_predates: true, escrow_elsewhere: 2 });
+    expect(wordsKept(s)).toBe(true);
+    expect(keptWhere(s, 'words')).toBe('elsewhere');
+    // Words written here without the key decide for themselves (another card of before does not make them kept).
+    expect(wordsKept(status({ escrow_generation: 0, escrow_elsewhere: 2 }))).toBe(false);
+    // Words of the key of now written here are here.
+    expect(keptWhere(status({ escrow_generation: 2, escrow_elsewhere: 2 }), 'words')).toBe('here');
+  });
+});
+
+// №23 of the review of 2026-12-12: two devices turned the protection on at once; one made a copy, the other's key became
+// the account's. The first, waiting for its confirmation, said at a sign-out that a copy was kept.
+describe('the copies of a device that keeps a secret the account does not stand for', () => {
+  const foreign = status({ state: 'needs_confirm', record_gen: 2, holds_secret: true, generation: 2 });
+
+  it('are no copy of the account\'s key at a sign-out, whatever their number', () => {
+    expect(foreignSecret(foreign)).toBe(true);
+    expect(foreignSecret(ready)).toBe(false);
+    expect(foreignSecret(status({ state: 'needs_confirm', holds_secret: false }))).toBe(false);
+    // As the runtime tells it: the copies made here predate.
+    const told = { ...foreign, backup_generation: 2, backup_predates: true, escrow_generation: 2, escrow_predates: true };
+    expect(goneCopy(told)).toBe('none');
+    // Even if a status said otherwise, the copies of this device do not count while it waits.
+    const unsaid = { ...foreign, backup_generation: 2, escrow_generation: 2 };
+    expect(lineKept(unsaid)).toBe(false);
+    expect(wordsKept(unsaid)).toBe(false);
+    expect(goneCopy(unsaid)).toBe('none');
+    // A copy of the account's key another device told of is one: its key backup, or the one escrow of the words it
+    // wrote since (what this device wrote of them carried its own secret).
+    expect(goneCopy({ ...told, backup_elsewhere: 2 })).toBe('kept');
+    expect(wordsKept({ ...told, escrow_elsewhere: 2 })).toBe(true);
+    expect(keptWhere({ ...told, escrow_elsewhere: 2 }, 'words')).toBe('elsewhere');
+    expect(keptWhere(told, 'line')).toBeNull();
+  });
+
+  it('stay no copy when an event tells of them again', () => {
+    const after = applyCopies(foreign, { backup_generation: 2, escrow_generation: 2 });
+    expect(after.backup_predates).toBe(true);
+    expect(after.escrow_predates).toBe(true);
+    expect(copyKept(after)).toBe(false);
+    // On a holder the same event is a copy of the key of now.
+    expect(copyKept(applyCopies(ready, { backup_generation: 2 }))).toBe(true);
   });
 });
 

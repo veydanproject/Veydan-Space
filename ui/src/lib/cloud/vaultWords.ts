@@ -238,6 +238,51 @@ export function remedyOf(s: CloudVaultStatus): CloudVaultRemedy | null {
 }
 
 /**
+ * The four steps for trusted people set up on this device whose set stands in the way of the vault (№12 of the review
+ * of 2026-12-12, the owner's word of that day): a new seed phrase issued while they are set up goes to them again, and
+ * «issue a new seed phrase first» came back each time. 1 — turn them off, 2 — issue a new seed phrase, 3 — re-encrypt
+ * the vault, 4 — add them again.
+ */
+export type TrustedStep = 1 | 2 | 3 | 4;
+
+/** The first step not done yet, as the status says it (`trusted_step`); null without steps. */
+export function trustedStep(s: CloudVaultStatus | null | undefined): TrustedStep | null {
+  const n = s?.trusted_step;
+  return n === 1 || n === 2 || n === 3 || n === 4 ? n : null;
+}
+
+/** The lines of the four steps, in their order. */
+export const TRUSTED_STEP_KEYS = ['cloud_vault_steps_off', 'cloud_vault_steps_words', 'cloud_vault_steps_recreate', 'cloud_vault_steps_back'] as const;
+
+/** The page of the trusted people, where they are turned off and added again. */
+export const TRUSTEES_HREF = '/cloud/trustees';
+
+/** Where «Start» of the steps leads: the trusted people (steps 1 and 4), the seed phrase (2), the re-encryption (3). */
+export function stepWay(step: TrustedStep): 'trustees' | 'words' | 'recreate' {
+  if (step === 2) return 'words';
+  if (step === 3) return 'recreate';
+  return 'trustees';
+}
+
+/**
+ * What is said with `reissue_words_elsewhere` (№13 of the review of 2026-12-12): where a new seed phrase issued here
+ * lets this device re-encrypt the vault (`reissue_here`), the owner's sentence and «New seed phrase» (`words`); where
+ * the vault keeps kinds of records this app does not hold, that it is re-encrypted — and the seed phrase issued anew,
+ * if the device that keeps it is gone — in Veydan Space on a computer, or that the app is updated, where it holds every
+ * kind; else the device that keeps the seed phrase, as before. A new seed phrase is never offered where nothing could
+ * follow it here.
+ */
+export function elsewhereLines(s: CloudVaultStatus, everyKind: boolean): { keys: TranslationKey[]; words: boolean } {
+  if (s.reissue_here) return { keys: ['cloud_vault_remedy_reissue_here'], words: true };
+  if (s.types_unknown?.length) {
+    return everyKind
+      ? { keys: ['cloud_vault_remedy_reissue_elsewhere', typesUnknownKey(true)], words: false }
+      : { keys: ['cloud_vault_remedy_reissue_in_space'], words: false };
+  }
+  return { keys: ['cloud_vault_remedy_reissue_elsewhere'], words: false };
+}
+
+/**
  * An app of an older build on one of the devices still writes the copy under the 12 words, and that copy names the
  * vault before a re-creation (`escrow_old_build`, cloud-recovery.md 14.3, row 117): said on every device of the vault,
  * with its two ways out — new words, or the person's word that the device is updated or gone

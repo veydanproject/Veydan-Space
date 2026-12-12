@@ -544,6 +544,11 @@ export function buildDemo(): DemoData {
     ...['vite.config.js', 'dev.sh', 'tsconfig.json', 'svelte.config.js'].map((name, i) =>
       msg(a, alice, now - 7, null, { content_type: 'media', media: { name, mime: 'text/plain', size: 1_200 + i * 700, kind: 'file', batch: 'demo-batch-2' } })),
     msg(a, alice, now - 5, null, { content_type: 'media', media: { name: 'IMG_2031.jpg', mime: 'image/jpeg', size: 2_300_000, kind: 'image' } }),
+    // Files whose storage period ended on the server: the bubble shows them calmly, a tap tries once more.
+    msg(a, alice, now - 5, 'Старое фото', { content_type: 'media', media: { name: 'IMG_1900.jpg', mime: 'image/jpeg', size: 2_100_000, kind: 'image', gone: true } }),
+    msg(a, alice, now - 5, null, { content_type: 'media', media: { name: 'Смета.xlsx', mime: 'application/octet-stream', size: 88_000, kind: 'file', gone: true } }),
+    ...['IMG_1901.jpg', 'IMG_1902.jpg', 'IMG_1903.jpg'].map((name) =>
+      msg(a, alice, now - 5, null, { content_type: 'media', media: { name, mime: 'image/jpeg', size: 1_700_000, kind: 'image', batch: 'demo-batch-gone', gone: true } })),
     ...['IMG_2032.jpg', 'IMG_2033.jpg', 'IMG_2034.jpg', 'IMG_2035.jpg', 'IMG_2036.jpg'].map((name, i) =>
       msg(a, alice, now - 4, i === 4 ? 'Поездка, часть первая' : null, { content_type: 'media', media: { name, mime: 'image/jpeg', size: 1_900_000, kind: 'image', batch: 'demo-batch-3' } })),
   );

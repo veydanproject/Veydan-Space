@@ -2,8 +2,13 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
+<!--
+  The card of the account: its key, «Export backup» and the removal of the key. An exported backup counts as a copy of
+  the protection key only once the person ticks «I have saved it» (№2 of the review of 2026-12-12, `BackupLine`): making
+  it notes nothing, and a panel closed before the tick leaves no copy behind.
+-->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { locale, localeTag, t, type TranslationKey } from '$lib/core/i18n';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { stamp } from '../shared/time';
@@ -12,6 +17,8 @@
   import { messengerError, type MessengerIdentity } from '../api';
   import CopyField from './CopyField.svelte';
   import { pqStore } from '../pq/pqStore.svelte';
+  import { BackupLine } from '../pq/backupLine.svelte';
+  import { pqFlowRefusal } from '../pq/codes';
   import { goneCopy } from '../pq/logic';
   import { followSyncProgress, isUnsynced, listOf, localNotice, readUnsynced, unsyncedCause, type LocalPart } from './unsynced';
 
@@ -23,7 +30,10 @@
   let busy = $state(false);
   let error = $state('');
   let exportPassword = $state('');
-  let exported = $state('');
+  /** The backup made by «Export backup», until the panel closes; a copy only once it is ticked. */
+  const exported = new BackupLine();
+  let ticked = $state(false);
+  const tr = (key: string) => $t(key as 'msg_title');
   /**
    * The last sync of the account before its key goes did not end, and why in words: the person syncs again (the
    * key goes when it ends), or removes the key all the same (platform-spec 9.9).
@@ -55,8 +65,12 @@
   /** The protection key leaves with the key (D19): whether a copy of it is kept, as the status says now (row 24). */
   const gone = $derived(goneCopy(pqStore.status));
 
+  // Closed with a backup shown and not ticked: it is no copy.
+  onDestroy(() => exported.leave());
+
   function open(p: Panel) {
-    panel = p; error = ''; exported = ''; exportPassword = ''; unsynced = null; local = null;
+    exported.reset();
+    panel = p; error = ''; ticked = false; exportPassword = ''; unsynced = null; local = null;
     // A backup made a moment ago counts: the copies are read again before the warning is read.
     if (p === 'delete') pqStore.reload().catch(() => {});
     // What no vault holds is counted when the panel opens: a note made a moment ago counts too.
@@ -67,9 +81,19 @@
     error = '';
     if ([...exportPassword.normalize('NFKC')].length < 8) { error = $t('msg_id_err_password_short'); return; }
     busy = true;
-    try { exported = await messengerStore.exportIdentity(exportPassword); exportPassword = ''; }
-    catch (e) { error = messengerError(e); }
-    finally { busy = false; }
+    try {
+      if (await exported.make(exportPassword)) { exportPassword = ''; ticked = false; }
+      else error = messengerError(exported.failure);
+    } finally { busy = false; }
+  }
+
+  /** The tick: now the backup counts as a copy. A word the messenger did not take unticks the box and says why. */
+  async function keepExported() {
+    if (!ticked) return;
+    error = '';
+    if (await exported.keep()) return;
+    ticked = false;
+    error = pqFlowRefusal(exported.failure, tr);
   }
 
   /**
@@ -117,11 +141,20 @@
 
   {#if panel === 'export'}
     <div class="panel">
-      {#if exported}
-        <CopyField label={$t('msg_pq_step_line')} value={exported} mono />
+      {#if exported.made}
+        <CopyField label={$t('msg_pq_step_line')} value={exported.made.line} mono />
         <p class="muted">{$t('msg_id_export_hint_done')}</p>
+        <!-- DS-STUB: the design system has no pattern for a confirming tick under a secret to keep; as the key backup of
+             the mandatory screen (PqLine) has it. -->
+        <label class="confirm">
+          <input type="checkbox" bind:checked={ticked} disabled={exported.busy || exported.kept} onchange={keepExported} />
+          <span>{$t('msg_pq_line_kept')}</span>
+        </label>
+        {#if error}<div class="error-msg" role="alert">{error}</div>{/if}
       {:else}
         <p class="muted">{$t('msg_id_export_text')}</p>
+        <!-- A backup exported before and closed without the tick: it is no copy, and it is not shown again. -->
+        {#if pqStore.lineUnkept}<p class="muted">{$t('msg_pq_line_unkept')}</p>{/if}
         <label class="field">
           <span>{$t('msg_id_backup_password')}</span>
           <input type="password" bind:value={exportPassword} autocomplete="new-password" disabled={busy} />
@@ -171,6 +204,8 @@
   .identity :global(.copy-field code) { background: var(--surface-3); border: 1px solid var(--border); }
   .meta { color: var(--text-3); font-size: var(--fs-xs); }
   .muted { color: var(--text-2); font-size: var(--fs-sm); margin: 0; }
+  .confirm { display: flex; align-items: flex-start; gap: var(--sp-2); font-size: var(--fs-sm); color: var(--text-body); cursor: pointer; }
+  .confirm input { margin-top: 3px; }
   .locked-note {
     display: flex; align-items: center; gap: var(--sp-2);
     font-size: var(--fs-sm); color: var(--text-2);

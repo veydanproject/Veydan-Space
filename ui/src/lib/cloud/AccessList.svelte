@@ -306,15 +306,12 @@
 
     {#if notesShown && (lockWords || notes.length)}
       <div class="panel on-glass notes" class:m={isMobile}>
+        <!-- No «Issue new» under a note: the row above carries the one button, shown whenever the notes are (row 281). -->
         {#if lockWords}
-          <Notice tone={lockWords.tone}>{$t(lockWords.key)}
-            {#snippet action()}{#if lockWords.reissue}<button class="btn btn-ghost btn-sm" type="button" onclick={() => start('reissue')}>{$t('cloud_recovery_reissue_short')}</button>{/if}{/snippet}
-          </Notice>
+          <Notice tone={lockWords.tone}>{$t(lockWords.key)}</Notice>
         {/if}
         {#each notes as note (note.key)}
-          <Notice tone={note.tone}>{$t(note.key)}
-            {#snippet action()}{#if note.reissue}<button class="btn btn-ghost btn-sm" type="button" onclick={() => start('reissue')}>{$t('cloud_recovery_reissue_short')}</button>{/if}{/snippet}
-          </Notice>
+          <Notice tone={note.tone}>{$t(note.key)}</Notice>
         {/each}
       </div>
     {/if}

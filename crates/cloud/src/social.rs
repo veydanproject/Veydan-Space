@@ -102,6 +102,16 @@ pub mod words {
     /// their share would leave is not known, and nothing was sent
     /// (cloud-recovery.md 8.7). Asked again later.
     pub const TRUSTEE_KEY_UNKNOWN: &str = "trustee_key_unknown";
+    /// The account has the protection ([`super::Social::strict`]) and a
+    /// person chosen has no key record — every home relay answered so to
+    /// its end: an app from before the protection. Their share would leave
+    /// in a NIP-44 wrap, and whoever recorded it could rebuild the twelve
+    /// words, and reach the key of the vault, without the protection key.
+    /// They are not made a trusted person until they update (the owner's
+    /// variant A, 2026-12-12; cloud-recovery.md 8.7). Who they are, the
+    /// screen asks before ([`super::Social::need_update`]); the message
+    /// names their keys for the log. Nothing was sent and nothing written.
+    pub const TRUSTEE_NEEDS_UPDATE: &str = "trustee_needs_update";
 }
 
 /// One trusted person as this device keeps them.
@@ -518,6 +528,31 @@ fn relays_silent(e: &CloudError) -> bool {
     e.is(code::TRANSPORT) || e.is(code::NO_RELAY)
 }
 
+/// What [`Social::ask_forms`] learnt of the people of a set.
+struct Asked {
+    /// How the share of each would leave, in their order: `true` hybrid.
+    forms: Vec<bool>,
+    /// Who of them has no key record, as every home relay answered on an
+    /// account with the protection; nobody when nothing was asked.
+    without_key: Vec<String>,
+}
+
+/// Variant A of the owner (2026-12-12): on an account with the protection
+/// nobody without a key record is made a trusted person
+/// ([`words::TRUSTEE_NEEDS_UPDATE`]); `without_key` in the order of the set.
+fn refuse_without_key(without_key: &[String]) -> Result<(), CloudError> {
+    if without_key.is_empty() {
+        return Ok(());
+    }
+    Err(CloudError::new(
+        words::TRUSTEE_NEEDS_UPDATE,
+        format!(
+            "no key record of {}: their app is before the protection, and they are added once they update; nothing was sent",
+            without_key.join(", ")
+        ),
+    ))
+}
+
 /// A write whose answer did not come (the network, a gateway; `no_host`
 /// when every host failed so), or came for a second copy of the request
 /// (`auth_replay`, row 123 of the plan): it may stand on vcloud or not
@@ -835,11 +870,26 @@ impl Social {
     /// [`words::TRUSTEE_KEY_UNKNOWN`], and nothing is sent. A messenger that
     /// cannot tell is NIP-44.
     async fn forms_at(&self, address: &str, people: &[ApprovedContact]) -> Result<Vec<bool>, CloudError> {
+        Ok(self.ask_forms(address, people).await?.forms)
+    }
+
+    /// [`Self::forms_at`], and who of `people` the relays answered has no
+    /// key record, on an account with the protection.
+    async fn ask_forms(&self, address: &str, people: &[ApprovedContact]) -> Result<Asked, CloudError> {
         let wait = self.strict(address).await?;
-        let mut forms = Vec::with_capacity(people.len());
+        let mut asked = Asked { forms: Vec::with_capacity(people.len()), without_key: Vec::new() };
         for person in people {
-            forms.push(match self.notes.seal_form(&person.pubkey, wait).await {
-                Ok(hybrid) => hybrid,
+            let hybrid = match self.notes.seal_form(&person.pubkey, wait).await {
+                // `false` with `wait` is the relays' real answer «no
+                // record» (cloud-recovery.md 8.7, the seam's `seal_form`);
+                // without it nothing was asked, and nobody is named.
+                Ok(hybrid) => {
+                    if wait && !hybrid {
+                        asked.without_key.push(person.pubkey.clone());
+                    }
+                    hybrid
+                }
+                // This messenger cannot tell: nothing is known of the person.
                 Err(e) if e.is(code::NOT_SUPPORTED) => false,
                 Err(e) if relays_silent(&e) => {
                     return Err(CloudError::new(
@@ -848,19 +898,84 @@ impl Social {
                     ))
                 }
                 Err(e) => return Err(e),
-            });
+            };
+            asked.forms.push(hybrid);
         }
-        Ok(forms)
+        Ok(asked)
     }
 
     /// How the shares of the key in force would leave for `people`, in
     /// their order (`true`: hybrid); the setup takes it to the escrow
-    /// before any share leaves (`recovery::announce_shares`).
+    /// before any share leaves (`recovery::announce_shares`). Refused with
+    /// [`words::TRUSTEE_NEEDS_UPDATE`] when the account has the protection
+    /// and someone of them has no key record: nothing is announced.
     pub async fn set_form(&self, people: &[ApprovedContact]) -> Result<Vec<bool>, CloudError> {
         let rk = escrow::load_rk(self.boxed.as_ref())
             .await?
             .ok_or_else(|| CloudError::new(words::RK_NOT_ISSUED, "issue the Recovery Key first"))?;
-        self.forms_at(&escrow::address_of_key(&rk)?, people).await
+        let asked = self.ask_forms(&escrow::address_of_key(&rk)?, people).await?;
+        refuse_without_key(&asked.without_key)?;
+        Ok(asked.forms)
+    }
+
+    /// The forms of the shares of a set chosen now, under the key at
+    /// `address`, once nobody in it is someone who cannot be a trusted
+    /// person of this account ([`words::TRUSTEE_NEEDS_UPDATE`]): asked here
+    /// when not `given`; of forms given ([`Self::set_form`] decided them),
+    /// a share decided classical on an account with the protection is
+    /// asked once more — the refusal stands behind every way to a set,
+    /// whatever decided its forms. Nothing is sent or written.
+    async fn chosen_forms(
+        &self,
+        address: &str,
+        people: &[ApprovedContact],
+        given: Option<Vec<bool>>,
+    ) -> Result<Vec<bool>, CloudError> {
+        let Some(forms) = given.filter(|f| f.len() == people.len()) else {
+            let asked = self.ask_forms(address, people).await?;
+            refuse_without_key(&asked.without_key)?;
+            return Ok(asked.forms);
+        };
+        if forms.iter().all(|h| *h) || !self.strict(address).await? {
+            return Ok(forms);
+        }
+        let classical: Vec<ApprovedContact> =
+            people.iter().zip(&forms).filter(|(_, hybrid)| !**hybrid).map(|(p, _)| p.clone()).collect();
+        refuse_without_key(&self.ask_forms(address, &classical).await?.without_key)?;
+        Ok(forms)
+    }
+
+    /// Of `pubkeys` (64 hex), who cannot be a trusted person of this
+    /// account until they update their app (variant A,
+    /// [`words::TRUSTEE_NEEDS_UPDATE`]): the account has the protection
+    /// ([`Self::strict`] of the key in force) and every home relay answered,
+    /// to its end, that they have no key record. Not named: someone the
+    /// relays did not answer for — not known is not «none», and the setup
+    /// says it of them ([`words::TRUSTEE_KEY_UNKNOWN`]) — or whose wrap
+    /// this messenger cannot tell. Nobody on an account without the
+    /// protection, and then nothing is asked of the relays. In their order;
+    /// nothing is sent or written.
+    pub async fn need_update(&self, pubkeys: &[String]) -> Result<Vec<String>, CloudError> {
+        if pubkeys.iter().any(|p| unhex32(p).is_none()) {
+            return Err(CloudError::new(code::BAD_REQUEST, "a key is 64 hex in lower case"));
+        }
+        let address = match escrow::load_rk(self.boxed.as_ref()).await? {
+            Some(rk) => escrow::address_of_key(&rk)?,
+            None => String::new(),
+        };
+        if !self.strict(&address).await? {
+            return Ok(Vec::new());
+        }
+        let mut named = Vec::new();
+        for pubkey in pubkeys {
+            match self.notes.seal_form(pubkey, true).await {
+                Ok(false) => named.push(pubkey.clone()),
+                Ok(true) => {}
+                Err(e) if e.is(code::NOT_SUPPORTED) || relays_silent(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(named)
     }
 
     /// A new deal of `rk` under `generation` for the people of `trustees`,
@@ -1307,6 +1422,11 @@ impl Social {
         let rk = escrow::load_rk(self.boxed.as_ref())
             .await?
             .ok_or_else(|| CloudError::new(words::RK_NOT_ISSUED, "issue the Recovery Key first"))?;
+        // Nobody without a key record joins a set of an account with the
+        // protection (variant A, `trustee_needs_update`): decided before
+        // the floor is read and a generation taken — a refusal leaves the
+        // box, vcloud and the set in place as they were.
+        let forms = Some(self.chosen_forms(&escrow::address_of_key(&rk)?, &people, forms).await?);
         let mut before = load(self.boxed.as_ref()).await?;
         let now = self.now();
         // Every setup is a new deal under a new generation, above vcloud's
@@ -1361,9 +1481,10 @@ impl Social {
             // is made of the key in force, and a set must never be
             // blocked by words the person left on a card. Only here,
             // right before the write: a setup refused above — no key, no
-            // answer of vcloud, a key whose escrow carried the secret —
-            // leaves them waiting. Under the lane all along, which a
-            // confirmation takes before it writes the person's word.
+            // answer of vcloud, someone without a key record, a key whose
+            // escrow carried the secret — leaves them waiting. Under the
+            // lane all along, which a confirmation takes before it writes
+            // the person's word.
             crate::reissue::drop_waiting(self.boxed.as_ref()).await?;
             // The write is written down before it is asked (row 123 of the
             // plan): in the set in place, or beside it when none stands
@@ -2214,11 +2335,17 @@ pub async fn cloud_contacts_approved<R: Runtime>(
 
 /// «Доверенные люди» → the chosen `people` with the threshold `k`: the
 /// shares go, the config is written, the escrow carries the numbers.
+/// `trustee_needs_update`: the account has the protection and someone
+/// chosen has no key record (an app before it): nobody is added, the
+/// screen names them ([`cloud_trustees_need_update`]) and asks them to
+/// update (variant A, 2026-12-12). Nothing was sent and nothing written.
 /// `recovery_reissue_first`: an escrow under the twelve words in force
-/// carried the post-quantum secret of the account, and no share of those
-/// words is issued — the screen issues new words «for the trusted people»
-/// (`cloud_recovery_key_reissue` with `for_shares`), the person writes
-/// them down, and the setup is asked again. Nothing was sent.
+/// carried the post-quantum secret of the account, and a share would
+/// leave without the hybrid seal all the same — only where the messenger
+/// cannot tell the wrap (`not_supported`): the screen issues new words
+/// «for the trusted people» (`cloud_recovery_key_reissue` with
+/// `for_shares`), the person writes them down, and the setup is asked
+/// again. Nothing was sent.
 #[tauri::command]
 pub async fn cloud_trustees_setup<R: Runtime>(
     k: u8,
@@ -2241,11 +2368,13 @@ pub async fn cloud_trustees_setup<R: Runtime>(
     }
     // Before the first share leaves: the escrow of the twelve words is
     // looked at and names the numbers, and the key is marked as one whose
-    // shares are out — or nothing is sent. A key whose escrow carried the
-    // post-quantum secret of the account gets no shares
-    // (`recovery_reissue_first`, decision D25): new words first — unless
-    // every share leaves hybrid, the wraps asked first
-    // (cloud-recovery.md 8.7): then the escrow keeps the secret.
+    // shares are out — or nothing is sent. The wraps are asked first
+    // (cloud-recovery.md 8.7), and on an account with the protection
+    // someone without a key record refuses the set here, before the
+    // escrow is looked at (`trustee_needs_update`, variant A): every share
+    // of such a set leaves hybrid, and a key whose escrow carried the
+    // secret keeps it. A share that would still leave classically under
+    // such a key gets none (`recovery_reissue_first`, decision D25).
     let forms = match social.set_form(&people).await {
         Ok(forms) => Some(forms),
         // No words yet: the setup says so.
@@ -2257,6 +2386,19 @@ pub async fn cloud_trustees_setup<R: Runtime>(
     let status = social.setup_formed(k, people, &approved, forms).await?;
     refresh_escrow_later(&app);
     Ok(status)
+}
+
+/// Of the keys `people` (64 hex), those the picker of the trusted people
+/// names as not to be added yet: the account has the protection and the
+/// relays answered that they have no key record ([`Social::need_update`],
+/// `trustee_needs_update`). Asked when a person is chosen, before the
+/// setup; nothing is sent or written.
+#[tauri::command]
+pub async fn cloud_trustees_need_update<R: Runtime>(
+    people: Vec<String>,
+    app: AppHandle<R>,
+) -> Result<Vec<String>, CloudError> {
+    social_of(&app).await?.need_update(&people).await
 }
 
 /// «Выключить» the trusted people: revokes, the config deleted, the set

@@ -11,7 +11,7 @@ import type { messengerTranslations } from '../i18n';
 import { bytes, duration, eta, percent, rate } from '../shared/format';
 import { mediaErrorText, type MediaErrorKey } from './errors';
 
-export type TransferKey = Extract<keyof typeof messengerTranslations.en, `msg_xfer_${string}`> | MediaErrorKey;
+export type TransferKey = Extract<keyof typeof messengerTranslations.en, `msg_xfer_${string}`> | MediaErrorKey | 'msg_media_gone';
 export type Translate = (key: TransferKey, vars?: Record<string, string>) => string;
 
 export interface Words {
@@ -84,6 +84,9 @@ export function transferLines(p: TransferState, w: Words): TransferLines {
       return { line1: t('msg_xfer_cancelled'), line2: size };
     case 'done':
       return { line1: '', line2: size };
+    // An end like done: nothing moves, nothing to retry.
+    case 'gone':
+      return { line1: t('msg_media_gone'), line2: size };
   }
 
   switch (p.stage) {
@@ -132,7 +135,7 @@ export function remoteLines(size: number, chunks: number | undefined, w: Words):
 export function shortLine(p: TransferState | null, size: number, w: Words): string {
   const lang = localeTag(w.locale);
   if (!p) return bytes(size, lang);
-  if (p.status === 'failed' || p.status === 'done' || p.status === 'cancelled') return '';
+  if (p.status === 'failed' || p.status === 'done' || p.status === 'cancelled' || p.status === 'gone') return '';
   if (p.status === 'waiting_retry') {
     const left = secondsLeft(p.retry_at_ms, w.now);
     return left > 0 ? duration(left, 'second', lang) : '…';
@@ -163,6 +166,31 @@ export function transferActions(p: Pick<TransferState, 'status' | 'stage' | 'dir
     default:
       return [];
   }
+}
+
+/** A transfer that is over: its entry is dropped soon after, and nothing lists or counts it. `gone`: the file is no longer on the server. */
+export function finished(p: Pick<TransferState, 'status'>): boolean {
+  return p.status === 'done' || p.status === 'cancelled' || p.status === 'gone';
+}
+
+export interface TransferCounts {
+  up: number;
+  down: number;
+  failed: number;
+  /** What "retry all" takes up: failed, waiting for its next attempt, or paused by the closing of the app. */
+  retriable: number;
+}
+
+/** How many of the transfers go up, come down, failed; the finished ones are not counted. */
+export function countTransfers(list: Pick<TransferState, 'status' | 'direction' | 'failure_reason'>[]): TransferCounts {
+  const c: TransferCounts = { up: 0, down: 0, failed: 0, retriable: 0 };
+  for (const p of list) {
+    if (finished(p)) continue;
+    if (p.status === 'failed') c.failed++;
+    else c[p.direction]++;
+    if (retriable(p)) c.retriable++;
+  }
+  return c;
 }
 
 /** Whether "retry all" takes the transfer up: failed, waiting for its next attempt, or paused by the closing of the app; never a pause the user made. */

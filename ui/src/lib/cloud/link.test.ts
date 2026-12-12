@@ -10,12 +10,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { mockCommand } from '$lib/core/api';
 import {
   ANSWER_WAIT_MS,
+  cameFrom,
+  doneOutcome,
   leavePage,
   linkErrorKey,
   linkOfPage,
+  newCodeHelps,
   NewDeviceLink,
   OldDeviceLink,
   openChatsAfterLink,
+  sentOutcome,
   storageWaits,
   timeLeft,
   type LinkDone,
@@ -584,5 +588,101 @@ describe('the screens of a link (QA 2026-12-10)', () => {
     expect(newSource).toContain('{:else if link.held}');
     // A page built where it stands is not left: only a navigation to another page ends the link.
     expect(newSource).toContain('onNavigate(');
+  });
+});
+
+describe('what a link says of the protection key (task 11 of the review of 2026-12-12)', () => {
+  const base: LinkDone = { npub: '3f'.repeat(32), done_sent: true, vault_joined: true };
+
+  it('calls a device signed in already confirmed only when the key is in place', () => {
+    // The answers of `cloud_link_receive` as crates/cloud/src/link.rs gives them (link_tests.rs:
+    // a_device_signed_in_already_is_confirmed_by_a_link_only_when_the_key_comes and its neighbours).
+    expect(doneOutcome({ ...base, pq_installed: true, pq_refused: null, unconfirmed: null, unconfirmed_unknown: false }, true)).toBe('confirmed');
+    // The other device is itself to be confirmed, or an app of 5.2.x: version 1 came, no key.
+    expect(doneOutcome({ ...base, pq_installed: false, pq_refused: null, unconfirmed: 1, unconfirmed_unknown: false }, true)).toBe('key_missing');
+    // No key came and the servers did not answer: the key did not come all the same.
+    expect(doneOutcome({ ...base, pq_installed: false, pq_refused: null, unconfirmed: null, unconfirmed_unknown: true }, true)).toBe('key_missing');
+    // A key came that the record of the account disowns: the other device holds an earlier one.
+    for (const word of ['pq_generation_stale', 'pq_generation_conflict']) {
+      expect(doneOutcome({ ...base, pq_installed: false, pq_refused: word, unconfirmed: 2 }, true)).toBe('key_refused');
+    }
+    // A key that came not sealed to this device, or that this device failed to keep: it did not come, as far as the person can act.
+    expect(doneOutcome({ ...base, pq_installed: false, pq_refused: 'pq_unsealed', unconfirmed: 1 }, true)).toBe('key_missing');
+    // Nothing says the device is left to be confirmed, nor that a key came: signed in, never «confirmed».
+    expect(doneOutcome({ ...base, pq_installed: false, pq_refused: null, unconfirmed: null, unconfirmed_unknown: false }, true)).toBe('signed_in');
+    expect(doneOutcome(base, true)).toBe('signed_in');
+  });
+
+  it('signs a new device in, and says when it is left to be confirmed', () => {
+    expect(doneOutcome({ ...base, pq_installed: true }, false)).toBe('signed_in');
+    expect(doneOutcome({ ...base, pq_installed: false, unconfirmed: 1 }, false)).toBe('signed_in_unconfirmed');
+    expect(doneOutcome({ ...base, pq_installed: false, pq_refused: 'pq_generation_stale', unconfirmed: 2 }, false)).toBe('signed_in_unconfirmed');
+    // Servers that did not answer say nothing either way (S17).
+    expect(doneOutcome({ ...base, pq_installed: false, unconfirmed: null, unconfirmed_unknown: true }, false)).toBe('signed_in');
+  });
+
+  it('lets the sending device say whether the key went, and why not', () => {
+    const sent = { t_pub: T, expires_at: shown.expires_at, purpose: 'account' as const };
+    expect(sentOutcome({ ...sent, pq_sent: true, sealed: true, needs_confirm: false })).toBe('with_key');
+    // An app of now on the other side, and this device itself to be confirmed.
+    expect(sentOutcome({ ...sent, pq_sent: false, sealed: true, needs_confirm: true })).toBe('no_key_here');
+    // An app of before 5.3.0 on the other side.
+    expect(sentOutcome({ ...sent, pq_sent: false, sealed: false, needs_confirm: true })).toBe('no_key_old');
+    // An account without the protection.
+    expect(sentOutcome({ ...sent, pq_sent: false, sealed: true, needs_confirm: false })).toBe('plain');
+    expect(sentOutcome(null)).toBe('plain');
+  });
+
+  it('keeps what the backend said went, and forgets it with the next code', async () => {
+    mockCommand('cloud_link_resolve', { t_pub: T, fingerprint: shown.fingerprint, expires_at: shown.expires_at });
+    mockCommand('cloud_link_approve', { t_pub: T, expires_at: shown.expires_at, purpose: 'account', pq_sent: false, sealed: true, needs_confirm: true });
+    const link = new OldDeviceLink();
+    await link.resolve(shown.uri);
+    await link.approve(null);
+    expect(sentOutcome(link.sentAs)).toBe('no_key_here');
+    await link.reset();
+    await link.resolve(shown.uri);
+    expect(link.sentAs).toBeNull();
+  });
+
+  it('words the refusals of a confirmation the sending device cannot give', () => {
+    const word = (code: string) => linkErrorKey({ code, message: code, request_id: null });
+    expect(word('pq_needs_confirm')).toBe('cloud_link_err_needs_confirm');
+    expect(word('pq_off')).toBe('cloud_link_err_pq_off');
+    expect(word('pq_generation_stale')).toBe('cloud_link_key_refused_text');
+    expect(word('pq_generation_conflict')).toBe('cloud_link_key_refused_text');
+  });
+
+  it('reads the answer on the done page and tells the sending page what went', () => {
+    expect(newSource).toContain('doneOutcome(link.done, confirming)');
+    expect(newSource).toContain("outcome === 'confirmed' ? $t('cloud_link_confirm_done_title')");
+    expect(addSource).toContain('sentOutcome(link.sentAs)');
+  });
+});
+
+describe('a link that cannot work here (tasks 10 and 17 of the review of 2026-12-12)', () => {
+  it('offers no new code for a refusal a new code does not cure', () => {
+    const e = (code: string) => ({ code, message: code, request_id: null });
+    // The user's own servers: `project_relays` refuses every code (crates/messenger/runtime/src/tempkey.rs).
+    expect(newCodeHelps(e('no_host'))).toBe(false);
+    expect(newCodeHelps(e('messenger_stopped'))).toBe(false);
+    expect(newCodeHelps(e('not_supported'))).toBe(false);
+    for (const code of ['no_relay', 'link_expired', 'storage', 'unknown']) expect(newCodeHelps(e(code))).toBe(true);
+    expect(newCodeHelps(null)).toBe(true);
+    expect(newSource).toContain('newCodeHelps(link.error)');
+  });
+
+  it('leads «Back» of «Add a device» where the person came from', () => {
+    const here = '/cloud/add-device';
+    const at = (path: string) => new URL(path, 'http://localhost');
+    expect(cameFrom(at('/messenger'), here, '/cloud')).toBe('/messenger');
+    expect(cameFrom(at('/cloud?section=sync'), here, '/cloud')).toBe('/cloud?section=sync');
+    // Opened directly, or after a reload: the page of the cloud.
+    expect(cameFrom(null, here, '/cloud')).toBe('/cloud');
+    expect(cameFrom(undefined, here, '/cloud')).toBe('/cloud');
+    expect(cameFrom(at(here), here, '/cloud')).toBe('/cloud');
+    const pageSource = readFileSync(new URL('../../routes/cloud/add-device/+page.svelte', import.meta.url), 'utf8');
+    expect(pageSource).toContain('cameFrom(from?.url, HERE');
+    expect(pageSource).toContain('<LinkAddDevice doneHref={back} />');
   });
 });

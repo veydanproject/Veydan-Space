@@ -243,6 +243,9 @@ mod tests {
             format!("veydan://group/{}?t=public&r=wss%3A%2F%2Frelay.example&o={}&n=Square&s={}&e=0", "ab".repeat(32), "cd".repeat(32), "A".repeat(43)),
             format!("veydan://channel/{}?r=wss%3A%2F%2Frelay.example&o={}&s={}&e=0", "ab".repeat(32), "cd".repeat(32), "A".repeat(43)),
             format!("veydan://contact/{}?i={}&srv={}", "ef".repeat(32), "B".repeat(43), "C".repeat(300)),
+            // The safety code of a pair (`veydan_pq::SafetyCode::qr`): the window of the code draws the logo into its
+            // disc as every other screen of a code does (№18 of the review of 2026-12-12).
+            format!("veydan:safety:1:{}", "9f".repeat(64)),
         ]
     }
 

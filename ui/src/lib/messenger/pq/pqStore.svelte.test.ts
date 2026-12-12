@@ -4,7 +4,8 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readable } from 'svelte/store';
-import type { PqMark, PqPeerView, PqStatus } from '../api';
+import type { PqBackupMade, PqMark, PqPeerView, PqStatus } from '../api';
+import { copyRow, copyStep, copyWaits, goneCopy, mayFinish, withheldNote, wordsKept } from './logic';
 
 const status = vi.fn<() => Promise<PqStatus>>();
 const chatMark = vi.fn<(peer: string) => Promise<PqMark>>();
@@ -12,9 +13,17 @@ const groupMark = vi.fn<(id: string) => Promise<PqMark>>();
 const hasCloud = vi.fn<() => Promise<boolean>>();
 const keyChanges = vi.fn<(peer: string) => Promise<{ from_gen: number; to_gen: number; at: number }[]>>();
 const peerView = vi.fn<(peer: string) => Promise<PqPeerView>>();
+const exportLine = vi.fn<(password: string) => Promise<PqBackupMade>>();
+const backupKept = vi.fn<(generation: number, mark: string | null) => Promise<void>>();
 const info = vi.fn();
 vi.mock('../api', () => ({
-  messengerApi: { pq: { status: () => status(), chatMark: (p: string) => chatMark(p), groupMark: (g: string) => groupMark(g), hasCloud: () => hasCloud(), keyChanges: (p: string) => keyChanges(p), peer: (p: string) => peerView(p) } },
+  messengerApi: {
+    pq: {
+      status: () => status(), chatMark: (p: string) => chatMark(p), groupMark: (g: string) => groupMark(g), hasCloud: () => hasCloud(),
+      keyChanges: (p: string) => keyChanges(p), peer: (p: string) => peerView(p), backupKept: (g: number, m: string | null) => backupKept(g, m),
+    },
+    identity: { export: (p: string) => exportLine(p) },
+  },
 }));
 vi.mock('$lib/core/ui/toast.svelte', () => ({ toast: { info: (m: string) => info(m) } }));
 vi.mock('$lib/core/i18n', () => ({ t: readable((key: string, p?: Record<string, string>) => `${key}:${p?.n ?? ''}`) }));
@@ -25,6 +34,8 @@ const ready: PqStatus = {
   escrow_withheld: null, pending: 0, opened_earlier: 0,
 };
 const PEER = 'a'.repeat(64);
+/** A key backup as `messenger_identity_export` answers it on a holder of generation 2. */
+const MADE: PqBackupMade = { line: 'vbackup1line', generation: 2, mark: 'e'.repeat(64) };
 const VIEW: PqPeerView = { way: 'hybrid', key: { generation: 1, mark: 'f'.repeat(64), first_seen_at: 1, confirmed_at: 2 }, changes: [], code: Array(12).fill('00000'), qr: null, verified_at: null, verified_lost: false };
 
 function memoryStorage() {
@@ -40,10 +51,22 @@ async function fresh() {
   return (await import('./pqStore.svelte')).pqStore;
 }
 
+/** The store and the flow of a key backup on it, as a screen holds them (PqLine, IdentityCard). */
+async function freshWithLine() {
+  const store = await fresh();
+  const { BackupLine } = await import('./backupLine.svelte');
+  return { store, BackupLine };
+}
+
+/** What the mandatory screen shows of its copy step (PqRequired): the line waits while shown and not ticked. */
+const stepOf = (s: PqStatus | null, lineWaiting: boolean) => copyStep(s, copyWaits(s, lineWaiting, false));
+
 describe('pqStore', () => {
   beforeEach(() => {
     memoryStorage();
-    for (const m of [status, chatMark, groupMark, hasCloud, info, keyChanges, peerView]) m.mockReset();
+    for (const m of [status, chatMark, groupMark, hasCloud, info, keyChanges, peerView, exportLine, backupKept]) m.mockReset();
+    exportLine.mockResolvedValue(MADE);
+    backupKept.mockResolvedValue(undefined);
     keyChanges.mockResolvedValue([]);
     status.mockResolvedValue(ready);
     hasCloud.mockResolvedValue(false);
@@ -197,6 +220,41 @@ describe('pqStore', () => {
     // The key of a person with no chat open is not asked for.
     store.handleEvent({ name: 'pq.key_changed', payload: { pubkey: 'c'.repeat(64), from_gen: 1, to_gen: 2, at: 1 } });
     expect(chatMark).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads the mark and the view of a person again when their first key comes, with no line of a changed key (№5 of the review of 2026-12-12)', async () => {
+    const store = await fresh();
+    chatMark.mockResolvedValue({ protected: false, shown: false });
+    peerView.mockResolvedValue({ ...VIEW, way: 'classical_no_key', key: null, code: null });
+    store.chatMark(PEER);
+    store.peerView(PEER);
+    await vi.waitFor(() => expect(store.peerView(PEER)?.way).toBe('classical_no_key'));
+    await vi.waitFor(() => expect(store.chatMark(PEER)).not.toBeNull());
+    // The person updated: their first key came, and the mark and the card read it without a restart.
+    chatMark.mockResolvedValue({ protected: true, shown: true });
+    peerView.mockResolvedValue(VIEW);
+    store.handleEvent({ name: 'pq.peer_key', payload: { peer: PEER, key: true } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.shown).toBe(true));
+    await vi.waitFor(() => expect(store.peerView(PEER)?.code?.length).toBe(12));
+    expect(store.keyChanges[PEER] ?? []).toEqual([]);
+    // A person never asked is read when first shown.
+    store.handleEvent({ name: 'pq.peer_key', payload: { peer: 'c'.repeat(64), key: false } });
+    expect(chatMark).toHaveBeenCalledTimes(2);
+    expect(peerView).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the newest mark of a chat when an answer asked before an event comes after the one asked on it', async () => {
+    const store = await fresh();
+    let first: (m: PqMark) => void = () => {};
+    chatMark.mockImplementationOnce(() => new Promise<PqMark>((ok) => (first = ok)));
+    store.chatMark(PEER);
+    chatMark.mockResolvedValue({ protected: true, shown: true });
+    store.handleEvent({ name: 'pq.peer_key', payload: { peer: PEER, key: true } });
+    await vi.waitFor(() => expect(store.chatMark(PEER)?.shown).toBe(true));
+    first({ protected: false, shown: false });
+    // A turn of the loop, not a guessed time: the answer that came late has been handled by then.
+    await new Promise((done) => setTimeout(done, 0));
+    expect(store.chatMark(PEER)?.shown).toBe(true);
   });
 
   it('reads the view of a person once, and again on their check, a key change, their word or seal and pq.state; a person never asked waits', async () => {
@@ -405,8 +463,11 @@ describe('pqStore', () => {
     expect(status.mock.calls.length).toBe(reads);
     store.finish();
     expect(store.screen).toBeNull();
-    // The device took another secret by itself: both copies forgotten, the state stays `ready`.
+    // Both gone without the device saying they were forgotten (a payload of 5.2.x, a sign-out): nothing is inferred.
     store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: null } } as never);
+    expect(store.screen).toBeNull();
+    // The device took another secret by itself (`pq_adopt`): both copies forgotten, the state stays `ready`.
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: null, copies_forgotten: true } } as never);
     expect(store.status?.state).toBe('ready');
     expect(store.screen).toBe('copy');
   });
@@ -519,5 +580,193 @@ describe('pqStore', () => {
     for (const phase of ['reading', 'opening', 'vault', 'key_row', 'lock', 'identity']) expect(cloudEventChanges('cloud://restore', { phase }), phase).toBe(false);
     expect(cloudEventChanges('cloud://activation', null)).toBe(false);
     expect(cloudEventChanges('cloud://trustees', { phase: 'done' })).toBe(false);
+  });
+});
+
+// №1 and №2 of the review of 2026-12-12, through the store and the commands a screen calls (`messengerApi`): the backup
+// made counts only on the person's word, given by the names its making returned.
+describe('a key backup on a screen', () => {
+  beforeEach(() => {
+    memoryStorage();
+    for (const m of [status, hasCloud, exportLine, backupKept]) m.mockReset();
+    status.mockResolvedValue(ready);
+    hasCloud.mockResolvedValue(false);
+    exportLine.mockResolvedValue(MADE);
+    backupKept.mockResolvedValue(undefined);
+  });
+
+  it('made and not confirmed: the screen opened anew has «Done» shut and no «Saved»', async () => {
+    const { store, BackupLine } = await freshWithLine();
+    await store.load('me');
+    expect(store.screen).toBe('copy');
+    const line = new BackupLine();
+    expect(await line.make('a long password')).toBe(true);
+    expect(exportLine).toHaveBeenCalledWith('a long password');
+    expect(line.made?.line).toBe('vbackup1line');
+    // The runtime noted nothing (no `pq.copies`): the status is as before, and the line on the screen waits.
+    expect(line.waiting).toBe(true);
+    expect(stepOf(store.status, line.waiting)).toEqual({ saved: false, finishable: false });
+    // The person goes to confirm another device (or a call comes, the lock, the words): the screen goes, the line with it.
+    line.leave();
+    expect(store.lineUnkept).toBe(true);
+    // Back: a new screen holds no line; the status still has no copy; the screen is still there and offers a new one.
+    await store.reload();
+    const again = new BackupLine();
+    expect(again.waiting).toBe(false);
+    expect(stepOf(store.status, again.waiting)).toEqual({ saved: false, finishable: false });
+    expect(store.screen).toBe('copy');
+    expect(backupKept).not.toHaveBeenCalled();
+    // A restart: nothing of it is left either.
+    const restarted = await fresh();
+    await restarted.load('me');
+    expect(restarted.screen).toBe('copy');
+    expect(mayFinish(restarted.status)).toBe(false);
+  });
+
+  it('ticked: the messenger is told by the names of the line made, and «Saved» comes from the status read after', async () => {
+    const { store, BackupLine } = await freshWithLine();
+    await store.load('me');
+    store.lineUnkept = true;
+    const line = new BackupLine();
+    await line.make('a long password');
+    // Whatever the status says by the moment of the tick, the word names the line that was made.
+    status.mockResolvedValue({ ...ready, generation: 3, record_generation: 3 });
+    await store.reload();
+    status.mockResolvedValue({ ...ready, backup_generation: 2 });
+    expect(await line.keep()).toBe(true);
+    expect(backupKept).toHaveBeenCalledWith(2, 'e'.repeat(64));
+    expect(line.kept).toBe(true);
+    expect(line.waiting).toBe(false);
+    expect(store.lineUnkept).toBe(false);
+    expect(stepOf(store.status, line.waiting)).toEqual({ saved: true, finishable: true });
+    // A second tick tells nothing more.
+    expect(await line.keep()).toBe(true);
+    expect(backupKept).toHaveBeenCalledTimes(1);
+  });
+
+  it('a word the messenger refuses for a key that changed takes the line away, and nothing counts', async () => {
+    const { store, BackupLine } = await freshWithLine();
+    await store.load('me');
+    const line = new BackupLine();
+    await line.make('a long password');
+    backupKept.mockRejectedValueOnce({ code: 'other', message: 'pq_backup_stale' });
+    expect(await line.keep()).toBe(false);
+    expect(line.made).toBeNull();
+    expect(line.kept).toBe(false);
+    expect(stepOf(store.status, line.waiting)).toEqual({ saved: false, finishable: false });
+    // Another failure keeps the line on the screen to be ticked again.
+    await line.make('a long password');
+    backupKept.mockRejectedValueOnce({ code: 'db', message: 'the store failed' });
+    expect(await line.keep()).toBe(false);
+    expect(line.made).not.toBeNull();
+    expect(line.waiting).toBe(true);
+  });
+
+  it('a backup that was not made leaves nothing on the screen', async () => {
+    const { store, BackupLine } = await freshWithLine();
+    await store.load('me');
+    exportLine.mockRejectedValueOnce({ code: 'other', message: 'pq_needs_confirm' });
+    const line = new BackupLine();
+    expect(await line.make('a long password')).toBe(false);
+    expect(line.made).toBeNull();
+    line.leave();
+    expect(store.lineUnkept).toBe(false);
+  });
+});
+
+// №3 of the review of 2026-12-12: the computer turned the protection on and made no copy; the phone, confirmed, issued the
+// seed phrase. The computer said «Saved», «Done» was open, and the screen stayed after «Done» and after every restart.
+describe('a copy made on another device', () => {
+  beforeEach(() => {
+    memoryStorage();
+    for (const m of [status, hasCloud]) m.mockReset();
+    hasCloud.mockResolvedValue(true);
+  });
+
+  it('closes the mandatory screen with «Done», and it stays closed after a restart', async () => {
+    const elsewhere: PqStatus = { ...ready, origin: 'created', escrow_elsewhere: 2 };
+    status.mockResolvedValue(elsewhere);
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('copy');
+    expect(stepOf(store.status, false)).toEqual({ saved: true, finishable: true });
+    store.finish();
+    expect(store.screen).toBeNull();
+    // The status is read again (a `pq.state`, a focus): still closed.
+    await store.reload();
+    expect(store.screen).toBeNull();
+    // The app starts again.
+    const again = await fresh();
+    await again.load('me');
+    expect(again.screen).toBeNull();
+  });
+
+  it('also when it is a key backup kept on the other device', async () => {
+    status.mockResolvedValue({ ...ready, origin: 'created', backup_elsewhere: 2 });
+    const store = await fresh();
+    await store.load('me');
+    store.finish();
+    const again = await fresh();
+    await again.load('me');
+    expect(again.screen).toBeNull();
+  });
+
+  // The review of the seams of that fix: the computer, updated from 5.2, wrote its words without the secret (`escrow_generation:
+  // 0`, `shares_unknown`), and the phone issued new ones with it. The card of the phone came after the status was read; the look
+  // it woke on the computer learnt that its words were replaced, and the messenger dropped its note and told `pq.copies`.
+  it('closes the mandatory screen when the words of this device were replaced there, by the event and the status read after it', async () => {
+    const before: PqStatus = { ...ready, origin: 'created', escrow_generation: 0, escrow_predates: true, escrow_withheld: 'shares_unknown' };
+    status.mockResolvedValue(before);
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('copy');
+    expect(stepOf(store.status, false)).toEqual({ saved: false, finishable: false });
+    expect(withheldNote(store.status)).toBe('msg_pq_words_reissue');
+    // What `messenger_pq_status` answers from now on: nothing noted here, and the phone's card tells of the words with the secret.
+    status.mockResolvedValue({ ...before, escrow_generation: null, escrow_predates: false, escrow_withheld: null, escrow_elsewhere: 2 });
+    // `pq.copies` as `pq_copies_told` sends it after `pq_escrow_replaced`.
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: null, copies_forgotten: false } });
+    // At once: no word of why for an escrow nothing is known of here, and no new words asked for.
+    expect(withheldNote(store.status)).toBeNull();
+    // And with the status read again: «Saved», «Done» open.
+    await vi.waitFor(() => expect(stepOf(store.status, false)).toEqual({ saved: true, finishable: true }));
+    expect(wordsKept(store.status)).toBe(true);
+    expect(copyRow(store.status!, 'words')).toBe('ok_elsewhere');
+    expect(goneCopy(store.status)).toBe('kept');
+    store.finish();
+    expect(store.screen).toBeNull();
+    const again = await fresh();
+    await again.load('me');
+    expect(again.screen).toBeNull();
+  });
+
+  it('copies forgotten here still bring the screen back after «Done» when no other device tells of one', async () => {
+    status.mockResolvedValue({ ...ready, backup_generation: 2 });
+    const store = await fresh();
+    await store.load('me');
+    store.finish();
+    expect(store.screen).toBeNull();
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: null, escrow_generation: null, copies_forgotten: true } });
+    expect(store.screen).toBe('copy');
+  });
+});
+
+// №23 of the review of 2026-12-12, through the store: a device that keeps a secret the account does not stand for is told
+// of its copies again; they stay no copy of the account's key.
+describe('the copies of a device to be confirmed that keeps its own secret', () => {
+  beforeEach(() => {
+    memoryStorage();
+    status.mockReset();
+    hasCloud.mockResolvedValue(false);
+  });
+
+  it('do not count when an event tells of them', async () => {
+    status.mockResolvedValue({ ...ready, state: 'needs_confirm', record_gen: 2, backup_generation: 2, backup_predates: true });
+    const store = await fresh();
+    await store.load('me');
+    expect(store.screen).toBe('confirm');
+    store.handleEvent({ name: 'pq.copies', payload: { backup_generation: 2, escrow_generation: 2 } });
+    expect(store.status?.backup_predates).toBe(true);
+    expect(store.status?.escrow_predates).toBe(true);
   });
 });

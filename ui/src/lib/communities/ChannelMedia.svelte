@@ -20,6 +20,11 @@
   outline, its speed), fetched when it is played; a video circle is round,
   fetched when it comes near the screen and played on a tap (CircleNote).
 -->
+<script lang="ts" module>
+  /** Messages whose file the hosts no longer keep (`err.gone`), for this session: a view that remounts does not ask again; a tap does. */
+  const goneMessages = new Set<string>();
+</script>
+
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick, untrack } from 'svelte';
@@ -66,6 +71,8 @@
   let path = $state<string | null>(first.path);
   let busy = $state(false);
   let error = $state('');
+  /** The hosts no longer keep the file: a calm mark, no error, no fetch of its own accord. */
+  let gone = $state(untrack(() => goneMessages.has(item.id)));
   /** The fetched file cannot be shown in place (too large, or a type a page does not show): it is kept on the device. */
   let unshown = $state(first.unshown);
   /** The picture is near the screen: it is fetched now, not with the whole feed. */
@@ -79,7 +86,7 @@
     shownKey = k;
     untrack(() => {
       const e = keptOf(k);
-      path = e?.path ?? null; src = e && !e.large ? e.src : null; unshown = !!e && !e.large && !e.src; error = '';
+      path = e?.path ?? null; src = e && !e.large ? e.src : null; unshown = !!e && !e.large && !e.src; error = ''; gone = goneMessages.has(item.id);
     });
   });
 
@@ -104,12 +111,14 @@
         return { path: at, src: url };
       });
       if (k !== key) return true;
+      goneMessages.delete(item.id); gone = false;
       path = e.path;
       if (show) { src = e.src; unshown = !e.src; }
       return true;
     } catch (e) {
       // Paused or given up on the line of the transfer: it says so itself.
-      if (k === key && !errorText(e).includes(FETCH_STOPPED)) error = channelError(e, tr);
+      if (k === key && errorText(e).includes('err.gone')) { goneMessages.add(item.id); gone = true; }
+      else if (k === key && !errorText(e).includes(FETCH_STOPPED)) error = channelError(e, tr);
       return false;
     } finally {
       busy = false;
@@ -118,7 +127,7 @@
 
   // A picture is fetched when it comes near the screen: its small copy stands in meanwhile. So is a circle, small as it is.
   $effect(() => {
-    if ((picture || m?.kind === 'circle') && near && !src && !unshown && !busy && !error) void fetchIt();
+    if ((picture || m?.kind === 'circle') && near && !src && !unshown && !busy && !error && !gone) void fetchIt();
   });
 
   // A video or a sound on this device already (one of mine, where it was sent from; one fetched before)
@@ -254,7 +263,11 @@
       {:else}
         <span class="ph"><Icon name="image" size={28} /></span>
       {/if}
-      {#if busy}<span class="busy"><Icon name="loader" size={18} /></span>{/if}
+      {#if busy}<span class="busy"><Icon name="loader" size={18} /></span>
+      {:else if gone && !src}
+        <!-- DS-STUB: media no longer kept on the server — the neutral centre mark of the messenger's tile (MediaBubble), no red -->
+        <span class="gone-mark" aria-hidden="true"><Icon name="cloud-off" size={18} /></span>
+      {/if}
     </button>
     {#if unshown && path}
       <button class="saved" onclick={copyPath} title={$t('chan_media_copy_path')}><Icon name="check" size={12} />{$t('chan_media_saved', { path })}</button>
@@ -316,6 +329,10 @@
   {#if m.caption && !tile && !item.text}<p class="caption">{m.caption}</p>{/if}
   <!-- A tile of an album lays its parts in a row: the words of a failure lie over the picture's foot there,
        not beside it (the owner's iPhone, 2026-11-21: a column of words squeezed the picture). -->
+  {#if gone && !path && !busy}
+    <!-- DS-STUB: media no longer kept on the server — a muted line with the cloud-off icon, as the messenger's file line says it -->
+    <p class="gone-note" title={$t('msg_media_gone')}><Icon name="cloud-off" size={12} />{$t('msg_media_gone')}</p>
+  {/if}
   {#if error}<p class="error-msg" class:on-tile={tile}>{error}</p>{/if}
 {/if}
 
@@ -381,6 +398,11 @@
     font: inherit; font-size: var(--fs-xs); color: var(--text-3); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .error-msg { margin: 0; }
+  .gone-note { margin: 0; display: flex; align-items: center; gap: 4px; font-size: var(--fs-xs); color: var(--text-3); }
+  .gone-mark {
+    position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.45); color: #fff; pointer-events: none;
+  }
   .error-msg.on-tile {
     position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 1;
     padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm); background: var(--media-scrim); color: #fff;

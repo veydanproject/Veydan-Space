@@ -140,22 +140,34 @@ pub struct RecoveryKeyStatus {
     /// and none came back otherwise ([`Self::shares_hybrid`]): the escrow
     /// carries the secret (cloud-recovery.md 8.7).
     pub escrow_pq_withheld: Option<String>,
+    /// Why new words issued now would carry no post-quantum secret either,
+    /// decided by the rule of the reissue before any is issued
+    /// (`escrow::new_words_withhold`): `shares` — trusted people in place
+    /// of whom someone has no key record this device holds, so the shares
+    /// of the new words would leave classically to them. The page then
+    /// offers no new words for the protection: the key backup, or the four
+    /// steps of the vault (rows 276, 277 of §11 of internal/pq-plan.md).
+    /// `None` where new words would carry it, and on a device that holds
+    /// no secret.
+    pub new_words_withheld: Option<String>,
     /// This device is to be confirmed: it writes no escrow, so the copy
     /// under the twelve words does not follow what changes here (the
     /// lock, the vault) until the device is confirmed.
     pub escrow_blocked: bool,
-    /// An escrow under the twelve words in force carried the post-quantum
-    /// secret of the account (decision D25): a trusted person can be given
-    /// a share of them only in a hybrid wrap. A set in which someone has no
-    /// key record is refused (`cloud_trustees_setup` answers
-    /// `recovery_reissue_first`): the screen issues new words «for the
-    /// trusted people» first (`cloud_recovery_key_reissue` with
-    /// `for_shares`) and sets the people up after the person wrote them
-    /// down. A set in which everyone has one goes under these words. As
-    /// this device knows it: the setup looks at the escrow itself. Also
-    /// when the set of the words in force went all hybrid before the account
-    /// had the protection (`escrow_pq_withheld: set_before_protection`):
-    /// the secret never goes under these words, new ones carry it.
+    /// New words «for the trusted people» are the way on
+    /// (`escrow::needs_reissue`): an escrow under the twelve words in force
+    /// carried the post-quantum secret of the account while shares of them
+    /// went, or came back, classically (decision D25,
+    /// `escrow_exposed_to_shares`), or the set of the words in force went
+    /// all hybrid before the account had the protection
+    /// (`escrow_pq_withheld: set_before_protection`): the secret never goes
+    /// under these words, new ones carry it. The screen issues them
+    /// (`cloud_recovery_key_reissue` with `for_shares`) and sets the people
+    /// up after the person wrote them down. Not for an escrow that carried
+    /// the secret alone (the owner's variant A, 2026-12-12): a set of such
+    /// an account goes under these words with every share hybrid, and
+    /// someone without a key record is not added
+    /// (`cloud_trustees_setup` answers `trustee_needs_update`).
     pub shares_need_reissue: bool,
     /// Every share of the twelve words in force left hybrid and none came
     /// back to a restore without the post-quantum seal: the escrow carries
@@ -337,6 +349,7 @@ async fn settle_reissue<R: Runtime>(app: &AppHandle<R>) -> Result<usize, CloudEr
     let store = store_of(app)?;
     let boxed = box_of(app);
     let pq = pq_of(app);
+    let notes = veydan_shell::seam::<dyn PeerNotes, _, _>(app);
     // A revoke marked done must have gone: with the seam of the notes in
     // place, the trusted people are reached or the pass waits for the next.
     let shares: Box<dyn reissue::ShareDelivery> =
@@ -354,6 +367,7 @@ async fn settle_reissue<R: Runtime>(app: &AppHandle<R>) -> Result<usize, CloudEr
             signer: signer.as_ref(),
             pq: pq.as_deref(),
             api: None,
+            notes: notes.as_deref(),
         },
         store: &store,
         boxed: boxed.as_ref(),
@@ -418,6 +432,7 @@ async fn issue<R: Runtime>(
     let store = store_of(app)?;
     let boxed = box_of(app);
     let pq = pq_of(app);
+    let notes = veydan_shell::seam::<dyn PeerNotes, _, _>(app);
     let shares = shares_of(app).await;
     let env = Env {
         sources: Sources {
@@ -426,6 +441,7 @@ async fn issue<R: Runtime>(
             signer: signer.as_ref(),
             pq: pq.as_deref(),
             api: None,
+            notes: notes.as_deref(),
         },
         store: &store,
         boxed: boxed.as_ref(),
@@ -487,6 +503,7 @@ async fn settle_issue<R: Runtime>(
     let store = store_of(app)?;
     let boxed = box_of(app);
     let pq = pq_of(app);
+    let notes = veydan_shell::seam::<dyn PeerNotes, _, _>(app);
     let shares = shares_of(app).await;
     let env = Env {
         sources: Sources {
@@ -495,6 +512,7 @@ async fn settle_issue<R: Runtime>(
             signer: signer.as_ref(),
             pq: pq.as_deref(),
             api: None,
+            notes: notes.as_deref(),
         },
         store: &store,
         boxed: boxed.as_ref(),
@@ -679,6 +697,21 @@ pub async fn cloud_recovery_status<R: Runtime>(
         Some(rk) => escrow::shares_hybrid(boxed.as_ref(), &escrow::address_of_key(rk)?).await?,
         None => false,
     };
+    // What new words would carry: a messenger that cannot answer now (not
+    // started, another identity) leaves it unsaid, never the status unread.
+    let new_words_withheld = match (&rk, &held) {
+        (Some(_), Some(held)) => {
+            let notes = veydan_shell::seam::<dyn PeerNotes, _, _>(&app);
+            match escrow::new_words_withhold(held, notes.as_deref(), boxed.as_ref()).await {
+                Ok(word) => word.map(str::to_string),
+                Err(e) => {
+                    eprintln!("cloud: what new words would carry is not known: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     Ok(RecoveryKeyStatus {
         issued: rk.is_some(),
         generation: escrow::load_generation(boxed.as_ref()).await?,
@@ -695,6 +728,7 @@ pub async fn cloud_recovery_status<R: Runtime>(
         lock_words_wait,
         escrow_pq_generation: state.as_ref().map(|s| s.pq_generation),
         escrow_pq_withheld,
+        new_words_withheld,
         // Only an escrow that holds a secret this device could neither
         // take nor call dead is left alone (`escrow::learn`).
         escrow_blocked: rk.is_some()
@@ -772,12 +806,113 @@ impl AppRestoreEnv {
                 .collect(),
         )
     }
+
+    /// Step 3 ([`RestoreEnv::open_vault`]). A storage of the user's own is
+    /// found by what the escrow or the link says of it: it must answer and
+    /// hold this very vault, or the device would be bound to an empty
+    /// place and call it joined. Veydan Cloud too, where a vault made anew
+    /// lives in the catalogue the root points to (§14.4): taken there when
+    /// it is this vault, `vault_newer` when it is another, out of reach
+    /// otherwise. A vault made anew after the one named is taken when the
+    /// secret that came vouches for it (third review, D1).
+    async fn open_where_it_lives(
+        &self,
+        signer: Arc<dyn Signer>,
+        sync: &SyncKeys,
+        pq: Option<&PqCarried>,
+    ) -> Result<restore::Taken, CloudError> {
+        let device = config::device_id(self.db()).await.map_err(restore::app_error)?;
+        if sync.storage == Storage::Cloud {
+            let hosts = self.vault_hosts().await?;
+            let key = pq.map(|pq| VaultKey { generation: pq.generation, key: rk::vault_key(&pq.secret) });
+            return take_on_cloud(&hosts, signer, sync, key.as_ref(), &device).await;
+        }
+        let mut cfg = config::load_config(self.db()).await;
+        escrow::apply_storage(&mut cfg, &sync.storage);
+        let storage = config::build_storage(&cfg).map_err(unreachable)?;
+        let engine = Engine::with_key(storage, &Vmk(sync.vmk), &sync.vault_id, &device);
+        engine.verify_manifest().await.map_err(unreachable)?;
+        Ok(restore::Taken { engine, sync: sync.clone(), ancestors: Vec::new(), moves: 0 })
+    }
+}
+
+/// Step 3 of a restore or a link on Veydan Cloud, as the app makes it
+/// (§7, 14.4): the storage of `hosts`, every request signed by `signer` —
+/// the nsec of the escrow or of the link, in memory —, and the vault `sync`
+/// names taken where it lives, or the successor of it that `key` (of the
+/// secret that came) vouches for ([`crate::vault::take`]). `device`: the id
+/// of this device.
+pub(crate) async fn take_on_cloud(
+    hosts: &[String],
+    signer: Arc<dyn Signer>,
+    sync: &SyncKeys,
+    key: Option<&VaultKey>,
+    device: &str,
+) -> Result<restore::Taken, CloudError> {
+    let storage = CloudStorage::new(hosts, Arc::new(SignerRequests(signer.clone())))
+        .map_err(|e| CloudError::new(code::NO_HOST, e.to_string()))?;
+    let carried = key.map(|key| (signer.as_ref() as &dyn Signer, key));
+    let took = crate::vault::take(Box::new(storage), &Vmk(sync.vmk), &sync.vault_id, device, carried).await?;
+    Ok(restore::Taken {
+        engine: took.engine,
+        sync: SyncKeys::cloud(took.vault_id, took.vmk.0),
+        ancestors: took.ancestors,
+        moves: took.moves,
+    })
 }
 
 /// A storage of the user's own that does not answer, is not on this device
 /// or holds another vault (§7).
 fn unreachable(e: impl std::fmt::Display) -> CloudError {
     CloudError::new(escrow::words::VAULT_UNREACHABLE, e.to_string())
+}
+
+/// The line of the log of a vault that step 3 of a restore, of a recovery
+/// through the trusted people or of a link did not open: the code and the
+/// reason, which no screen shows (row 278 of §11 of internal/pq-plan.md:
+/// `vault_unreachable` once of three, the reason written nowhere). The
+/// reason is what the way to the storage said, through [`loggable`]: on
+/// Veydan Cloud the object, the status and the word of vstore, its request
+/// id, the addresses of its hosts (`CloudStorage` takes none with a user
+/// name or a query); no error of the way carries the words, the nsec, the
+/// key of the vault, a header or a signature.
+fn not_opened(e: &CloudError, storage: &Storage) -> String {
+    format!(
+        "cloud: the sync vault was not opened for a restore or a link (storage {}): {}: {}",
+        storage.name(),
+        e.code,
+        loggable(&e.message, storage)
+    )
+}
+
+/// `text` as the log may keep it: the credentials of a storage of the
+/// user's own (the access key and the secret of S3, the user name and the
+/// password of WebDAV) put out of it, and so any user name or password
+/// written into an address (`https://user:secret@host/` → `https://host/`),
+/// where a transport error repeats the address of the storage.
+fn loggable(text: &str, storage: &Storage) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + "://".len());
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '(' | ')' | '<' | '>' | '"' | '\'' | ','))
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    let credentials: [&str; 2] = match storage {
+        Storage::S3 { access_key, secret_key, .. } => [access_key.as_str(), secret_key.as_str()],
+        Storage::WebDav { username, password, .. } => [username.as_str(), password.as_str()],
+        Storage::Cloud | Storage::Folder { .. } => ["", ""],
+    };
+    for credential in credentials.into_iter().filter(|c| !c.is_empty()) {
+        out = out.replace(credential, "[hidden]");
+    }
+    out
 }
 
 /// [`VaultEntry`] of the running app: the vault of this device for a link
@@ -855,44 +990,13 @@ impl RestoreEnv for AppRestoreEnv {
         pq: Option<&'a PqCarried>,
     ) -> BoxFuture<'a, Result<restore::Taken, CloudError>> {
         Box::pin(async move {
-            let device = config::device_id(self.db())
-                .await
-                .map_err(restore::app_error)?;
-            let storage: Box<dyn veydan_sync::Storage> = match &sync.storage {
-                Storage::Cloud => {
-                    let hosts = self.vault_hosts().await?;
-                    let storage = CloudStorage::new(&hosts, Arc::new(SignerRequests(signer.clone())))
-                        .map_err(|e| CloudError::new(code::NO_HOST, e.to_string()))?;
-                    Box::new(storage)
-                }
-                own => {
-                    let mut cfg = config::load_config(self.db()).await;
-                    escrow::apply_storage(&mut cfg, own);
-                    config::build_storage(&cfg).map_err(unreachable)?
-                }
-            };
-            // A storage of the user's own is found by what the escrow or the
-            // link says of it: it must answer and hold this very vault, or
-            // the device would be bound to an empty place and call it joined.
-            // Veydan Cloud too, where a vault made anew lives in the catalogue
-            // the root points to (§14.4): taken there when it is this vault,
-            // `vault_newer` when it is another, out of reach otherwise.
-            // A vault made anew after the one named is taken when the secret
-            // that came vouches for it (third review, D1).
-            if sync.storage == Storage::Cloud {
-                let key = pq.map(|pq| VaultKey { generation: pq.generation, key: rk::vault_key(&pq.secret) });
-                let carried = key.as_ref().map(|key| (signer.as_ref() as &dyn Signer, key));
-                let took = crate::vault::take(storage, &Vmk(sync.vmk), &sync.vault_id, &device, carried).await?;
-                return Ok(restore::Taken {
-                    engine: took.engine,
-                    sync: SyncKeys::cloud(took.vault_id, took.vmk.0),
-                    ancestors: took.ancestors,
-                    moves: took.moves,
-                });
+            let opened = self.open_where_it_lives(signer, sync, pq).await;
+            // The screen shows the code alone: the reason goes to the log
+            // (row 278 of §11 of internal/pq-plan.md).
+            if let Err(e) = &opened {
+                eprintln!("{}", not_opened(e, &sync.storage));
             }
-            let engine = Engine::with_key(storage, &Vmk(sync.vmk), &sync.vault_id, &device);
-            engine.verify_manifest().await.map_err(unreachable)?;
-            Ok(restore::Taken { engine, sync: sync.clone(), ancestors: Vec::new(), moves: 0 })
+            opened
         })
     }
 
@@ -1129,6 +1233,7 @@ where
     let signer = seam::<dyn Signer, _>(app, "signer")?;
     let store = store_of(app)?;
     let pq = pq_of(app);
+    let notes = veydan_shell::seam::<dyn PeerNotes, _, _>(app);
     // The server of the account, for what only it says of the trusted
     // people (`escrow::configured_elsewhere`).
     let api = crate::client(app);
@@ -1138,6 +1243,7 @@ where
         signer: signer.as_ref(),
         pq: pq.as_deref(),
         api: Some(api.as_ref()),
+        notes: notes.as_deref(),
     };
     let _lane = take_lane(app).await;
     work(&sources, &store, boxed.as_ref()).await
@@ -1266,6 +1372,33 @@ pub async fn check_escrow<R: Runtime>(app: &AppHandle<R>) -> Result<bool, CloudE
     .await
 }
 
+/// What a card of another device that tells anew of the escrow it wrote
+/// wakes ([`watch`], `veydan_sync_host::devices::escrow_told`): another
+/// device may have issued new words, and their confirmation deleted the
+/// escrow of the words of this device. That escrow is asked for by a
+/// `HEAD` alone — nothing is read, so nothing is told to the devices of
+/// the owner — and only when it is gone is the look of [`check_escrow`]
+/// made: it writes the escrow again, or learns that the words were
+/// replaced (`escrow::write_vanished`) and tells the messenger
+/// (`escrow::note`) within the cycle that brought the card, not at the
+/// daily look (№3 of the review of 2026-12-12, the review of the seams).
+/// Nothing on a device without an escrow, or that knows already that its
+/// words were replaced. `true` when the look wrote.
+pub(crate) async fn look_when_gone<R: Runtime>(app: &AppHandle<R>) -> Result<bool, CloudError> {
+    let boxed = box_of(app);
+    let Some(state) = escrow::load_state(boxed.as_ref()).await? else {
+        return Ok(false);
+    };
+    if state.replaced_at.is_some() {
+        return Ok(false);
+    }
+    let store = store_of(app)?;
+    if escrow::EscrowStore::head(&store, &state.address).await?.is_some() {
+        return Ok(false);
+    }
+    check_escrow(app).await
+}
+
 /// Whether a refusal of a write of the escrow is the ordinary state of a
 /// device — the lock closed, no identity, no vault, the messenger off —
 /// and not worth a line.
@@ -1321,7 +1454,9 @@ fn look_later(app: AppHandle) {
 /// `Changed` after a synced row or a stored wrap), the binding of sync
 /// (saved or cleared) and its settings (where the vault lives), and the
 /// post-quantum secret of the account ([`PqAccount::changes`]), and writes
-/// the escrow again when a field changed.
+/// the escrow again when a field changed; and the cards of the other
+/// devices that tell anew of the escrow they wrote, after which it asks
+/// whether its own escrow still stands ([`look_when_gone`]).
 /// Called in the setup of the module; the lane is put in place here.
 pub fn watch(app: AppHandle) {
     app.manage(Lane::default());
@@ -1329,6 +1464,23 @@ pub fn watch(app: AppHandle) {
     app.manage(crate::second_wrap::Passes::default());
     let on_binding = app.clone();
     config::on_binding_changed(Arc::new(move || refresh_later(on_binding.clone())));
+    // A card of another device tells anew of the escrow it wrote: whether
+    // the escrow of this device still stands is asked now
+    // ([`look_when_gone`]), not at the daily look.
+    let on_cards = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            veydan_sync_host::devices::escrow_told().notified().await;
+            let app = on_cards.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = look_when_gone(&app).await {
+                    if !routine(&e) {
+                        eprintln!("cloud: the escrow was not looked at after a card of another device: {e}");
+                    }
+                }
+            });
+        }
+    });
     // The post-quantum secret of the account was made, taken or made anew,
     // the device became one to be confirmed, or its record was written
     // over another one of its generation: the escrow follows, and what
@@ -1766,6 +1918,224 @@ mod tests {
         pool_n.close().await;
     }
 
+    /// №3 of the review of 2026-12-12, the review of the seams, through the
+    /// commands of the app: two devices of one account at one vstore, each
+    /// with the seam of the messenger. A computer updated from 5.2 keeps
+    /// the words of before the count of the shares and made the
+    /// post-quantum secret itself: its escrow goes without it
+    /// (`shares_unknown`), and the messenger is told so. The phone,
+    /// confirmed, issues new words with the secret; their confirmation
+    /// deletes the escrow of the words of before. An ordinary pass of the
+    /// computer learns nothing; the card of the phone wakes the look
+    /// ([`look_when_gone`]), which finds the escrow gone and another in its
+    /// place, and the messenger is told that nothing is known here of the
+    /// words in force — at every pass and look from then on, never the
+    /// «no secret» of the words of before, and nothing is written back.
+    /// The way back: the escrow of the computer stands again, its daily
+    /// look takes the mark back, and the note comes again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_whose_words_were_replaced_elsewhere_tells_the_messenger_it_knows_nothing_of_them() {
+        const PIN: &str = "4821";
+        const PQS: [u8; 32] = [0x5a; 32];
+        let vstore = Arc::new(escrow::testing::FakeVstore::default());
+        let keys = || {
+            let mut keys: Vec<String> = vstore.objects.lock().expect("objects").keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let (app_c, pool_c, _dir_c) = device_at(&vstore).await;
+        let computer = app_c.handle().clone();
+        let c_pq = Arc::new(escrow::testing::FakePq::default());
+        veydan_shell::provide::<dyn PqAccount, _, _>(&computer, c_pq.clone() as Arc<dyn PqAccount>);
+        // The words of 5.2: issued before the secret, and the box of that
+        // build kept no mark of their shares.
+        let words = cloud_recovery_key_show_once(Some(PIN.into()), None, None, None, computer.clone()).await.expect("shown");
+        cloud_recovery_key_confirm(words.token.clone(), None, computer.clone()).await.expect("confirmed");
+        let c_box = box_of(&computer);
+        c_box.delete(escrow::KEY_SHARES).await.expect("as a build before left it");
+        // The secret is made here: the look that follows (`look_later`).
+        c_pq.hold(1, PQS);
+        refresh_escrow_with(&computer, true).await.expect("the look after the secret was made");
+        let withheld = Some((0, Some(escrow::WITHHELD_UNKNOWN.to_string())));
+        assert_eq!(c_pq.kept_note(), withheld, "the words of before carry no secret");
+        let old = words.token.clone();
+        let old_body = vstore.objects.lock().expect("objects").get(&old).cloned().expect("the escrow of the words of before");
+
+        // The phone, confirmed (it holds the secret), with the same words
+        // in its box, issues new ones.
+        let (app_p, pool_p, _dir_p) = device_at(&vstore).await;
+        let phone = app_p.handle().clone();
+        let p_pq = Arc::new(escrow::testing::FakePq::default());
+        p_pq.hold(1, PQS);
+        veydan_shell::provide::<dyn PqAccount, _, _>(&phone, p_pq.clone() as Arc<dyn PqAccount>);
+        let p_box = box_of(&phone);
+        let rk = escrow::load_rk(c_box.as_ref()).await.expect("box").expect("the words");
+        let generation = escrow::load_generation(c_box.as_ref()).await.expect("generation");
+        escrow::save_rk(p_box.as_ref(), &rk, generation).await.expect("the words on the phone");
+        let state = escrow::load_state(c_box.as_ref()).await.expect("box").expect("the state");
+        escrow::save_state(p_box.as_ref(), &state).await.expect("the state on the phone");
+        let new = cloud_recovery_key_reissue(Some(PIN.into()), None, None, None, phone.clone()).await.expect("issued");
+        cloud_recovery_key_confirm(new.token.clone(), None, phone.clone()).await.expect("confirmed");
+        assert_eq!(p_pq.kept_note(), Some((1, None)), "the new words carry the secret");
+        assert_eq!(keys(), vec![new.token.clone()], "the escrow of the words of before is gone");
+
+        // An ordinary pass of the computer (a lock event, the binding)
+        // looks at nothing: nothing is learnt yet.
+        assert!(!refresh_escrow(&computer).await.expect("a pass"));
+        assert_eq!(c_pq.kept_note(), withheld);
+        // The card of the phone wakes the look.
+        assert!(!look_when_gone(&computer).await.expect("the look"), "nothing is written");
+        assert!(cloud_recovery_status(computer.clone()).await.expect("status").replaced_elsewhere);
+        assert_eq!(c_pq.kept_note(), None, "nothing is known here of the words in force");
+        // At every pass and look while it stands, never the note of before.
+        let told = c_pq.told.lock().expect("told").len();
+        assert!(!refresh_escrow(&computer).await.expect("a pass"));
+        assert!(!check_escrow(&computer).await.expect("the daily look"));
+        assert!(!look_when_gone(&computer).await.expect("known already"));
+        let after = c_pq.told.lock().expect("told")[told..].to_vec();
+        assert!(!after.is_empty() && after.iter().all(Option::is_none), "{after:?}");
+        assert_eq!(keys(), vec![new.token.clone()], "nothing is written back");
+
+        // The way back: the escrow of the words of the computer stands
+        // again (a build before wrote it back); its daily look takes the
+        // mark back and the note comes again.
+        vstore.objects.lock().expect("objects").insert(old.clone(), old_body);
+        check_escrow(&computer).await.expect("the daily look");
+        assert!(!cloud_recovery_status(computer.clone()).await.expect("status").replaced_elsewhere);
+        assert_eq!(c_pq.kept_note(), withheld);
+        pool_c.close().await;
+        pool_p.close().await;
+    }
+
+    /// The trusted people as the messenger gives them to the module: who of
+    /// them has a key record this messenger holds, and nothing more.
+    #[derive(Default)]
+    struct Records(std::sync::Mutex<std::collections::HashSet<String>>);
+
+    impl Records {
+        fn record(&self, who: &str) {
+            self.0.lock().expect("records").insert(who.to_string());
+        }
+    }
+
+    impl PeerNotes for Records {
+        fn send<'a>(&'a self, _: veydan_shell::seams::Note, _: &'a str) -> veydan_shell::seams::SeamFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_own(&self, _: veydan_shell::seams::Note) -> veydan_shell::seams::SeamFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_to_key<'a>(&'a self, _: veydan_shell::seams::Note, _: &'a str) -> veydan_shell::seams::SeamFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn listen_as(
+            &self,
+            _: veydan_shell::seams::TempKey,
+        ) -> veydan_shell::seams::SeamFuture<'_, tokio::sync::mpsc::Receiver<veydan_shell::seams::Note>> {
+            Box::pin(async { Ok(tokio::sync::mpsc::channel(1).1) })
+        }
+        fn seal_form<'a>(&'a self, peer: &'a str, _wait: bool) -> veydan_shell::seams::SeamFuture<'a, bool> {
+            Box::pin(async move { Ok(self.0.lock().expect("records").contains(peer)) })
+        }
+    }
+
+    /// Rows 276, 277 of §11 of internal/pq-plan.md (the live check of
+    /// 2026-12-12), through the commands of the app: an account of 5.2 with
+    /// words and three trusted people dealt under them classically, updated.
+    /// The secret is made here and its record has not come back yet: the
+    /// look writes the escrow without it and with no word of why. The
+    /// messenger is told at once, before any words are issued, that new
+    /// words would carry no secret either — the people would get their
+    /// shares classically again — and the status says so: the screen leads
+    /// to the key backup, never to words that carry nothing. What is told
+    /// is what a reissue then does (the escrow of the words it prepares).
+    /// Once every person has a key record new words would carry the
+    /// secret, and the note goes; and so it does once they are turned off
+    /// (step 1 of the four steps), after which new words carry it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_account_of_5_2_with_trusted_people_is_told_before_any_words_that_new_ones_would_carry_no_secret() {
+        const PIN: &str = "4821";
+        const PQS: [u8; 32] = [0x5a; 32];
+        let vstore = Arc::new(escrow::testing::FakeVstore::default());
+        let (app, pool, _dir) = device_at(&vstore).await;
+        let handle = app.handle().clone();
+        let pq = Arc::new(escrow::testing::FakePq::default());
+        veydan_shell::provide::<dyn PqAccount, _, _>(&handle, pq.clone() as Arc<dyn PqAccount>);
+        // 5.2: the words, and three trusted people dealt under them, whose
+        // shares left NIP-44; the box of that build kept no mark of them.
+        let words = cloud_recovery_key_show_once(Some(PIN.into()), None, None, None, handle.clone()).await.expect("shown");
+        cloud_recovery_key_confirm(words.token.clone(), None, handle.clone()).await.expect("confirmed");
+        let fake = crate::fake::Fake::start(2).await;
+        fake.add_account();
+        let api = Arc::new(fake.client());
+        crate::api::CloudApi::recovery_config_put(api.as_ref(), 2, 3, 1, None, None, None, None).await.expect("the set on vcloud");
+        veydan_shell::provide::<dyn crate::api::CloudApi, _, _>(&handle, api as Arc<dyn crate::api::CloudApi>);
+        let records = Arc::new(Records::default());
+        veydan_shell::provide::<dyn PeerNotes, _, _>(&handle, records.clone() as Arc<dyn PeerNotes>);
+        let [ann, ben, cid] = ["11", "22", "33"].map(|b| b.repeat(32));
+        let people: Vec<serde_json::Value> = [&ann, &ben, &cid]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                serde_json::json!({ "pubkey": key, "name": format!("p{i}"), "index": i + 1, "sent_at": 1, "acked_at": 1,
+                    "pinged_at": null, "ponged_at": null, "resent_at": null, "hybrid": false })
+            })
+            .collect();
+        let set = serde_json::json!({ "k": 2, "n": 3, "generation": 1, "people": people, "updated_at": 1 });
+        let boxed = box_of(&handle);
+        boxed.put(crate::social::KEY_TRUSTEES, set.to_string().as_bytes()).await.expect("the set of 5.2");
+        boxed.delete(escrow::KEY_SHARES).await.expect("as a build before left it");
+
+        // The update: the secret is made here, its record not back yet.
+        pq.hold(1, PQS);
+        *pq.unsettled.lock().expect("unsettled") = true;
+        records.record(&ann);
+        records.record(&ben);
+        refresh_escrow_with(&handle, true).await.expect("the look after the secret was made");
+        let shares = Some((0, Some(escrow::WITHHELD_SHARES.to_string())));
+        assert_eq!(pq.kept_note(), shares, "new words would go to Cid classically: no secret in them either");
+        let status = cloud_recovery_status(handle.clone()).await.expect("status");
+        assert_eq!(status.new_words_withheld.as_deref(), Some(escrow::WITHHELD_SHARES));
+        // What a reissue would do, it does.
+        *pq.unsettled.lock().expect("unsettled") = false;
+        let issued = cloud_recovery_key_reissue(Some(PIN.into()), None, None, None, handle.clone()).await.expect("issued");
+        let pending = reissue::load_pending(boxed.as_ref()).await.expect("box").expect("prepared");
+        assert_eq!((pending.pq_generation, pending.pq_withheld.as_deref()), (0, Some(escrow::WITHHELD_SHARES)));
+        cloud_recovery_key_cancel(Some(issued.token), handle.clone()).await.expect("given up");
+
+        // Cid updated: new words would leave hybrid to all three and carry
+        // the secret; the note goes, and a reissue would carry it.
+        records.record(&cid);
+        refresh_escrow_with(&handle, true).await.expect("a look");
+        assert_eq!(pq.kept_note(), Some((0, None)), "new words are offered: they would carry it");
+        let status = cloud_recovery_status(handle.clone()).await.expect("status");
+        assert_eq!(status.new_words_withheld, None);
+        assert_eq!(status.escrow_pq_withheld.as_deref(), Some(escrow::WITHHELD_SHARES), "the words in force do not");
+        let issued = cloud_recovery_key_reissue(Some(PIN.into()), None, None, None, handle.clone()).await.expect("issued");
+        let pending = reissue::load_pending(boxed.as_ref()).await.expect("box").expect("prepared");
+        assert_eq!((pending.pq_generation, pending.pq_withheld.as_deref()), (1, None));
+        cloud_recovery_key_cancel(Some(issued.token), handle.clone()).await.expect("given up");
+
+        // Cid's record is not held after all (another device of his, a
+        // record gone): `shares` again. Step 1 of the four steps turns the
+        // people off (the command of the screen): the note goes at the
+        // next look, and the words issued then carry the secret.
+        *records.0.lock().expect("records") = Default::default();
+        refresh_escrow_with(&handle, true).await.expect("a look");
+        assert_eq!(pq.kept_note(), shares);
+        crate::social::cloud_trustees_disable(handle.clone()).await.expect("turned off");
+        refresh_escrow_with(&handle, true).await.expect("a look");
+        // Step 2: the word of the words in force (whether their shares
+        // are out cannot be told, as the box of 5.2 left it), which asks
+        // for new words, never `shares`.
+        assert_eq!(pq.kept_note(), Some((0, Some(escrow::WITHHELD_UNKNOWN.to_string()))), "new words are offered");
+        assert_eq!(cloud_recovery_status(handle.clone()).await.expect("status").new_words_withheld, None);
+        let issued = cloud_recovery_key_reissue(Some(PIN.into()), None, None, None, handle.clone()).await.expect("issued");
+        cloud_recovery_key_confirm(issued.token, None, handle.clone()).await.expect("confirmed");
+        assert_eq!(pq.kept_note(), Some((1, None)), "the words of step 2 carry the secret");
+        pool.close().await;
+    }
+
     /// Round 5 of the review, B1, through the commands: the words a
     /// device issued anew are confirmed, their escrow took the place of
     /// the other device's, and the lock cannot follow yet (the wrap kept
@@ -1846,5 +2216,63 @@ mod tests {
         })
         .expect("json");
         assert_eq!(serialized["generation"], 1);
+    }
+
+    /// Row 278 of §11 of internal/pq-plan.md: a vault step 3 did not open
+    /// is said in the log with its code and its reason — on Veydan Cloud
+    /// as the way said it, of a storage of the user's own never with its
+    /// credentials, neither those the escrow names nor a user name and a
+    /// password written into its address.
+    #[test]
+    fn the_log_says_why_the_vault_was_not_opened_and_no_credential() {
+        let refused = CloudError::new(
+            escrow::words::VAULT_UNREACHABLE,
+            "auth: get: 401 Unauthorized auth_replay: the event was used already (request 9c)",
+        );
+        assert_eq!(
+            not_opened(&refused, &Storage::Cloud),
+            "cloud: the sync vault was not opened for a restore or a link (storage cloud): vault_unreachable: \
+             auth: get: 401 Unauthorized auth_replay: the event was used already (request 9c)"
+        );
+        let offline = CloudError::new(
+            code::NO_HOST,
+            "storage: get: no host of Veydan Cloud answered (https://eu-1.example/vault: error sending request)",
+        );
+        assert!(not_opened(&offline, &Storage::Cloud).ends_with("(https://eu-1.example/vault: error sending request)"));
+
+        let s3 = Storage::S3 {
+            endpoint: "https://s3.example".into(),
+            region: "eu".into(),
+            bucket: "b".into(),
+            prefix: String::new(),
+            access_key: "AKIAEXAMPLEKEY".into(),
+            secret_key: "s3-secret".into(),
+            path_style: true,
+        };
+        let refused = CloudError::new(
+            escrow::words::VAULT_UNREACHABLE,
+            "auth: s3 get: 403 <Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>AKIAEXAMPLEKEY</AWSAccessKeyId> \
+             s3-secret</Error>",
+        );
+        let line = not_opened(&refused, &s3);
+        assert!(!line.contains("AKIAEXAMPLEKEY") && !line.contains("s3-secret"), "{line}");
+        assert!(line.contains("(storage s3): vault_unreachable: auth: s3 get: 403 <Error><Code>SignatureDoesNotMatch"), "{line}");
+
+        let webdav = Storage::WebDav {
+            url: "https://anna:opensesame@dav.example/veydan".into(),
+            username: "anna".into(),
+            password: "opensesame".into(),
+        };
+        let refused = CloudError::new(
+            escrow::words::VAULT_UNREACHABLE,
+            "storage: error sending request for url (https://anna:opensesame@dav.example/veydan/manifest.json): timed out",
+        );
+        let line = not_opened(&refused, &webdav);
+        assert!(line.ends_with("error sending request for url (https://dav.example/veydan/manifest.json): timed out"), "{line}");
+        // Written into an address alone, the field of the form empty.
+        let in_the_address = Storage::WebDav { url: String::new(), username: String::new(), password: String::new() };
+        let line = not_opened(&refused, &in_the_address);
+        assert!(!line.contains("opensesame") && !line.contains("anna"), "{line}");
+        assert_eq!(loggable("ftp://x@y/z and https://h/p?q=1 and plain", &Storage::Cloud), "ftp://y/z and https://h/p?q=1 and plain");
     }
 }

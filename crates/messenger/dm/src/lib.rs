@@ -53,6 +53,9 @@ pub mod view;
 pub mod pushtags;
 /// Whose post-quantum keys this device knows, as the wraps ask it.
 pub mod pq;
+/// A copy of a message queued under NIP-44, sealed anew once the key of
+/// its receiver is here (`DmService::reseal_queued`).
+mod reseal;
 pub mod wrap;
 /// How wide I made the panes of the app, the same on every computer of mine.
 pub mod ui_prefs;

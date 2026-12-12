@@ -13,7 +13,7 @@
 import type { StorageDevice } from '$lib/core/api';
 import { deviceRows } from '$lib/core/sync/devices';
 import { VAULT_EVENT, cloudApi, type CloudVaultStatus } from '$lib/cloud/api';
-import { startChecks, whyKey } from '$lib/cloud/vaultWords';
+import { startChecks, trustedStep, whyKey } from '$lib/cloud/vaultWords';
 
 /** The version since which an app follows a re-encryption of the vault: the one of the post-quantum protection. */
 export const MOVE_SINCE: readonly [number, number, number] = [5, 3, 0];
@@ -24,10 +24,12 @@ export const MOVE_HREF = '/cloud?section=sync-vault&start=1';
 export const WORDS_HREF = '/cloud?section=recovery-key';
 
 /**
- * What the reminder offers: the re-encryption (`recreate`), new words first (`words`, row 230), or the line that they
- * are issued on the device that keeps the 12 words (`words_elsewhere`, no button here).
+ * What the reminder offers: the re-encryption (`recreate`), new words first (`words`, row 230), the line that they
+ * are issued on the device that keeps the 12 words (`words_elsewhere`; a button only where words issued here let this
+ * device re-encrypt the vault, `reissue_here`, №13 of the review of 2026-12-12), or the four steps for trusted people
+ * set up on this device, in place of the first two (`steps`, №12 of that review).
  */
-export type ReminderWay = 'recreate' | 'words' | 'words_elsewhere';
+export type ReminderWay = 'recreate' | 'words' | 'words_elsewhere' | 'steps';
 
 /** A re-encryption runs here or on another device, or a start here reads the vault (`move`, 14.6). */
 export function moveBusy(s: CloudVaultStatus): boolean {
@@ -42,15 +44,17 @@ export function moveBusy(s: CloudVaultStatus): boolean {
  * Whether the settings remind of the re-encryption, and with what: only of a vault of Veydan Cloud made before 5.3.0
  * (the warnings `vault_v1`, `vault_rewrapped`: `whyKey`), only where the remedy is one this device acts on or names
  * (`recreate`, `reissue_words`, `reissue_words_elsewhere`; `confirm_device` or none says nothing), and never while a
- * re-encryption runs here or elsewhere. Null otherwise.
+ * re-encryption runs here or elsewhere. While the four steps of the trusted people stand (`trusted_step`), they are
+ * said in place of the first two. The last step, adding the people again, is said on the card of the vault only: the
+ * vault is closed by then, and the settings do not call for a choice the person may have made. Null otherwise.
  */
 export function reminderOf(s: CloudVaultStatus | null | undefined): ReminderWay | null {
   if (!s || s.storage !== 'cloud' || s.why_not || !whyKey(s) || moveBusy(s)) return null;
   switch (s.remedy) {
     case 'recreate':
-      return 'recreate';
+      return trustedStep(s) === 3 ? 'steps' : 'recreate';
     case 'reissue_words':
-      return 'words';
+      return trustedStep(s) ? 'steps' : 'words';
     case 'reissue_words_elsewhere':
       return 'words_elsewhere';
     default:

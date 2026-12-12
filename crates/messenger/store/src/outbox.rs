@@ -4,7 +4,9 @@
 
 //! `msg_outbox`: outgoing requests persisted until a relay accepts them.
 //! The stored `Outbound` already contains the signed event, so a retry
-//! republishes the same event id.
+//! republishes the same event id — unless the event was put anew in its
+//! place ([`replace`]: a gift wrap of a message sealed under NIP-44 to a
+//! receiver whose post-quantum key came since).
 //!
 //! A row may have a deadline (`expires_at`): a message the user wrote is
 //! tried until then and is `abandoned` after. A row without one is tried
@@ -165,6 +167,20 @@ pub async fn retry_now(store: &Store, local_id: &str, now: i64, ttl: i64) -> Res
     .execute(store.pool())
     .await
     .map_err(storage)?;
+    Ok(())
+}
+
+/// What the row `local_id` sends is `out` from now on, in the place of
+/// what it held (a gift wrap of a message sealed anew, hybrid, before it
+/// leaves: `messenger_ingress::Reseal`). Its state, tries and deadline
+/// stay. Nothing for a row that is out already.
+pub async fn replace(store: &Store, local_id: &str, out: &Outbound) -> Result<()> {
+    sqlx::query("UPDATE msg_outbox SET outbound_json = ? WHERE local_id = ? AND state <> 'published'")
+        .bind(serde_json::to_string(out)?)
+        .bind(local_id)
+        .execute(store.pool())
+        .await
+        .map_err(storage)?;
     Ok(())
 }
 

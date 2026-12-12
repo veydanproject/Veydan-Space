@@ -717,7 +717,7 @@ async fn words_that_open_the_vault_start_nothing_anew() {
     crate::escrow::save_rk(w.a.boxed.as_ref(), &words, 1).await.unwrap();
     let store = crate::escrow::HttpEscrowStore::new(w.fake.vault_hosts(), Arc::new(Identity));
     let lock = veydan_lock::Lock::new(w.a.db.clone());
-    let sources = crate::escrow::Sources { lock: &lock, db: &w.a.db, signer: &Identity, pq: None, api: None };
+    let sources = crate::escrow::Sources { lock: &lock, db: &w.a.db, signer: &Identity, pq: None, api: None, notes: None };
     w.a.here();
     assert!(crate::overwritten::refresh(&sources, &store, w.a.boxed.as_ref(), true).await.unwrap());
     assert_eq!(w.fake.escrows().len(), 1);
@@ -2482,4 +2482,223 @@ async fn a_status_asked_behind_a_look_answers_at_once() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(!vault::ASKED_LATER.load(Ordering::SeqCst), "the look asked for ran once the lane was free");
+}
+
+/// №12 of the review of 2026-12-12, over the app: the look the screen asks
+/// for (`cloud_vault_status`) reads from the box of this device, at each
+/// look, the words in force, their shares and whether trusted people are
+/// set up here, and leads through the four steps by them: the step after
+/// turning the people off follows at once (`Social::disable` deletes their
+/// set from the box), new words of which no share went out lead to the
+/// re-encryption, and the re-encryption made by the app to setting them up
+/// again.
+#[tokio::test]
+async fn the_steps_of_the_trusted_people_follow_the_box_at_each_look() {
+    let _turn = TURN.lock().await;
+    let w = World::new(Stand::Secret(1, K1)).await;
+    let a = &w.a;
+    vault::note_exposed(&a.db, &w.old, vault::exposed::ESCROW_SHARES).await;
+    let words = |generation: u32, shared: bool| async move {
+        let rk = veydan_recovery::RecoveryKey::generate().unwrap();
+        let address = crate::escrow::address_of_key(&rk).unwrap();
+        crate::escrow::save_rk(a.boxed.as_ref(), &rk, generation).await.unwrap();
+        match shared {
+            // Dealt classically to the trusted people.
+            true => crate::escrow::mark_set(a.boxed.as_ref(), &address, false).await.unwrap(),
+            false => crate::escrow::mark_shares(a.boxed.as_ref(), &address, false).await.unwrap(),
+        }
+    };
+    let set = serde_json::json!({ "k": 2, "n": 3, "generation": 1, "people": [], "updated_at": 1 }).to_string();
+    words(1, true).await;
+    a.boxed.put(crate::social::KEY_TRUSTEES, set.as_bytes()).await.unwrap();
+    let step = |s: VaultStatus| (s.remedy, s.trusted_step);
+    let reissue = Some(vault::remedy::REISSUE_WORDS.to_string());
+    assert_eq!(step(a.status().await), (reissue.clone(), 1));
+
+    a.boxed.delete(crate::social::KEY_TRUSTEES).await.unwrap();
+    assert_eq!(step(a.status().await), (reissue.clone(), 2), "the next look, at once");
+    words(2, false).await;
+    assert_eq!(step(a.status().await), (Some(vault::remedy::RECREATE.to_string()), 3));
+
+    a.recreate_start().await.expect("the re-encryption");
+    assert_eq!(a.status().await.trusted_step, 3, "while it runs");
+    a.sync().await;
+    let status = a.status().await;
+    assert!(status.closed && status.warning.is_none(), "{status:?}");
+    assert_eq!(status.trusted_step, 4);
+    a.boxed.put(crate::social::KEY_TRUSTEES, set.as_bytes()).await.unwrap();
+    assert_eq!(a.status().await.trusted_step, 0, "set up again: done");
+}
+
+/// The people of the account as the messenger gives them to the module:
+/// three approved contacts, who of them published a key record, and what
+/// went to them.
+#[derive(Default)]
+struct People {
+    records: std::sync::Mutex<std::collections::HashSet<String>>,
+    sent: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+
+impl People {
+    const NAMES: [([u8; 32], &'static str); 3] = [([0x11; 32], "Ann"), ([0x22; 32], "Ben"), ([0x33; 32], "Cid")];
+
+    fn key(nsec: [u8; 32]) -> String {
+        crate::nip98::hex(&veydan_recovery::rk::npub_of(&nsec).unwrap())
+    }
+
+    fn record(&self, who: &str) {
+        self.records.lock().unwrap().insert(who.to_string());
+    }
+
+    fn sent(&self) -> Vec<(String, String, bool)> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl veydan_shell::seams::PeerNotes for People {
+    fn send<'a>(&'a self, note: veydan_shell::seams::Note, peer: &'a str) -> SeamFuture<'a, ()> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push((note.t, peer.to_string(), note.hybrid));
+            Ok(())
+        })
+    }
+    fn send_own(&self, _: veydan_shell::seams::Note) -> SeamFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn send_to_key<'a>(&'a self, note: veydan_shell::seams::Note, pubkey: &'a str) -> SeamFuture<'a, ()> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push((note.t, pubkey.to_string(), false));
+            Ok(())
+        })
+    }
+    fn listen_as(&self, _: veydan_shell::seams::TempKey) -> SeamFuture<'_, tokio::sync::mpsc::Receiver<veydan_shell::seams::Note>> {
+        Box::pin(async { Ok(tokio::sync::mpsc::channel(1).1) })
+    }
+    fn seal_form<'a>(&'a self, peer: &'a str, _wait: bool) -> SeamFuture<'a, bool> {
+        // The relays answer: a record, or none at all.
+        Box::pin(async move { Ok(self.records.lock().unwrap().contains(peer)) })
+    }
+    fn send_sealed<'a>(&'a self, mut note: veydan_shell::seams::Note, peer: &'a str, hybrid_only: bool) -> SeamFuture<'a, bool> {
+        Box::pin(async move {
+            let hybrid = self.records.lock().unwrap().contains(peer);
+            if hybrid_only && !hybrid {
+                return Err(CloudError::new(code::BAD_REQUEST, "no key record: not sent"));
+            }
+            note.hybrid = hybrid;
+            self.send(note, peer).await?;
+            Ok(hybrid)
+        })
+    }
+}
+
+impl veydan_shell::seams::Contacts for People {
+    fn approved(&self) -> SeamFuture<'_, Vec<veydan_shell::seams::ApprovedContact>> {
+        Box::pin(async {
+            Ok(Self::NAMES
+                .iter()
+                .map(|(nsec, name)| veydan_shell::seams::ApprovedContact { pubkey: Self::key(*nsec), name: name.to_string() })
+                .collect())
+        })
+    }
+}
+
+/// Row 262 of §11 of the plan, variant A (the owner, 2026-12-12), through
+/// the four steps: the vault leaves the way of trusted people dealt before
+/// the protection (steps 1–3 as the box says them, as above), and step 4
+/// sets them up again through the real commands of the screen
+/// (`cloud_trustees_need_update`, `cloud_trustees_setup`) on an account
+/// with the protection. Cid's app is before the protection (no key
+/// record): the setup is refused naming him, nothing leaves and nothing is
+/// written, the vault stays closed and step 4 stands — the circle of the
+/// four steps does not begin again. Cid updates: the setup goes, every
+/// share hybrid, and the steps end with the vault closed.
+#[tokio::test]
+async fn step_four_takes_only_people_with_a_key_record_and_ends_once_they_update() {
+    let _turn = TURN.lock().await;
+    let w = World::new(Stand::Secret(1, K1)).await;
+    let a = &w.a;
+    let lock = veydan_lock::Lock::new(a.db.clone());
+    lock.open_default().await.unwrap();
+    lock.set(Some("4821".into()), None, Some("pin".into()), None).await.unwrap();
+    a.app.manage(lock);
+    a.app.manage(crate::recovery::Lane::default());
+    let people = Arc::new(People::default());
+    let notes: Arc<dyn veydan_shell::seams::PeerNotes> = people.clone();
+    veydan_shell::provide::<dyn veydan_shell::seams::PeerNotes, _, _>(a.app.handle(), notes);
+    let contacts: Arc<dyn veydan_shell::seams::Contacts> = people.clone();
+    veydan_shell::provide::<dyn veydan_shell::seams::Contacts, _, _>(a.app.handle(), contacts);
+    let api: Arc<dyn crate::api::CloudApi> = Arc::new(w.fake.client());
+    veydan_shell::provide::<dyn crate::api::CloudApi, _, _>(a.app.handle(), api);
+    let [ann, ben, cid] = People::NAMES.map(|(nsec, _)| People::key(nsec));
+    people.record(&ann);
+    people.record(&ben);
+
+    // Steps 1–3, as the box and the vault say them (the test above).
+    vault::note_exposed(&a.db, &w.old, vault::exposed::ESCROW_SHARES).await;
+    let rk = veydan_recovery::RecoveryKey::generate().unwrap();
+    crate::escrow::save_rk(a.boxed.as_ref(), &rk, 1).await.unwrap();
+    crate::escrow::mark_set(a.boxed.as_ref(), &crate::escrow::address_of_key(&rk).unwrap(), false).await.unwrap();
+    let set = serde_json::json!({ "k": 2, "n": 3, "generation": 1, "people": [], "updated_at": 1 }).to_string();
+    a.boxed.put(crate::social::KEY_TRUSTEES, set.as_bytes()).await.unwrap();
+    assert_eq!(a.status().await.trusted_step, 1);
+    a.boxed.delete(crate::social::KEY_TRUSTEES).await.unwrap();
+    assert_eq!(a.status().await.trusted_step, 2);
+    let rk = veydan_recovery::RecoveryKey::generate().unwrap();
+    let address = crate::escrow::address_of_key(&rk).unwrap();
+    // In the app the module has one box, the lock's `cloud`; this harness
+    // gives the side of the people and the vault a box of its own (the seam
+    // `LockBox`), and the side of the words (`recovery`) reads the lock's.
+    // The new words go into both, as they stand in the one.
+    let lock_box = veydan_shell::seams::lock_box(a.app.handle(), crate::escrow::BOX);
+    for boxed in [a.boxed.as_ref() as &dyn veydan_shell::seams::LockBox, lock_box.as_ref()] {
+        crate::escrow::save_rk(boxed, &rk, 2).await.unwrap();
+        crate::escrow::note_top(boxed, 2).await.unwrap();
+        crate::escrow::mark_shares(boxed, &address, false).await.unwrap();
+        // The escrow of the new words carried the secret, as on an account
+        // with the protection.
+        crate::escrow::mark_carried(boxed, &address).await.unwrap();
+    }
+    assert_eq!(a.status().await.trusted_step, 3);
+    a.recreate_start().await.expect("the re-encryption");
+    a.sync().await;
+    let status = a.status().await;
+    assert!(status.closed && status.exposed.is_empty() && status.remedy.is_none(), "{status:?}");
+    assert_eq!(status.trusted_step, 4);
+
+    // Step 4 opens the picker, not new words for the trusted people: the
+    // words carried the secret, and that alone asks for none.
+    let words = crate::recovery::cloud_recovery_status(a.handle()).await.unwrap();
+    assert!(words.issued && !words.shares_need_reissue, "{words:?}");
+
+    // Step 4, Cid not updated: named before the button, refused by it.
+    let chosen = crate::social::cloud_contacts_approved(a.handle()).await.unwrap();
+    let keys: Vec<String> = chosen.iter().map(|p| p.pubkey.clone()).collect();
+    let named = crate::social::cloud_trustees_need_update(keys.clone(), a.handle()).await.unwrap();
+    assert_eq!(named, std::slice::from_ref(&cid));
+    let (objects, kept) = (w.fake.objects(), a.boxed.kept());
+    let refused = crate::social::cloud_trustees_setup(2, chosen.clone(), a.handle()).await.expect_err("Cid has no key record");
+    assert_eq!(refused.code, crate::social::words::TRUSTEE_NEEDS_UPDATE, "{refused}");
+    assert!(refused.message.contains(&cid) && !refused.message.contains(&ann), "{refused}");
+    assert!(people.sent().is_empty(), "nothing went to anybody");
+    assert_eq!(w.fake.objects(), objects, "no escrow written");
+    assert_eq!(a.boxed.kept(), kept, "nothing written into the box");
+    let status = a.status().await;
+    assert!(status.closed && status.exposed.is_empty() && status.remedy.is_none(), "{status:?}");
+    assert_eq!(status.trusted_step, 4, "step 4 stands: the people are still to be set up");
+
+    // Cid updated: nobody is named, every share leaves hybrid, the steps end.
+    people.record(&cid);
+    assert!(crate::social::cloud_trustees_need_update(keys, a.handle()).await.unwrap().is_empty());
+    let set = crate::social::cloud_trustees_setup(2, chosen, a.handle()).await.expect("set up");
+    assert!(set.configured && set.k == 2 && set.n == 3, "{set:?}");
+    let shares: Vec<bool> = people.sent().into_iter().filter(|(t, _, _)| t == crate::social::T_SHARE).map(|(_, _, h)| h).collect();
+    assert_eq!(shares, [true; 3], "every share hybrid");
+    // The setup announced the set in the escrow of the words, and the
+    // secret stays under them: no share left classically.
+    let escrow = crate::escrow::load_state(lock_box.as_ref()).await.unwrap().expect("the escrow written");
+    assert!(escrow.address == address && escrow.pq_generation > 0, "{escrow:?}");
+    assert!(crate::recovery::cloud_recovery_status(a.handle()).await.unwrap().escrow_pq_withheld.is_none());
+    let status = a.status().await;
+    assert!(status.closed && status.exposed.is_empty() && status.remedy.is_none(), "{status:?}");
+    assert_eq!(status.trusted_step, 0, "the steps are done");
 }

@@ -347,8 +347,9 @@ impl Ingress {
     /// is counted in [`Retried::landed`]), is kept as seen and told to the
     /// archive as any other; one that
     /// still does not open stays, marked with these keys. Wraps past their
-    /// own expiration or kept too long are dropped first
-    /// (`pq_pending::prune`). A wrap whose handling failed stays as it
+    /// own expiration or kept too long are swept first and not tried: they
+    /// go a day after a sweep first found them so, never on one reading of
+    /// the clock (`pq_pending::prune`). A wrap whose handling failed stays as it
     /// was, not tried, and is counted ([`Retried::failed`]): the caller
     /// comes again for it.
     ///
@@ -1778,18 +1779,28 @@ mod tests {
         assert_eq!(pq_pending::count(&store, None).await.unwrap(), 3);
 
         // The secret comes after the expiration of one of them: that one
-        // is dropped unread, the real one opens, the junk is tried once
-        // and stays until its term.
+        // is not opened, the real one opens, the junk is tried once and
+        // stays until its term.
         clock.0.store(1_800_000_601, Ordering::SeqCst);
         slot.set(held(1, 1));
         assert_eq!(ingress.retry_sealed().await.unwrap(), Retried { tried: 2, done: 1, failed: 0, landed: 1 });
         assert_eq!(handler.texts(), vec!["real"]);
+        // The one past its expiration goes a day after the sweep that
+        // found it so, never on that one reading of the clock.
+        assert_eq!(pq_pending::count(&store, None).await.unwrap(), 2);
+        assert_eq!(ingress.retry_sealed().await.unwrap(), Retried::default());
+        clock.0.store(1_800_000_601 + pq_pending::OVER_CONFIRM_SECS, Ordering::SeqCst);
+        assert_eq!(ingress.retry_sealed().await.unwrap(), Retried::default());
+        assert_eq!(handler.texts(), vec!["real"], "never opened");
         assert_eq!(pq_pending::count(&store, None).await.unwrap(), 1);
-        assert_eq!(ingress.retry_sealed().await.unwrap(), Retried::default());
         assert_eq!(ingress.process(raw_of(&junk(0))).await, Processed::Sealed, "a copy of it costs one read of a row");
-        clock.0.store(1_800_000_601 + pq_pending::MAX_AGE_SECS + 1, Ordering::SeqCst);
+        let over = 1_800_000_601 + pq_pending::MAX_AGE_SECS + 1;
+        clock.0.store(over, Ordering::SeqCst);
         assert_eq!(ingress.retry_sealed().await.unwrap(), Retried::default());
-        assert_eq!(pq_pending::count(&store, None).await.unwrap(), 0, "kept no longer than the term");
+        assert_eq!(pq_pending::count(&store, None).await.unwrap(), 1, "one reading drops nothing");
+        clock.0.store(over + pq_pending::OVER_CONFIRM_SECS, Ordering::SeqCst);
+        assert_eq!(ingress.retry_sealed().await.unwrap(), Retried::default());
+        assert_eq!(pq_pending::count(&store, None).await.unwrap(), 0, "kept no longer than the term and a day");
         drop(lp);
     }
 

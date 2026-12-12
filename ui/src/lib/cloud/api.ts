@@ -282,6 +282,11 @@ export interface CloudRecoveryKeyStatus {
   escrow_unreadable?: boolean;
   /** Why this device writes the escrow without the secret it holds: `shares`, `answers`, `shares_unknown`, `set_before_protection`. */
   escrow_pq_withheld?: string | null;
+  /**
+   * Why new words issued now would carry no secret either, by the rule of the reissue (`shares`: trusted people in place
+   * of whom someone has no key record here, so their parts would leave without it again). Absent from an older backend.
+   */
+  new_words_withheld?: string | null;
   /** This device is to be confirmed: it writes no escrow until it is. */
   escrow_blocked?: boolean;
   /** New words were shown here and are not in force yet: the old ones (or none) still are. */
@@ -496,6 +501,17 @@ export interface CloudVaultStatus {
    * started here is refused, so none is offered (`remedy`). Absent when none is known.
    */
   types_unknown?: string[];
+  /**
+   * The first of four steps not done yet, for trusted people set up on this device whose set stands in the way of the
+   * vault (№12 of the review of 2026-12-12): 1 — turn them off (words issued anew here would go to them again), 2 —
+   * issue a new seed phrase, 3 — re-encrypt the vault, 4 — add the trusted people again. Absent: no steps.
+   */
+  trusted_step?: number;
+  /**
+   * With `reissue_words_elsewhere`: a new seed phrase issued here, where the device that keeps it is gone, lets this
+   * device re-encrypt the vault next — nothing else stops the start (№13 of the review of 2026-12-12). Absent: false.
+   */
+  reissue_here?: boolean;
 }
 
 /** Where a start anew stands (`anew.stage`). */
@@ -884,6 +900,11 @@ export const socialApi = {
   trustees: () => call<CloudTrustees>('cloud_trustees_status'),
   approved: () => call<CloudContact[]>('cloud_contacts_approved'),
   setup: (k: number, people: CloudContact[]) => call<CloudTrustees>('cloud_trustees_setup', { k, people }),
+  /**
+   * Of the keys `people`, those not to be added yet (`trustee_needs_update`): the account has the protection and
+   * the relays answered that they have no key record. Nothing is sent; a key whose record is not known yet is not named.
+   */
+  needUpdate: (people: string[]) => call<string[]>('cloud_trustees_need_update', { people }),
   disable: () => call<number>('cloud_trustees_disable'),
   check: () => call<CloudTrustees>('cloud_trustees_check'),
   helpLookup: (input: string) => call<CloudHelpView>('cloud_help_lookup', { input }),
@@ -912,6 +933,7 @@ export const IDLE_REQUEST: CloudRequestView = {
 mockCommand('cloud_trustees_status', NO_TRUSTEES);
 mockCommand('cloud_contacts_approved', []);
 mockCommand('cloud_trustees_setup', refuse);
+mockCommand('cloud_trustees_need_update', []);
 mockCommand('cloud_trustees_disable', refuse);
 mockCommand('cloud_trustees_check', NO_TRUSTEES);
 mockCommand('cloud_help_lookup', refuse);

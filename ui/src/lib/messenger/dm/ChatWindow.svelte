@@ -42,7 +42,9 @@
   import { mediaErrorText, tooLargeName } from '../media/errors';
   import { pqStore } from '../pq/pqStore.svelte';
   import { pqWaits } from '../pq/codes';
+  import { quietChanges } from '../pq/safety';
   import { editKeeping, replyKeeping, watchHeard, watchRefused, watchStart, withKeyLines, keyLinePeer, KEY_LINE_TEXT, type WordWatch } from '../pq/logic';
+  import { withoutEarlierError } from './earlierError';
   import PqMark from '../pq/PqMark.svelte';
   import { groupStore } from '../groups/groupStore.svelte';
   import { bytes } from '../shared/format';
@@ -138,7 +140,9 @@
   /** The lines «the protection key changed» of a chat with a person: read when it opens, one more for each `pq.key_changed`; never in a group. */
   const keyPeer = $derived(keyLinePeer(chat));
   $effect(() => { const peer = keyPeer; if (peer) void pqStore.loadKeyChanges(peer); });
-  const timelineMessages = $derived(keyPeer ? withKeyLines(chat.id, chatStore.messages, pqStore.keyChanges[keyPeer] ?? [], chatStore.hasMore) : chatStore.messages);
+  /** The person as the warning of a check that no longer stands reads them (KeyChangedBanner, in DmChat): while it is up, the lines of the changes it tells are not drawn (№26 of the review of 2026-12-12). */
+  const keyView = $derived(keyPeer && !chat.bot && keyPeer !== messengerStore.identity?.pubkey ? pqStore.peerView(keyPeer) : null);
+  const timelineMessages = $derived(keyPeer ? withKeyLines(chat.id, chatStore.messages, quietChanges(pqStore.keyChanges[keyPeer] ?? [], keyView), chatStore.hasMore) : chatStore.messages);
   const pqMark = $derived(isGroup ? (pqGroupId ? pqStore.groupMark(pqGroupId) : null) : pqStore.chatMark(chat.peer_pubkey));
   /** A private group I am in, by what `group.pq` told; a public one never. */
   const pqApplies = $derived(isGroup ? pqGroup?.kind !== 'public' && pqStore.groupApplies[pqGroupId] !== false : true);
@@ -196,7 +200,7 @@
   // Leaving a chat drops reply/edit state, and a picture it had open.
   let lastChat = '';
   $effect(() => {
-    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; picked = []; original = false; earlierEmpty = 0; earlierFailed = false; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
+    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; picked = []; original = false; earlierEmpty = 0; earlierFailed = false; earlierErrorText = ''; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
   });
 
   // What another app shared into this chat (share/shareStore): its files are
@@ -653,6 +657,8 @@
   let earlierBusy = $state(false);
   /** The last ask failed: scrolling to the top does not ask again until the link comes back or the button is pressed. */
   let earlierFailed = false;
+  /** The text of the line that the failed ask for earlier messages put up: only that line goes when the link is back. */
+  let earlierErrorText = '';
   let historyEnd = $state(false);
   /** This direct chat asked its server already, here: an ask that found nothing yet leaves the button to ask on. */
   let historyAsked = $state(false);
@@ -690,7 +696,13 @@
 
   // The link back: scrolling to the top asks again.
   $effect(() => {
-    if (linked) earlierFailed = false;
+    if (linked) {
+      earlierFailed = false;
+      // The line that the failed ask for earlier messages left goes with the cause; an error of another kind stays.
+      const next = withoutEarlierError(untrack(() => error), earlierErrorText);
+      if (next !== untrack(() => error)) error = next;
+      earlierErrorText = '';
+    }
   });
 
   /** What a failed ask of the relays says: no relay took it — no connection, try again later. */
@@ -734,6 +746,7 @@
       if (chat.id !== id) return;
       // No miss: the button stays for when the link is back.
       error = askFailed(e);
+      earlierErrorText = error;
       earlierFailed = true;
     } finally {
       earlierBusy = false;

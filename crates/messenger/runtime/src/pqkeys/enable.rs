@@ -1453,20 +1453,29 @@ impl PqKeys {
             return Ok(());
         }
         // `Off` alone: nothing stored as the secret (a value that does not
-        // read is not «nothing», and a store that fails says nothing), and
-        // no record of the account known.
-        let nothing = matches!(self.identity.pq_stored().await, Ok(StoredPq::Nothing));
+        // read is not «nothing»), and no record of the account known.
+        //
+        // A store that fails says nothing at all (row 14 of the review of
+        // 2026-12-12): its lock closed (`SecretsLocked`, a phone that goes
+        // to the background), or it does not answer. Then nothing changes
+        // here — not the turn, not the questions counted across the
+        // sessions, not the inbox list held back — and the next look,
+        // with the store open again, goes on from where this one was.
+        let nothing = matches!(self.identity.pq_stored().await?, StoredPq::Nothing);
         if !nothing || pq_keys::get(&self.store, me.as_hex()).await?.is_some() {
+            // A secret is stored here (or a value that does not read), or a
+            // record of the account is known: the device is settled.
             self.rest(false);
             *self.auto.turn.lock().unwrap() = None;
             self.release_list(keys).await;
             // Nothing is asked any more: a count of before says nothing
             // of a device that is `Off` again some day. The count of the
             // home relays goes on while the record of the secret waits
-            // for their whole answer (`Unpublished`, `publish_home`).
+            // for their whole answer (`Unpublished`, `publish_home`); a
+            // state that does not read keeps it too.
             self.forget_misses(me, Asked::Lists).await;
             self.forget_misses(me, Asked::Far).await;
-            if !matches!(self.state(me).await, Ok(PqState::Unpublished)) {
+            if matches!(self.state(me).await, Ok(state) if state != PqState::Unpublished) {
                 self.home_count_over(me).await;
             }
             return Ok(());

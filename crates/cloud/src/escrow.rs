@@ -85,8 +85,8 @@ use veydan_recovery::{
     AuthKey, Escrow, EscrowV2, LockKey, PqSecret, RecoveryKey, RecoveryParams, Storage, SyncKeys,
 };
 use veydan_shell::seams::{
-    code, pq_code, CloudError, HttpRequest, HttpResponse, LockBox, PqAccount, PqHeld, SeamFuture, Signer, StorageHost,
-    TempKey, VaultHosts,
+    code, pq_code, CloudError, HttpRequest, HttpResponse, LockBox, PeerNotes, PqAccount, PqHeld, SeamFuture, Signer,
+    StorageHost, TempKey, VaultHosts,
 };
 use zeroize::Zeroizing;
 
@@ -577,19 +577,42 @@ pub enum NewKey {
     Classical,
 }
 
+impl NewKey {
+    /// The key a reissue makes, from how the shares of step 5 would leave
+    /// (`form`, [`crate::reissue::ShareDelivery::form`] of the people in
+    /// place), what the messenger holds, whether the words are «for the
+    /// trusted people», and whether a set is in place (cloud-recovery.md
+    /// 8.7). The one rule of the reissue and of what new words are told to
+    /// carry before any is issued ([`new_words_withhold`]).
+    pub fn of(form: Option<bool>, held: &PqHeld, for_shares: bool, in_place: bool) -> NewKey {
+        let unconfirmed = matches!(held, PqHeld::Unconfirmed { .. });
+        let protected = !matches!(held, PqHeld::None);
+        match form {
+            Some(true) if unconfirmed => NewKey::Classical,
+            Some(true) => NewKey::Hybrid { worded: protected },
+            Some(false) => NewKey::Classical,
+            None if for_shares || in_place => NewKey::ForShares,
+            None => NewKey::Never,
+        }
+    }
+
+    fn marked(self) -> Marked {
+        match self {
+            NewKey::Never => Marked::default(),
+            NewKey::ForShares => Marked { issued: true, pending: true, proven: true, ..Marked::default() },
+            NewKey::Hybrid { worded } => {
+                Marked { issued: true, hybrid: true, proven: true, worded: worded.then_some(true), ..Marked::default() }
+            }
+            NewKey::Classical => Marked { issued: true, classical: Some(WITHHELD_SHARES), ..Marked::default() },
+        }
+    }
+}
+
 /// Writes down the key a reissue of this build has just made at
 /// `address` ([`NewKey`]): a key no share of which left yet, so a hybrid
 /// one may be proven here (R1).
 pub async fn mark_new_key(boxed: &dyn LockBox, address: &str, how: NewKey) -> Result<(), CloudError> {
-    let say = match how {
-        NewKey::Never => Marked::default(),
-        NewKey::ForShares => Marked { issued: true, pending: true, proven: true, ..Marked::default() },
-        NewKey::Hybrid { worded } => {
-            Marked { issued: true, hybrid: true, proven: true, worded: worded.then_some(true), ..Marked::default() }
-        }
-        NewKey::Classical => Marked { issued: true, classical: Some(WITHHELD_SHARES), ..Marked::default() },
-    };
-    mark(boxed, address, say).await
+    mark(boxed, address, how.marked()).await
 }
 
 /// Writes down that shares of the key at `address` came back in a NIP-44
@@ -653,28 +676,113 @@ pub async fn shares_hybrid(boxed: &dyn LockBox, address: &str) -> Result<bool, C
 /// ([`shares_hybrid`]); else the word of [`EscrowState::pq_withheld`]. The
 /// one predicate of the secret and of the key of the vault alike (14.5).
 pub async fn shares_withhold(boxed: &dyn LockBox, address: &str) -> Result<Option<&'static str>, CloudError> {
-    match shares_of(boxed, address).await? {
-        Shares::Never => return Ok(None),
-        Shares::Unknown => return Ok(Some(WITHHELD_UNKNOWN)),
+    let shares = shares_of(boxed, address).await?;
+    let mark = load_marks(boxed).await?.into_iter().find(|m| m.address == address);
+    let carried = match &mark {
+        Some(m) if shares == Shares::Issued && m.classical.is_none() && m.pending => carried_at(boxed, address).await?,
+        _ => false,
+    };
+    Ok(withhold_by(shares, mark.as_ref(), carried))
+}
+
+/// [`shares_withhold`] of what is known of a key: its [`Shares`], its mark
+/// and whether an escrow with the secret ever stood under it
+/// ([`carried_at`]).
+fn withhold_by(shares: Shares, mark: Option<&ShareMark>, carried: bool) -> Option<&'static str> {
+    match shares {
+        Shares::Never => return None,
+        Shares::Unknown => return Some(WITHHELD_UNKNOWN),
         Shares::Issued => {}
     }
-    let mark = load_marks(boxed).await?.into_iter().find(|m| m.address == address);
-    Ok(match mark {
+    match mark {
         Some(m) if m.classical.as_deref() == Some(WITHHELD_ANSWERS) => Some(WITHHELD_ANSWERS),
         Some(m) if m.classical.is_none() && m.issued && m.hybrid && m.worded == Some(true) => None,
         Some(m) if m.classical.is_none() && m.issued && m.hybrid => Some(WITHHELD_SET_BEFORE_PROTECTION),
         // A set all hybrid under way: the secret that stood under the key
         // stays, none is added before the set is out (R7).
-        Some(m) if m.classical.is_none() && m.pending && carried_at(boxed, address).await? => None,
+        Some(m) if m.classical.is_none() && m.pending && carried => None,
         _ => Some(WITHHELD_SHARES),
-    })
+    }
 }
 
-/// Whether the status offers a reissue of the key at `address`: an escrow
-/// with the secret stood under it (decision D25), or its set went before
-/// the protection ([`WITHHELD_SET_BEFORE_PROTECTION`]).
+/// Why the escrow of new words issued now would be written without the
+/// secret of the account for their shares, decided before any is issued
+/// by the rules a reissue goes by: the key a reissue would make
+/// ([`NewKey::of`], the trusted people in place asked through `notes` what
+/// they hold — nothing asked of the relays), marked as it would mark it,
+/// under the predicate of the write ([`withhold_by`]); nothing carried
+/// under a key not made yet. `None` where they would carry it, and for a
+/// device that holds no secret of its own (`held`): nothing is withheld
+/// from an escrow that cannot carry one. A set that another device turned
+/// off is not in place, as a reissue finds it on vcloud.
+///
+/// Where it says [`WITHHELD_SHARES`] new words leave classically to the
+/// same trusted people, and the screens offer the key backup or the four
+/// steps, never new words (rows 276, 277 of §11 of internal/pq-plan.md).
+/// Someone whose key record this messenger does not hold yet counts as
+/// without one: a reissue that asks the relays may find the record, and
+/// the words then carry the secret after all — said here as they would
+/// not, never the other way round.
+pub async fn new_words_withhold(
+    held: &PqHeld,
+    notes: Option<&dyn PeerNotes>,
+    boxed: &dyn LockBox,
+) -> Result<Option<&'static str>, CloudError> {
+    if !matches!(held, PqHeld::Secret(_)) {
+        return Ok(None);
+    }
+    let set = crate::social::load(boxed).await?;
+    let in_place = set.as_ref().is_some_and(|t| {
+        !matches!(t.stale_reason, Some(crate::social::StaleReason::TurnedOff | crate::social::StaleReason::TurnedOffHere))
+    });
+    // As `Social::form` answers: `None` without anybody, and from a product
+    // whose reissue deals through `NoShares`.
+    let form = match (&set, notes) {
+        (Some(trustees), Some(notes)) if in_place && !trustees.people.is_empty() => {
+            let mut all = true;
+            for person in &trustees.people {
+                all &= match notes.seal_form(&person.pubkey, false).await {
+                    Ok(hybrid) => hybrid,
+                    Err(e) if e.is(code::NOT_SUPPORTED) => false,
+                    Err(e) => return Err(e),
+                };
+            }
+            Some(all)
+        }
+        _ => None,
+    };
+    let fresh = fresh_mark("", NewKey::of(form, held, false, in_place).marked());
+    Ok(withhold_by(shares_by(set.is_some(), Some(&fresh)), Some(&fresh), false))
+}
+
+/// Whether shares of the key at `address` that may rebuild it are, or may
+/// be, out ([`shares_withhold`] has a word): what the vault notes of the
+/// words in force for its remedy and for the card of this device
+/// (`vault::note_shares`). Shares that all went hybrid with the word
+/// (cloud-recovery.md 8.7) are out, yet nobody who recorded them can
+/// rebuild the key, nor reach the key of the vault under it: the vault is
+/// made anew at once, its escrow under these words is not exposed again,
+/// and new words would be dealt to the same set — the circle of №12 of
+/// the review of 2026-12-12 (row 125 of §11 of internal/pq-plan.md).
+pub async fn shares_reach(boxed: &dyn LockBox, address: &str) -> Result<bool, CloudError> {
+    Ok(shares_withhold(boxed, address).await?.is_some())
+}
+
+/// Whether the status offers new words «for the trusted people» of the key
+/// at `address` (`shares_need_reissue`): an escrow with the secret stood
+/// under it while shares of it went, or came back, classically
+/// ([`exposed_to_shares`], decision D25), or its set went before the
+/// protection ([`WITHHELD_SET_BEFORE_PROTECTION`]). An escrow that carried
+/// the secret alone asks for none (the owner's variant A, 2026-12-12): on
+/// an account with the protection — which such a key is
+/// (`Social::strict`) — someone without a key record is not made a
+/// trusted person (`trustee_needs_update`), so every share of a set leaves
+/// hybrid and goes under these words (cloud-recovery.md 8.7). Words issued
+/// for the trusted people there kept the secret out of their escrow for
+/// nothing and left the vault exposed to shares that never existed (row
+/// 262 of §11 of internal/pq-plan.md).
 pub async fn needs_reissue(boxed: &dyn LockBox, address: &str) -> Result<bool, CloudError> {
-    Ok(carried_at(boxed, address).await?
+    Ok(exposed_to_shares(boxed, address).await?
         || shares_withhold(boxed, address).await? == Some(WITHHELD_SET_BEFORE_PROTECTION))
 }
 
@@ -860,29 +968,7 @@ async fn mark(boxed: &dyn LockBox, address: &str, say: Marked) -> Result<(), Clo
                 mark.worded = say.worded;
             }
         }
-        None => {
-            let classical = say.classical.or((wants && !say.proven).then_some(WITHHELD_SHARES));
-            let open = classical.is_none();
-            marks.push(ShareMark {
-                address: address.to_string(),
-                issued: say.issued,
-                sealed_off: say.sealed_off,
-                carried: say.carried,
-                hybrid: open && say.hybrid,
-                pending: open && say.pending && !say.hybrid,
-                classical: classical.map(str::to_string),
-                answered: {
-                    let mut answered = say.answered.clone();
-                    answered.sort_unstable();
-                    answered.dedup();
-                    answered
-                },
-                k: say.k,
-                worded: say.worded,
-                gone: false,
-                v: MARK_VERSION,
-            })
-        }
+        None => marks.push(fresh_mark(address, say)),
     }
     if marks == before {
         return Ok(());
@@ -909,6 +995,30 @@ async fn mark(boxed: &dyn LockBox, address: &str, say: Marked) -> Result<(), Clo
     boxed.put(KEY_SHARES, &json).await
 }
 
+/// The mark [`mark`] writes for a key at `address` nothing was known of.
+fn fresh_mark(address: &str, say: Marked) -> ShareMark {
+    let wants = say.hybrid || say.pending;
+    let classical = say.classical.or((wants && !say.proven).then_some(WITHHELD_SHARES));
+    let open = classical.is_none();
+    let mut answered = say.answered;
+    answered.sort_unstable();
+    answered.dedup();
+    ShareMark {
+        address: address.to_string(),
+        issued: say.issued,
+        sealed_off: say.sealed_off,
+        carried: say.carried,
+        hybrid: open && say.hybrid,
+        pending: open && say.pending && !say.hybrid,
+        classical: classical.map(str::to_string),
+        answered,
+        k: say.k,
+        worded: say.worded,
+        gone: false,
+        v: MARK_VERSION,
+    }
+}
+
 /// The mark of the key at `address` goes: a reissue rolled back, whose key
 /// is never used again (finding 9 of the re-review).
 pub async fn forget_mark(boxed: &dyn LockBox, address: &str) -> Result<(), CloudError> {
@@ -930,11 +1040,18 @@ pub async fn shares_of(boxed: &dyn LockBox, address: &str) -> Result<Shares, Clo
     if crate::social::load(boxed).await?.is_some() {
         return Ok(Shares::Issued);
     }
-    Ok(match load_marks(boxed).await?.iter().find(|m| m.address == address) {
+    Ok(shares_by(false, load_marks(boxed).await?.iter().find(|m| m.address == address)))
+}
+
+/// [`shares_of`] of what is known: whether a set of trusted people is in
+/// the box, and the mark of the key.
+fn shares_by(set_here: bool, mark: Option<&ShareMark>) -> Shares {
+    match mark {
+        _ if set_here => Shares::Issued,
         Some(mark) if mark.issued => Shares::Issued,
         Some(_) => Shares::Never,
         None => Shares::Unknown,
-    })
+    }
 }
 
 /// The plaintext of an escrow as it is sealed: the fields of version 1
@@ -1584,6 +1701,11 @@ pub struct Sources<'a> {
     /// people before a key is taken for a classical one on its word
     /// ([`configured_elsewhere`]); `None`: nothing is taken on it.
     pub api: Option<&'a dyn crate::api::CloudApi>,
+    /// The notes of the messenger, asked what they hold of the key records
+    /// of the trusted people for what new words would carry
+    /// ([`new_words_withhold`]), as a reissue asks them; `None`: a product
+    /// without them, whose reissue deals no share hybrid.
+    pub notes: Option<&'a dyn PeerNotes>,
 }
 
 fn crypto(e: impl std::fmt::Display) -> CloudError {
@@ -3309,20 +3431,19 @@ struct Announce {
 /// before the count). An object the key does not open is written over
 /// only by a device that cannot lose a secret by it ([`may_heal`]). The
 /// messenger is told what the escrow carries now ([`note`]).
-/// Whether shares of the words at `address` are, or may be, out, told to
-/// the vault: its status reads it for its remedy (eleventh review, 2),
-/// and under such words the key of the vault `vault_id` is within reach
-/// round its passphrase (§14.5, decision Р3).
+/// Whether shares of the words at `address` that may rebuild them are, or
+/// may be, out ([`shares_reach`]), told to the vault: its status reads it
+/// for its remedy (eleventh review, 2), and under such words the key of
+/// the vault `vault_id` is within reach round its passphrase (§14.5,
+/// decision Р3). The storage key is within reach of the shares only under
+/// a key whose shares are not all hybrid (cloud-recovery.md 8.7): whoever
+/// recorded hybrid shares cannot rebuild the key — nor is the remedy held
+/// back by them (№12 of the review of 2026-12-12).
 async fn note_shares(sources: &Sources<'_>, boxed: &dyn LockBox, address: &str, vault_id: Option<&str>) -> Result<(), CloudError> {
-    let out = shares_of(boxed, address).await? != Shares::Never;
+    let out = shares_reach(boxed, address).await?;
     crate::vault::note_shares(sources.db, address, out).await;
-    // The storage key is within reach of the shares only under a key whose
-    // shares are not all hybrid (cloud-recovery.md 8.7): whoever recorded
-    // hybrid shares cannot rebuild the key.
     if let (true, Some(vault_id)) = (out, vault_id) {
-        if shares_withhold(boxed, address).await?.is_some() {
-            crate::vault::note_exposed(sources.db, vault_id, crate::vault::exposed::ESCROW_SHARES).await;
-        }
+        crate::vault::note_exposed(sources.db, vault_id, crate::vault::exposed::ESCROW_SHARES).await;
     }
     Ok(())
 }
@@ -3400,6 +3521,9 @@ async fn write(
     force: bool,
     announce: Option<Announce>,
 ) -> Result<bool, CloudError> {
+    // What new words would carry is known here without the network: the
+    // screen hears it before the look, which may wait on the storage.
+    note(sources, boxed).await;
     let written = write_once(sources, store, boxed, force, announce).await;
     // The look may teach that shares are out (another device with the
     // same words issued them), and an announce marks them: told again
@@ -3412,6 +3536,11 @@ async fn write(
             }
         }
     }
+    // And again whatever the write came to: a write refused told it
+    // nothing before, and the screen offered new words that would carry
+    // no secret either (rows 276, 277 of §11 of internal/pq-plan.md). The
+    // same word again tells the screen nothing.
+    note(sources, boxed).await;
     written
 }
 
@@ -3700,7 +3829,9 @@ async fn write_look(
             if !write_vanished(store, boxed, &rk, &plain, state).await? {
                 // The words of this device were replaced on another one:
                 // no escrow of them stands, so no share of them leaves,
-                // and nothing is told of an escrow that is not there.
+                // and nothing is told of an escrow that is not there —
+                // the messenger forgets what it was told of it ([`note`]).
+                note(sources, boxed).await;
                 if announce.is_some() {
                     return Err(CloudError::new(
                         words::ISSUED_ELSEWHERE,
@@ -3766,15 +3897,81 @@ async fn mark_of(sources: &Sources<'_>, plain: &Plain) -> Option<String> {
 
 /// Tells the messenger what the escrow of this device carries of the
 /// post-quantum secret, as the state of the last write has it: for the
-/// screen that warns before a logout. Best effort; nothing without the
-/// seam or before a write.
+/// screen that warns before a logout, and the card of this device. Best
+/// effort; nothing without the seam or before a write.
+///
+/// Words of this device replaced on another device
+/// ([`EscrowState::replaced_at`]): the state is of an escrow that no
+/// longer stands, and the words in force are another device's — the
+/// messenger is told that nothing is known here of them
+/// ([`PqAccount::escrow_replaced`]), never the generation of the words
+/// before. Else a computer that wrote the words of 5.2 without the secret
+/// went on saying «the words do not carry it» over the words with the
+/// secret the phone issued since, and its screen asked for new words that
+/// would replace those (№3 of the review of 2026-12-12, the review of the
+/// seams). A look that finds the escrow of this device standing again
+/// takes the mark back, and the next note tells the generation again.
+///
+/// The word of why ([`told_withheld`]) is, on a device that holds the
+/// secret, the one a write of now and new words issued now would go by,
+/// not the one of the last write: told on every look and every write,
+/// refused or not, before the first write since the protection.
 pub async fn note(sources: &Sources<'_>, boxed: &dyn LockBox) {
     let (Some(pq), Ok(Some(state))) = (sources.pq, load_state(boxed).await) else {
         return;
     };
-    if let Err(e) = pq.escrow_noted(state.pq_generation, state.pq_withheld.as_deref()).await {
+    let told = match state.replaced_at {
+        Some(_) => pq.escrow_replaced().await,
+        None => {
+            let withheld = match told_withheld(sources, boxed, &state).await {
+                Ok(word) => word,
+                Err(e) => {
+                    eprintln!("cloud: what new words would carry is not known: {e}");
+                    state.pq_withheld.clone()
+                }
+            };
+            pq.escrow_noted(state.pq_generation, withheld.as_deref()).await
+        }
+    };
+    if let Err(e) = told {
         eprintln!("cloud: the messenger was not told what the escrow carries: {e}");
     }
+}
+
+/// The word of why [`note`] tells beside the generation. A device that
+/// holds no secret of its own: the word of the last write, as before. A
+/// holder: why the escrow under the words in force leaves the secret out
+/// ([`shares_withhold`], as a write of now and `cloud_recovery_status`
+/// decide — the state of a write from before the protection has none,
+/// rows 276, 277 of §11 of internal/pq-plan.md), and then what new words
+/// would do ([`new_words_withhold`]): [`WITHHELD_SHARES`] when they would
+/// leave it out for the shares too, so the screen offers the key backup
+/// and never words that carry nothing; no word where they would carry it
+/// though the words in force do not for their shares (trusted people
+/// turned off, step 1 of the four steps; words «for the trusted people»
+/// whose set never came), so the screen offers new words; the word in
+/// force otherwise. Nothing where the words in force carry it.
+async fn told_withheld(
+    sources: &Sources<'_>,
+    boxed: &dyn LockBox,
+    state: &EscrowState,
+) -> Result<Option<String>, CloudError> {
+    let held = held_of(sources).await?;
+    if !matches!(held, PqHeld::Secret(_)) {
+        return Ok(state.pq_withheld.clone());
+    }
+    let address = match load_rk(boxed).await? {
+        Some(rk) => address_of(&rk)?,
+        None => state.address.clone(),
+    };
+    let Some(in_force) = shares_withhold(boxed, &address).await? else {
+        return Ok(None);
+    };
+    Ok(match new_words_withhold(&held, sources.notes, boxed).await? {
+        Some(WITHHELD_SHARES) => Some(WITHHELD_SHARES.to_string()),
+        _ if in_force == WITHHELD_SHARES => None,
+        _ => Some(in_force.to_string()),
+    })
 }
 
 /// The daily check of §4: what this device would write is gathered first
@@ -4266,6 +4463,10 @@ pub(crate) mod testing {
         Arc::new(crate::restore::MemorySigner::new(Zeroizing::new(nsec)).expect("key"))
     }
 
+    /// A note of the escrow the module told the messenger: generation,
+    /// withheld ([`PqAccount::escrow_noted`]).
+    pub type Note = (u32, Option<String>);
+
     /// The messenger's seam of the post-quantum secret, in memory: what
     /// the device holds, whether it is to be confirmed, what it was told
     /// of the escrow, and the secrets it was handed.
@@ -4280,6 +4481,10 @@ pub(crate) mod testing {
         pub refuse: Mutex<Option<String>>,
         /// What the module told of its escrow: generation, withheld.
         pub noted: Mutex<Vec<(u32, Option<String>)>>,
+        /// Everything the module told of its escrow, in order: a note, or
+        /// `None` for «the words of this device were replaced elsewhere»
+        /// ([`PqAccount::escrow_replaced`]).
+        pub told: Mutex<Vec<Option<Note>>>,
         /// Asked through `look`.
         pub looked: Mutex<u32>,
         /// No relay answers the question of `fresh`.
@@ -4314,6 +4519,12 @@ pub(crate) mod testing {
         }
         pub fn last_note(&self) -> Option<(u32, Option<String>)> {
             self.noted.lock().expect("noted").last().cloned()
+        }
+        /// What the messenger keeps of the escrow now, as the real one
+        /// does: the last note, or none once the module said the words of
+        /// this device were replaced elsewhere.
+        pub fn kept_note(&self) -> Option<Note> {
+            self.told.lock().expect("told").last().cloned().flatten()
         }
     }
 
@@ -4369,6 +4580,11 @@ pub(crate) mod testing {
         }
         fn escrow_noted<'a>(&'a self, generation: u32, withheld: Option<&'a str>) -> SeamFuture<'a, ()> {
             self.noted.lock().expect("noted").push((generation, withheld.map(str::to_string)));
+            self.told.lock().expect("told").push(Some((generation, withheld.map(str::to_string))));
+            Box::pin(async { Ok(()) })
+        }
+        fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+            self.told.lock().expect("told").push(None);
             Box::pin(async { Ok(()) })
         }
         fn settled(&self) -> SeamFuture<'_, bool> {

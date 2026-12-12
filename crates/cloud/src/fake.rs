@@ -16,7 +16,7 @@
 // A refusal of the fake is the answer itself, returned as it is.
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -158,6 +158,10 @@ struct Server {
     layout: u32,
     /// `state` of `GET /vault/v1/usage`; none: `free`.
     usage_state: Option<String>,
+    /// The ids of the events of NIP-98 taken, when the test asks the fake
+    /// to spend each event once as vstore and vcloud do
+    /// ([`Fake::spend_events_once`]); none: an event is taken again.
+    used_events: Mutex<Option<HashSet<String>>>,
 }
 
 /// [`Server::escrow_told`].
@@ -318,6 +322,13 @@ fn signer_of(
         };
         if hex(&id) != event.id || !verified {
             return Err(refuse(401, "auth_invalid", json!({})));
+        }
+    }
+    // vstore and vcloud remember the id of every event they took and
+    // refuse it again (`auth_replay`, vstore's `Nip98::use_once`).
+    if let Some(used) = server.used_events.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        if !used.insert(event.id.clone()) {
+            return Err(refuse(401, "auth_replay", json!({})));
         }
     }
     Ok(event)
@@ -1295,6 +1306,12 @@ impl Fake {
         self.with(|s| s.objects_fail = status);
     }
 
+    /// From now on every event of NIP-98 is taken once, as vstore and
+    /// vcloud take it: the same event again is `401 auth_replay`.
+    pub fn spend_events_once(&self) {
+        self.with(|s| *s.used_events.lock().unwrap_or_else(|p| p.into_inner()) = Some(HashSet::new()));
+    }
+
     /// `storage[]` with the fake as its one host, and the messenger's way
     /// to it: what an `HttpEscrowStore` sends its escrows by.
     pub fn vault_hosts(&self) -> Arc<dyn VaultHosts> {
@@ -1775,6 +1792,11 @@ impl MemoryBox {
     pub fn snapshot(&self) -> Self {
         let values = self.values.lock().unwrap_or_else(|p| p.into_inner()).clone();
         Self { values: Mutex::new(values), closed: AtomicBool::new(false) }
+    }
+
+    /// What is kept now, by key: to see that a refusal wrote nothing.
+    pub fn kept(&self) -> BTreeMap<String, Vec<u8>> {
+        self.values.lock().unwrap_or_else(|p| p.into_inner()).clone().into_iter().collect()
     }
 
     /// Everything kept goes, as a device that lost its data.

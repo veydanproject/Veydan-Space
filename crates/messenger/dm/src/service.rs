@@ -203,7 +203,7 @@ impl DmService {
     // `crate::wrap` do the rest. A copy whose receiver has a key is
     // hybrid; no argument makes it a NIP-44 one.
 
-    fn pq_directory(&self) -> Arc<dyn PqDirectory> {
+    pub(crate) fn pq_directory(&self) -> Arc<dyn PqDirectory> {
         self.pq.read().unwrap().clone()
     }
 
@@ -267,7 +267,7 @@ impl DmService {
     /// The wraps of `events` are sealed to `key`, the key of my account:
     /// when this device will not open them itself they are named as its
     /// own among the wraps that wait (`PqDirectory::waits_for_own`).
-    async fn own_sealed(&self, key: Option<&messenger_giftwrap::KemPublicKey>, events: &[&messenger_core::outbound::WireEvent]) -> Result<()> {
+    pub(crate) async fn own_sealed(&self, key: Option<&messenger_giftwrap::KemPublicKey>, events: &[&messenger_core::outbound::WireEvent]) -> Result<()> {
         let Some(key) = key else { return Ok(()) };
         if events.is_empty() || !self.pq_directory().waits_for_own(key) {
             return Ok(());
@@ -4325,6 +4325,33 @@ mod tests {
         assert_eq!(bob.dm.message(&got.id).await.unwrap().unwrap().media.unwrap()["local_path"], "/cache/cat.png");
     }
 
+    /// The mark of a file no server holds is this device's: it comes and
+    /// goes once, and a file found here takes it away with its path.
+    #[tokio::test]
+    async fn the_mark_of_a_file_gone_comes_and_goes() {
+        let (alice, bob) = mutual().await;
+        let ph = alice.dm.media_placeholder(&alice.keys, &bob.pk(), media_fields("cat.png"), None, messenger_core::TextFormat::Plain).await.unwrap();
+        let envelope = Envelope::new("media").with("kind", "image").with("name", "cat.png").with("key", "k");
+        let p = alice.dm.media_finish(&alice.keys, &ph.id, envelope, media_fields("cat.png")).await.unwrap();
+        bob.receive(&peer_event(&p)).await;
+        let chat = bob.dm.open_chat(&alice.pk()).await.unwrap();
+        let id = bob.dm.messages(&chat.id, None, 50).await.unwrap().pop().unwrap().id;
+        let media = async || bob.dm.message(&id).await.unwrap().unwrap().media.unwrap();
+
+        assert!(!crate::media::is_gone(&media().await));
+        assert!(bob.dm.media_set_gone(&id, true).await.unwrap());
+        assert!(!bob.dm.media_set_gone(&id, true).await.unwrap(), "marked already");
+        assert!(crate::media::is_gone(&media().await));
+        assert_eq!(media().await["key"], "k", "the rest stays");
+
+        bob.dm.media_set_local_path(&id, "/cache/cat.png").await.unwrap();
+        let here = media().await;
+        assert_eq!(here["local_path"], "/cache/cat.png");
+        assert!(here.get("gone").is_none(), "a file here is not gone");
+        assert!(!bob.dm.media_set_gone(&id, false).await.unwrap(), "no mark to take away");
+        assert!(!bob.dm.media_set_gone("nope", true).await.unwrap(), "no such message");
+    }
+
     #[tokio::test]
     async fn a_local_path_in_a_peers_envelope_is_dropped() {
         let (alice, bob) = mutual().await;
@@ -4337,7 +4364,9 @@ mod tests {
             .with("key", "k")
             .with("local_path", "/home/bob/.ssh/id_ed25519")
             .with("transfer_id", "t1")
-            .with("original", true);
+            .with("original", true)
+            // Would keep Bob's app from fetching the file by itself.
+            .with("gone", true);
         let p = alice.dm.media_finish(&alice.keys, &ph.id, envelope, media_fields("cat.png")).await.unwrap();
         bob.receive(&peer_event(&p)).await;
         let chat = bob.dm.open_chat(&alice.pk()).await.unwrap();

@@ -53,12 +53,17 @@
 //!   and not yet opened on this device stays closed for good.
 //! - **Known copies** ([`MessengerRuntime::pq_status`]): whether this
 //!   device holds the secret, and which generation the last key backup
-//!   issued here and the last escrow of the twelve words written here
+//!   kept from here and the last escrow of the twelve words written here
 //!   carried. Only what this device did itself: a backup made elsewhere
-//!   is not known here. The screen reads it before a logout and before a
-//!   reset of the lock, both of which take the secret off this device
-//!   with the key (`IdentityService::delete`). The page is told when
-//!   they change ([`UI_EVENT_PQ_COPIES`]).
+//!   is not known here. A key backup counts on the word of the person
+//!   alone ([`MessengerRuntime::pq_backup_kept`], the tick «I have saved
+//!   it»), or when the secret was taken from one; one only made is no
+//!   copy. Copies of a secret the account does not stand for (a device to
+//!   be confirmed that keeps its own) carry nothing of the account's. The
+//!   screen reads it before a logout and before a reset of the lock, both
+//!   of which take the secret off this device with the key
+//!   (`IdentityService::delete`). The page is told when they change
+//!   ([`UI_EVENT_PQ_COPIES`]).
 //! - **Where the secret came from** ([`PqOrigin`], `PqStatus::origin`):
 //!   made here, or brought by a device link, the twelve words or a key
 //!   backup. Kept beside the store of this device, never on the wire. A
@@ -82,9 +87,12 @@ use messenger_core::traits::UiEvent;
 use messenger_identity::PqIdentity;
 
 /// What this device knows of the copies of the secret changed — a key
-/// backup was issued or taken here, or the module that writes the escrow
-/// of the twelve words told what it carries now: `{"backup_generation",
-/// "escrow_generation"}`, as [`PqStatus`] names them. The page reads the
+/// backup made here was said to be kept or one was taken here, the module
+/// that writes the escrow of the twelve words told what it carries now or
+/// that the words of this device were replaced elsewhere
+/// ([`MessengerRuntime::pq_escrow_replaced`]: `escrow_generation` null), or
+/// the copies were forgotten: `{"backup_generation", "escrow_generation",
+/// "copies_forgotten"}`, as [`PqStatus`] names them. The page reads the
 /// status again.
 pub const UI_EVENT_PQ_COPIES: &str = "pq.copies";
 
@@ -236,8 +244,15 @@ pub mod code {
     /// code would vouch for their key. Confirm the device first. Nothing
     /// was written.
     pub const DEVICE_NOT_READY: &str = "pq_device_not_ready";
+    /// The person says a key backup is kept that no longer carries what
+    /// this device would put in one now: the secret it holds changed since
+    /// the backup was made (made anew, replaced by another under the same
+    /// generation, or this device is to be confirmed now), or it holds one
+    /// now that the backup lacks ([`super::MessengerRuntime::pq_backup_kept`]).
+    /// Nothing was noted: a new backup is made.
+    pub const BACKUP_STALE: &str = "pq_backup_stale";
 
-    pub const ALL: [&str; 16] = [
+    pub const ALL: [&str; 17] = [
         NEEDS_CONFIRM,
         RELAYS_UNREACHABLE,
         OFF,
@@ -254,6 +269,7 @@ pub mod code {
         CODE_MISMATCH,
         NO_CODE,
         DEVICE_NOT_READY,
+        BACKUP_STALE,
     ];
 }
 
@@ -298,12 +314,25 @@ impl PqResetReason {
 /// none was). Of the account: wiped with it.
 const KEY_RESET_LEAK_GEN: &str = "pq.reset_leak_gen";
 
-/// The generation of the secret the last key backup issued on this device
-/// carried (`0`: issued without one). Of the account: wiped with it.
+/// The generation of the secret the last key backup known here carried
+/// (`0`: one without it): a backup made here that the person said is kept
+/// ([`MessengerRuntime::pq_backup_kept`]), or the one the secret was taken
+/// from. Never set when a backup is only made. Of the account: wiped with
+/// it.
 const KEY_BACKUP_GEN: &str = "pq.backup_gen";
+/// The generation under which the copies noted here were forgotten: this
+/// device took another secret under the generation it held
+/// ([`MessengerRuntime::pq_adopt`]), and the copies were of the one before.
+/// Gone with the next copy noted (a key backup, the escrow). Tells a device
+/// whose marks were forgotten from one that never had any. Of the account:
+/// wiped with it.
+const KEY_COPIES_FORGOTTEN: &str = "pq.copies_forgotten";
 /// The generation of the secret the last escrow of the twelve words
 /// written by this device carried (`0`: written without one). Told by the
-/// module that writes the escrow ([`MessengerRuntime::pq_escrow_noted`]).
+/// module that writes the escrow ([`MessengerRuntime::pq_escrow_noted`]);
+/// gone, with [`KEY_ESCROW_WITHHELD`], when it tells that the words of this
+/// device were replaced on another device
+/// ([`MessengerRuntime::pq_escrow_replaced`]).
 const KEY_ESCROW_GEN: &str = "pq.escrow_gen";
 /// Why that escrow was written without the secret of an account that has
 /// one (a word of the module that writes it); absent when it was not.
@@ -455,26 +484,44 @@ pub struct PqStatus {
     /// without its key.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub enabling_relays: Vec<String>,
-    /// A key backup was issued on this device (or the account came here
-    /// from one), and the generation of the secret it carried (`0`: a
-    /// backup without a secret). `None`: none known here.
+    /// A key backup made on this device that the person said is kept (or
+    /// the one the secret came here from), and the generation of the
+    /// secret it carried (`0`: a backup without a secret). `None`: none
+    /// known here. A backup that is only made counts for nothing until the
+    /// person says so ([`MessengerRuntime::pq_backup_kept`]).
     pub backup_generation: Option<u32>,
     /// The account has a secret that no key backup known to this device
     /// carries: the backup the person keeps restores the key and not the
-    /// secret, and a device restored from it has to be confirmed.
+    /// secret, and a device restored from it has to be confirmed. Also
+    /// while this device holds a secret the account does not stand for (it
+    /// is to be confirmed, two devices made one each under one generation):
+    /// what it made copies of is that secret, never the account's.
     pub backup_predates: bool,
     /// The escrow of the twelve words was written by this device (or the
     /// account came here from it), and the generation of the secret it
-    /// carried (`0`: written without one). `None`: none known here.
+    /// carried (`0`: written without one). `None`: none known here — also
+    /// once the words of this device were replaced on another device
+    /// ([`MessengerRuntime::pq_escrow_replaced`]): what decides then is what
+    /// the other devices tell of the escrow they wrote.
     pub escrow_generation: Option<u32>,
     /// That escrow does not carry the secret the account has now: the
-    /// twelve words restore the key and not the secret.
+    /// twelve words restore the key and not the secret. Also while this
+    /// device holds a secret the account does not stand for, as
+    /// [`Self::backup_predates`].
     pub escrow_predates: bool,
+    /// The copies noted here were forgotten: this device took another
+    /// secret under the generation it holds (two devices made one each, and
+    /// the other's stands), the copies were of the one before, and none was
+    /// noted since. A device that never noted a copy says `false`: what is
+    /// missing there is not a copy that was lost.
+    pub copies_forgotten: bool,
     /// Why the escrow is written without the secret although this device
     /// holds it, in a word of the module that writes it (`shares`: trusted
-    /// people hold shares of the key of the twelve words;
+    /// people hold shares of the key of the twelve words, and new words
+    /// issued now would go to them without it as well;
     /// `shares_unknown`: it cannot be told that nobody does). The secret
-    /// then travels by another device or by the key backup only.
+    /// then travels by another device or by the key backup only; under
+    /// every word but `shares` new words would carry it.
     pub escrow_withheld: Option<String>,
     /// What the module that keeps the sync vault last told of it; `None`
     /// before it told anything (a product without the module never does).
@@ -492,6 +539,50 @@ pub struct PqStatus {
     /// `pq.opened_earlier`, which keeps when and from whom the last came):
     /// somebody still seals to a key replaced here. `0`: none.
     pub opened_earlier: u64,
+}
+
+impl PqStatus {
+    /// This device holds a secret the account does not stand for: it is to
+    /// be confirmed while it keeps one of its own (an older generation, or
+    /// another key under the generation of the record that outranks it).
+    /// The copies it made are of that secret.
+    pub fn holds_foreign(&self) -> bool {
+        matches!(self.state, PqState::NeedsConfirm { .. }) && self.holds_secret
+    }
+
+    /// What the card of this device tells the other devices of the key
+    /// backup known here (`veydan_sync_host` `CardCopies`): its generation,
+    /// and `0` — «without the secret of the account» — while this device
+    /// holds a secret the account does not stand for ([`Self::holds_foreign`]):
+    /// a backup of that one is no copy of the account's under the same
+    /// number.
+    pub fn backup_carried(&self) -> Option<u32> {
+        self.backup_generation.map(|g| if self.holds_foreign() { 0 } else { g })
+    }
+
+    /// [`Self::backup_carried`] of the escrow of the twelve words.
+    pub fn escrow_carried(&self) -> Option<u32> {
+        self.escrow_generation.map(|g| if self.holds_foreign() { 0 } else { g })
+    }
+}
+
+/// A key backup just made ([`MessengerRuntime::pq_backup_export`]): the
+/// string, and what names the secret it carries — its generation (`0`:
+/// none) and the mark of its key ([`key_mark`], `None` without a secret).
+/// The copy counts only once the person says it is kept, named by those
+/// two ([`MessengerRuntime::pq_backup_kept`]). No secret is in the names;
+/// the string is under the password and never logged.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct PqBackupMade {
+    pub line: String,
+    pub generation: u32,
+    pub mark: Option<String>,
+}
+
+impl std::fmt::Debug for PqBackupMade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PqBackupMade(generation {})", self.generation)
+    }
 }
 
 /// The sync vault the archive of the chats goes into, as the module that
@@ -1120,7 +1211,7 @@ impl MessengerRuntime {
                 }
                 if rival.is_some() {
                     // The copies noted were of the secret of before.
-                    self.pq_copies_forgotten().await;
+                    self.pq_copies_forgotten(pq.generation).await;
                 }
                 self.pq.own_seen(&me).await;
                 if rival.is_some() {
@@ -1151,14 +1242,19 @@ impl MessengerRuntime {
 
     /// The copies of the secret noted on this device (the escrow of the
     /// twelve words, the key backup) were of another secret than the one
-    /// it holds now under the same generation: the marks go, and the page
-    /// is told. Whoever keeps a copy notes it again once it carries the
-    /// secret of now.
-    async fn pq_copies_forgotten(&self) {
+    /// it holds now under the same generation: the marks go, the status
+    /// says they were forgotten under `generation`
+    /// ([`PqStatus::copies_forgotten`]) until a copy is noted again, and
+    /// the page is told. Whoever keeps a copy notes it again once it
+    /// carries the secret of now.
+    async fn pq_copies_forgotten(&self, generation: u32) {
         for key in [KEY_BACKUP_GEN, KEY_ESCROW_GEN, KEY_ESCROW_WITHHELD] {
             if let Err(e) = settings::delete(&self.store, key).await {
                 eprintln!("messenger pq: the mark of a copy of the secret of before not dropped: {e}");
             }
+        }
+        if let Err(e) = settings::set(&self.store, KEY_COPIES_FORGOTTEN, &generation.to_string()).await {
+            eprintln!("messenger pq: that the copies were forgotten not kept: {e}");
         }
         self.pq_copies_told().await;
     }
@@ -1236,7 +1332,14 @@ impl MessengerRuntime {
         let backup_generation = number(settings::get(&self.store, KEY_BACKUP_GEN).await?);
         let escrow_generation = number(settings::get(&self.store, KEY_ESCROW_GEN).await?);
         let escrow_withheld = settings::get(&self.store, KEY_ESCROW_WITHHELD).await?.filter(|w| !w.is_empty());
+        let forgotten = number(settings::get(&self.store, KEY_COPIES_FORGOTTEN).await?);
         let needed = generation.unwrap_or(0).max(record_generation.unwrap_or(0));
+        // A secret held that the account does not stand for (to be
+        // confirmed, and keeping one of its own): the copies this device
+        // made carry that one, never the account's, whatever their number
+        // (two devices made one each under one generation, №23 of the
+        // review of 2026-12-12).
+        let foreign = matches!(state, PqState::NeedsConfirm { .. }) && generation.is_some();
         let origin = match self.pq.mine().await {
             Ok(Some(mine)) => Some(origin_of(&self.store, &mine).await?.map_or(ORIGIN_UNKNOWN, PqOrigin::word)),
             _ => None,
@@ -1252,10 +1355,13 @@ impl MessengerRuntime {
             enabling: enabling.as_ref().map(|e| e.word),
             enabling_relays: enabling.map(|e| e.relays).unwrap_or_default(),
             backup_generation,
-            backup_predates: needed > backup_generation.unwrap_or(0),
+            backup_predates: foreign || needed > backup_generation.unwrap_or(0),
             escrow_generation,
-            escrow_predates: escrow_generation.is_some_and(|g| needed > g),
+            escrow_predates: escrow_generation.is_some_and(|g| foreign || needed > g),
             escrow_withheld,
+            copies_forgotten: forgotten.is_some_and(|g| Some(g) == generation)
+                && backup_generation.is_none()
+                && escrow_generation.is_none(),
             vault: self.pq_vault().await?,
             own_sync: match state {
                 PqState::Off if self.pq.own_classical(&me).await => "classical",
@@ -1281,26 +1387,62 @@ impl MessengerRuntime {
         let was = (settings::get(&self.store, KEY_ESCROW_GEN).await?, settings::get(&self.store, KEY_ESCROW_WITHHELD).await?);
         settings::set(&self.store, KEY_ESCROW_GEN, &generation.to_string()).await?;
         settings::set(&self.store, KEY_ESCROW_WITHHELD, word).await?;
+        // A copy is noted again: the marks speak for themselves.
+        settings::delete(&self.store, KEY_COPIES_FORGOTTEN).await?;
         if was != (Some(generation.to_string()), Some(word.to_string())) {
             self.pq_copies_told().await;
         }
         Ok(())
     }
 
-    /// The generation the last key backup known here carried is kept, and
-    /// the page told ([`UI_EVENT_PQ_COPIES`]).
-    async fn pq_backup_noted(&self, generation: u32) -> Result<()> {
-        settings::set(&self.store, KEY_BACKUP_GEN, &generation.to_string()).await?;
+    /// The module that writes the escrow of the twelve words learnt that the
+    /// words of this device were replaced on another device: what it noted
+    /// of that escrow ([`Self::pq_escrow_noted`]) is of words no longer in
+    /// force, and nothing is known here of the ones that are. The note goes
+    /// — [`PqStatus::escrow_generation`] and [`PqStatus::escrow_withheld`]
+    /// say none, the card of this device tells the other devices of no
+    /// escrow ([`PqStatus::escrow_carried`]), and the screen takes what the
+    /// other devices tell of the escrow they wrote (`escrow_elsewhere`) —
+    /// in one write, so that a store that fails keeps the note whole.
+    /// [`PqStatus::copies_forgotten`] is not set: no copy of the secret of
+    /// this device was lost, the words are another device's now (№3 of the
+    /// review of 2026-12-12, the review of the seams).
+    ///
+    /// The page is told only when a note went; the same word again (the
+    /// module says it after every look while the words stay replaced)
+    /// tells nothing. A note that comes later — the escrow of this device
+    /// stands again — is kept as any.
+    pub async fn pq_escrow_replaced(&self) -> Result<()> {
+        let was = (settings::get(&self.store, KEY_ESCROW_GEN).await?, settings::get(&self.store, KEY_ESCROW_WITHHELD).await?);
+        if was == (None, None) {
+            return Ok(());
+        }
+        settings::delete_all(&self.store, &[KEY_ESCROW_GEN, KEY_ESCROW_WITHHELD]).await?;
         self.pq_copies_told().await;
         Ok(())
     }
 
-    /// [`UI_EVENT_PQ_COPIES`], with what the status says of the copies now.
+    /// The generation the last key backup known here carried is kept, and
+    /// the page told ([`UI_EVENT_PQ_COPIES`]). Only for a backup the person
+    /// holds: one made here that they said is kept
+    /// ([`Self::pq_backup_kept`]), or the one the secret was just taken
+    /// from — never for a backup only made.
+    async fn pq_backup_noted(&self, generation: u32) -> Result<()> {
+        settings::set(&self.store, KEY_BACKUP_GEN, &generation.to_string()).await?;
+        settings::delete(&self.store, KEY_COPIES_FORGOTTEN).await?;
+        self.pq_copies_told().await;
+        Ok(())
+    }
+
+    /// [`UI_EVENT_PQ_COPIES`], with what the status says of the copies now:
+    /// `{backup_generation, escrow_generation, copies_forgotten}` (the last
+    /// as [`PqStatus::copies_forgotten`] would say it of the marks).
     async fn pq_copies_told(&self) {
         let number = |v: Option<String>| v.and_then(|v| v.parse::<u32>().ok());
-        let backup = settings::get(&self.store, KEY_BACKUP_GEN).await.ok().flatten();
-        let escrow = settings::get(&self.store, KEY_ESCROW_GEN).await.ok().flatten();
-        let payload = serde_json::json!({ "backup_generation": number(backup), "escrow_generation": number(escrow) });
+        let backup = number(settings::get(&self.store, KEY_BACKUP_GEN).await.ok().flatten());
+        let escrow = number(settings::get(&self.store, KEY_ESCROW_GEN).await.ok().flatten());
+        let forgotten = settings::get(&self.store, KEY_COPIES_FORGOTTEN).await.ok().flatten().is_some() && backup.is_none() && escrow.is_none();
+        let payload = serde_json::json!({ "backup_generation": backup, "escrow_generation": escrow, "copies_forgotten": forgotten });
         let _ = self.ui.send(UiEvent { name: UI_EVENT_PQ_COPIES.into(), payload });
     }
 
@@ -1314,26 +1456,62 @@ impl MessengerRuntime {
 
     /// The key backup of the account under `password`: `vbackup1…` with
     /// the secret when this device is its rightful holder, else the
-    /// `ncryptsec1…` an account always got. What it carried is remembered
-    /// ([`PqStatus::backup_generation`]); a device to be confirmed issues
-    /// an `ncryptsec`, and its status goes on saying that the backup
-    /// lacks the secret of the account.
-    pub async fn pq_backup_export(&self, password: &str) -> Result<String> {
+    /// `ncryptsec1…` an account always got; a device to be confirmed
+    /// issues an `ncryptsec`. Nothing is noted (№1 and №2 of the review of
+    /// 2026-12-12): a string made and not kept — the screen left before
+    /// the tick, the app closed — is no copy, and
+    /// [`PqStatus::backup_generation`] moves only on the word of the
+    /// person ([`Self::pq_backup_kept`]), given with the generation and
+    /// the mark this answer names.
+    pub async fn pq_backup_export(&self, password: &str) -> Result<PqBackupMade> {
         let keys = self.identity().load_keys().await?;
         let carried = match self.pq_holding().await? {
             PqHolding::Secret(c) => Some(c),
             PqHolding::None | PqHolding::Unconfirmed { .. } => None,
         };
         let generation = carried.as_ref().map_or(0, |c| c.generation);
+        let mark = carried.as_ref().map(|c| key_mark(&c.secret()));
         let password = password.to_string();
-        let text = tokio::task::spawn_blocking(move || {
+        let line = tokio::task::spawn_blocking(move || {
             let secret = carried.as_ref().map(|c| (c.secret.to_bytes(), c.generation));
             keys::encrypt_backup_with(&keys, secret.as_ref().map(|(s, g)| (&**s, *g)), &password, BACKUP_LOG_N)
         })
         .await
         .map_err(|e| MessengerError::Other(e.to_string()))??;
-        self.pq_backup_noted(generation).await?;
-        Ok(text)
+        Ok(PqBackupMade { line, generation, mark })
+    }
+
+    /// The person says the key backup made here is kept (the tick «I have
+    /// saved it»): `generation` and `mark` as [`Self::pq_backup_export`]
+    /// (or [`Self::identity_create`]) named it. Only then does the copy
+    /// count ([`PqStatus::backup_generation`], the card of this device for
+    /// the other devices, the wrap of the sync vault that waits for a copy),
+    /// and the page is told ([`UI_EVENT_PQ_COPIES`]).
+    ///
+    /// The backup must carry what this device would put in one now: the
+    /// secret it rightfully holds, of that generation and that key — or,
+    /// on a device that holds none it may hand on, no secret at all
+    /// (`generation` 0, noted as «a backup without the secret»). Anything
+    /// else is [`code::BACKUP_STALE`] and nothing is noted: the secret was
+    /// made anew or replaced since the string was made, or this device is
+    /// to be confirmed now, and the string the person keeps is no copy of
+    /// the secret of now. The generation of whatever the device holds at
+    /// the moment of the word is never what is noted.
+    pub async fn pq_backup_kept(&self, generation: u32, mark: Option<&str>) -> Result<()> {
+        let stale = || refusal(code::BACKUP_STALE, "the key backup does not carry the secret this device holds now");
+        match self.pq_holding().await? {
+            PqHolding::Secret(c) => {
+                if generation != c.generation || mark != Some(key_mark(&c.secret()).as_str()) {
+                    return Err(stale());
+                }
+            }
+            PqHolding::None | PqHolding::Unconfirmed { .. } => {
+                if generation != 0 {
+                    return Err(stale());
+                }
+            }
+        }
+        self.pq_backup_noted(generation).await
     }
 
     /// An account from its key backup, either string: the key imported as
@@ -1378,7 +1556,8 @@ impl MessengerRuntime {
                 Ok(adopted) => {
                     if matches!(adopted, PqAdopted::Installed { .. }) {
                         // The string just used is a backup that carries
-                        // it; a mark that is not written only makes the
+                        // it, and the person holds it: they brought it
+                        // here. A mark that is not written only makes the
                         // status ask for a backup again.
                         let _ = self.pq_backup_noted(generation).await;
                     }
@@ -1409,18 +1588,17 @@ impl MessengerRuntime {
     /// first start shows the person to keep. A key made this moment has no
     /// record anywhere, so no relay is asked: the loop of the session
     /// publishes the record as for a secret turned on (D27). The status
-    /// says `origin: created` and a key backup of generation 1 — the
-    /// backup the person is shown is the copy of the secret, and the screen
-    /// of D30 has nothing to ask of this account. No session is started
-    /// here: the caller starts it.
+    /// says `origin: created`, and the backup the person is shown is the
+    /// copy of the secret once they say it is kept: the answer names it
+    /// (`pq_generation`, `pq_mark`) for [`Self::pq_backup_kept`], as a
+    /// backup made later is. Until then no copy is known (№1 of the review
+    /// of 2026-12-12, in place of the mark at creation of row 226 of §11):
+    /// an app closed before the tick knows of none, and neither does any
+    /// other device. No session is started here: the caller starts it.
     pub async fn identity_create(&self, password: &str) -> Result<messenger_identity::CreatedIdentity> {
-        let (created, pq) = self.identity().create_protected(password, BACKUP_LOG_N).await?;
+        let (mut created, pq) = self.identity().create_protected(password, BACKUP_LOG_N).await?;
         self.pq_origin_noted(&pq, Some(PqOrigin::Created)).await;
-        // A mark that is not written only makes the status ask for a
-        // backup again.
-        if let Err(e) = self.pq_backup_noted(pq.generation).await {
-            eprintln!("messenger pq: the backup of a new account not noted: {e}");
-        }
+        created.pq_mark = Some(key_mark_of(pq.secret.kem().public_key()));
         self.pq.own_seen(&created.identity.pubkey).await;
         self.pq.wake();
         Ok(created)
@@ -1453,7 +1631,8 @@ impl MessengerRuntime {
         };
         let pq = self.pq_adopt_from(&secret, generation, PqOrigin::Backup).await?;
         if matches!(pq, PqAdopted::Installed { .. }) {
-            // The string just used is a backup that carries it.
+            // The string just used is a backup that carries it, and the
+            // person holds it: they brought it here.
             self.pq_backup_noted(generation).await?;
         }
         // `pq_adopt` asked the relays already.

@@ -193,6 +193,9 @@ impl PqAccount for FakePq {
     fn escrow_noted<'a>(&'a self, _: u32, _: Option<&'a str>) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn vault_keys(&self) -> SeamFuture<'_, VaultKeys> {
         Box::pin(async move {
             self.keyed.fetch_add(1, Ordering::SeqCst);

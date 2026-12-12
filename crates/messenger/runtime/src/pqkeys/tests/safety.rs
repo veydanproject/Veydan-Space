@@ -85,6 +85,19 @@ fn told(ui: &mut tokio::sync::broadcast::Receiver<UiEvent>, name: &str) -> Vec<s
     out
 }
 
+/// Until the event `name` with `payload` is told to the page.
+async fn until_told(ui: &mut tokio::sync::broadcast::Receiver<UiEvent>, name: &str, payload: &serde_json::Value) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(WAIT_SECS);
+    loop {
+        match tokio::time::timeout_at(deadline, ui.recv()).await {
+            Ok(Ok(ev)) if ev.name == name && &ev.payload == payload => return,
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(e)) => panic!("{e}"),
+            Err(_) => panic!("not within {WAIT_SECS} s: {name} {payload} told"),
+        }
+    }
+}
+
 /// What the person sees on a ready device with both keys here: the code
 /// of the two keys kept, its mark and QR, their key as taken; a check made
 /// on the person's word over the code shown stands while both keys stay —
@@ -144,10 +157,13 @@ async fn a_changed_key_of_the_peer_makes_the_check_lost() {
     key_of(&a, &vera, &fresh_key(), 1).await;
     say_match(&a, &pk(&vera)).await.unwrap();
 
+    let checked = pq_verified::get(a.store(), pk(&vera).as_hex()).await.unwrap().unwrap();
+
     let other = fresh_key();
     key_of(&a, &vera, &other, 2).await;
     let view = a.pq_peer(&pk(&vera)).await.unwrap();
     assert_eq!((view.verified_at, view.verified_lost), (None, true));
+    assert_eq!(view.lost_check_at, Some(checked.at), "the warning knows which changes it tells");
     assert_eq!(view.code, Some(code(&anna, &my_key, &vera, &other).groups()));
     assert_eq!(view.key.as_ref().map(|k| k.generation), Some(2));
     assert_eq!(view.changes.iter().map(|c| (c.from_generation, c.to_generation)).collect::<Vec<_>>(), [(1, 2)]);
@@ -155,6 +171,7 @@ async fn a_changed_key_of_the_peer_makes_the_check_lost() {
     say_match(&a, &pk(&vera)).await.unwrap();
     let view = a.pq_peer(&pk(&vera)).await.unwrap();
     assert!(view.verified_at.is_some() && !view.verified_lost, "the new code checked");
+    assert_eq!(view.lost_check_at, None);
     a.shutdown().await;
 }
 
@@ -218,7 +235,7 @@ async fn a_qr_that_is_not_the_code_and_a_missing_key_are_refused() {
     let (_dir, a) = offline_as(&anna).await;
 
     let view = a.pq_peer(&pk(&vera)).await.unwrap();
-    assert_eq!((view.way, view.key.clone(), view.code.clone(), view.code_mark.clone(), view.qr.clone()), (PqWay::ClassicalNoKey, None, None, None, None));
+    assert_eq!((view.way, view.key.clone(), view.code.clone(), view.code_mark.clone(), view.qr.clone()), (PqWay::Unknown, None, None, None, None));
     assert_eq!((view.verified_at, view.verified_lost), (None, false));
     assert_eq!(word(a.pq_verify(&pk(&vera), None, None).await.unwrap_err()), "pq_device_not_ready");
     let her_key = fresh_key();
@@ -269,7 +286,11 @@ async fn a_device_that_is_not_ready_shows_no_code_and_takes_no_check() {
     assert_eq!(v.pq_peer(&pk(&anna)).await.unwrap().code, Some(attackers.groups()), "vera's device shows the code of the forged key");
     let view = a.pq_peer(&pk(&vera)).await.unwrap();
     assert_eq!((view.code, view.code_mark, view.qr), (None, None, None), "anna's device shows it not");
-    assert_eq!(view.way, PqWay::ClassicalDevice);
+    assert_eq!(view.way, PqWay::Unconfirmed);
+    // Her code was checked when both were ready: the record that came of
+    // anna's account is not the key checked, and anna's device says so,
+    // without a code to vouch for the forged key.
+    assert_eq!((view.verified_at, view.verified_lost), (None, false), "nothing was checked here");
     assert_eq!(word(a.pq_verify(&pk(&vera), None, Some(&attackers.mark())).await.unwrap_err()), "pq_device_not_ready");
     assert_eq!(word(a.pq_verify(&pk(&vera), Some(&attackers.qr()), None).await.unwrap_err()), "pq_device_not_ready");
     assert_eq!(pq_verified::get(a.store(), pk(&vera).as_hex()).await.unwrap(), None, "nothing written");
@@ -432,4 +453,168 @@ async fn both_people_see_the_same_code_and_the_way_is_hybrid() {
     assert!(a.pq_peer(&vera).await.unwrap().verified_at.is_some());
     a.shutdown().await;
     v.shutdown().await;
+}
+
+/// №5 of the review of 2026-12-12. Nothing of the person here and no word
+/// of the relays yet is «not known», never «no key» (the card said «an
+/// older version of Veydan» before any relay answered). The question the
+/// card starts behind it ends in the word «none», told once to the page
+/// (`pq.peer_key`, `key: false`), and the card says «no key» from then on;
+/// the first key of the person is told the same way (`key: true`) and
+/// never as a change of the key, and the card reads it.
+#[tokio::test]
+async fn the_card_says_not_known_until_the_relays_answer_and_hears_the_first_key() {
+    let (anna, vera) = (Keys::generate(), Keys::generate());
+    let (_dir, a, my_key) = ready_as(&anna, [12; 32], 1).await;
+    let me = pk(&anna);
+    let mut ui = a.ui_events();
+
+    let view = a.pq_peer(&pk(&vera)).await.unwrap();
+    assert_eq!((view.way, view.key.clone(), view.code.clone()), (PqWay::Unknown, None, None), "nothing asked yet: not known");
+    until_told(&mut ui, UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": pk(&vera).as_hex(), "key": false })).await;
+    assert_eq!(a.pq_peer(&pk(&vera)).await.unwrap().way, PqWay::ClassicalNoKey, "the relays said she has none");
+
+    // The word again, an hour later: nothing new for the page.
+    a.pq.none.lock().unwrap().clear();
+    a.pq.asked.lock().unwrap().clear();
+    a.pq.ensure(&pk(&vera), None, &me).await.unwrap();
+    assert!(a.pq.none_known(&pk(&vera), None).await.unwrap(), "asked again");
+    assert!(told(&mut ui, UI_EVENT_PQ_PEER_KEY).is_empty(), "only the first word is told");
+    assert_eq!(a.pq_peer(&pk(&vera)).await.unwrap().way, PqWay::ClassicalNoKey, "past its hour too");
+
+    // She updates: her first key.
+    let her_key = fresh_key();
+    let effects = heard(&a, &record(&vera, &content(&her_key, 1), 2_000)).await;
+    let emitted: Vec<&UiEvent> = effects.iter().filter_map(|e| if let Effect::Emit(ev) = e { Some(ev) } else { None }).collect();
+    assert_eq!(emitted.len(), 1, "{emitted:?}");
+    assert_eq!((emitted[0].name.as_str(), &emitted[0].payload), (UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": pk(&vera).as_hex(), "key": true })));
+    let view = a.pq_peer(&pk(&vera)).await.unwrap();
+    assert_eq!(view.way, PqWay::Hybrid);
+    assert_eq!(view.code, Some(code(&anna, &my_key, &vera, &her_key).groups()), "the code is there at once");
+    assert!(view.changes.is_empty(), "no line «ключ сменился»");
+    a.shutdown().await;
+}
+
+/// The card of a person known here only by a chat on a private server
+/// asks the home set nothing: the question would tell it whom I talk to on
+/// the server (the opening of that chat asks the server). Once the person
+/// has a home chat too, the card asks at home as for anybody.
+#[tokio::test]
+async fn the_card_of_a_peer_of_a_private_chat_only_asks_nothing_at_home() {
+    let (anna, vera) = (Keys::generate(), Keys::generate());
+    let (_dir, a, _key) = ready_as(&anna, [13; 32], 1).await;
+    let peer = pk(&vera);
+    let s1 = a
+        .server_put_private(&crate::private::PrivateServerInput { relay_url: "wss://s1.example".into(), name: Some("S1".into()), ..Default::default() })
+        .await
+        .unwrap();
+    a.chat_open(&format!("{}@{s1}", peer.as_hex())).await.unwrap();
+    let asked_at_home = |a: &MessengerRuntime| a.pq.asked.lock().unwrap().contains_key(peer.as_hex());
+
+    a.pq_peer(&peer).await.unwrap();
+    // Someone known at home is asked about there, after her: once that
+    // question is noted, one about her, made before it, would be too.
+    let lena = pk(&Keys::generate());
+    a.chat_open(lena.as_hex()).await.unwrap();
+    a.pq_peer(&lena).await.unwrap();
+    let asked_of = |a: &MessengerRuntime, who: &PubKey| a.pq.asked.lock().unwrap().contains_key(who.as_hex());
+    for _ in 0..40 {
+        if asked_of(&a, &lena) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(asked_of(&a, &lena), "someone known at home is asked about at home");
+    assert!(!asked_at_home(&a), "the home set is not told whom I talk to on the server");
+
+    // A home chat with her as well: the card asks at home.
+    a.chat_open(peer.as_hex()).await.unwrap();
+    for _ in 0..40 {
+        if asked_at_home(&a) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    a.pq.asked.lock().unwrap().clear();
+    a.pq.none.lock().unwrap().clear();
+    a.pq_peer(&peer).await.unwrap();
+    for _ in 0..40 {
+        if asked_at_home(&a) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(asked_at_home(&a), "asked at home once she has a home chat");
+    a.shutdown().await;
+}
+
+/// №5 of the review of 2026-12-12 as it was found, on a relay. Anna's chat
+/// with vera is open while vera is on 5.2.x (no record: the relay answers
+/// the question of the opening with «none», and a message goes under
+/// NIP-44). Vera updates and her record reaches the relay: the subscription
+/// of anna's session brings it, the page is told, and the card, the mark of
+/// the chat and the code read the key at once — no restart.
+#[tokio::test]
+async fn a_person_who_updates_brings_the_mark_and_the_code_without_a_restart() {
+    let relay = messenger_testkit::local_relay().await;
+    let url = relay.url().await.as_str_without_trailing_slash().to_string();
+    let (_ad, a, _anna) = protected_on(&url).await;
+    let vera = Keys::generate();
+    let peer = pk(&vera);
+    friends(&a, &peer).await;
+    let mut ui = a.ui_events();
+
+    a.chat_open(peer.as_hex()).await.unwrap();
+    until_told(&mut ui, UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": peer.as_hex(), "key": false })).await;
+    let sent = a.dm_send_text(peer.as_hex(), "to the old version", None).await.unwrap();
+    assert_eq!(sent.seal.as_deref(), Some("classical"));
+    assert_eq!(a.pq_peer(&peer).await.unwrap().way, PqWay::ClassicalNoKey);
+    assert!(!a.pq_chat_mark(&peer).await.unwrap().shown);
+
+    put(&url, &record(&vera, &content(&fresh_key(), 1), SystemClock.now().secs() as u64)).await;
+    until_told(&mut ui, UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": peer.as_hex(), "key": true })).await;
+    let view = a.pq_peer(&peer).await.unwrap();
+    assert_eq!(view.way, PqWay::Hybrid);
+    assert!(view.code.is_some() && view.qr.is_some(), "the safety code is there");
+    assert!(a.pq_chat_mark(&peer).await.unwrap().shown, "the shield of the chat");
+    assert!(a.pq_key_changes(&peer).await.unwrap().is_empty(), "no line «ключ сменился»");
+    a.shutdown().await;
+}
+
+/// №9 of the review of 2026-12-12. On a device of mine that is to be
+/// confirmed the way says so (`unconfirmed`: what it sends goes under both
+/// seals), no code is shown and none is taken. A check made on my
+/// confirmed device reaches it with the list and stands quietly while the
+/// keys kept are those checked; once the person's key changes after it the
+/// device warns like a ready one (`verified_lost`, with when the check was
+/// made), and still shows no code.
+#[tokio::test]
+async fn a_device_to_be_confirmed_says_so_and_warns_of_a_key_changed_after_a_check() {
+    let (anna, vera) = (Keys::generate(), Keys::generate());
+    let (_d1, computer, anna_key) = ready_as(&anna, [13; 32], 1).await;
+    let (_d2, phone) = offline_as(&anna).await;
+    key_of(&phone, &anna, &anna_key, 1).await;
+    assert!(matches!(phone.pq_state().await.unwrap(), PqState::NeedsConfirm { record_gen: 1 }));
+    let her_key = fresh_key();
+    for rt in [&computer, &phone] {
+        key_of(rt, &vera, &her_key, 1).await;
+    }
+    let view = phone.pq_peer(&pk(&vera)).await.unwrap();
+    assert_eq!(view.way, PqWay::Unconfirmed);
+    assert_eq!((view.code, view.code_mark, view.qr), (None, None, None));
+    assert_eq!((view.verified_at, view.verified_lost, view.lost_check_at), (None, false, None));
+
+    say_match(&computer, &pk(&vera)).await.unwrap();
+    list_goes(&computer, &phone, &anna).await;
+    let checked = pq_verified::get(phone.store(), pk(&vera).as_hex()).await.unwrap().expect("the check came with the list");
+    let view = phone.pq_peer(&pk(&vera)).await.unwrap();
+    assert_eq!((view.verified_at, view.verified_lost, view.lost_check_at), (None, false, None), "the keys are those checked: nothing to warn of, nothing vouched for");
+
+    key_of(&phone, &vera, &fresh_key(), 2).await;
+    let view = phone.pq_peer(&pk(&vera)).await.unwrap();
+    assert_eq!(view.way, PqWay::Unconfirmed);
+    assert_eq!((view.code, view.verified_at, view.verified_lost, view.lost_check_at), (None, None, true, Some(checked.at)));
+    assert_eq!(word(phone.pq_verify(&pk(&vera), None, None).await.unwrap_err()), "pq_device_not_ready");
+    computer.shutdown().await;
+    phone.shutdown().await;
 }

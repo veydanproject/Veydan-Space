@@ -64,7 +64,7 @@
   async function retryAll() {
     error = '';
     retrying = true;
-    try { await messengerApi.media.retryFailed(); }
+    try { await messengerApi.media.retryFailed(chatId); }
     catch (e) { error = mediaErrorText(e, (key) => $t(key)); }
     finally { retrying = false; }
   }

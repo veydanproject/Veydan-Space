@@ -13,7 +13,7 @@
   import { saveAs as saveToPlace } from '$lib/core/ui/saveAs';
   import { mediaTitle } from '../push/wording';
   import Icon from '$lib/core/Icon.svelte';
-  import { isTauriHost, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
+  import { isTauriHost, mediaErrorCode, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
   import { bytes, fileIcon, saveFilters } from '../shared/format';
   import { mediaErrorText } from './errors';
   import { bubblePhase } from './phase';
@@ -64,7 +64,9 @@
   let owned: string | null = null;
 
   /** One word for the whole component. */
-  const phase = $derived(bubblePhase({ out, status: m.status, id: m.id }, !!(local || media?.local_path), live));
+  const phase = $derived(bubblePhase({ out, status: m.status, id: m.id }, !!(local || media?.local_path), live, !!media?.gone));
+  /** The file's storage period ended on the server: a calm mark, a tap tries once more. */
+  const goneText = $derived($t('msg_media_gone'));
   const uploading = $derived(phase === 'uploading' || phase === 'upload_paused' || phase === 'upload_failed');
   const moving = $derived(phase === 'uploading' || phase === 'downloading');
 
@@ -74,7 +76,7 @@
    * elsewhere and nothing fetches it.
    */
   const shown = $derived.by((): MessengerTransferProgress | null => {
-    if (phase === 'here' || phase === 'remote') return null;
+    if (phase === 'here' || phase === 'remote' || phase === 'gone') return null;
     if (live) return live;
     if (!uploading || !media) return null;
     const status: Status = phase === 'upload_paused' ? 'paused' : phase === 'upload_failed' ? 'failed' : 'queued';
@@ -111,6 +113,11 @@
   function press() {
     if (phase === 'here') { if (src && (media?.kind === 'image' || media?.kind === 'video')) view(); else open(); return; }
     if (!shown) download(true);
+  }
+
+  /** The one manual try a gone file gets from a tap. */
+  function tryGone() {
+    if (!busy) download(true);
   }
 
   let circle = $state<HTMLVideoElement | null>(null);
@@ -196,7 +203,10 @@
       const p = await messengerApi.media.download(m.id, manual);
       if (p) { local = p; await loadPreview(); }
       else if (!manual) foreign = await messengerApi.media.foreignServer(m.id).catch(() => false);
-    } catch (e) { if (manual) error = explain(e); }
+    } catch (e) {
+      // A file that is still gone is no failure to show: the mark stays calm.
+      if (manual && mediaErrorCode(e) !== 'err.gone') error = explain(e);
+    }
     finally { busy = false; }
   }
 
@@ -229,7 +239,7 @@
     transferStore.hydrate(m.id).catch(() => {});
     if (media?.local_path) { local = media.local_path; loadPreview(); }
     // Mine from another device is fetched as what others send is.
-    else if (!m.id.startsWith('local:')) download(false);
+    else if (!m.id.startsWith('local:') && !media?.gone) download(false);
     return () => { if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned); };
   });
 </script>
@@ -238,6 +248,15 @@
   <button class="file-mark" onclick={press} oncontextmenu={(e) => e.preventDefault()} aria-label={$t('msg_media_open')} title={$t('msg_media_open')}>
     <Icon name={media?.kind === 'audio' ? 'mic' : media?.kind === 'circle' ? 'video' : media ? fileIcon(media.name, media.mime) : 'file'} size={18} />
   </button>
+{/snippet}
+<!-- DS-STUB: media that is no longer kept on the server — the design system has no pattern for it; a neutral mark (the dark circle of a tile, the file mark of a line) with the words «File no longer available», no red -->
+{#snippet goneMark()}
+  <button class="file-mark gone-mark" onclick={tryGone} oncontextmenu={(e) => e.preventDefault()} disabled={busy} aria-label={goneText} title={goneText}>
+    <Icon name="cloud-off" size={18} />
+  </button>
+{/snippet}
+{#snippet goneLine()}
+  {#if media}<FileLine name={mediaTitle(media.kind, media.name, $t)} title={media.name} sub={goneText} mark={goneMark} />{/if}
 {/snippet}
 {#snippet saveBtn()}
   <button class="act" onclick={saveAs} aria-label={$t('msg_media_save_as')} title={$t('msg_media_save_as')}><Icon name="save" size={18} /></button>
@@ -259,6 +278,7 @@
 {#if media && variant === 'card'}
   <div class="card-file" class:failed={failed || !!error}>
     {#if phase === 'here'}<FileLine name={mediaTitle(media.kind, media.name, $t)} title={media.name} sub={bytes(media.size, localeTag($locale))} mark={openMark} right={isTauriHost ? saveBtn : undefined} />
+    {:else if phase === 'gone'}{@render goneLine()}
     {:else}{@render status('line')}{@render foreignNote()}{/if}
     {#if error}<span class="card-fail" title={error}><Icon name="alert-triangle" size={11} />{error}</span>{/if}
   </div>
@@ -277,7 +297,9 @@
       {#if media.kind === 'video' || !thumbSrc}<span class="placeholder-name">{mediaTitle(media.kind, media.name, $t)}</span>{/if}
     {/if}
 
-    {#if phase === 'here' || !shown}
+    {#if phase === 'gone'}
+      <button class="hit" onclick={tryGone} oncontextmenu={(e) => e.preventDefault()} disabled={busy} aria-label={goneText} title={goneText}></button>
+    {:else if phase === 'here' || !shown}
       <button class="hit" onclick={press} oncontextmenu={(e) => e.preventDefault()}
         aria-label={phase === 'here' ? $t('msg_media_open') : $t('msg_media_download')} title={media.name}></button>
     {/if}
@@ -286,6 +308,9 @@
       <span class="center" aria-hidden="true"><Icon name="play" size={20} /></span>
     {:else if phase === 'here' && !src}
       <span class="center" aria-hidden="true"><Icon name={media.kind === 'video' ? 'video' : 'image'} size={18} /></span>
+    {:else if phase === 'gone'}
+      <!-- DS-STUB: media no longer kept on the server — the centre mark of a tile with the cloud-off icon, as the play mark of a video; no red, no ring -->
+      <span class="center gone" aria-hidden="true"><Icon name="cloud-off" size={18} /></span>
     {:else if phase !== 'here'}
       {@render status('compact', true)}
     {/if}
@@ -296,8 +321,12 @@
   <div class="media kind-{media.kind}" class:out>
     {#if media.kind === "voice"}
       <div class="voice-row" class:with-status={!!shown}>
+        {#if phase === 'gone'}
+          <span class="gone-voice">{@render goneMark()}<span class="gone-text">{goneText}</span></span>
+        {:else}
         <VoicePlayer id={m.id} {src} durationMs={media.duration_ms ?? 0} waveform={media.waveform ?? []} {out} busy={busy || moving}
           onneed={() => download(true)} />
+        {/if}
         {#if shown}{@render status('compact')}{/if}
       </div>
     {:else if circleShown}
@@ -324,6 +353,7 @@
 
     {#if media.kind !== "voice" && !circleShown}
     {#if phase === 'here'}<FileLine name={mediaTitle(media.kind, media.name, $t)} title={media.name} sub={bytes(media.size, localeTag($locale))} mark={openMark} right={isTauriHost ? saveBtn : undefined} />
+    {:else if phase === 'gone'}{@render goneLine()}
     {:else}{@render status('line')}{@render foreignNote()}{/if}
     {/if}
 
@@ -348,6 +378,11 @@
     background: var(--accent-bg); color: var(--accent-text-2);
   }
   .file-mark:hover { color: var(--text); }
+  /* A file that is gone: a muted mark, not the accent one; nothing to wait for. */
+  .gone-mark { background: var(--surface-3); color: var(--text-3); }
+  .gone-mark:disabled { cursor: default; }
+  .gone-voice { display: inline-flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+  .gone-text { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
   /* A place in an album. Nothing here is text to select: it is a picture or the promise of one. */
   .tile {
     position: relative; width: 100%; height: 100%; overflow: hidden; background-color: hsl(var(--h) 38% 72%);
@@ -374,6 +409,7 @@
     position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%;
     display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.45); color: #fff; pointer-events: none;
   }
+  .hit:disabled { cursor: default; }
   .bad {
     position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%; display: flex; align-items: center;
     justify-content: center; background: var(--danger-bg); color: var(--danger-text); pointer-events: none;

@@ -12,6 +12,7 @@
   import type { MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
   import ChatWindow from './ChatWindow.svelte';
   import PeerInfo from './PeerInfo.svelte';
+  import PqChatNote from '../pq/PqChatNote.svelte';
   import KeyChangedBanner from '../pq/KeyChangedBanner.svelte';
   import CallButton from '../calls/CallButton.svelte';
   import WithInfo from '../shared/WithInfo.svelte';
@@ -53,6 +54,7 @@
 {/snippet}
 
 {#snippet banner()}
+  <PqChatNote />
   {#if chat.peer_pubkey && !chat.bot}<KeyChangedBanner peer={chat.peer_pubkey} name={chat.title} />{/if}
 {/snippet}
 

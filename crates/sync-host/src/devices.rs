@@ -639,11 +639,39 @@ pub async fn refresh(
         .map_err(AppError::other)?;
     let json = serde_json::to_string(&survey.devices).map_err(AppError::other)?;
     let words_before = words_shared_elsewhere(db, now).await;
+    let escrows_before = escrows_elsewhere(db).await;
     settings::set(db, "sync_devices", &json).await?;
     if words_shared_elsewhere(db, now).await != words_before {
         words_told().notify_one();
     }
+    if escrows_elsewhere(db).await != escrows_before {
+        escrow_told().notify_one();
+    }
     Ok(survey.devices)
+}
+
+/// What each other device says, in its card, of the escrow of the twelve
+/// words it wrote (`copies.escrow`), by its id: what [`escrow_told`] is
+/// woken by when it changes.
+async fn escrows_elsewhere(db: &sqlx::SqlitePool) -> Vec<(String, u32)> {
+    let devices: Vec<StorageDevice> = settings::get_json(db, "sync_devices").await.unwrap_or_default();
+    devices
+        .iter()
+        .filter(|d| !d.own && !d.carried)
+        .filter_map(|d| Some((d.id.clone(), d.copies?.escrow?)))
+        .collect()
+}
+
+/// Woken when what a card of another device says of the escrow of the
+/// twelve words it wrote changed ([`escrows_elsewhere`]): another device
+/// may have issued new words, whose confirmation deletes the escrow of the
+/// words before. The module of the escrow asks then whether the escrow of
+/// this device still stands, so that a device whose words were replaced
+/// learns it within the cycle that brought the card, not at its daily
+/// look (№3 of the review of 2026-12-12, the review of the seams).
+pub fn escrow_told() -> &'static tokio::sync::Notify {
+    static TOLD: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    TOLD.get_or_init(tokio::sync::Notify::new)
 }
 
 /// Woken when what the cards of the other devices say of the shares of
@@ -1204,6 +1232,24 @@ mod tests {
         assert_eq!(list["phone"].copies, Some(CardCopies { backup: Some(1), escrow: Some(0) }));
         assert_eq!(list["old-build"].copies, None);
         assert_eq!(list[me.id()].copies, None, "the own row tells by the messenger itself");
+        assert_eq!(account_copies(db).await, CardCopies { backup: Some(1), escrow: Some(1) });
+        // The module of the escrow is woken when what a card says of the
+        // escrow it wrote changed, and not by a cycle that changed nothing
+        // (№3 of the review of 2026-12-12). Polled once: a word told waits
+        // as a permit.
+        let told = || {
+            let mut notified = std::pin::pin!(escrow_told().notified());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            std::future::Future::poll(notified.as_mut(), &mut cx).is_ready()
+        };
+        assert!(told(), "the escrows of the phone and the laptop are told");
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        assert!(!told(), "nothing new, nothing told");
+        // The phone issued new words with the secret: its card says so,
+        // though the greatest of all stays the laptop's.
+        other(folder.path(), "phone").write_device_card(&with(Some(1), Some(1))).await.unwrap();
+        assert_eq!(me.housekeeping().await, Vec::<String>::new());
+        assert!(told(), "the phone's escrow changed");
         assert_eq!(account_copies(db).await, CardCopies { backup: Some(1), escrow: Some(1) });
 
         // A device alone in its vault: nothing known of the others.

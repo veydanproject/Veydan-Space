@@ -329,45 +329,10 @@ impl UploadMeta {
     }
 }
 
-/// The longest a file stored once goes again as its chunks (`reused`).
-pub const REUSE_SECS: i64 = 7 * 24 * 3600;
-
-/// How long a file stored once goes again as its chunks (`reused`), by
-/// the retention of the account that put it up (mine), days: a host keeps
-/// a file that long since it was last downloaded through that host, so a
-/// file is there at least that long from its upload, and a new message of
-/// it, sent within half of it, keeps half of it at least. A week at most;
-/// a week too when the retention is not known (`None`) or has no limit
-/// (`Some(0)`).
-pub fn reuse_secs(retention_days: Option<u64>) -> i64 {
-    match retention_days {
-        None | Some(0) => REUSE_SECS,
-        Some(days) => (i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(24 * 3600) / 2).min(REUSE_SECS),
-    }
-}
-
-/// The shortest retention an account may choose, days (the first step the
-/// Cloud offers). A file this device fetched lives by the retention of
-/// whoever put it up, which it does not know: it is sent again by its
-/// chunks only within `reuse_secs` of this, a day and a half.
-pub const SHORTEST_RETENTION_DAYS: u64 = 3;
-
-/// The hex SHA-256 of the file at `path`, read a piece at a time.
-fn file_sha256(path: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Some(hex::encode(h.finalize()))
-}
+// How long a file stored once goes again as its chunks (`reused`): one
+// rule with the chats and the groups of the messenger.
+pub use messenger_media::reuse::{reuse_secs, REUSE_SECS, SHORTEST_RETENTION_DAYS};
+use messenger_media::reuse::file_sha256;
 
 /// The name of the file at `path`.
 fn file_name(path: &Path) -> String {
@@ -1615,18 +1580,8 @@ mod reuse_tests {
 
     const DAY: i64 = 24 * 3600;
 
-    /// A file stored once is sent again by its chunks within half of my
-    /// retention, a week at most.
-    #[test]
-    fn the_window_of_reuse_follows_my_retention() {
-        assert_eq!(reuse_secs(Some(3)), 3 * DAY / 2, "a day and a half");
-        assert_eq!(reuse_secs(Some(7)), 7 * DAY / 2);
-        assert_eq!(reuse_secs(Some(14)), 7 * DAY, "the free one");
-        assert_eq!(reuse_secs(Some(365)), 7 * DAY);
-        assert_eq!(reuse_secs(Some(u64::MAX)), 7 * DAY);
-        assert_eq!(reuse_secs(None), 7 * DAY, "not known");
-        assert_eq!(reuse_secs(Some(0)), 7 * DAY, "no limit");
-    }
+    // The window itself is tested where it lives
+    // (`messenger_media::reuse`, `the_window_of_reuse_follows_my_retention`).
 
     /// With a retention of 3 days a file stored a day ago goes again as
     /// its chunks, one stored two days ago goes up anew; the free retention,

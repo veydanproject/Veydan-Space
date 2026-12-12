@@ -38,6 +38,31 @@ pub async fn delete(store: &Store, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes every key of `keys` in one transaction: all go, or, when the
+/// store fails, none.
+pub async fn delete_all(store: &Store, keys: &[&str]) -> Result<()> {
+    let mut tx = store.pool().begin().await.map_err(storage)?;
+    for key in keys {
+        sqlx::query("DELETE FROM msg_settings WHERE key = ?")
+            .bind(*key)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+    }
+    tx.commit().await.map_err(storage)
+}
+
+/// Whether a key is kept that is `prefix` or begins with it.
+pub async fn any_under(store: &Store, prefix: &str) -> Result<bool> {
+    sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM msg_settings WHERE substr(key, 1, length(?)) = ?)")
+        .bind(prefix)
+        .bind(prefix)
+        .fetch_one(store.pool())
+        .await
+        .map(|n| n != 0)
+        .map_err(storage)
+}
+
 pub async fn get_bool(store: &Store, key: &str, default: bool) -> Result<bool> {
     Ok(match get(store, key).await?.as_deref() {
         Some("1") | Some("true") => true,
@@ -68,5 +93,21 @@ mod tests {
         assert!(get_bool(&store, "missing", true).await.unwrap());
         delete(&store, "a.b").await.unwrap();
         assert_eq!(get(&store, "a.b").await.unwrap(), None);
+        set(&store, "a.c", "1").await.unwrap();
+        delete_all(&store, &["a.c", "a.flag", "a.none"]).await.unwrap();
+        assert_eq!((get(&store, "a.c").await.unwrap(), get(&store, "a.flag").await.unwrap()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn any_under_finds_the_key_and_those_that_begin_with_it() {
+        let store = Store::open_in_memory().await.unwrap();
+        assert!(!any_under(&store, "pq.none.ab").await.unwrap());
+        set(&store, "pq.none.abc", "1").await.unwrap();
+        assert!(!any_under(&store, "pq.none.abd").await.unwrap(), "another key");
+        assert!(!any_under(&store, "pq.none.abcd").await.unwrap(), "longer than the key kept");
+        assert!(any_under(&store, "pq.none.abc").await.unwrap());
+        set(&store, "pq.none.ef@server", "1").await.unwrap();
+        assert!(any_under(&store, "pq.none.ef").await.unwrap(), "of a server");
+        assert!(!any_under(&store, "pq.none.e%").await.unwrap(), "no pattern: the prefix as it is");
     }
 }

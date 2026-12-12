@@ -163,3 +163,33 @@ describe('retry all', () => {
     expect(of({ status: 'running' })).toBe(false);
   });
 });
+
+describe('a file gone from the server', () => {
+  const gone = state({ status: 'gone', direction: 'down', stage: 'downloading', failure_reason: 'err.gone' });
+
+  it('is an end: no bar, no actions, no retry', () => {
+    expect(transferActions(gone)).toEqual([]);
+    expect(label.retriable(gone)).toBe(false);
+    expect(shortLine(gone, 0, ru)).toBe('');
+    expect(label.finished(gone)).toBe(true);
+    expect(label.finished(state({ status: 'failed' }))).toBe(false);
+  });
+
+  it('says the file is no longer available', () => {
+    expect(transferLines(gone, ru).line1).toBe('Файл больше недоступен');
+    expect(label.oneLine(gone, transferLines(gone, ru), ru)).toBe('Файл больше недоступен');
+  });
+
+  it('is never counted, as a done or a cancelled one is not', () => {
+    const list = [
+      state({ status: 'running', direction: 'down' }),
+      state({ status: 'failed', direction: 'down' }),
+      state({ status: 'waiting_retry', direction: 'up' }),
+      gone,
+      state({ status: 'done' }),
+      state({ status: 'cancelled' }),
+    ];
+    expect(label.countTransfers(list)).toEqual({ up: 1, down: 1, failed: 1, retriable: 2 });
+    expect(label.countTransfers([gone])).toEqual({ up: 0, down: 0, failed: 0, retriable: 0 });
+  });
+});

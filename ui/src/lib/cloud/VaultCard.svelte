@@ -7,7 +7,10 @@
   whether it is closed, why it does not open, the warning of a vault still under the old passphrase with the
   offer to make it anew (the mark «protected» of a chat speaks of messages only: owner, 2026-12-06), its
   re-creation, and «start the vault anew» where nothing opens it, with taking it back and «delete the old vault
-  anyway» (D36). Every word of the module has a sentence here; a code is never shown.
+  anyway» (D36). Every word of the module has a sentence here; a code is never shown. Trusted people set up on this
+  device that stand in the way of the vault: the four steps, the last one (add them again) once it is closed (№12 of
+  the review of 2026-12-12). A device that keeps no seed phrase: a new one here only where the re-encryption here can
+  follow it, else which device does it (№13 of that review).
 -->
 <script module lang="ts">
   import type { CloudVaultStatus as Known } from '$lib/cloud/api';
@@ -20,6 +23,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { goto } from '$app/navigation';
   import NavRow from '$lib/core/ui/NavRow.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
   import { ask } from '$lib/core/ui/confirm.svelte';
@@ -32,12 +36,14 @@
   import Actions from '$lib/cloud/Actions.svelte';
   import RowList from '$lib/cloud/RowList.svelte';
   import DeleteOldDialog from '$lib/cloud/DeleteOldDialog.svelte';
+  import TrustedSteps from '$lib/cloud/TrustedSteps.svelte';
   import { api, type StorageDevice } from '$lib/core/api';
   import { shortId } from '$lib/core/sync/devices';
   import { devicesState, moveReminder } from '$lib/cloud/moveReminder.svelte';
   import {
     acceptableOf, anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, oldBuild, pauseKey, pauseOffersWords, recreateConfirmKeys, refusalText, elsewhereKey, readOnShow, remedyOf, runningKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
     EVERY_KIND, moveCount, moveLineKey, whyKey, moveRuns, notMovedHere, startChecks, stateKey, typesUnknownKey, typesUnknownShown, vaultWordOf,
+    TRUSTEES_HREF, elsewhereLines, stepWay, trustedStep, type TrustedStep,
   } from '$lib/cloud/vaultWords';
 
   let {
@@ -75,6 +81,10 @@
   const phase = $derived(anewPhase(anew));
   const exposed = $derived(exposedKeys(status?.exposed ?? []));
   const remedy = $derived(status ? remedyOf(status) : null);
+  /** The first of the four steps of the trusted people not done yet (№12). */
+  const step = $derived(trustedStep(status));
+  /** With `reissue_words_elsewhere`: what is said, and whether a new seed phrase is offered here (№13). */
+  const elsewhere = $derived(status && remedy === 'reissue_words_elsewhere' ? elsewhereLines(status, EVERY_KIND) : null);
   /** Why to re-encrypt a vault made before 5.3.0 (row 229). */
   const why = $derived(whyKey(status));
   const move = $derived(status?.move && status.move.stage !== 'none' && status.move.stage !== 'ended' ? status.move : null);
@@ -87,7 +97,7 @@
   /** An older build on another device still writes the copy under the words (row 117): said whatever the state row is. */
   const old = $derived(oldBuild(status));
   /** The panel under the state row holds something; a closed vault of the account has nothing to add. */
-  const hasPanel = $derived(kind === 'warning' || kind === 'waits' || waitsCopy(status) || kind === 'blocked' || old || !!move || !!status?.move?.elsewhere || phase !== null || error !== '');
+  const hasPanel = $derived(kind === 'warning' || kind === 'waits' || waitsCopy(status) || kind === 'blocked' || old || !!move || !!status?.move?.elsewhere || phase !== null || error !== '' || step === 4);
   const date = (s: number | null | undefined) => (s ? dateOf(s, $locale) : '');
   $effect(() => {
     if (status) lastKnown = status;
@@ -162,6 +172,17 @@
       busy = false;
     }
     return null;
+  }
+
+  /**
+   * Where «Start» of the steps leads, when this device can take the step now: the trusted people, the seed phrase, or the
+   * re-encryption as its own button starts it (none while it cannot: the card says why below).
+   */
+  function stepGo(at: TrustedStep): (() => void) | undefined {
+    const to = stepWay(at);
+    if (to === 'trustees') return () => void goto(TRUSTEES_HREF);
+    if (to === 'words') return onwords;
+    return status && canRecreate(status) && !busy && !checking ? () => void recreate() : undefined;
   }
 
   async function recreate() {
@@ -248,22 +269,35 @@
         {/if}
         <p class="note">{$t('cloud_vault_note_messages')}</p>
         {#if remedy === 'confirm_device'}<Notice tone="info">{$t('cloud_vault_remedy_confirm')}</Notice>{/if}
-        {#if remedy === 'reissue_words'}
+        {#if step && step !== 4}
+          <!-- Trusted people set up on this device would get the new seed phrase again: the four steps (№12). -->
+          <TrustedSteps {step} ongo={stepGo(step)} />
+        {:else if remedy === 'reissue_words'}
           <Notice tone="info">{$t('cloud_vault_remedy_reissue')}
             {#snippet action()}{#if onwords}<button class="btn btn-ghost btn-sm" type="button" onclick={onwords}>{$t('cloud_vault_remedy_reissue_go')}</button>{/if}{/snippet}
           </Notice>
         {/if}
-        <!-- This device keeps no words, or knows nothing of their shares: it says where the new ones are issued (row 230). -->
-        {#if remedy === 'reissue_words_elsewhere'}<Notice tone="info">{$t('cloud_vault_remedy_reissue_elsewhere')}</Notice>{/if}
+        <!-- This device keeps no words, or knows nothing of their shares: it says where the new ones are issued (row 230),
+             and offers them here only where the re-encryption here can follow them (№13). -->
+        {#if remedy === 'reissue_words_elsewhere' && elsewhere}
+          <Notice tone="info">{#each elsewhere.keys as key, i (key)}{#if i}<span class="line">{$t(key)}</span>{:else}{$t(key)}{/if}{/each}
+            {#snippet action()}{#if elsewhere?.words && onwords}<button class="btn btn-ghost btn-sm" type="button" onclick={onwords}>{$t('cloud_vault_remedy_reissue_go')}</button>{/if}{/snippet}
+          </Notice>
+        {/if}
         {#if checking || startChecks(status)}
           <!-- A start reads the whole vault before the course has its row: a minute and more on a phone. -->
           <Notice tone="info" wait>{$t('cloud_vault_recreate_checking')}</Notice>
-        {:else if status && canRecreate(status)}
+        {:else if status && canRecreate(status) && step !== 3}
           <Actions><button class="btn btn-primary" type="button" disabled={busy} onclick={recreate}>{$t('cloud_vault_recreate_go')}</button></Actions>
         {:else if typesUnknownShown(status)}
           <!-- The vault keeps kinds of records this app does not hold: a start here is refused (14.3, «Кто начинает»). -->
           <Notice tone="info">{$t(typesUnknownKey(EVERY_KIND))}</Notice>
         {/if}
+      {/if}
+
+      {#if step === 4}
+        <!-- The vault is re-encrypted: the trusted people turned off for it are to be added again (№12). -->
+        <TrustedSteps {step} ongo={stepGo(step)} />
       {/if}
 
       {#if old}

@@ -983,7 +983,7 @@ mod tests {
         }
 
         fn sources(&self) -> Sources<'_> {
-            Sources { lock: self.lock().inner(), db: &self.pool, signer: self.signer.as_ref(), pq: None, api: None }
+            Sources { lock: self.lock().inner(), db: &self.pool, signer: self.signer.as_ref(), pq: None, api: None, notes: None }
         }
 
         /// The first key of the cloud on this device, or a new one in

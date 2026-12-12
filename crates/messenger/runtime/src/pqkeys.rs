@@ -95,6 +95,16 @@ pub const UI_EVENT_PQ_STATE: &str = "pq.state";
 /// сменился» of its chats; the changes are kept
 /// ([`crate::MessengerRuntime::pq_key_changes`]).
 pub const UI_EVENT_PQ_KEY_CHANGED: &str = "pq.key_changed";
+/// What this device knows of the key of another account moved from
+/// nothing: `{"peer", "key": true}` — the first key of the account came
+/// (`Ratchet::Stored`: a person updated and turned the protection on);
+/// `{"peer", "key": false}` — the relays said for the first time that it
+/// has none (a whole answer, [`KEY_NONE`] written where none was). The
+/// page reads the mark of the chat and the block «Шифрование» again (№5
+/// of the review of 2026-12-12: the card said «Обычное шифрование» until
+/// a restart). Never a change of the key: the chat gets no line, that is
+/// [`UI_EVENT_PQ_KEY_CHANGED`].
+pub const UI_EVENT_PQ_PEER_KEY: &str = "pq.peer_key";
 
 /// The number of gift wraps that wait for the post-quantum secret of the
 /// account changed: `{"count"}`, as [`crate::MessengerRuntime::pq_pending`]
@@ -292,6 +302,12 @@ pub(crate) fn state_of(mine: Option<&Mine>, row: Option<&PqKeyRow>) -> PqState {
     }
 }
 
+/// [`UI_EVENT_PQ_PEER_KEY`] of `peer`: its first key came (`key`), or the
+/// first word that it has none.
+fn peer_key_told(peer: &PubKey, key: bool) -> UiEvent {
+    UiEvent { name: UI_EVENT_PQ_PEER_KEY.into(), payload: serde_json::json!({ "peer": peer.as_hex(), "key": key }) }
+}
+
 /// The key a row keeps, when its bytes still read as a key.
 fn key_of_row(row: &PqKeyRow) -> Option<(KemPublicKey, u32)> {
     KemPublicKey::from_bytes(&row.kem_key).ok().map(|k| (k, row.generation))
@@ -299,6 +315,18 @@ fn key_of_row(row: &PqKeyRow) -> Option<(KemPublicKey, u32)> {
 
 fn now() -> i64 {
     SystemClock.now().secs()
+}
+
+/// Whether `t`, a time this device noted by its clock, lies within `gap`
+/// before `at`, the clock of now. A time ahead of the clock is no answer
+/// at all (row 24 of the review of 2026-12-12): it was noted by a clock
+/// that ran ahead and was set back since, and an answer «no record»
+/// noted so would stand past its hour — a message would go under NIP-44
+/// to a peer who got a key meanwhile. The same for when a question was
+/// put and when a record was last confirmed: ahead of the clock, the
+/// relays are asked again.
+fn lately(t: i64, at: i64, gap: i64) -> bool {
+    t <= at && t >= at - gap
 }
 
 /// What the loop of a session remembers between its ticks.
@@ -1780,7 +1808,7 @@ impl PqKeys {
     pub(crate) fn asked_now(&self, who: &[PubKey], server: Option<&str>) -> Vec<PubKey> {
         let at = now();
         let mut asked = self.asked.lock().unwrap();
-        let due: Vec<PubKey> = who.iter().filter(|p| asked.get(&Self::lookup_slot(p, server)).is_none_or(|t| *t < at - ASK_GAP_SECS)).cloned().collect();
+        let due: Vec<PubKey> = who.iter().filter(|p| asked.get(&Self::lookup_slot(p, server)).is_none_or(|t| !lately(*t, at, ASK_GAP_SECS))).cloned().collect();
         for p in &due {
             asked.insert(Self::lookup_slot(p, server), at);
         }
@@ -1819,7 +1847,7 @@ impl PqKeys {
     /// asked within [`ASK_GAP_SECS`].
     pub(crate) fn ensure_behind(self: &Arc<Self>, pubkey: &PubKey, server: Option<&str>, me: &PubKey) {
         let slot = Self::lookup_slot(pubkey, server);
-        if self.asked.lock().unwrap().get(&slot).is_some_and(|t| *t >= now() - ASK_GAP_SECS) {
+        if self.asked.lock().unwrap().get(&slot).is_some_and(|t| lately(*t, now(), ASK_GAP_SECS)) {
             return;
         }
         if self.lookups.lock().unwrap().get(&slot).is_some_and(|l| l.try_lock().is_err()) {
@@ -1894,6 +1922,10 @@ impl PqKeys {
             return Ok(None);
         }
         Ok(match outcome {
+            // The first key of the person: no line in the chat, but the
+            // mark of the chat, the way and the safety code read otherwise
+            // now (№5 of the review of 2026-12-12).
+            Ratchet::Stored => Some(peer_key_told(author, true)),
             Ratchet::Changed { from } => Some(UiEvent {
                 name: UI_EVENT_PQ_KEY_CHANGED.into(),
                 payload: serde_json::json!({ "pubkey": author.as_hex(), "from_gen": from, "to_gen": record.generation, "at": at }),
@@ -2021,8 +2053,8 @@ impl PqKeys {
         let _one = lookup.lock().await;
         let at = now();
         let row = pq_keys::get(&self.store, pubkey.as_hex()).await?;
-        let fresh = row.as_ref().is_some_and(|r| r.confirmed_at >= at - FRESH_SECS);
-        let asked = self.asked.lock().unwrap().get(&slot).is_some_and(|t| *t >= at - ASK_GAP_SECS);
+        let fresh = row.as_ref().is_some_and(|r| lately(r.confirmed_at, at, FRESH_SECS));
+        let asked = self.asked.lock().unwrap().get(&slot).is_some_and(|t| lately(*t, at, ASK_GAP_SECS));
         if fresh || asked {
             return Ok(row.as_ref().and_then(key_of_row));
         }
@@ -2147,21 +2179,40 @@ impl PqKeys {
             return Ok(Some(Met::Key(Box::new(key))));
         }
         let none = if fresh {
-            self.none.lock().unwrap().get(&Self::lookup_slot(pubkey, server)).is_some_and(|t| *t >= now() - ASK_GAP_SECS)
+            self.none.lock().unwrap().get(&Self::lookup_slot(pubkey, server)).is_some_and(|t| lately(*t, now(), ASK_GAP_SECS))
         } else {
             self.none_known(pubkey, server).await?
         };
         Ok(none.then_some(Met::NoRecord))
     }
 
-    /// The relays said the account of `slot` has no key record, to the
-    /// end of a whole answer: kept for the session and across it
-    /// ([`KEY_NONE`]).
-    async fn note_none(&self, slot: &str) -> Result<()> {
+    /// The relays of `server` said the account `pubkey` has no key
+    /// record, to the end of a whole answer: kept for the session and
+    /// across it ([`KEY_NONE`]). The first such word of the account ever
+    /// is told to the page ([`UI_EVENT_PQ_PEER_KEY`], `key: false`): its
+    /// block «Шифрование» said «not known yet» until now.
+    async fn note_none(&self, pubkey: &PubKey, server: Option<&str>) -> Result<()> {
+        let slot = Self::lookup_slot(pubkey, server);
+        let first = !self.none_ever(pubkey).await?;
         let at = now();
-        self.none.lock().unwrap().insert(slot.to_string(), at);
-        self.asked.lock().unwrap().insert(slot.to_string(), at);
-        settings::set(&self.store, &format!("{KEY_NONE}{slot}"), &at.to_string()).await
+        self.none.lock().unwrap().insert(slot.clone(), at);
+        self.asked.lock().unwrap().insert(slot.clone(), at);
+        settings::set(&self.store, &format!("{KEY_NONE}{slot}"), &at.to_string()).await?;
+        if first {
+            let _ = self.ui.send(peer_key_told(pubkey, false));
+        }
+        Ok(())
+    }
+
+    /// Whether the relays ever said that `pubkey` has no key record, of
+    /// any server ([`KEY_NONE`] kept, however long ago): what the block
+    /// «Шифрование» of the person goes by to say «no key» rather than «not
+    /// known yet» (№5 of the review of 2026-12-12). Never what a wrap goes
+    /// by: that is [`Self::none_known`], within its hour.
+    pub(crate) async fn none_ever(&self, pubkey: &PubKey) -> Result<bool> {
+        // `pq.none.<hex>` of the home set and `pq.none.<hex>@<server>`: a
+        // hex key is of one length, so the prefix names this account alone.
+        settings::any_under(&self.store, &format!("{KEY_NONE}{}", pubkey.as_hex())).await
     }
 
     /// One question to the relays of `server` (`None`: the home set) for
@@ -2197,7 +2248,7 @@ impl PqKeys {
             if told {
                 for p in who {
                     if self.held_key(p).await?.is_none() {
-                        self.note_none(&Self::lookup_slot(p, server)).await?;
+                        self.note_none(p, server).await?;
                     }
                 }
             }
@@ -2220,7 +2271,7 @@ impl PqKeys {
         if whole {
             for p in who {
                 if self.held_key(p).await?.is_none() {
-                    self.note_none(&Self::lookup_slot(p, server)).await?;
+                    self.note_none(p, server).await?;
                 }
             }
         }
@@ -2258,12 +2309,13 @@ impl PqKeys {
     pub(crate) async fn none_known(&self, pubkey: &PubKey, server: Option<&str>) -> Result<bool> {
         let slot = Self::lookup_slot(pubkey, server);
         let at = now();
-        if self.none.lock().unwrap().get(&slot).is_some_and(|t| *t >= at - ASK_GAP_SECS) {
+        // A date ahead of the clock is no word of anything, in memory as
+        // on disk ([`lately`]).
+        if self.none.lock().unwrap().get(&slot).is_some_and(|t| lately(*t, at, ASK_GAP_SECS)) {
             return Ok(true);
         }
         let kept = settings::get(&self.store, &format!("{KEY_NONE}{slot}")).await?.and_then(|v| v.parse::<i64>().ok());
-        // A date ahead of the clock is no word of anything.
-        Ok(kept.is_some_and(|t| t <= at && t >= at - ASK_GAP_SECS))
+        Ok(kept.is_some_and(|t| lately(t, at, ASK_GAP_SECS)))
     }
 
     /// A wrap to `peer` was refused for want of the word of the relays —
@@ -2481,9 +2533,15 @@ impl PqKeys {
         // store that fails here is told and the wraps that wait are tried
         // all the same, or a device whose secret came would keep them
         // closed for as long as the failure lasts.
-        if now() - round.pruned_at >= PRUNE_GAP_SECS {
-            if let Err(e) = pq_pending::prune(&self.store, now()).await {
-                eprintln!("messenger pq: the wraps kept too long were not dropped, again in an hour: {e}");
+        // A sweep dated ahead of the clock (it jumped ahead, and back) is
+        // no sweep: made again now ([`lately`]).
+        if !lately(round.pruned_at, now(), PRUNE_GAP_SECS - 1) {
+            match pq_pending::prune(&self.store, now()).await {
+                // A wrap marked past its term by a clock since set right is
+                // tried again (`pq_pending::untried` passed it while marked).
+                Ok(swept) if swept.cleared > 0 => round.retried = None,
+                Ok(_) => {}
+                Err(e) => eprintln!("messenger pq: the wraps kept too long were not dropped, again in an hour: {e}"),
             }
             if self.identity.pq_prune_earlier().await.unwrap_or(false) {
                 self.mine().await?;
@@ -3114,7 +3172,7 @@ impl messenger_dm::PqDirectory for Directory {
         if let Some(row) = pq_keys::get(&pq.store, whom.as_hex()).await? {
             // Held: the answer for good. A record not confirmed lately is
             // asked for again behind the wrap (a greater generation).
-            if row.confirmed_at < now() - FRESH_SECS {
+            if !lately(row.confirmed_at, now(), FRESH_SECS) {
                 pq.ensure_behind(whom, server, me);
             }
             return messenger_dm::pq::key_of_row(&row).map(Some);

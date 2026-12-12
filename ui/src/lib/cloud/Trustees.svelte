@@ -5,7 +5,8 @@
 <!--
   «Доверенные люди» (cloud-recovery.md §8.1, §8.3, §11): the picker of 3 to
   7 approved contacts and the threshold k, the warning, the state of each
-  person («доставлено / не доставлено / проверено N дней назад»), «Заменить»,
+  person («доставлено / не доставлено / проверено N дней назад»), who cannot
+  be added yet (an app before the protection: variant A), «Заменить»,
   «Проверить», «Выключить». The shares go in Rust (`cloud_trustees_setup`).
 -->
 <script lang="ts">
@@ -20,7 +21,7 @@
   import ReissueForShares from '$lib/cloud/ReissueForShares.svelte';
   import { cloudApi, type CloudRecoveryKeyStatus } from '$lib/cloud/api';
   import { forcesReissue, needsReissueFirst } from '$lib/cloud/accessWords';
-  import { daysBetween, MAX_PEOPLE, MIN_PEOPLE, sharesSent, showsDelivery, socialErrorKey, staleNotice, trusteeMark, TrusteesStore } from '$lib/cloud/social.svelte';
+  import { daysBetween, MAX_PEOPLE, MIN_PEOPLE, needUpdateNames, pickMark, sharesSent, showsDelivery, socialErrorKey, staleNotice, trusteeMark, TrusteesStore } from '$lib/cloud/social.svelte';
 
   const store = new TrusteesStore();
   /** The words in force carry the secret of the account: new words «for the trusted people» come first (D25). Read on entering only: it is not an alarm. */
@@ -39,6 +40,8 @@
     return key ? $t(key) : (store.error?.message ?? '');
   });
   const stale = $derived(staleNotice(store.status));
+  /** Who cannot be added yet: an app before the protection of the account (variant A). */
+  const updateNames = $derived(needUpdateNames(store.approved, store.needUpdate));
   const n = $derived(store.chosen.length);
   const ks = $derived(Array.from({ length: Math.max(0, n - 1) }, (_, i) => i + 2));
 
@@ -107,16 +110,23 @@
       <ul class="people">
         {#each store.approved as c (c.pubkey)}
           {@const on = store.chosen.includes(c.pubkey)}
+          {@const mark = pickMark(store.needUpdate, c.pubkey)}
           <li>
             <label class="person pick" class:on>
               <Avatar name={c.name} />
-              <span class="name">{c.name}</span>
+              <span class="id">
+                <span class="name">{c.name}</span>
+                {#if mark}<Pill tone="warn">{$t(mark)}</Pill>{/if}
+              </span>
               <input type="checkbox" checked={on} onchange={() => store.toggle(c.pubkey)} disabled={store.busy || (!on && n >= MAX_PEOPLE)} />
             </label>
           </li>
         {/each}
       </ul>
     </div>
+  {/if}
+  {#if updateNames.length > 0}
+    <Notice tone="warn">{$t('cloud_trustees_need_update', { names: updateNames.join(', ') })}</Notice>
   {/if}
   {#if n >= 2}
     <div class="block">

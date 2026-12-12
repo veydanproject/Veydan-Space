@@ -38,7 +38,7 @@ pub const KEPT_TABLES: [&str; 7] = [
 ];
 
 /// The tables of the account, emptied by `wipe`.
-pub const ACCOUNT_TABLES: [&str; 54] = [
+pub const ACCOUNT_TABLES: [&str; 55] = [
     "msg_events_raw",
     "msg_outbox",
     "msg_sync_cursors",
@@ -50,6 +50,7 @@ pub const ACCOUNT_TABLES: [&str; 54] = [
     "msg_dm_routes",
     "msg_dm_relations",
     "msg_transfers",
+    "msg_known_files",
     "msg_groups",
     "msg_group_ops",
     "msg_group_keys",

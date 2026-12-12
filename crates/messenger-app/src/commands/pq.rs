@@ -15,7 +15,7 @@
 //! (`messenger_runtime::pqaccount::code`): `pq_needs_confirm`,
 //! `pq_relays_unreachable`, `pq_off`, `pq_reset_unconfirmed`,
 //! `pq_unreadable`, `pq_backup_other_account`, `pq_backup_no_secret`,
-//! and of the check of the safety code of a pair (internal/pq-plan.md
+//! `pq_backup_stale`, and of the check of the safety code of a pair (internal/pq-plan.md
 //! §7а: `messenger_pq_peer`, `_verify`, `_unverify`) `pq_code_mismatch`,
 //! `pq_no_code`, `pq_device_not_ready`; a
 //! reset the store of secrets refused while a replaced key of the vault
@@ -89,16 +89,20 @@ pub struct PqStatusView {
 /// `relays_unreachable`, or `relay_silent` with the relays in
 /// `enabling_relays`; told by `pq.state` when it changes), the
 /// generation of the record of the account, what the last key backup
-/// issued here and the last escrow of the twelve words written here
-/// carried (`backup_generation`, `escrow_generation`: 0 is «without the
-/// secret», null «none known»), whether each lacks the secret the account
-/// has now (`backup_predates`, `escrow_predates`), why the escrow is
+/// kept from here (made and said to be kept, `messenger_pq_backup_kept`, or
+/// the one the secret was taken from) and the last escrow of the twelve
+/// words written here carried (`backup_generation`, `escrow_generation`: 0
+/// is «without the secret», null «none known»), whether each lacks the
+/// secret the account has now (`backup_predates`, `escrow_predates`; also
+/// on a device to be confirmed that keeps a secret of its own), whether
+/// the copies noted here were forgotten when another secret took the place
+/// of this device's under its generation (`copies_forgotten`), why the escrow is
 /// written without it on purpose (`escrow_withheld`: `shares`,
 /// `shares_unknown`), what the other devices of the account say of the
 /// copies they made (`backup_elsewhere`, `escrow_elsewhere`), and how many
 /// wraps wait. `pq.copies`
-/// (`{backup_generation, escrow_generation}`) says that one of the two
-/// copies changed: read again. The screen reads it before
+/// (`{backup_generation, escrow_generation, copies_forgotten}`) says that
+/// one of the two copies changed: read again. The screen reads it before
 /// a logout and before a reset of the lock: both take the secret off this
 /// device with the key, and what opens the protected messages again
 /// afterwards is another confirmed device, the twelve words or the key
@@ -174,7 +178,9 @@ pub async fn messenger_pq_key_changes(peer: String, messenger: tauri::State<'_, 
 /// internal/messenger-wire.md §3, «Код безопасности»).
 #[derive(Serialize)]
 pub struct PqPeerView {
-    /// `hybrid`, `classical_no_key`, `classical_last`, `classical_device`.
+    /// `hybrid`, `classical_no_key`, `unknown` (no key here and no word of
+    /// the relays yet), `classical_last`, `classical_device`,
+    /// `unconfirmed` (their key here, this device to be confirmed).
     pub way: PqWay,
     /// `{generation, mark, first_seen_at, confirmed_at}`, `mark` the hex
     /// SHA-256 of their ML-KEM key; null without a key of the person.
@@ -192,8 +198,12 @@ pub struct PqPeerView {
     /// When the codes were said to match, while the code is the one
     /// checked; null otherwise.
     pub verified_at: Option<i64>,
-    /// A check stands whose code is no longer the code of now.
+    /// A check stands whose code is no longer the code of the keys kept
+    /// here; on a device that is not ready too, where no code is shown.
     pub verified_lost: bool,
+    /// With `verified_lost`: when that check was made (the changes of
+    /// their key after it are what the warning of the chat tells).
+    pub lost_check_at: Option<i64>,
 }
 
 impl From<PqPeer> for PqPeerView {
@@ -207,6 +217,7 @@ impl From<PqPeer> for PqPeerView {
             qr: p.qr,
             verified_at: p.verified_at,
             verified_lost: p.verified_lost,
+            lost_check_at: p.lost_check_at,
         }
     }
 }
@@ -215,7 +226,8 @@ impl From<PqPeer> for PqPeerView {
 /// messages, their key as taken here and its changes, the safety code of
 /// the pair and my check of it (`MessengerRuntime::pq_peer`). A change of
 /// the check comes as `pq.verified {peer}`; of their key as
-/// `pq.key_changed`.
+/// `pq.key_changed`; their first key, or the first word that they have
+/// none, as `pq.peer_key {peer, key}`.
 #[tauri::command]
 pub async fn messenger_pq_peer(peer: String, messenger: tauri::State<'_, MessengerState>) -> CmdResult<PqPeerView> {
     let peer = super::parse_pubkey(&peer)?;
@@ -307,6 +319,25 @@ pub async fn messenger_pq_reset(
         Ok(reset)
     })
     .await
+}
+
+/// The person says the key backup made here is kept (the tick «I have
+/// saved it» under the line of `messenger_identity_export`, and of the
+/// backup of a new account of `messenger_identity_create`): `generation`
+/// and `mark` as that answer named them. Only now does it count as a copy
+/// (`backup_generation` of `messenger_pq_status`, the card of this device,
+/// the wrap of the sync vault), and `pq.copies` tells the page.
+/// `pq_backup_stale`: the backup no longer carries what this device holds
+/// (the secret was made anew or replaced since, or the device is to be
+/// confirmed now) — nothing was noted, a new backup is made.
+#[tauri::command]
+pub async fn messenger_pq_backup_kept(
+    generation: u32,
+    mark: Option<String>,
+    messenger: tauri::State<'_, MessengerState>,
+) -> CmdResult<()> {
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { messenger.runtime()?.pq_backup_kept(generation, mark.as_deref()).await.map_err(refusal) }).await
 }
 
 /// An account that came from a key backup.

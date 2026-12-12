@@ -1197,8 +1197,10 @@ pub async fn restore_for(
     // other devices read it (N1).
     escrow::note_restored(boxed, &auth.escrow_address(), &plain, sealed_sha256, answers).await?;
     // The words in force are these now: whether their shares are out is
-    // what the remedy of the vault status reads (twelfth review, 2).
-    let out = escrow::shares_of(boxed, &auth.escrow_address()).await? != escrow::Shares::Never;
+    // what the remedy of the vault status reads (twelfth review, 2), and
+    // shares that all went hybrid hold nothing back (№12 of the review of
+    // 2026-12-12).
+    let out = escrow::shares_reach(boxed, &auth.escrow_address()).await?;
     crate::vault::note_shares(env.db(), &auth.escrow_address(), out).await;
     let (pq_installed, pq_refused, unconfirmed, unconfirmed_unknown) = settle_pq(env, &plain).await;
     progress(Phase::Done);
@@ -1252,6 +1254,19 @@ mod tests {
         assert_eq!(e.as_deref(), Some(code::NOT_SUPPORTED));
         assert_eq!(*signer.export_for_escrow().await.expect("nsec"), [0x42; 32]);
         assert!(MemorySigner::new(Zeroizing::new([0; 32])).is_err());
+    }
+
+    /// Row 278 of §11 of internal/pq-plan.md: step 3 of a restore and of a
+    /// link reads one object twice within a second (`vault::take`), and
+    /// vstore takes each event once: the signer in memory makes two.
+    #[tokio::test]
+    async fn the_signer_in_memory_signs_one_request_twice_as_two_events() {
+        let signer = MemorySigner::new(Zeroizing::new([0x42; 32])).expect("key");
+        let url = "https://media-eu.example.com/vault/v1/o/v2-0123/manifest.json";
+        let first = signer.nip98_at("GET", url, None, 1_791_000_000).await.expect("event");
+        let second = signer.nip98_at("GET", url, None, 1_791_000_000).await.expect("event");
+        assert_eq!((first.created_at, first.pubkey.as_str()), (second.created_at, second.pubkey.as_str()));
+        assert_ne!(first.id, second.id);
     }
 
     #[test]

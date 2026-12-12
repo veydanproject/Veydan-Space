@@ -191,9 +191,13 @@ export interface WordsHereLine {
  * What the last step of the first start and the screen of the protection say of the words in force on this device
  * (N3 of the second QA of 2026-12-10): when they were issued here, the date; on a device a restore by the 12 words
  * brought the account to in this run, that it was restored by the words in force and they stay valid; else that the
- * words in force are here and stay valid. Never «issued on this device», which words read here were not.
+ * words in force are here and stay valid. Never «issued on this device», which words read here were not. Words of this
+ * device replaced on another one (`replaced_elsewhere`) are not the words in force: neither their date nor the restore by
+ * them is said, only that the words in force stay valid — the screen of the protection counts them by the card of the
+ * device that issued them (№3 of the review of 2026-12-12, the review of the seams).
  */
 export function wordsHereLine(status: CloudRecoveryKeyStatus | null, restoredHere: boolean): WordsHereLine {
+  if (status?.replaced_elsewhere) return { key: 'cloud_recovery_in_force', date: null };
   if (status?.words_issued_at) return { key: 'cloud_recovery_issued', date: status.words_issued_at };
   return { key: restoredHere ? 'cloud_recovery_restored_here' : 'cloud_recovery_in_force', date: null };
 }

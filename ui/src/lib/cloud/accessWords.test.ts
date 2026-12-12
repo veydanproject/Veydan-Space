@@ -51,6 +51,18 @@ describe('the copy under the words', () => {
     expect(escrowNotes(status({ escrow_pq_withheld: 'shares' }))).toEqual([{ key: 'cloud_escrow_withheld_note', tone: 'info', reissue: true }]);
   });
 
+  // Rows 276, 277, 281 (the live check of 2026-12-12): new words would leave classically to the same trusted people,
+  // so the note says why and where the way is, and asks for no new words.
+  it('sends to no new words where they would carry no protection either', () => {
+    const steps = { key: 'cloud_escrow_withheld_steps_note', tone: 'info', reissue: false };
+    expect(escrowNotes(status({ escrow_pq_withheld: 'shares', new_words_withheld: 'shares' }))).toEqual([steps]);
+    expect(escrowNotes(status({ escrow_pq_withheld: 'answers', new_words_withheld: 'shares' }))).toEqual([steps]);
+    // Turned off (step 1 of the steps): new words carry it again, and the note leads to them.
+    expect(escrowNotes(status({ escrow_pq_withheld: 'shares', new_words_withheld: null }))[0].key).toBe('cloud_escrow_withheld_note');
+    // Words that carry the protection: nothing to say.
+    expect(escrowNotes(status({ new_words_withheld: 'shares' }))).toEqual([]);
+  });
+
   it('notes words that carry no secret (issued before shares were counted), once', () => {
     expect(escrowNotes(status({ escrow_pq_withheld: 'shares_unknown' }))[0].key).toBe('cloud_escrow_withheld_note');
     expect(escrowNotes(status({ escrow_pq_withheld: 'shares_unknown', escrow_exposed_to_shares: true })).map((n) => n.key)).toEqual(['cloud_escrow_exposed_note']);

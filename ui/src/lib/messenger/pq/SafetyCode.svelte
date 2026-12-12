@@ -5,7 +5,9 @@
 <!--
   The safety code of a pair (internal/pq-plan.md 7а): twelve groups of five digits, the same on both devices, and
   its QR. Checked by the camera of a phone (their QR on their screen), or by the person's word «Коды совпадают» after
-  comparing the digits in person or by voice. A checked code can have its check taken back.
+  comparing the digits in person or by voice. A checked code can have its check taken back. The window keeps the code
+  it showed, and the word is on it: a code that changes while it is open is said, and shown only on the person's ask
+  (safetyWindow.svelte.ts). The QR carries the logo of the product, as every other code of the app (qrPicture).
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
@@ -13,12 +15,13 @@
   import Dialog from '$lib/core/ui/Dialog.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
   import QrScanner from '$lib/core/ui/QrScanner.svelte';
-  import { svgSrc } from '$lib/core/ui/qrPicture';
+  import { qrPicture } from '$lib/core/ui/qrPicture';
   import { toast } from '$lib/core/ui/toast.svelte';
   import { messengerApi, messengerError, type PqPeerView } from '../api';
   import { onPhone } from '../shared/phone';
   import { date } from '../shared/time';
   import { codeState, isSafetyQr } from './safety';
+  import { SafetyWindow } from './safetyWindow.svelte';
 
   interface Props {
     open: boolean;
@@ -32,59 +35,70 @@
 
   const phone = onPhone();
   const check = $derived(codeState(view));
+  // The view of now, as the parent reads it on every event: the window compares it with the code it shows.
+  const win = new SafetyWindow(() => peer, () => view, () => onchanged());
   let scanning = $state(false);
-  let busy = $state(false);
-  let error = $state('');
 
   async function verify(qr: string | null) {
-    busy = true;
-    error = '';
-    try {
-      await messengerApi.pq.verify(peer, qr, qr ? null : (view.code_mark ?? null));
-      toast.success($t('msg_pq_code_done'));
-      onchanged();
-      open = false;
-    } catch (e) {
-      // A refusal of the command is `{ code, message }` with its word in the message: a sentence of pq/codes.ts.
-      error = messengerError(e);
-    } finally {
-      busy = false;
-    }
+    if (!(await win.verify(qr))) return;
+    toast.success($t('msg_pq_code_done'));
+    onchanged();
+    open = false;
   }
 
   async function unverify() {
-    busy = true;
+    win.busy = true;
     try {
       await messengerApi.pq.unverify(peer);
       onchanged();
       open = false;
     } catch (e) {
-      error = messengerError(e);
+      win.error = messengerError(e);
     } finally {
-      busy = false;
+      win.busy = false;
     }
   }
 
   function scanned(text: string) {
     scanning = false;
     if (!isSafetyQr(text)) {
-      error = $t('msg_pq_code_not_code');
+      win.error = $t('msg_pq_code_not_code');
       return;
     }
     void verify(text);
   }
+
+  /** The picture of the QR shown, the logo in its disc (№18 of the review of 2026-12-12). */
+  let qrSrc = $state('');
+  $effect(() => {
+    const svg = win.shown.qr;
+    qrSrc = '';
+    if (!svg) return;
+    let live = true;
+    void qrPicture(svg).then((src) => {
+      if (live) qrSrc = src;
+    });
+    return () => {
+      live = false;
+    };
+  });
 </script>
 
-<Dialog bind:open title={$t('msg_pq_sec_code')} width="440px" onclose={() => (error = '')}>
+<Dialog bind:open title={$t('msg_pq_sec_code')} width="440px" onclose={() => (win.error = '')}>
   <div class="body">
     <p class="text">{$t('msg_pq_code_text', { name })}</p>
-    {#if view.code?.length}
-      <div class="code" aria-label={view.code.join(' ')}>
-        {#each view.code as group, i (i)}<span>{group}</span>{/each}
-      </div>
-    {/if}
-    {#if view.qr}
-      <img class="qr" src={svgSrc(view.qr)} alt={$t('msg_pq_sec_code')} />
+    {#if win.moved}
+      <!-- The code compared is gone: its digits and QR go with it, and the code of now waits for the person's ask. -->
+      <Notice tone="warn" role="status">{$t('msg_pq_code_moved')}</Notice>
+    {:else}
+      {#if win.shown.groups.length}
+        <div class="code" aria-label={win.shown.groups.join(' ')}>
+          {#each win.shown.groups as group, i (i)}<span>{group}</span>{/each}
+        </div>
+      {/if}
+      {#if qrSrc}
+        <img class="qr" src={qrSrc} alt={$t('msg_pq_sec_code')} />
+      {/if}
     {/if}
     <p class="why">{$t('msg_pq_code_why')}</p>
     {#if check === 'verified' && view.verified_at}
@@ -92,20 +106,26 @@
     {:else if check === 'lost'}
       <Notice tone="warn">{$t('msg_pq_sec_lost')}</Notice>
     {/if}
-    {#if error}<Notice tone="danger">{error}</Notice>{/if}
+    {#if win.error}<Notice tone="danger">{win.error}</Notice>{/if}
   </div>
   {#snippet footer()}
     {#if check === 'verified'}
-      <button class="btn btn-ghost" type="button" disabled={busy} onclick={unverify}>{$t('msg_pq_code_unverify')}</button>
+      <button class="btn btn-ghost" type="button" disabled={win.busy} onclick={unverify}>{$t('msg_pq_code_unverify')}</button>
     {:else}
       <!-- A check the code of now no longer matches can be taken back too, without meeting again: its warning goes. -->
       {#if check === 'lost'}
-        <button class="btn btn-ghost" type="button" disabled={busy} onclick={unverify}>{$t('msg_pq_code_unverify')}</button>
+        <button class="btn btn-ghost" type="button" disabled={win.busy} onclick={unverify}>{$t('msg_pq_code_unverify')}</button>
       {/if}
-      <!-- On a phone the camera is the stronger check and the first button; the word of the person stays beside it. -->
-      <button class="btn" class:btn-primary={!phone} class:btn-ghost={phone} type="button" disabled={busy} onclick={() => void verify(null)}><Icon name="check" size={18} />{$t('msg_pq_code_match')}</button>
-      {#if phone}
-        <button class="btn btn-primary" type="button" disabled={busy} onclick={() => (scanning = true)}><Icon name="scan" size={18} />{$t('msg_pq_code_scan')}</button>
+      {#if win.moved}
+        {#if win.renewable}
+          <button class="btn btn-primary" type="button" onclick={() => win.renew()}>{$t('msg_pq_code_moved_show')}</button>
+        {/if}
+      {:else}
+        <!-- On a phone the camera is the stronger check and the first button; the word of the person stays beside it. -->
+        <button class="btn" class:btn-primary={!phone} class:btn-ghost={phone} type="button" disabled={win.busy} onclick={() => void verify(null)}><Icon name="check" size={18} />{$t('msg_pq_code_match')}</button>
+        {#if phone}
+          <button class="btn btn-primary" type="button" disabled={win.busy} onclick={() => (scanning = true)}><Icon name="scan" size={18} />{$t('msg_pq_code_scan')}</button>
+        {/if}
       {/if}
     {/if}
   {/snippet}

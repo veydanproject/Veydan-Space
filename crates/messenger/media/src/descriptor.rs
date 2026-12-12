@@ -347,6 +347,25 @@ pub(crate) mod tests {
         assert!(!serde_json::to_string(&back).unwrap().contains("fwd"));
     }
 
+    /// What only this device writes into the row of a file (where it is,
+    /// its upload, the mark that no server holds it) is read past by a
+    /// descriptor, and never written into what travels (a forward is made
+    /// of the descriptor).
+    #[test]
+    fn the_marks_of_this_device_never_reach_a_descriptor() {
+        let d = sample();
+        let mut row = serde_json::to_value(&d).unwrap();
+        row["local_path"] = "/cache/a.png".into();
+        row["transfer_id"] = "t1".into();
+        row["gone"] = true.into();
+        let back = MediaDescriptor::from_fields(&row).unwrap();
+        assert_eq!(back, d);
+        let travels = back.to_envelope().encode();
+        for local in ["local_path", "transfer_id", "gone"] {
+            assert!(!travels.contains(&format!("\"{local}\"")), "{local}: {travels}");
+        }
+    }
+
     #[test]
     fn batch_is_an_identifier_or_nothing() {
         let mut d = sample();

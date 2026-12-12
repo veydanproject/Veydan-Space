@@ -60,6 +60,7 @@ export type SocialErrorKey =
   | 'cloud_social_err_rk_not_issued'
   | 'cloud_social_err_not_set_up'
   | 'cloud_social_err_shares_not_acked'
+  | 'cloud_social_err_trustee_needs_update'
   | 'cloud_w_recovery_reissue_first'
   | 'cloud_help_err_bad_npub'
   | 'cloud_help_err_no_share'
@@ -87,6 +88,7 @@ const ERROR_KEYS: Record<string, SocialErrorKey> = {
   rk_not_issued: 'cloud_social_err_rk_not_issued',
   not_set_up: 'cloud_social_err_not_set_up',
   shares_not_acked: 'cloud_social_err_shares_not_acked',
+  trustee_needs_update: 'cloud_social_err_trustee_needs_update',
   recovery_reissue_first: 'cloud_w_recovery_reissue_first',
   bad_npub: 'cloud_help_err_bad_npub',
   no_share: 'cloud_help_err_no_share',
@@ -126,6 +128,20 @@ export function shortKey(key: string): string {
   return key.length > 20 ? `${key.slice(0, 12)}…${key.slice(-4)}` : key;
 }
 
+/**
+ * The names of the people the picker cannot add yet (variant A of row 262 of the pq plan, 2026-12-12): the account
+ * has the protection and the relays answered that they have no key record (`cloud_trustees_need_update`). In the
+ * order of the picker; a contact without a name by its key, shortened.
+ */
+export function needUpdateNames(approved: CloudContact[], named: string[]): string[] {
+  return approved.filter((c) => named.includes(c.pubkey)).map((c) => c.name.trim() || shortKey(c.pubkey));
+}
+
+/** The mark of a row of the picker: «Нужно обновить приложение» for a person named so, none for the rest. */
+export function pickMark(named: string[], pubkey: string): 'cloud_trustee_needs_update' | null {
+  return named.includes(pubkey) ? 'cloud_trustee_needs_update' : null;
+}
+
 // ── «Доверенные люди» ────────────────────────────────────────────────────
 
 export class TrusteesStore {
@@ -135,6 +151,11 @@ export class TrusteesStore {
   error = $state<CloudError | null>(null);
   /** The chosen keys of the picker. */
   chosen = $state<string[]>([]);
+  /**
+   * The keys the picker cannot add yet (`trustee_needs_update`, variant A): asked when a person is chosen, when the
+   * picker starts from the set and after a refusal; never chosen while named, and choosing them again asks again.
+   */
+  needUpdate = $state<string[]>([]);
   k = $state(DEFAULT_K);
   private unlisten: (() => void)[] = [];
 
@@ -156,14 +177,41 @@ export class TrusteesStore {
 
   toggle(pubkey: string): void {
     if (this.chosen.includes(pubkey)) this.chosen = this.chosen.filter((p) => p !== pubkey);
-    else if (this.chosen.length < MAX_PEOPLE) this.chosen = [...this.chosen, pubkey];
+    else if (this.chosen.length < MAX_PEOPLE) {
+      this.chosen = [...this.chosen, pubkey];
+      void this.askUpdate([pubkey]);
+    }
+    this.fitK();
+  }
+
+  private fitK(): void {
     if (this.k > this.chosen.length) this.k = Math.max(2, this.chosen.length);
   }
 
-  /** The picker starts from the set in place. */
+  /**
+   * Asks Rust which of `keys` cannot be added yet: those are named (their mark and the sentence) and taken out of
+   * the chosen. An answer that did not come names nobody: a key not known yet is no reason to refuse.
+   */
+  async askUpdate(keys: string[]): Promise<void> {
+    if (keys.length === 0) return;
+    let named: string[];
+    try {
+      named = await socialApi.needUpdate(keys);
+    } catch {
+      return;
+    }
+    this.needUpdate = [...this.needUpdate.filter((p) => !keys.includes(p)), ...named.filter((p) => keys.includes(p))];
+    if (this.chosen.some((p) => named.includes(p))) {
+      this.chosen = this.chosen.filter((p) => !named.includes(p));
+      this.fitK();
+    }
+  }
+
+  /** The picker starts from the set in place; who of it cannot be added again is asked at once. */
   startFromStatus(): void {
     this.chosen = this.status.people.map((p) => p.pubkey);
     this.k = this.status.configured ? this.status.k : DEFAULT_K;
+    void this.askUpdate(this.chosen);
   }
 
   private async run<T>(work: () => Promise<T>): Promise<T | null> {
@@ -186,6 +234,11 @@ export class TrusteesStore {
       .filter((c): c is CloudContact => c !== undefined);
     const status = await this.run(() => socialApi.setup(this.k, people));
     if (status) this.status = status;
+    else if (this.error?.code === 'trustee_needs_update') {
+      // Refused for someone without a key record: who, is asked again; once named, the sentence with the names says it.
+      await this.askUpdate(people.map((c) => c.pubkey));
+      if (this.needUpdate.length > 0) this.error = null;
+    }
     return status !== null;
   }
 

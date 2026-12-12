@@ -620,6 +620,31 @@ pub trait CloudPlan: Send + Sync {
     fn media_retention_days(&self) -> SeamFuture<'_, Option<u64>>;
 }
 
+/// How long the media of the account at work keeps a file, days, as the
+/// module `cloud` says through [`CloudPlan`] (`Some(0)`: no limit): the
+/// free retention without an account of Veydan Cloud or without the
+/// module, `None` when it could not say. The chats and the channels ask it
+/// so, and send the same file again as its chunks within one window.
+pub async fn media_retention_days<R, M>(manager: &M) -> Option<u64>
+where
+    R: Runtime,
+    M: Manager<R>,
+{
+    match seam::<dyn CloudPlan, R, M>(manager) {
+        Some(plan) => retention_of(Some(plan.media_retention_days().await)),
+        None => retention_of(None),
+    }
+}
+
+/// [`media_retention_days`] of what the seam answered (`None`: no seam).
+fn retention_of(answer: Option<Result<Option<u64>, CloudError>>) -> Option<u64> {
+    match answer {
+        Some(Ok(days)) => Some(days.unwrap_or(FREE_MEDIA_RETENTION_DAYS)),
+        Some(Err(_)) => None,
+        None => Some(FREE_MEDIA_RETENTION_DAYS),
+    }
+}
+
 /// The identity at work of the messenger, for a module that speaks its
 /// network as the same person: the channels of communities, signed by the
 /// same npub (internal/communities-spec.md §15). That module signs what it
@@ -1147,9 +1172,31 @@ pub trait PqAccount: Send + Sync {
     /// The module tells what the escrow of the twelve words it just wrote
     /// (or restored the account from) carries: the generation of the
     /// secret, 0 for none, and the word of why the secret of an account
-    /// that has one was left out on purpose. The messenger keeps it for
-    /// the screen that warns before a logout; no secret is in it.
+    /// that has one was left out on purpose. On a device that holds the
+    /// secret the word is the one a write of now goes by, told before the
+    /// first such write too, and `shares` only where new words issued now
+    /// would leave it out as well (their shares would leave classically to
+    /// the trusted people in place): the screen then offers the key backup,
+    /// never new words (internal/cloud-recovery.md 8.7). The messenger
+    /// keeps it for the screen that warns before a logout and the screens
+    /// of the copies; no secret is in it.
     fn escrow_noted<'a>(&'a self, generation: u32, withheld: Option<&'a str>) -> SeamFuture<'a, ()>;
+    /// The module learnt that the twelve words of this device were
+    /// replaced on another device (the escrow it wrote is gone and another
+    /// one of the account stands, or a confirmation here found other words
+    /// confirmed since): what it told before ([`Self::escrow_noted`]) is
+    /// of words no longer in force, and nothing is known here of the ones
+    /// that are. The messenger drops the note — the screen then takes what
+    /// the other devices of the account tell of the escrow they wrote, and
+    /// the card of this device tells of none — and says nothing of a copy
+    /// lost: none was. Said after every look while it stands; a look that
+    /// finds the escrow of this device standing again notes it again.
+    ///
+    /// Required, with no answer of its own here (as [`Self::settled_as`]):
+    /// a seam that left it out would keep telling of words replaced
+    /// elsewhere without a word (№3 of the review of 2026-12-12, the review
+    /// of the seams).
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()>;
     /// The keys of the passphrase v2 of the sync vault, from what the
     /// device holds and knows now: no relay is asked. A device whose
     /// account has no secret answers with none, and its vault goes by the
@@ -1195,9 +1242,13 @@ pub trait PqAccount: Send + Sync {
     /// [`Self::settled`] — of whatever secret it holds at that moment —
     /// and what the mark is asked for would be lost without a word.
     fn settled_as<'a>(&'a self, mark: &'a str) -> SeamFuture<'a, bool>;
-    /// The generation of the secret the last key backup issued on this
-    /// device carried; `None`: none was issued here (or none with a
-    /// secret). A copy of the secret outside this device.
+    /// The generation of the secret the last key backup kept from this
+    /// device carried — made here and said by the person to be kept, or
+    /// the one the secret was taken from; `None`: none known here. A copy
+    /// of the secret outside this device. `0` (no secret of the account)
+    /// also while this device keeps a secret the account does not stand
+    /// for: a copy of that one is none of the account's, whatever its
+    /// number (the same of [`Self::escrow_generation`]).
     fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {
         Box::pin(async { Ok(None) })
     }
@@ -1505,6 +1556,43 @@ mod tests {
         );
         // Another service type is another seam.
         assert!(seam::<dyn PeerNotes, _, _>(&app).is_none());
+    }
+
+    struct Plan(Result<Option<u64>, CloudError>);
+
+    impl CloudPlan for Plan {
+        fn media_retention_days(&self) -> SeamFuture<'_, Option<u64>> {
+            let answer = self.0.clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    /// The days the chats and the channels go by: the free ones without
+    /// the module or without an account, the account's own, and none known
+    /// when the module could not say.
+    #[test]
+    fn the_retention_of_the_media_is_the_free_one_without_an_account() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let app = tauri::test::mock_app();
+        assert_eq!(
+            rt.block_on(media_retention_days(&app)),
+            Some(FREE_MEDIA_RETENTION_DAYS),
+            "no module"
+        );
+        assert!(provide::<dyn CloudPlan, _, _>(&app, Arc::new(Plan(Ok(Some(3))))));
+        assert_eq!(rt.block_on(media_retention_days(&app)), Some(3));
+        assert_eq!(
+            retention_of(Some(Ok(None))),
+            Some(FREE_MEDIA_RETENTION_DAYS),
+            "no account"
+        );
+        assert_eq!(retention_of(Some(Ok(Some(0)))), Some(0), "no limit");
+        assert_eq!(
+            retention_of(Some(Err(CloudError::new(code::STORAGE, "x")))),
+            None
+        );
     }
 
     #[test]

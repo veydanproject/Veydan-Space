@@ -81,6 +81,13 @@ describe('what the form of the words says', () => {
     }
   });
 
+  // Rows 276, 277: new words would leave to the trusted people without the key again — no button, only why.
+  it('offers no new words that would carry no protection key either', () => {
+    const f = pqWordsForm(status({ ...old, escrow_pq_withheld: 'shares', new_words_withheld: 'shares' }), 'joined', false, NOW);
+    expect(f).toEqual({ lines: [{ key: 'cloud_escrow_withheld_steps_note', tone: 'info' }], after: [], button: null, secret: false, accept: false });
+    expect(pqWordsForm(status({ ...old, escrow_pq_withheld: 'shares', new_words_withheld: null }), 'joined', false, NOW).button).toBe('cloud_recovery_reissue');
+  });
+
   it('shows the first words, and turns on the vault of Veydan Cloud where the device syncs nowhere', () => {
     expect(pqWordsForm(none, 'joined', false, NOW)).toEqual({ lines: [], after: [], button: 'cloud_recovery_show_words', secret: true, accept: false });
     expect(pqWordsForm(none, 'none', false, NOW).lines).toEqual([{ key: 'cloud_recovery_turns_sync_on', tone: 'info' }]);

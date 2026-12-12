@@ -7,16 +7,22 @@
   of the module Cloud, /cloud/link), with the backup line (`messenger_pq_take_backup`) or with the 12
   words (`cloud_recovery_take_secret`). Each refusal has its own sentence (pq/codes.ts). The device is
   confirmed when `messenger_pq_status` says it holds the secret; the screen goes by itself then.
+  Linking goes over the servers of Veydan only: with the user's own servers that way is not offered and the
+  key backup stands first (task 10 of the review of 2026-12-12). A fourth way for the person who has neither
+  another device nor a copy: the key made anew (`messenger_pq_reset`, reason `lost`), after what it costs is
+  said and ticked (task 4). A key kept here that does not read has its own block of the same reset.
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import { toast } from '$lib/core/ui/toast.svelte';
   import { messengerApi } from '../api';
+  import { messengerStore } from '../store.svelte';
   import { pqFlowRefusal, pqResetRefusal } from './codes';
   import { pqStore } from './pqStore.svelte';
+  import { confirmWays, type ConfirmWay } from './ways';
 
-  type Way = 'device' | 'line' | 'words';
+  type Way = ConfirmWay;
   let way = $state<Way | null>(null);
   let line = $state('');
   let password = $state('');
@@ -63,8 +69,14 @@
     }
   }
 
-  /** The key kept here does not read: make it anew, only after the person ticked that they know what it costs. */
+  /**
+   * The key made anew, only after the person ticked that they know what it costs: the key kept here does not read
+   * (its own block), or the person has neither another device nor a copy (the fourth way). Both are the reset with the
+   * reason `lost`: nobody else holds the key (pqaccount.rs `PqResetReason::Lost`).
+   */
   const unreadable = $derived(!!pqStore.status?.unreadable);
+  /** What can work here: no link with the user's own servers (refused whatever the code, `no_host`), the key backup first then. */
+  const ways = $derived(confirmWays({ ownServers: messengerStore.serversMode === 'own', cloud: pqStore.cloud, unreadable }));
   let resetting = $state(false);
   let sure = $state(false);
 
@@ -83,10 +95,11 @@
     }
   }
 
-  const pick = (w: Way) => { way = way === w ? null : w; error = ''; };
+  const pick = (w: Way) => { way = way === w ? null : w; error = ''; sure = false; };
 </script>
 
 <div class="ways">
+  {#if ways.includes('device')}
   <section class="way">
     <button class="head" aria-expanded={way === 'device'} onclick={() => pick('device')}>
       <span class="tile"><Icon name="smartphone" size={18} /></span>
@@ -100,6 +113,7 @@
       </div>
     {/if}
   </section>
+  {/if}
 
   <section class="way">
     <button class="head" aria-expanded={way === 'line'} onclick={() => pick('line')}>
@@ -118,7 +132,7 @@
     {/if}
   </section>
 
-  {#if pqStore.cloud}
+  {#if ways.includes('words')}
   <section class="way">
     <button class="head" aria-expanded={way === 'words'} onclick={() => pick('words')}>
       <span class="tile"><Icon name="file-text" size={18} /></span>
@@ -130,6 +144,28 @@
         <label class="field"><span>{$t('msg_pq_words_label')}</span>
           <textarea rows="3" bind:value={words} autocomplete="off" autocapitalize="off" spellcheck="false" disabled={busy}></textarea></label>
         <button class="btn btn-primary" disabled={busy || !words.trim()} onclick={takeWords}>{$t('msg_pq_confirm_btn')}</button>
+      </div>
+    {/if}
+  </section>
+  {/if}
+
+  {#if ways.includes('anew')}
+  <section class="way">
+    <button class="head" aria-expanded={way === 'anew'} onclick={() => pick('anew')}>
+      <span class="tile"><Icon name="refresh-cw" size={18} /></span>
+      <span class="what"><b>{$t('msg_pq_way_anew')}</b><small>{$t('msg_pq_way_anew_sub')}</small></span>
+      <Icon name={way === 'anew' ? 'chevron-up' : 'chevron-down'} size={16} />
+    </button>
+    {#if way === 'anew'}
+      <div class="body">
+        <p>{$t('msg_pq_anew_text')}</p>
+        <!-- What is lost, before the tick: messages that wait here, the other devices, the copies, the contacts. -->
+        <div class="warn" role="note"><Icon name="alert-triangle" size={16} /><span>{$t('msg_pq_anew_warn')}</span></div>
+        <label class="check">
+          <input type="checkbox" bind:checked={sure} disabled={resetting} />
+          <span>{$t('msg_pq_reset_check')}</span>
+        </label>
+        <button class="btn btn-danger" disabled={!sure || resetting} onclick={reset}>{$t('msg_pq_reset_btn')}</button>
       </div>
     {/if}
   </section>

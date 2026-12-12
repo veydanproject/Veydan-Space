@@ -18,9 +18,22 @@ use nostr::key::Keys;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fields of an attachment that only this device writes into its row: where
-/// the file is here, its upload, whether it goes as it is. A peer's envelope
-/// never sets them.
-pub const LOCAL_FIELDS: [&str; 3] = ["local_path", "transfer_id", "original"];
+/// the file is here, its upload, whether it goes as it is, that no server
+/// holds it any more. A peer's envelope never sets them.
+pub const LOCAL_FIELDS: [&str; 4] = ["local_path", "transfer_id", "original", FIELD_GONE];
+
+/// The mark of a received file no server holds any more (its download
+/// ended `err.gone`): `true` while it is so. The bubble says the file is
+/// gone, and nothing fetches it by itself; a download the user starts
+/// may still find it. Never leaves the device: no descriptor reads it
+/// (`MediaDescriptor` names its fields), and a peer's envelope never sets it
+/// (`LOCAL_FIELDS`).
+pub const FIELD_GONE: &str = "gone";
+
+/// Do the fields of an attachment carry the mark `FIELD_GONE`?
+pub fn is_gone(fields: &serde_json::Value) -> bool {
+    fields.get(FIELD_GONE).and_then(|v| v.as_bool()) == Some(true)
+}
 
 /// The attachment of a received envelope as its row keeps it: the fields of
 /// the envelope without those only this device writes.
@@ -169,12 +182,37 @@ impl DmService {
         Ok(())
     }
 
-    /// Remember where the file of a message lives on this device.
+    /// Remember where the file of a message lives on this device. A file
+    /// here is not gone: the mark goes with it.
     pub async fn media_set_local_path(&self, message_id: &str, path: &str) -> Result<()> {
         let Some(row) = repo::get(&self.store, message_id).await? else { return Ok(()) };
         let mut v: serde_json::Value =
             row.media_json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_else(|| serde_json::json!({}));
         v["local_path"] = serde_json::Value::String(path.to_string());
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove(FIELD_GONE);
+        }
         repo::set_media_json(&self.store, message_id, &v.to_string()).await
+    }
+
+    /// Mark the file of a message as gone (`FIELD_GONE`), or take the mark
+    /// away. Whether the row changed: a message without an attachment, or
+    /// one already so, is left as it is.
+    pub async fn media_set_gone(&self, message_id: &str, gone: bool) -> Result<bool> {
+        let Some(row) = repo::get(&self.store, message_id).await? else { return Ok(false) };
+        let Some(mut v) = row.media_json.as_deref().and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok()) else {
+            return Ok(false);
+        };
+        let Some(fields) = v.as_object_mut() else { return Ok(false) };
+        if (fields.get(FIELD_GONE).and_then(|v| v.as_bool()) == Some(true)) == gone {
+            return Ok(false);
+        }
+        if gone {
+            fields.insert(FIELD_GONE.into(), serde_json::Value::Bool(true));
+        } else {
+            fields.remove(FIELD_GONE);
+        }
+        repo::set_media_json(&self.store, message_id, &v.to_string()).await?;
+        Ok(true)
     }
 }

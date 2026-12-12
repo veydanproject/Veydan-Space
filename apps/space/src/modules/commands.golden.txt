@@ -137,6 +137,7 @@ cloud_retention_set cloud all
 cloud_status cloud all
 cloud_trustees_check cloud all
 cloud_trustees_disable cloud all
+cloud_trustees_need_update cloud all
 cloud_trustees_setup cloud all
 cloud_trustees_status cloud all
 cloud_usage cloud all
@@ -306,6 +307,7 @@ messenger_pq_enable messenger all
 messenger_pq_reset messenger all
 messenger_pq_status messenger all
 messenger_pq_take_backup messenger all
+messenger_pq_backup_kept messenger all
 messenger_pq_chat_mark messenger all
 messenger_pq_group_mark messenger all
 messenger_pq_key_changes messenger all

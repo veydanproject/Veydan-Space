@@ -986,6 +986,49 @@ async fn short_sessions_give_the_lists_up_as_one_long_session_does() {
     rt.shutdown().await;
 }
 
+/// Row 14 of the review of 2026-12-12. The store of the secrets closes
+/// its lock in the middle of a session (a phone that goes to the
+/// background): a store that cannot be read says nothing, so nothing of
+/// the turning on changes — the questions counted across the sessions are
+/// kept and the inbox list stays held back. Before, the failure read as
+/// «a secret is stored»: the list went out and the counts were forgotten.
+/// Open again, the count goes on from where it was.
+#[tokio::test]
+async fn a_store_whose_lock_closed_changes_nothing_of_the_turning_on() {
+    let (_plain, _, _relay, url, no_lists) = two_relays(NoLists).await;
+    no_lists.store(true, SeqCst);
+    let y = Keys::generate();
+    let (_dir, secrets, rt) = made_ready(&[&url], &y, true).await;
+    rt.pq.set_gaps(
+        Duration::from_millis(300),
+        Duration::from_millis(600),
+        Duration::from_secs(3600),
+    );
+    assert!(rt.refresh_signer().await.unwrap());
+    until_within(60, "a question about the lists was counted", || async {
+        counted(&rt, KEY_LISTS_MISSES).await >= 1
+    })
+    .await;
+    assert!(rt.pq.list_held() && rt.identity().pq().await.unwrap().is_none());
+    let before = counted(&rt, KEY_LISTS_MISSES).await;
+
+    secrets.set_unlocked(false);
+    looked(&rt, 3).await;
+    assert!(rt.pq.list_held(), "the inbox list is still held back");
+    assert!(
+        counted(&rt, KEY_LISTS_MISSES).await >= before,
+        "the questions counted are kept"
+    );
+
+    secrets.set_unlocked(true);
+    until_within(60, "the count goes on from where it was", || async {
+        counted(&rt, KEY_LISTS_MISSES).await > before
+    })
+    .await;
+    assert!(rt.pq.list_held() && rt.identity().pq().await.unwrap().is_none());
+    rt.shutdown().await;
+}
+
 /// The follow-up of round 4 of pq/enable. One home relay answers about
 /// the record of the account and the other never does, and no session
 /// lasts long enough to count it out (here: the bound is an hour, and

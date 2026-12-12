@@ -51,7 +51,15 @@ pub fn temp_pub(t: &TempKey) -> Result<String, CloudError> {
 }
 
 /// The event of NIP-98 signed by T at `created_at`: kind 27235, `u`
-/// exactly `url`, `method` in capitals, `payload` when there is a body.
+/// exactly `url`, `method` in capitals, a `salt` of 16 random hex
+/// characters, `payload` when there is a body. The salt: vstore and vcloud
+/// remember the id of every event they took and refuse it again
+/// (`auth_replay`), and two requests of one URL within one second must be
+/// two events — step 3 of a restore reads the manifest `locate` read a
+/// moment before, and without the salt the second read was refused and
+/// the vault said «out of reach» (row 278 of §11 of internal/pq-plan.md).
+/// The messenger's signer and the tools of vcloud put the same tag; no
+/// server reads it.
 pub fn event_by(
     t: &TempKey,
     method: &str,
@@ -59,9 +67,12 @@ pub fn event_by(
     payload_sha256: Option<[u8; 32]>,
     created_at: u64,
 ) -> Result<WireEvent, CloudError> {
+    let mut salt = [0u8; 8];
+    getrandom::fill(&mut salt).map_err(crypto)?;
     let mut tags = vec![
         vec!["u".to_string(), url.to_string()],
         vec!["method".to_string(), method.to_ascii_uppercase()],
+        vec!["salt".to_string(), hex(&salt)],
     ];
     if let Some(hash) = payload_sha256 {
         tags.push(vec!["payload".to_string(), hex(&hash)]);
@@ -111,7 +122,8 @@ mod tests {
         assert_eq!(event.pubkey, temp_pub(&t).expect("pub"));
         assert_eq!(event.tags[0], vec!["u", url]);
         assert_eq!(event.tags[1], vec!["method", "POST"]);
-        assert_eq!(event.tags[2][1], hex(&Sha256::digest(body)));
+        assert_eq!((event.tags[2][0].as_str(), event.tags[2][1].len()), ("salt", 16));
+        assert_eq!(event.tags[3], vec!["payload".to_string(), hex(&Sha256::digest(body))]);
         let serial = serde_json::json!([0, event.pubkey, event.created_at, 27235, event.tags, ""]);
         let id: [u8; 32] = Sha256::digest(serial.to_string().as_bytes()).into();
         assert_eq!(event.id, hex(&id));
@@ -121,7 +133,29 @@ mod tests {
         secp.verify_schnorr(&sig, &id, &key).expect("verifies");
         // A GET has no body and no tag `payload`.
         let get = event_by(&t, "GET", url, payload_hash(b""), 1).expect("event");
-        assert_eq!(get.tags.len(), 2);
+        assert_eq!(get.tags.len(), 3);
+        assert!(get.tags.iter().all(|tag| tag[0] != "payload"));
+    }
+
+    /// Row 278 of §11 of internal/pq-plan.md: one request signed twice
+    /// within one second is two events — vstore and vcloud take an event
+    /// once (`auth_replay`) — and each verifies.
+    #[test]
+    fn one_request_signed_twice_in_one_second_is_two_events() {
+        let t = TempKey::generate().expect("key");
+        let url = "https://media-eu.example.com/vault/v1/o/manifest.json";
+        let first = event_by(&t, "GET", url, None, 1_791_012_345).expect("event");
+        let second = event_by(&t, "GET", url, None, 1_791_012_345).expect("event");
+        assert_ne!(first.id, second.id);
+        let secp = Secp256k1::verification_only();
+        let key = XOnlyPublicKey::from_slice(&unhex(&first.pubkey)).expect("x-only");
+        for event in [&first, &second] {
+            let serial = serde_json::json!([0, event.pubkey, event.created_at, 27235, event.tags, ""]);
+            let id: [u8; 32] = Sha256::digest(serial.to_string().as_bytes()).into();
+            assert_eq!(event.id, hex(&id));
+            let sig = Signature::from_slice(&unhex(&event.sig)).expect("sig");
+            secp.verify_schnorr(&sig, &id, &key).expect("verifies");
+        }
     }
 
     #[test]

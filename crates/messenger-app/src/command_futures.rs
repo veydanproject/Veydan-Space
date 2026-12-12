@@ -136,6 +136,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_pq_enable", r2(crate::commands::pq::messenger_pq_enable)));
     v.push(("messenger_pq_reset", r4(crate::commands::pq::messenger_pq_reset)));
     v.push(("messenger_pq_take_backup", r4(crate::commands::pq::messenger_pq_take_backup)));
+    v.push(("messenger_pq_backup_kept", r3(crate::commands::pq::messenger_pq_backup_kept)));
     v.push(("messenger_pq_chat_mark", r2(crate::commands::pq::messenger_pq_chat_mark)));
     v.push(("messenger_pq_group_mark", r2(crate::commands::pq::messenger_pq_group_mark)));
     v.push(("messenger_pq_key_changes", r2(crate::commands::pq::messenger_pq_key_changes)));
@@ -239,7 +240,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_media_foreign_server", r2(crate::commands::messenger_media_foreign_server)));
     v.push(("messenger_media_transfer", r2(crate::commands::messenger_media_transfer)));
     v.push(("messenger_media_transfers", r1(crate::commands::messenger_media_transfers)));
-    v.push(("messenger_media_retry_failed", r1(crate::commands::messenger_media_retry_failed)));
+    v.push(("messenger_media_retry_failed", r2(crate::commands::messenger_media_retry_failed)));
     v.push(("messenger_media_pause", r2(crate::commands::messenger_media_pause)));
     v.push(("messenger_media_resume", r2(crate::commands::messenger_media_resume)));
     v.push(("messenger_media_cancel", r2(crate::commands::messenger_media_cancel)));

@@ -543,6 +543,8 @@ export interface MessengerMedia {
   thumb?: string;
   /** Width and height the picture or the video is shown at. */
   dim?: [number, number];
+  /** The file's storage period ended on the server: it is gone for ever (the runtime sets it, a later download clears it). */
+  gone?: boolean;
 }
 
 export function mediaOf(m: MessengerMessage): MessengerMedia | null {
@@ -560,6 +562,7 @@ export function mediaOf(m: MessengerMessage): MessengerMedia | null {
     waveform: Array.isArray(f.waveform) ? (f.waveform as unknown[]).filter((x): x is number => typeof x === "number") : undefined,
     thumb: typeof f.thumb === "string" && f.thumb ? f.thumb : undefined,
     dim: dimOf(f.dim),
+    gone: f.gone === true ? true : undefined,
   };
 }
 
@@ -573,7 +576,7 @@ function dimOf(v: unknown): [number, number] | undefined {
 export type { TransferStage } from './generated/transfer';
 import type { Progress, TransferStage, TransferView } from './generated/transfer';
 
-/** queued | running | waiting_retry | paused | done | failed | cancelled */
+/** queued | running | waiting_retry | paused | done | failed | cancelled | gone */
 export type TransferStatus = TransferView['status'];
 
 /** A transfer as the runtime keeps it (`messenger_media_transfer`, `messenger_media_transfers`). */
@@ -699,13 +702,25 @@ export interface PqStatus {
   record_generation: number | null;
   /** What this device stores as the secret does not read. */
   unreadable: boolean;
-  /** The last backup line issued here carried the secret of this generation; 0: without one; null: none known. */
+  /**
+   * The last key backup kept from here carried the secret of this generation; 0: without one; null: none known. A backup
+   * made here counts only once the person said it is kept (`pq.backupKept`), never when it is made.
+   */
   backup_generation: number | null;
-  /** The account has a secret the backup line known here does not carry. */
+  /** The account has a secret the backup line known here does not carry (also while this device keeps a secret the account does not stand for). */
   backup_predates: boolean;
   escrow_generation: number | null;
   escrow_predates: boolean;
-  /** Why the 12 words are written without the secret on purpose (`shares`, `shares_unknown`, `answers`, `set_before_protection`). */
+  /**
+   * The copies noted here were forgotten: another secret took the place of this device's under the same generation, and
+   * none was noted since. False (or absent) on a device that never noted a copy.
+   */
+  copies_forgotten?: boolean;
+  /**
+   * Why the 12 words are written without the secret on purpose (`shares`, `shares_unknown`, `answers`,
+   * `set_before_protection`). `shares`: new words issued now would carry none either (their parts would go to the trusted
+   * people without it); under any other word new words would carry it.
+   */
   escrow_withheld: string | null;
   /**
    * What another device of the account says, in its card in the sync vault, of the copies it made: the generation the
@@ -766,8 +781,13 @@ export interface PqKeyChange {
  * safety code of the pair with its check. Times in seconds.
  */
 export interface PqPeerView {
-  /** `hybrid`: ML-KEM-768 with secp256k1; `classical_no_key`: the person has no protection key; `classical_last`: their newest message came without it. */
-  way: 'hybrid' | 'classical_no_key' | 'classical_last' | 'classical_device';
+  /**
+   * `hybrid`: ML-KEM-768 with secp256k1; `classical_no_key`: the person has no protection key, as the relays said;
+   * `unknown`: no key here and no word of the relays yet (`pq.peer_key` tells when it comes); `classical_last`: their
+   * newest message came without it; `classical_device`: the protection of this device is not ready; `unconfirmed`:
+   * their key is here and this device is to be confirmed (what it sends is protected, what comes waits).
+   */
+  way: 'hybrid' | 'classical_no_key' | 'unknown' | 'classical_last' | 'classical_device' | 'unconfirmed';
   /** None without a key of the person. */
   key?: {
     generation: number;
@@ -785,8 +805,21 @@ export interface PqPeerView {
   qr?: string | null;
   /** When the person said the codes match, while the code is still the one checked. */
   verified_at?: number | null;
-  /** A code checked before no longer stands: a key changed since. */
+  /** A code checked before no longer stands: a key changed since (also on a device not confirmed, which shows no code). */
   verified_lost?: boolean;
+  /** With `verified_lost`: when that check was made; the changes of their key after it are what the warning tells. */
+  lost_check_at?: number | null;
+}
+
+/**
+ * A key backup just made (`messenger_identity_export`): the line, and what names the secret it carries — its generation
+ * (0: none) and the mark of its key (null without one). Nothing is noted when it is made: the person says it is kept
+ * with these two (`pq.backupKept`).
+ */
+export interface PqBackupMade {
+  line: string;
+  generation: number;
+  mark: string | null;
 }
 
 /** The answer of `messenger_pq_take_backup`: `installed`, or why the record of the account refused the secret. */
@@ -1067,6 +1100,8 @@ export interface MessengerCreatedIdentity {
   ncryptsec: string;
   /** The generation of the protection key the backup carries; absent for an `ncryptsec`. */
   pq_generation?: number | null;
+  /** The mark of that key: with the generation, what names the backup when the person says it is kept (`pq.backupKept`). */
+  pq_mark?: string | null;
 }
 
 /** Where the sound of a call goes on a phone (the call plugin's words). */
@@ -1551,6 +1586,20 @@ function mockResume(t: MessengerTransfer) {
   mockRun(t.id);
 }
 
+/** One manual try of a file gone from the server: it ends `gone` again and the call is refused with `err.gone`. */
+async function mockTryGone(m: MessengerMessage, md: MessengerMedia): Promise<never> {
+  const id = `demo-gone-${m.id}`;
+  const base: MessengerTransfer = {
+    id, direction: 'down', message_id: m.id, chat_id: m.chat_id, file_name: md.name, mime: md.mime, size: md.size, status: 'running',
+    done_bytes: 0, attempts: 1, failure_reason: null, local_path: null, stage: 'checking', chunks_done: 0, chunks_total: 0, chunk_size: MOCK_CHUNK,
+    rate_bps: 0, eta_secs: null, retry_at_ms: null,
+  };
+  mockTransferPut(base);
+  await new Promise((r) => setTimeout(r, 1200));
+  mockTransferPut({ ...base, status: 'gone', failure_reason: 'err.gone' });
+  throw new Error('err.gone');
+}
+
 /** A file picked in the preview: what its name says it is. */
 function mockKind(name: string): { kind: MediaKind; mime: string } {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
@@ -1764,6 +1813,8 @@ const pqPreview = () => ((globalThis as { __pq?: { keyChanges?: PqKeyChange[]; s
 /** The demo's check of the safety code, by peer: what `messenger_pq_verify` said, until `_unverify`. */
 const mockPqVerified = new Map<string, number>();
 const MOCK_SAFETY_MARK = 'c0de'.repeat(16);
+/** The mark of the protection key of the demo account (what names its key backup). */
+const MOCK_KEY_MARK = 'be1f'.repeat(16);
 const MOCK_SAFETY_CODE = ['30218', '77460', '05193', '62847', '18305', '94621', '40778', '21956', '83014', '56290', '07431', '69852'];
 // The preview plays the events too: `window.__demoEmit('pq.peer_word', { peer, key: true })`.
 if (demo) (globalThis as { __demoEmit?: (name: string, payload: unknown) => void }).__demoEmit = (name, payload) => demoEmit(name, payload);
@@ -1942,6 +1993,8 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     const m = mockFind(String(a?.messageId));
     const md = m && mediaOf(m);
     if (!m || !md) return null;
+    // A gone file is tried once: the demo's server does not have it any more.
+    if (md.gone) return mockTryGone(m, md);
     const known = [...mockTransfers.values()].reverse().find((t) => t.message_id === m.id && t.direction === 'down');
     if (known && known.status !== 'done' && known.status !== 'cancelled') {
       if (known.status === 'failed' || known.status === 'paused') mockResume(known);
@@ -1959,9 +2012,11 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   // The demo's files are on its own servers.
   messenger_media_foreign_server: () => false,
   messenger_media_transfer: (a) => [...mockTransfers.values()].reverse().find((t) => t.message_id === a?.messageId) ?? null,
-  messenger_media_transfers: () => [...mockTransfers.values()].filter((t) => t.status !== 'done' && t.status !== 'cancelled').reverse(),
-  messenger_media_retry_failed: () => {
-    const failed = [...mockTransfers.values()].filter((t) => t.status === 'failed' || t.status === 'waiting_retry');
+  // A gone transfer is an end, as a done one: it is never listed.
+  messenger_media_transfers: () => [...mockTransfers.values()].filter((t) => t.status !== 'done' && t.status !== 'cancelled' && t.status !== 'gone').reverse(),
+  messenger_media_retry_failed: (a) => {
+    const chat = typeof a?.chatId === 'string' ? a.chatId : null;
+    const failed = [...mockTransfers.values()].filter((t) => (t.status === 'failed' || t.status === 'waiting_retry') && (!chat || t.chat_id === chat));
     failed.forEach(mockResume);
     return failed.length;
   },
@@ -2257,6 +2312,7 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
       qr: devMocks.messenger_group_link_qr() as string,
       verified_at: verified ?? null,
       verified_lost: false,
+      lost_check_at: null,
       ...pqPreview().peer,
     };
   },
@@ -2269,6 +2325,17 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   },
   messenger_pq_unverify: (a) => {
     mockPqVerified.delete(String(a?.peer));
+  },
+  // As the runtime: the word on the backup that carries what the device holds counts it, and the page is told.
+  messenger_pq_backup_kept: (a) => {
+    const s = { ...mockPqStatus, ...pqPreview().status };
+    const holds = s.holds_secret && s.state !== 'needs_confirm' && s.state !== 'off';
+    const generation = Number(a?.generation);
+    const named = holds ? generation === s.generation && a?.mark === MOCK_KEY_MARK : generation === 0;
+    if (!named) throw { code: 'other', message: 'pq_backup_stale' };
+    mockPqStatus.backup_generation = generation;
+    mockPqStatus.backup_predates = false;
+    demoEmit('pq.copies', { backup_generation: generation, escrow_generation: mockPqStatus.escrow_generation, copies_forgotten: false });
   },
   messenger_pq_take_backup: () => {
     const p = pqPreview();
@@ -2368,13 +2435,21 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   messenger_identity_get: () => mockIdentity,
   messenger_identity_create: () => {
     mockIdentity = { npub: 'npub1devdevdevdevdevdevdevdevdevdevdevdevdevdevdevdevdevdevdev0000', pubkey: 'ab'.repeat(32), created_at: Date.now() / 1000 };
-    return { identity: mockIdentity, ncryptsec: 'ncryptsec1devbackupdevbackupdevbackup' };
+    // As the app makes an account: protected from its first moment, the backup carries the key and names it.
+    return { identity: mockIdentity, ncryptsec: 'vbackup1devbackupdevbackupdevbackup', pq_generation: 1, pq_mark: MOCK_KEY_MARK };
   },
   messenger_identity_import: () => {
     mockIdentity = { npub: 'npub1importedimportedimportedimportedimportedimportedimported00', pubkey: 'cd'.repeat(32), created_at: Date.now() / 1000 };
     return mockIdentity;
   },
-  messenger_identity_export: () => 'ncryptsec1devbackupdevbackupdevbackup',
+  // The demo account holds the protection key of the status: its backup carries it, named as the app names it.
+  messenger_identity_export: (): PqBackupMade => {
+    const s = { ...mockPqStatus, ...pqPreview().status };
+    const generation = s.holds_secret && s.state !== 'needs_confirm' && s.state !== 'off' ? s.generation ?? 0 : 0;
+    return generation
+      ? { line: 'vbackup1devbackupdevbackupdevbackup', generation, mark: MOCK_KEY_MARK }
+      : { line: 'ncryptsec1devbackupdevbackupdevbackup', generation: 0, mark: null };
+  },
   messenger_identity_delete: () => { mockIdentity = null; },
   // In the browser the phone is played: the panel can be looked at and clicked through.
   messenger_push_status: (): MessengerPushView => mockPushView(),
@@ -2755,10 +2830,19 @@ export const messengerApi = {
     unverify: (peer: string) => invoke<void>('messenger_pq_unverify', { peer }),
     /** The secret of the account from the backup line, on a device that has the account. */
     takeBackup: (secret: string, password: string) => invoke<PqTaken>('messenger_pq_take_backup', { secret, password }),
+    /**
+     * The person says the key backup made here is kept (the tick «I have saved it»), by the `generation` and `mark` its
+     * making named: only now does it count as a copy, and `pq.copies` tells it. Refused as `pq_backup_stale` when the
+     * backup no longer carries what this device holds (nothing noted: a new one is made).
+     */
+    backupKept: (generation: number, mark: string | null) => invoke<void>('messenger_pq_backup_kept', { generation, mark }),
     /** The secret of the account from the 12 words, on a device that has the account (module Cloud). */
     takeWords: (words: string) => invoke<{ pq: string }>('cloud_recovery_take_secret', { words }),
     /** The protection key made anew, after the person confirmed in so many words (`confirm` is `reset`). */
-    /** `lost`: what this device stores does not read, so nobody else holds that secret (the sync vault is not flagged as leaked). */
+    /**
+     * `lost`: what this device stores does not read, or the person has neither another device nor a copy (the fourth way
+     * of PqConfirm), so nobody else holds that secret (the sync vault is not flagged as leaked; pqaccount.rs `PqResetReason`).
+     */
     reset: () => invoke<{ created: boolean }>('messenger_pq_reset', { confirm: 'reset', reason: 'lost' }),
     /** The module Cloud answers or does not exist here: whether this account has Veydan Cloud. */
     hasCloud: async (): Promise<boolean> => {
@@ -3203,7 +3287,7 @@ export const messengerApi = {
     /** Every transfer queued, running, waiting, paused or failed, newest first. */
     transfers: () => invoke<MessengerTransfer[]>('messenger_media_transfers'),
     /** Starts again every failed transfer, every one the closing of the app paused and every one waiting for its next attempt (never a pause the user made); how many. */
-    retryFailed: () => invoke<number>('messenger_media_retry_failed'),
+    retryFailed: (chatId: string | null) => invoke<number>('messenger_media_retry_failed', { chatId }),
     pause: (transferId: string) => invoke<void>('messenger_media_pause', { transferId }),
     resume: (transferId: string) => invoke<void>('messenger_media_resume', { transferId }),
     cancel: (transferId: string) => invoke<void>('messenger_media_cancel', { transferId }),
@@ -3299,7 +3383,8 @@ export const messengerApi = {
     create: (password: string) => invoke<MessengerCreatedIdentity>('messenger_identity_create', { password }),
     import: (kind: IdentityImportKind, secret: string, password?: string) =>
       invoke<MessengerIdentity>('messenger_identity_import', { kind, secret, password: password ?? null }),
-    export: (password: string) => invoke<string>('messenger_identity_export', { password }),
+    /** The key backup made: the line and what names it. It counts as a copy only after `pq.backupKept`. */
+    export: (password: string) => invoke<PqBackupMade>('messenger_identity_export', { password }),
     /** After the last sync of the account; `force`: without it (platform-spec 9.9). */
     delete: (force = false) => invoke<void>('messenger_identity_delete', { force }),
     /**

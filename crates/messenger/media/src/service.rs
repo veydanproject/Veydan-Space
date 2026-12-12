@@ -36,9 +36,10 @@
 
 use crate::backend::{valid_content_type, BackendError, BackendResult, BlobBackend, BlossomBackend, S3Backend, S3Config, CHUNK_TYPE};
 use crate::control::{pauses, workers_for, Control, TransferCtx, CANCEL, CHUNK_SLOTS, INTERRUPT, PAUSE, SMALL_RESERVED, WORKERS};
-use crate::descriptor::{chunk_size_for, mime_for, safe_name, MediaDescriptor};
+use crate::descriptor::{chunk_size_for, mime_for, safe_name, MediaDescriptor, MediaKind};
 use crate::download::{self, BlobFetcher, DownloadOutcome, DownloadState, HttpFetcher};
 use crate::progress::{Live, ProgressMeter, HEARTBEAT, UNDER_WAY};
+use crate::reuse;
 pub use crate::progress::{Progress, ProgressSink, TransferStage};
 use crate::runs::{self, RunLock, Word};
 use crate::upload::{self, UploadOutcome, UploadParams, UploadState};
@@ -129,7 +130,7 @@ pub struct TransferView {
     pub mime: String,
     #[ts(type = "number")]
     pub size: u64,
-    #[ts(type = "\"queued\" | \"running\" | \"waiting_retry\" | \"paused\" | \"done\" | \"failed\" | \"cancelled\"")]
+    #[ts(type = "\"queued\" | \"running\" | \"waiting_retry\" | \"paused\" | \"done\" | \"failed\" | \"cancelled\" | \"gone\"")]
     pub status: String,
     #[ts(type = "number")]
     pub done_bytes: u64,
@@ -138,7 +139,8 @@ pub struct TransferView {
     #[ts(type = "number")]
     pub attempts: i64,
     /// Always an `err.*` code; `err.interrupted` for a transfer paused
-    /// because its app closed, which starts again by itself.
+    /// because its app closed, which starts again by itself; `err.gone` for
+    /// a download whose file no server holds any more (`gone`).
     pub failure_reason: Option<String>,
     pub local_path: Option<String>,
     pub stage: TransferStage,
@@ -325,6 +327,27 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Unix seconds now: the time of the files known on the servers.
+fn now_secs() -> i64 {
+    now_ms() / 1000
+}
+
+/// What `d` was stored as, kept for the same file sent again (`reuse`):
+/// `at`, when its chunks went up (unix seconds); `mine`, from here, else
+/// fetched from another's message. Only `reuse::known_form` of it, which
+/// holds the key of the file as the message of it does in the same
+/// database, and nothing else of that message. The files stored before the
+/// longest window go. A failure leaves the file unknown: it goes up anew.
+/// A time ahead of now (the clock of whoever sent the message) counts as
+/// now: no window is longer for it, and the row is forgotten in its turn.
+async fn know_file(store: &Store, d: &MediaDescriptor, at: i64, mine: bool) {
+    let at = at.min(now_secs());
+    let Ok(size) = i64::try_from(d.size) else { return };
+    let Ok(json) = serde_json::to_string(&reuse::known_form(d)) else { return };
+    let _ = repo::put_known_file(store, &d.sha256, size, &json, at, mine).await;
+    let _ = repo::forget_known_files(store, now_secs() - reuse::REUSE_SECS).await;
+}
+
 /// The stable code of an error (`err.*`) for the UI to translate; never
 /// the text of the error itself.
 pub fn short_reason(e: &MessengerError) -> String {
@@ -350,7 +373,8 @@ pub fn short_reason(e: &MessengerError) -> String {
 }
 
 /// A failure that may pass by itself: worth another attempt of the whole transfer: the network, a timeout,
-/// the server, its rate limit.
+/// the server, its rate limit. Never `err.gone`: every server said it has
+/// no such file, and asking again soon only asks again.
 pub fn retryable(e: &MessengerError) -> bool {
     matches!(short_reason(e).as_str(), "err.network" | "err.timeout" | "err.server" | "err.rate_limited")
 }
@@ -373,12 +397,21 @@ fn stop_reason(stop: u8) -> Option<&'static str> {
 }
 
 /// What type the chunks of a file go with (`backend::chunk_type`), asked
-/// by the service as every attempt of an upload starts: the app knows how
-/// long the account at work keeps its media, the messenger does not.
+/// by the service as every attempt of an upload starts, and how long the
+/// servers keep a file of mine (`retention_days`), asked as one looks for
+/// the same file stored before (`reuse`): the app knows how long the
+/// account at work keeps its media, the messenger does not.
 #[async_trait::async_trait]
 pub trait ChunkTypes: Send + Sync {
     /// `backend::CHUNK_TYPE` or `backend::BRIEF_TYPE`.
     async fn chunk_type(&self) -> &'static str;
+
+    /// How long the media of the account at work keeps a file, days
+    /// (`Some(0)`: no limit; `None`: not known, as without an app): a file
+    /// of mine goes again as its chunks within `reuse::reuse_secs` of it.
+    async fn retention_days(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -405,8 +438,8 @@ pub struct MediaService {
     chunk_size: Option<u64>,
     /// Tests and offline development: use this instead of configured servers.
     fixed_backend: Option<Arc<dyn BlobBackend>>,
-    /// Who says the type of the chunks of an upload (`set_chunk_types`);
-    /// none: `CHUNK_TYPE`.
+    /// Who says the type of the chunks of an upload and how long a file of
+    /// mine is kept (`set_chunk_types`); none: `CHUNK_TYPE`, not known.
     chunk_types: Arc<Mutex<Option<Arc<dyn ChunkTypes>>>>,
     /// Base time of one request about a public blob.
     public_timeout: Duration,
@@ -490,6 +523,16 @@ impl MediaService {
         }
     }
 
+    /// How long the media of the account keeps a file of mine, as the app
+    /// says now (`ChunkTypes::retention_days`); not known without it.
+    async fn retention_days(&self) -> Option<u64> {
+        let types = self.chunk_types.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match types {
+            Some(t) => t.retention_days().await,
+            None => None,
+        }
+    }
+
     /// Other waits before the automatic retries (tests, tools).
     pub fn with_retry_delays(mut self, delays: Vec<Duration>) -> Self {
         self.retry_delays = delays;
@@ -522,6 +565,7 @@ impl MediaService {
         }
         self.others.store(false, Ordering::SeqCst);
         crate::download::drop_shared_folders(&self.cache_dir).await;
+        crate::download::drop_empty_folders(&self.cache_dir).await;
         runs::sweep(&self.cache_dir);
         Ok(Recovered::Alone(repo::pause_interrupted(&self.store).await?))
     }
@@ -1088,8 +1132,8 @@ impl MediaService {
     fn meter<'a>(&self, sink: &'a dyn ProgressSink, r: &TransferRow) -> ProgressMeter<'a> {
         let mut base = progress_of(&TransferView::from(r.clone()));
         base.stage = TransferStage::Queued;
-        if [repo::ST_DONE, repo::ST_CANCELLED].contains(&r.status.as_str()) {
-            // Done before, or cancelled and cleaned up: it starts anew.
+        if [repo::ST_DONE, repo::ST_CANCELLED, repo::ST_GONE].contains(&r.status.as_str()) {
+            // Done before, or cancelled or gone and cleaned up: it starts anew.
             (base.done_bytes, base.chunks_done) = (0, 0);
         }
         let live = Arc::new(Live::default());
@@ -1117,7 +1161,8 @@ impl MediaService {
     }
 
     /// Every transfer that is not over: queued, running, waiting for its
-    /// next attempt, paused or failed. The newest first.
+    /// next attempt, paused or failed. The newest first. Never a download
+    /// whose file is gone: nothing the user does in the list brings it back.
     pub async fn active_transfers(&self) -> Result<Vec<TransferView>> {
         let statuses = [repo::ST_RUNNING, repo::ST_WAITING_RETRY, repo::ST_QUEUED, repo::ST_PAUSED, repo::ST_FAILED];
         Ok(repo::transfers_newest_first(&self.store, &statuses).await?.into_iter().map(|r| self.transfer_view(r)).collect())
@@ -1408,6 +1453,82 @@ impl MediaService {
         Ok(Some(if paused { PAUSE } else { CANCEL }))
     }
 
+    /// The files of `size` known on the servers that may go again as their
+    /// chunks (`reuse`): mine stored within `reuse_secs` of the retention
+    /// of the account, the others within that of the shortest
+    /// (`SHORTEST_RETENTION_DAYS`), as their chunks live by the retention
+    /// of whoever put them up. The app is asked for the retention only
+    /// when a file of that size is known at all.
+    async fn known_of_size(&self, size: u64) -> Vec<(String, String)> {
+        let Ok(size) = i64::try_from(size) else { return Vec::new() };
+        let now = now_secs();
+        let others_since = now - reuse::reuse_secs(Some(reuse::SHORTEST_RETENTION_DAYS));
+        let any = repo::known_files(&self.store, size, now - reuse::REUSE_SECS, others_since).await.unwrap_or_default();
+        if any.is_empty() {
+            return any;
+        }
+        let mine_since = now - reuse::reuse_secs(self.retention_days().await);
+        repo::known_files(&self.store, size, mine_since, others_since).await.unwrap_or_default()
+    }
+
+    /// The file at `path` as the servers of a chat of `server` (`None`:
+    /// the home set) hold it already: one of `known` with its plaintext
+    /// hash, every server of which is one of my enabled blob servers of
+    /// that set and still holds every chunk of it. A file of a private
+    /// server never goes to a chat of the home set, nor one of the home set
+    /// to a private server's chat, and no server I do not use is asked.
+    /// Every server is checked, not only the first: a receiver may ask any
+    /// of them. Its descriptor as `upload::upload` makes it for this file
+    /// (its name, type and `caption`); nothing of the message it came in.
+    /// `None`: the file goes up as a new one. The file is read whole for
+    /// its hash, off the async threads.
+    async fn reused(&self, keys: &Keys, path: &Path, server: Option<&str>, caption: Option<String>, known: Vec<(String, String)>) -> Option<MediaDescriptor> {
+        let (meta, name) = upload::sendable(path).await.ok()?;
+        let hashed = path.to_path_buf();
+        let sha = tokio::task::spawn_blocking(move || reuse::file_sha256(&hashed)).await.ok()??;
+        let bases: Vec<String> = self.own_bases(server).await.into_iter().map(|b| b.trim_end_matches('/').to_string()).collect();
+        'known: for (known_sha, json) in known {
+            if known_sha != sha {
+                continue;
+            }
+            let Ok(d) = serde_json::from_str::<serde_json::Value>(&json).map_err(|e| MessengerError::Invalid(e.to_string())).and_then(|v| MediaDescriptor::from_fields(&v)) else {
+                continue;
+            };
+            if d.sha256 != sha || d.size != meta.len() {
+                continue;
+            }
+            let servers: Vec<&str> = d.servers.iter().map(|s| s.trim_end_matches('/')).collect();
+            if !servers.iter().all(|s| bases.iter().any(|b| b == s)) {
+                continue;
+            }
+            for base in servers {
+                let Some(home) = self.chunk_home(Some(keys), base).await else { continue 'known };
+                if !upload::all_stored(home.as_ref(), &d).await {
+                    continue 'known;
+                }
+            }
+            let mime = mime_for(&name).to_string();
+            let d = MediaDescriptor {
+                kind: MediaKind::from_mime(&mime),
+                name: name.clone(),
+                mime,
+                caption: caption.clone().filter(|c| !c.trim().is_empty()),
+                ..reuse::known_form(&d)
+            };
+            if d.validate().is_ok() {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    /// A file fetched from another's message sent at `at` (unix seconds):
+    /// the same file sent from here goes as its chunks within the window
+    /// of the shortest retention (`reuse`), counted from then.
+    pub async fn know_fetched(&self, d: &MediaDescriptor, at: i64) {
+        know_file(&self.store, d, at, false).await;
+    }
+
     /// Run (or resume) an upload to completion, pause, cancel or failure,
     /// with the automatic retries of the module. `Ok(Some(descriptor))`
     /// when the file is fully stored (the transfer is done), `Ok(None)`
@@ -1464,6 +1585,8 @@ impl MediaService {
         }
         run.enter().await?;
         let meter = self.meter(sink, &row);
+        // The server this upload sent its own chunks to; never set by a
+        // pass that found the file stored before (`reuse`).
         let mut used = None;
         let ending = tokio::select! {
             ending = self.upload_runs(&row, keys, caption, &run.control, &meter, &mut used) => {
@@ -1479,7 +1602,7 @@ impl MediaService {
         // The run is gone from memory before its end is told: a resume
         // started on seeing it registers a run of its own.
         match ending {
-            Ending::Done(d) => {
+            Ending::Done(Stored { descriptor: d, reused }) => {
                 repo::set_result(&self.store, id, None, Some(&d.sha256), None).await?;
                 repo::set_progress(&self.store, id, d.size as i64, None).await?;
                 // Still this run's: a cancel elsewhere (where file locks
@@ -1494,11 +1617,12 @@ impl MediaService {
                     meter.poll();
                 }
                 let shown = self.show_publishing(id);
-                Ok(Some(Publishing { store: self.store.clone(), run, meter, descriptor: d, shown }))
+                Ok(Some(Publishing { store: self.store.clone(), run, meter, descriptor: d, shown, fresh: !reused }))
             }
             Ending::Stopped(stop) => {
                 // What a cancelled one left on servers is removed, under way
-                // before the row says cancelled (`removals_done`).
+                // before the row says cancelled (`removals_done`): what its
+                // state names, and that is ever only its own chunks.
                 if stop == CANCEL {
                     self.clean_up_upload(id, Some(keys), used).await;
                 }
@@ -1526,12 +1650,14 @@ impl MediaService {
         control: &Control,
         meter: &ProgressMeter<'_>,
         used: &mut Option<Arc<dyn BlobBackend>>,
-    ) -> Result<Ending<MediaDescriptor>> {
+    ) -> Result<Ending<Stored>> {
         let id = row.id.as_str();
         let path = PathBuf::from(row.local_path.clone().unwrap_or_default());
         repo::set_attempts(&self.store, id, row.attempts.max(0) + 1).await?;
         meter.status(repo::ST_QUEUED, None);
         let mut retries = 0u32;
+        // Only the first pass looks for the file stored before (`reuse`).
+        let mut first = true;
         loop {
             let permit = match self.slot(row.size.max(0) as u64, control).await? {
                 Ok(p) => p,
@@ -1543,6 +1669,49 @@ impl MediaService {
                 Ok(s) => s,
                 Err(e) => return Ok(Ending::Failed(e)),
             };
+            // The same file stored before, whole on the servers of this
+            // chat: a new message of those chunks, and nothing goes up.
+            // Only an upload that kept nothing looks: one that stored
+            // chunks of its own goes on with them. Nothing of the file
+            // stored before ever enters the state of this upload, nor is
+            // its server taken as the one in use (`used`): a cancel and
+            // the end of a pass remove only what that state names, so
+            // nothing this upload does can remove the chunks of another
+            // message.
+            let known = if std::mem::take(&mut first) && resume.is_none() {
+                match tokio::fs::metadata(&path).await {
+                    Ok(m) => self.known_of_size(m.len()).await,
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let looked = !known.is_empty();
+            if looked {
+                meter.live().set_stage(TransferStage::Checking);
+                if let Some(stop) = self.start_pass(id).await? {
+                    return Ok(Ending::Stopped(stop));
+                }
+                meter.status(repo::ST_RUNNING, None);
+                let found = tokio::select! {
+                    biased;
+                    stop = control.stopped() => return Ok(Ending::Stopped(stop)),
+                    found = self.reused(keys, &path, server.as_deref(), caption.clone(), known) => found,
+                    never = meter.run() => match never {},
+                };
+                if let Some(d) = found {
+                    // Every chunk is there: counted as found, never as speed.
+                    let live = meter.live();
+                    let total = d.chunks.len();
+                    live.start(total as u32, d.chunk_size);
+                    for i in 0..total {
+                        live.found(i, d.chunk_size.min(d.size - i as u64 * d.chunk_size));
+                    }
+                    meter.poll();
+                    drop(permit);
+                    return Ok(Ending::Done(Stored { descriptor: d, reused: true }));
+                }
+            }
             let backend = match self.upload_target(keys, resume.as_ref().and_then(|s| s.server_base.as_deref()), server.as_deref()).await {
                 Ok(b) => b,
                 Err(e) => return Ok(Ending::Failed(e)),
@@ -1551,10 +1720,13 @@ impl MediaService {
             let meta = tokio::fs::metadata(&path).await.ok();
             let checking = resume.as_ref().zip(meta.as_ref()).is_some_and(|(s, m)| s.will_check(m, &backend.public_base(), meter.live()));
             meter.live().set_stage(if checking { TransferStage::Checking } else { TransferStage::Uploading });
-            if let Some(stop) = self.start_pass(id).await? {
-                return Ok(Ending::Stopped(stop));
+            // The pass that looked for the file stored before is running already.
+            if !looked {
+                if let Some(stop) = self.start_pass(id).await? {
+                    return Ok(Ending::Stopped(stop));
+                }
+                meter.status(repo::ST_RUNNING, None);
             }
-            meter.status(repo::ST_RUNNING, None);
 
             // Progress is persisted from a channel so the workers never
             // block on the database; only the newest state is written, and
@@ -1598,7 +1770,7 @@ impl MediaService {
             self.settle_upload(id, keys, &backend).await;
 
             match outcome {
-                Ok(UploadOutcome::Done(d)) => return Ok(Ending::Done(*d)),
+                Ok(UploadOutcome::Done(d)) => return Ok(Ending::Done(Stored { descriptor: *d, reused: false })),
                 Ok(UploadOutcome::Paused) => return Ok(Ending::Stopped(PAUSE)),
                 Ok(UploadOutcome::Cancelled) => return Ok(Ending::Stopped(CANCEL)),
                 Err(e) if retryable(&e) && (retries as usize) < self.retry_delays.len() => {
@@ -1621,7 +1793,7 @@ impl MediaService {
 
     /// Whether a download may start without the user asking for it. Never
     /// one the user paused: only one the closing of the app paused goes on
-    /// when it is seen.
+    /// when it is seen. Never one whose file is gone (`ST_GONE`).
     pub async fn may_auto_download(&self, message_id: &str) -> Result<bool> {
         Ok(match repo::transfer_for_message(&self.store, message_id, repo::DIR_DOWN).await? {
             Some(t) => {
@@ -1629,6 +1801,7 @@ impl MediaService {
                 t.attempts >= 0
                     && t.attempts < MAX_AUTO_ATTEMPTS
                     && !UNDER_WAY.contains(&t.status.as_str())
+                    && t.status != repo::ST_GONE
                     && !users_pause
             }
             None => true,
@@ -1644,6 +1817,10 @@ impl MediaService {
     /// each after its own retries: `may_auto_download` refuses once it
     /// reaches `MAX_AUTO_ATTEMPTS`, a manual call starts it again from
     /// zero, and a cancel sets it to -1 (never again by itself).
+    ///
+    /// A file no server holds any more (`err.gone`) ends the row `gone`:
+    /// not retried, not started by itself again, nothing of it kept on disk;
+    /// a manual call takes it up again.
     pub async fn run_download(
         &self,
         message_id: &str,
@@ -1689,7 +1866,7 @@ impl MediaService {
         let idle = if new_row {
             vec![repo::ST_QUEUED, repo::ST_PAUSED]
         } else {
-            run.idle(&[repo::ST_PAUSED, repo::ST_FAILED, repo::ST_CANCELLED, repo::ST_DONE])
+            run.idle(&[repo::ST_PAUSED, repo::ST_FAILED, repo::ST_CANCELLED, repo::ST_DONE, repo::ST_GONE])
         };
         if !repo::claim(&self.store, &id, repo::ST_QUEUED, &idle).await? {
             drop(run);
@@ -1754,15 +1931,26 @@ impl MediaService {
                 let base = if manual { 0 } else { row.attempts.max(0) };
                 let reason = short_reason(&e);
                 repo::set_attempts(&self.store, &id, base + 1).await?;
-                // Nothing is left on disk to go on from (a file whose hash
-                // did not match is fetched anew): the row and the bar say so.
-                if !tokio::fs::try_exists(download::tmp_dir(&self.cache_dir, d)).await.unwrap_or(false) {
-                    repo::set_progress(&self.store, &id, 0, Some("{}")).await?;
-                    meter.live().start_over(d.chunks.len() as u32, d.chunk_size);
+                // No server holds the file: what was fetched of it is of no
+                // use, and the row ends gone (the meter tells nothing kept).
+                let gone = reason == repo::REASON_GONE;
+                if gone {
+                    download::discard(&self.cache_dir, d).await;
                 }
-                repo::set_status(&self.store, &id, repo::ST_FAILED, Some(&reason)).await?;
+                // Nothing is left on disk to go on from (a file whose hash
+                // did not match is fetched anew, a failure before a chunk was
+                // stored): the row and the bar say so, of how many chunks.
+                if !tokio::fs::try_exists(download::tmp_dir(&self.cache_dir, d)).await.unwrap_or(false) {
+                    let n = d.chunks.len() as u32;
+                    let none = DownloadState { chunks_done: 0, chunks_total: n, chunk_size: d.chunk_size, folder: None, manual };
+                    let json = serde_json::to_string(&none).unwrap_or_else(|_| "{}".into());
+                    repo::set_progress(&self.store, &id, 0, Some(&json)).await?;
+                    meter.live().start_over(n, d.chunk_size);
+                }
+                let status = if gone { repo::ST_GONE } else { repo::ST_FAILED };
+                repo::set_status(&self.store, &id, status, Some(&reason)).await?;
                 drop(run);
-                meter.status(repo::ST_FAILED, Some(&reason));
+                meter.status(status, Some(&reason));
                 Err(e)
             }
         }
@@ -1922,6 +2110,10 @@ impl MediaService {
             if t.status == repo::ST_CANCELLED {
                 return Ok(if asked.is_some() { Cancelled::ByRun } else { Cancelled::Nothing });
             }
+            // Over, and nothing of it kept: nothing to cancel.
+            if t.status == repo::ST_GONE {
+                return Ok(Cancelled::Nothing);
+            }
             // A finished upload is in a message: its chunks stay.
             if up && t.status == repo::ST_DONE {
                 return Ok(Cancelled::Nothing);
@@ -2033,8 +2225,8 @@ pub enum Cancelled {
     /// Nothing ran it: it is marked cancelled now, and what it left is
     /// being removed. Its placeholder is the caller's to discard.
     Here,
-    /// Nothing to cancel: cancelled before, unknown, or an upload whose
-    /// message went out.
+    /// Nothing to cancel: cancelled before, unknown, an upload whose
+    /// message went out, or a download whose file is gone.
     Nothing,
 }
 
@@ -2062,6 +2254,9 @@ pub struct Publishing<'a> {
     meter: ProgressMeter<'a>,
     descriptor: MediaDescriptor,
     shown: Showing,
+    /// The chunks went up in this upload, not found stored before
+    /// (`reuse`): only then is the file known from its message on.
+    fresh: bool,
 }
 
 /// Shows the view of a run to other processes until it is dropped; see
@@ -2090,13 +2285,22 @@ impl Publishing<'_> {
             Some(m) => repo::claim_naming(&self.store, &id, repo::ST_DONE, &[repo::ST_RUNNING], m).await?,
             None => repo::claim(&self.store, &id, repo::ST_DONE, &[repo::ST_RUNNING]).await?,
         };
-        let Publishing { run, meter, shown, .. } = self;
+        let Publishing { store, run, meter, descriptor, shown, fresh } = self;
         drop(shown);
         drop(run);
         if done {
             meter.done(None);
         } else {
             meter.status(repo::ST_CANCELLED, None);
+        }
+        // The same file sent again goes as these chunks (`reuse`), from
+        // now: they are a message's, and nothing removes them any more.
+        // Not before (an upload whose message never went out may be
+        // discarded, its chunks with it), nor while the row names its
+        // placeholder still (`None`: a discard may take it), nor for a
+        // file found stored before (its window counts from its upload).
+        if done && fresh && message_id.is_some() {
+            know_file(&store, &descriptor, now_secs(), true).await;
         }
         Ok(done)
     }
@@ -2112,6 +2316,14 @@ impl Publishing<'_> {
         meter.status(repo::ST_FAILED, Some(&reason));
         Ok(())
     }
+}
+
+/// An upload whose chunks are all stored: its descriptor, and whether
+/// they are those of the same file stored before (`reuse`), not of this
+/// upload.
+struct Stored {
+    descriptor: MediaDescriptor,
+    reused: bool,
 }
 
 /// How one run of a transfer ended.
@@ -2800,25 +3012,26 @@ mod tests {
         let path = file(&r, "a.txt", 70_000).await;
         let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
         let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
-        let (svc, mut dd, _) = https(&r, &d);
+        let (svc, mut dd, fetch) = https(&r, &d);
 
         // First listed server is gone, the second has the file.
         dd.servers = vec!["https://dead.example/x".into(), "https://mem.example/a".into()];
         let out = svc.run_download("m", "chat", &dd, false, &Sink::default()).await.unwrap().unwrap();
         assert_eq!(tokio::fs::read(out).await.unwrap(), content(70_000));
 
-        // Nobody has it: three failures, then automatic attempts stop.
-        let mut gone = dd.clone();
-        gone.sha256 = "2".repeat(64);
-        gone.servers = vec!["https://dead.example/x".into()];
+        // The server hands out a chunk that does not match, every time:
+        // three failures, then automatic attempts stop.
+        let mut bad = dd.clone();
+        bad.sha256 = "2".repeat(64);
+        *fetch.corrupt.lock().unwrap() = Some(bad.chunks[0].sha256.clone());
         for _ in 0..MAX_AUTO_ATTEMPTS {
             assert!(svc.may_auto_download("lost").await.unwrap());
-            let err = svc.run_download("lost", "chat", &gone, false, &Sink::default()).await.unwrap_err();
-            assert!(err.to_string().contains("err.not_found"));
+            let err = svc.run_download("lost", "chat", &bad, false, &Sink::default()).await.unwrap_err();
+            assert!(err.to_string().contains("err.chunk_hash_mismatch"), "{err}");
         }
         assert!(!svc.may_auto_download("lost").await.unwrap());
         // A manual retry resets the counter.
-        svc.run_download("lost", "chat", &gone, true, &Sink::default()).await.unwrap_err();
+        svc.run_download("lost", "chat", &bad, true, &Sink::default()).await.unwrap_err();
         assert!(svc.may_auto_download("lost").await.unwrap());
 
         // The user's pause is never lifted by itself; one the closing of
@@ -2833,6 +3046,203 @@ mod tests {
         svc.cancel(&tid).await.unwrap();
         assert!(!svc.may_auto_download("lost").await.unwrap());
         assert_eq!(svc.transfer(&tid).await.unwrap().unwrap().attempts, -1);
+    }
+
+    /// The real fetcher, the urls of the `https://` hosts a descriptor must
+    /// name sent to servers on this machine instead. Counts its requests.
+    struct Local {
+        http: HttpFetcher,
+        hosts: Vec<(String, String)>,
+        calls: AtomicUsize,
+    }
+
+    impl Local {
+        fn new(hosts: &[(&str, &str)]) -> Arc<Self> {
+            let hosts = hosts.iter().map(|(from, to)| (from.to_string(), to.to_string())).collect();
+            Arc::new(Self { http: HttpFetcher::inside(), hosts, calls: AtomicUsize::new(0) })
+        }
+    }
+
+    #[async_trait]
+    impl BlobFetcher for Local {
+        async fn fetch(&self, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+            self.fetch_counted(url, max, &AtomicU64::new(0)).await
+        }
+
+        async fn fetch_counted(&self, url: &str, max: u64, got: &AtomicU64) -> Result<Option<Vec<u8>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let here = self.hosts.iter().find_map(|(from, to)| url.strip_prefix(from.as_str()).map(|rest| format!("{to}{rest}")));
+            self.http.fetch_counted(here.as_deref().unwrap_or(url), max, got).await
+        }
+    }
+
+    /// The address of a port nothing listens on: a connection is refused.
+    fn refused() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Old history: the server dropped the chunks of a file and the mirror
+    /// never had them; both answer 404 over real HTTP. The download ends
+    /// gone at once (no automatic retry), keeps nothing on disk (not the
+    /// chunk an earlier run left either), leaves the list of transfers, is
+    /// never started by itself and cannot be cancelled. The user's own
+    /// download takes it up again, and once the server has the file back
+    /// it is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_no_server_holds_ends_gone_and_only_the_user_takes_it_up() {
+        let r = small_rig().await;
+        let path = file(&r, "old.bin", 3 * CHUNK).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let (base, _) = serve_blobs(r.backend.clone()).await;
+        let mirror = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&mirror).await;
+        let local = Local::new(&[("https://mem.example/a", &base), ("https://mirror.example/m", &mirror.uri())]);
+        let svc = r.svc.clone().with_backend(Arc::new(r.backend.clone()), local.clone());
+        let mut dd = d.clone();
+        dd.servers = vec!["https://mem.example/a".into(), "https://mirror.example/m".into()];
+
+        // An earlier run kept the first chunk; then the server dropped them all.
+        let tmp = crate::download::tmp_dir(svc.cache_dir(), &dd);
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+        tokio::fs::write(tmp.join("0"), r.backend.get(&dd.chunks[0].sha256).unwrap()).await.unwrap();
+        let mut held = Vec::new();
+        for c in &dd.chunks {
+            held.push((c.sha256.clone(), r.backend.get(&c.sha256).unwrap()));
+            r.backend.delete(&c.sha256).await.unwrap();
+        }
+
+        let sink = Sink::default();
+        let e = svc.run_download("m", "chat", &dd, false, &sink).await.unwrap_err();
+        assert_eq!(short_reason(&e), repo::REASON_GONE);
+        assert!(!retryable(&e));
+        assert_eq!(sink.statuses(), ["queued", "running", "gone"], "no automatic retry");
+        let last = sink.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!((last.failure_reason.as_deref(), last.done_bytes, last.chunks_done), (Some("err.gone"), 0, 0), "nothing kept");
+        assert!(local.calls.load(Ordering::SeqCst) <= 4, "two chunks, one 404 from each of two servers at most");
+        let view = svc.transfer_for_message("m", repo::DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!((view.status.as_str(), view.failure_reason.as_deref(), view.attempts), ("gone", Some("err.gone"), 1));
+        assert_eq!((view.done_bytes, view.chunks_done), (0, 0));
+        assert_eq!(progress_of(&view).status, "gone", "the event a view makes says it too");
+        assert!(!tmp.exists(), "what an earlier run kept goes too");
+        assert!(!svc.may_auto_download("m").await.unwrap());
+        assert!(svc.active_transfers().await.unwrap().iter().all(|t| t.id != view.id), "not in the list");
+        assert_eq!(svc.cancel_with(&view.id, None).await.unwrap(), Cancelled::Nothing);
+        assert_eq!(svc.transfer(&view.id).await.unwrap().unwrap().status, "gone", "a cancel leaves it as it is");
+
+        // The server has it again: the user's download takes the row up.
+        for (sha, bytes) in held {
+            r.backend.put(&sha, bytes).await.unwrap();
+        }
+        let out = svc.run_download("m", "chat", &dd, true, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(tokio::fs::read(out).await.unwrap(), content(3 * CHUNK));
+        let view = svc.transfer(&view.id).await.unwrap().unwrap();
+        assert_eq!((view.status.as_str(), view.failure_reason), ("done", None));
+    }
+
+    /// A 404 from one server is no proof while another could not tell:
+    /// refused, or failing with 500. Over real HTTP, in either order, the
+    /// download fails as before and may start by itself again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_is_not_gone_while_a_server_could_not_tell() {
+        let r = rig().await;
+        let path = file(&r, "a.txt", 70_000).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let empty = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&empty).await;
+        let broken = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&broken).await;
+        let local = Local::new(&[
+            ("https://empty.example/x", &empty.uri()),
+            ("https://broken.example/x", &broken.uri()),
+            ("https://down.example/x", &refused()),
+        ]);
+        let svc = r.svc.clone().with_backend(Arc::new(r.backend.clone()), local);
+        let lists = [
+            ["https://down.example/x", "https://empty.example/x"],
+            ["https://empty.example/x", "https://down.example/x"],
+            ["https://broken.example/x", "https://empty.example/x"],
+            ["https://empty.example/x", "https://broken.example/x"],
+        ];
+        for (n, list) in lists.iter().enumerate() {
+            let mut dd = d.clone();
+            dd.sha256 = format!("{n}").repeat(64);
+            dd.servers = list.iter().map(|s| s.to_string()).collect();
+            let message = format!("m{n}");
+            let e = svc.run_download(&message, "chat", &dd, false, &Sink::default()).await.unwrap_err();
+            assert_ne!(short_reason(&e), "err.gone", "{list:?}");
+            let view = svc.transfer_for_message(&message, repo::DIR_DOWN).await.unwrap().unwrap();
+            assert_eq!(view.status, "failed", "{list:?}");
+            assert!(svc.may_auto_download(&message).await.unwrap(), "{list:?}");
+            assert!(!crate::download::tmp_dir(svc.cache_dir(), &dd).exists(), "{list:?}: no empty folder stays");
+        }
+    }
+
+    /// The same bytes sent again under another name: the cache has them,
+    /// and the download ends at once under the new name, asking nothing.
+    #[tokio::test]
+    async fn the_same_bytes_under_another_name_come_from_the_cache_without_a_request() {
+        let r = rig().await;
+        let path = file(&r, "photo.png", 70_000).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let (svc, dd, fetch) = https(&r, &d);
+        let first = svc.run_download("m1", "chat", &dd, false, &Sink::default()).await.unwrap().unwrap();
+        let asked = *fetch.calls.lock().unwrap();
+
+        let mut renamed = dd.clone();
+        renamed.name = "renamed.jpg".into();
+        let out = svc.run_download("m2", "chat", &renamed, false, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(*fetch.calls.lock().unwrap(), asked, "nothing asked of a server");
+        assert!(out.ends_with(format!("{}/renamed.jpg", dd.sha256)), "its own name: {out:?}");
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), content(70_000));
+        assert_eq!(tokio::fs::read(&first).await.unwrap(), content(70_000), "the first stays");
+        assert_eq!(svc.cached(&renamed).await.as_deref(), Some(out.as_path()));
+        let view = svc.transfer_for_message("m2", repo::DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!(view.status, "done");
+    }
+
+    /// A download that fails before a chunk is stored leaves no folder
+    /// behind, and says nothing is kept.
+    #[tokio::test]
+    async fn a_failure_with_nothing_stored_leaves_no_folder() {
+        let r = rig().await;
+        let path = file(&r, "one.bin", 70_000).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        let (svc, dd, fetch) = https(&r, &d);
+        *fetch.corrupt.lock().unwrap() = Some(dd.chunks[0].sha256.clone());
+        let sink = Sink::default();
+        let e = svc.run_download("m", "chat", &dd, false, &sink).await.unwrap_err();
+        assert_eq!(short_reason(&e), "err.chunk_hash_mismatch");
+        assert!(!crate::download::tmp_dir(svc.cache_dir(), &dd).exists());
+        assert!(!svc.cache_dir().join("tmp").read_dir().is_ok_and(|mut d| d.next().is_some()), "nothing under tmp");
+        let view = svc.transfer_for_message("m", repo::DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!((view.status.as_str(), view.done_bytes, view.chunks_done), ("failed", 0, 0));
+        assert_eq!(sink.0.lock().unwrap().last().unwrap().done_bytes, 0);
+    }
+
+    /// The empty folders older builds left under `tmp` go at start; one
+    /// with chunks to resume from stays, and so does a name not of ours.
+    #[tokio::test]
+    async fn empty_folders_of_downloads_go_at_start() {
+        let r = rig().await;
+        let tmp = r.svc.cache_dir().join("tmp");
+        let empty = tmp.join(format!("{}-0123456789abcdef", "cd".repeat(32)));
+        let kept = tmp.join(format!("{}-fedcba9876543210", "cd".repeat(32)));
+        let other = tmp.join("not-ours");
+        for d in [&empty, &kept, &other] {
+            tokio::fs::create_dir_all(d).await.unwrap();
+        }
+        tokio::fs::write(kept.join("0"), b"chunk").await.unwrap();
+        r.svc.recover().await.unwrap();
+        assert!(!empty.exists());
+        assert!(kept.join("0").exists());
+        assert!(other.exists());
     }
 
     #[tokio::test]
@@ -3308,8 +3718,9 @@ mod tests {
     async fn downloads_go_side_by_side_within_the_shared_slots() {
         let r = small_rig().await;
         let mut sent = Vec::new();
-        for name in ["a.bin", "c.bin"] {
-            let path = file(&r, name, 40 * CHUNK).await;
+        // Two files: the same bytes under another name would come from the cache.
+        for (n, name) in ["a.bin", "c.bin"].into_iter().enumerate() {
+            let path = file(&r, name, 40 * CHUNK + n).await;
             let t = r.svc.queue_upload(&path, "chat", name).await.unwrap();
             sent.push(r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap());
         }
@@ -5154,5 +5565,402 @@ mod tests {
         assert_eq!(r.svc.transfer(&t.id).await.unwrap().unwrap().status, "paused");
         assert_eq!(r.svc.pause(&t.id).await.unwrap(), Paused::Nothing, "not under way any more");
         assert!(r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().is_some());
+    }
+
+    // ─── The same file sent again (`reuse`) ────────────────────────────────
+
+    const DAY: i64 = 24 * 3600;
+
+    /// A blob server of mine at the address of the memory backend, of the
+    /// home set (`server` `None`) or of a private server: the servers a
+    /// file of a chat there may be found on. Uploads go to the memory
+    /// backend whatever the chat, as without it.
+    async fn server_at_memory(r: &Rig, id: &str, server: Option<&str>) {
+        let row = ServerRow {
+            id: id.into(),
+            kind: repo::KIND_BLOSSOM.into(),
+            url: r.backend.base.clone(),
+            bucket: None,
+            region: None,
+            access_key: None,
+            priority: 10,
+            enabled: true,
+            source: "user".into(),
+            created_at: 0,
+            updated_at: 0,
+            server_id: server.map(String::from),
+        };
+        repo::upsert_server(&r.svc.store, &row).await.unwrap();
+    }
+
+    /// `path` sent in `chat` for `placeholder`: stored, and its message out
+    /// as `message`. The transfer and what the message names.
+    async fn send(r: &Rig, path: &Path, chat: &str, placeholder: &str, message: &str) -> (String, MediaDescriptor) {
+        let t = r.svc.queue_upload(path, chat, placeholder).await.unwrap();
+        let sink = Sink::default();
+        let p = r.svc.upload_to_publish(&t.id, &r.keys, None, &sink).await.unwrap().unwrap();
+        let d = p.descriptor().clone();
+        assert!(p.published(Some(message)).await.unwrap());
+        (t.id, d)
+    }
+
+    fn puts(r: &Rig) -> u32 {
+        *r.backend.put_calls.lock().unwrap()
+    }
+
+    fn deletes(r: &Rig) -> u32 {
+        *r.backend.delete_calls.lock().unwrap()
+    }
+
+    /// The bytes of `d` as another device fetches them, nothing of it in
+    /// its cache: every chunk read and the file checked against its hash.
+    async fn fetched_elsewhere(r: &Rig, d: &MediaDescriptor) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let svc = MediaService::new(store, Arc::new(Secrets(Mutex::default())), dir.path())
+            .unwrap()
+            .with_backend(Arc::new(r.backend.clone()), Arc::new(MemFetcher::new(r.backend.clone())));
+        let out = svc.run_download("elsewhere", "chat", d, true, &Sink::default()).await.unwrap().unwrap();
+        tokio::fs::read(&out).await.unwrap()
+    }
+
+    /// What is known on the servers is `d` alone, stored at `at` (unix
+    /// seconds), mine or fetched.
+    async fn known_only(r: &Rig, d: &MediaDescriptor, at: i64, mine: bool) {
+        repo::forget_known_files(&r.svc.store, i64::MAX).await.unwrap();
+        let json = serde_json::to_string(&reuse::known_form(d)).unwrap();
+        repo::put_known_file(&r.svc.store, &d.sha256, d.size as i64, &json, at, mine).await.unwrap();
+    }
+
+    /// The hashes of the files of `size` known as mine, and as fetched,
+    /// stored since `since`.
+    async fn known(r: &Rig, size: usize, since: i64) -> (Vec<String>, Vec<String>) {
+        let hashes = |rows: Vec<(String, String)>| rows.into_iter().map(|(sha, _)| sha).collect::<Vec<_>>();
+        let mine = repo::known_files(&r.svc.store, size as i64, since, i64::MAX).await.unwrap();
+        let theirs = repo::known_files(&r.svc.store, size as i64, i64::MAX, since).await.unwrap();
+        (hashes(mine), hashes(theirs))
+    }
+
+    /// The same file picked again under another name goes as a new message
+    /// of the chunks the server holds: nothing goes up, the message names
+    /// the same chunks, key and servers under the name of the file picked,
+    /// with its own words, and it downloads and opens elsewhere. The upload
+    /// keeps no state of its own, ends done with every chunk counted as
+    /// found, and the file is not known anew: its window counts from the
+    /// upload. A file of another size is not looked at.
+    #[tokio::test]
+    async fn the_same_file_sent_again_goes_as_its_chunks_under_its_own_name() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let len = 5 * CHUNK + 7;
+        let path = file(&r, "film.mp4", len).await;
+        let (_, first) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        let stored = puts(&r);
+        assert_eq!(stored as usize, first.chunks.len());
+        assert_eq!(known(&r, len, 0).await, (vec![first.sha256.clone()], vec![]), "mine, once its message is out");
+        // Stored a day ago: the second message must not make it newer.
+        known_only(&r, &first, now_secs() - DAY, true).await;
+
+        let again = r.dir.path().join("trip again.mov");
+        tokio::fs::copy(&path, &again).await.unwrap();
+        let sink = crate::progress::tests::Timed::default();
+        let t = r.svc.queue_upload(&again, "chat", "ph2").await.unwrap();
+        let p = r.svc.upload_to_publish(&t.id, &r.keys, Some("look".into()), &sink).await.unwrap().unwrap();
+        let second = p.descriptor().clone();
+        assert!(p.published(Some("msg-2")).await.unwrap());
+        assert_eq!(puts(&r), stored, "nothing went up");
+        assert_eq!((&second.chunks, &second.key, &second.iv, &second.servers), (&first.chunks, &first.key, &first.iv, &first.servers));
+        assert_eq!((second.sha256.as_str(), second.size, second.chunk_size), (first.sha256.as_str(), first.size, first.chunk_size));
+        assert_eq!((second.name.as_str(), second.mime.as_str()), ("trip again.mov", mime_for("trip again.mov")));
+        assert_eq!(second.kind, MediaKind::from_mime(mime_for("trip again.mov")));
+        assert_eq!(second.caption.as_deref(), Some("look"));
+        second.validate().unwrap();
+        assert_eq!(fetched_elsewhere(&r, &second).await, content(len), "the second message opens");
+
+        let row = repo::transfer(&r.svc.store, &t.id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.done_bytes, row.state_json.as_str()), ("done", len as i64, "{}"), "nothing of the first file in its state");
+        assert_eq!(row.sha256.as_deref(), Some(first.sha256.as_str()));
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(stages(&events), [TransferStage::Queued, TransferStage::Checking, TransferStage::Publishing]);
+        assert_eq!(statuses_of(&events), ["queued", "running", "done"]);
+        let last = &events.last().unwrap().1;
+        let n = first.chunks.len() as u32;
+        assert_eq!((last.done_bytes, last.chunks_done, last.chunks_total), (len as u64, n, n), "every chunk found");
+        assert!(events.iter().all(|(_, p)| p.rate_bps == 0), "found, never moved");
+        assert_eq!(known(&r, len, now_secs() - DAY / 2).await, (vec![], vec![]), "known from its upload, not anew");
+        assert_eq!(known(&r, len, 0).await.0, std::slice::from_ref(&first.sha256));
+
+        // A file of another size: no file of it is known, nothing is read.
+        let other = file(&r, "other.bin", 2 * CHUNK).await;
+        let sink = crate::progress::tests::Timed::default();
+        let t = r.svc.queue_upload(&other, "chat", "ph3").await.unwrap();
+        r.svc.upload_to_publish(&t.id, &r.keys, None, &sink).await.unwrap().unwrap().published(Some("msg-3")).await.unwrap();
+        assert_eq!(stages(&sink.0.lock().unwrap()), [TransferStage::Queued, TransferStage::Uploading, TransferStage::Publishing]);
+        assert_eq!(deletes(&r), 0);
+    }
+
+    /// The safety of the chunks of another message: a file found stored
+    /// before is never removed by what happens to the upload that found
+    /// it. Its message could not go out and it is cancelled; its run is
+    /// gone while its message went out and it is cancelled; it is stored
+    /// and discarded unpublished; a cancel comes as its run decides its
+    /// end. Not one removal: its state names nothing (an empty state is no
+    /// `UploadState`), and the first message still opens elsewhere.
+    #[tokio::test]
+    async fn a_file_sent_again_and_cancelled_removes_nothing_of_the_first() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let len = 4 * CHUNK + 3;
+        let path = file(&r, "a.bin", len).await;
+        let (_, first) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        let held = r.backend.len();
+        let stored = puts(&r);
+        assert!(serde_json::from_str::<UploadState>("{}").is_err(), "a cleanup reads nothing of an empty state");
+
+        // Its message could not go out; then a cancel.
+        let sink = Sink::default();
+        let t = r.svc.queue_upload(&path, "chat", "ph2").await.unwrap();
+        let p = r.svc.upload_to_publish(&t.id, &r.keys, None, &sink).await.unwrap().unwrap();
+        assert_eq!(p.descriptor().chunks, first.chunks);
+        p.failed(&MessengerError::Transport("err.network: down".into())).await.unwrap();
+        assert_eq!(r.svc.cancel_with(&t.id, Some(&r.keys)).await.unwrap(), Cancelled::Here);
+
+        // Its run was gone while its message went out; then a cancel.
+        let t = r.svc.queue_upload(&path, "chat", "ph3").await.unwrap();
+        let p = r.svc.upload_to_publish(&t.id, &r.keys, None, &sink).await.unwrap().unwrap();
+        drop(p);
+        assert_eq!(r.svc.cancel_with(&t.id, Some(&r.keys)).await.unwrap(), Cancelled::Here);
+
+        // Stored, its message never went out: discarded.
+        let t = r.svc.queue_upload(&path, "chat", "ph4").await.unwrap();
+        r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(r.svc.discard_unpublished(&t.id, "ph4", Some(&r.keys)).await.unwrap(), Cancelled::Here);
+
+        // A cancel as the run decides its end: heeded, the run ends cancelled.
+        let gate = Arc::new(Semaphore::new(0));
+        *r.svc.ending_gate.lock().unwrap() = Some(gate.clone());
+        let t = r.svc.queue_upload(&path, "chat", "ph5").await.unwrap();
+        let asked = r.backend.exists_calls.load(Ordering::SeqCst);
+        let job = upload_job(&r, &t.id);
+        // Every chunk asked for and the slot of the pass back: the file was
+        // found, and the run waits to decide its end.
+        let n = first.chunks.len();
+        until(async || r.backend.exists_calls.load(Ordering::SeqCst) >= asked + n && r.svc.small.available_permits() == SMALL_SLOTS).await;
+        assert_eq!(r.svc.cancel_with(&t.id, Some(&r.keys)).await.unwrap(), Cancelled::ByRun);
+        gate.add_permits(1);
+        assert_eq!(within("the run", job).await.unwrap().unwrap(), None);
+        assert_eq!(r.svc.transfer(&t.id).await.unwrap().unwrap().status, "cancelled");
+
+        r.svc.removals_done().await;
+        assert_eq!((deletes(&r), r.backend.len(), puts(&r)), (0, held, stored), "nothing removed, nothing sent");
+        assert_eq!(fetched_elsewhere(&r, &first).await, content(len), "the first message opens");
+    }
+
+    /// A cancel that comes while the servers are asked whether they hold
+    /// the file stored before ends the upload at once: cancelled, nothing
+    /// removed, nothing sent.
+    #[tokio::test]
+    async fn a_cancel_while_the_file_stored_before_is_looked_for_removes_nothing() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let path = file(&r, "b.bin", 6 * CHUNK).await;
+        let (_, first) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        let (held, stored) = (r.backend.len(), puts(&r));
+        // The server takes its time with every question.
+        *r.backend.exists_delay.lock().unwrap() = Duration::from_secs(3600);
+        let t = r.svc.queue_upload(&path, "chat", "ph2").await.unwrap();
+        let job = upload_job(&r, &t.id);
+        until(async || r.backend.exists_calls.load(Ordering::SeqCst) > 0).await;
+        let view = r.svc.transfer(&t.id).await.unwrap().unwrap();
+        assert_eq!((view.status.as_str(), view.stage), ("running", TransferStage::Checking));
+        r.svc.cancel(&t.id).await.unwrap();
+        assert_eq!(within("the run without its questions", job).await.unwrap().unwrap(), None);
+        assert_eq!(r.svc.transfer(&t.id).await.unwrap().unwrap().status, "cancelled");
+        r.svc.removals_done().await;
+        assert_eq!((deletes(&r), r.backend.len(), puts(&r)), (0, held, stored));
+        *r.backend.exists_delay.lock().unwrap() = Duration::ZERO;
+        assert_eq!(fetched_elsewhere(&r, &first).await, content(6 * CHUNK));
+    }
+
+    /// A server that lost a chunk of the file stored before: the file goes
+    /// up anew under a new key, and from then on goes as those chunks. A
+    /// file of the same size with other bytes goes up as itself, and the
+    /// first is left as it is.
+    #[tokio::test]
+    async fn a_file_the_server_does_not_hold_whole_goes_up_anew() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let len = 4 * CHUNK;
+        let path = file(&r, "c.bin", len).await;
+        let (_, first) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        let stored = puts(&r);
+
+        let mut bytes = content(len);
+        bytes[len / 2] ^= 0x5a;
+        let twin = r.dir.path().join("twin.bin");
+        tokio::fs::write(&twin, &bytes).await.unwrap();
+        let (_, other) = send(&r, &twin, "chat", "ph2", "msg-2").await;
+        assert!(puts(&r) > stored, "other bytes go up");
+        assert_ne!(other.sha256, first.sha256);
+        assert_eq!(fetched_elsewhere(&r, &first).await, content(len), "the first is left as it is");
+
+        r.backend.blobs.lock().unwrap().remove(&first.chunks[1].sha256);
+        let before = puts(&r);
+        let (_, again) = send(&r, &path, "chat", "ph3", "msg-3").await;
+        assert_eq!((puts(&r) - before) as usize, again.chunks.len(), "every chunk anew");
+        assert_ne!(again.key, first.key, "under a new key");
+        assert!(again.chunks.iter().all(|c| !first.chunks.contains(c)));
+        let before = puts(&r);
+        let (_, third) = send(&r, &path, "chat", "ph4", "msg-4").await;
+        assert_eq!(puts(&r), before, "the new upload is the one known");
+        assert_eq!(third.chunks, again.chunks);
+        assert_eq!(deletes(&r), 0);
+    }
+
+    /// How long the account keeps its media, as the app says it.
+    struct Days(Mutex<Option<u64>>);
+    #[async_trait]
+    impl ChunkTypes for Days {
+        async fn chunk_type(&self) -> &'static str {
+            CHUNK_TYPE
+        }
+        async fn retention_days(&self) -> Option<u64> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The app says how long the account keeps its media (through
+    /// `ChunkTypes`, the way the app is heard): a file of mine goes again
+    /// as its chunks within half of it, a week at most; one fetched from
+    /// another's message within a day and a half of that message, and one
+    /// of a message older than a week is not kept at all.
+    #[tokio::test]
+    async fn a_file_goes_again_as_its_chunks_only_within_its_window() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let days = Arc::new(Days(Mutex::new(None)));
+        r.svc.set_chunk_types(Some(days.clone()));
+        let len = 3 * CHUNK;
+        let path = file(&r, "d.bin", len).await;
+        let (_, d) = send(&r, &path, "chat", "ph", "msg-0").await;
+        let mut n = 0;
+        let mut again = async || {
+            n += 1;
+            let before = puts(&r);
+            send(&r, &path, "chat", &format!("ph{n}"), &format!("msg-{n}")).await;
+            puts(&r) == before
+        };
+        let windows = [
+            (DAY, Some(3), true),
+            (2 * DAY, Some(3), false),
+            (6 * DAY, Some(14), true),
+            (6 * DAY, None, true),
+            (6 * DAY, Some(0), true),
+            (6 * DAY, Some(3), false),
+            (8 * DAY, None, false),
+        ];
+        for (age, retention, reused) in windows {
+            *days.0.lock().unwrap() = retention;
+            known_only(&r, &d, now_secs() - age, true).await;
+            assert_eq!(again().await, reused, "mine, {} days old, retention {retention:?}", age / DAY);
+        }
+        // Fetched from another's message: its sender's retention is not
+        // known, so a day and a half, whatever mine is.
+        *days.0.lock().unwrap() = None;
+        for (age, reused) in [(DAY, true), (2 * DAY, false)] {
+            known_only(&r, &d, now_secs() - age, false).await;
+            assert_eq!(again().await, reused, "fetched, {} days old", age / DAY);
+        }
+        repo::forget_known_files(&r.svc.store, i64::MAX).await.unwrap();
+        r.svc.know_fetched(&d, now_secs() - DAY).await;
+        assert_eq!(known(&r, len, 0).await, (vec![], vec![d.sha256.clone()]));
+        assert!(again().await, "fetched a day ago: as its chunks");
+        repo::forget_known_files(&r.svc.store, i64::MAX).await.unwrap();
+        r.svc.know_fetched(&d, now_secs() - 8 * DAY).await;
+        assert_eq!(known(&r, len, 0).await, (vec![], vec![]), "of a message older than a week: not kept");
+
+        // A file whose message did not go out is not known.
+        let theirs = file(&r, "e.bin", 5 * CHUNK).await;
+        let t = r.svc.queue_upload(&theirs, "chat", "theirs").await.unwrap();
+        r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(known(&r, 5 * CHUNK, 0).await, (vec![], vec![]));
+        assert_eq!(deletes(&r), 0);
+    }
+
+    /// A file stored for a chat of the home set never goes as its chunks to
+    /// a chat of a private server, nor the other way round, nor one on a
+    /// server not mine: each goes up anew to the servers of its chat.
+    #[tokio::test]
+    async fn a_file_goes_again_as_its_chunks_only_to_a_chat_of_its_servers() {
+        let private = format!("dm:{}@0123456789abcdef", "ab".repeat(32));
+        // Home first, then a private chat whose blob server is another one.
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let row = ServerRow {
+            id: "server-0123456789abcdef".into(),
+            kind: repo::KIND_BLOSSOM.into(),
+            url: "https://private.example/b".into(),
+            bucket: None,
+            region: None,
+            access_key: Some("app-key".into()),
+            priority: 10,
+            enabled: true,
+            source: "server".into(),
+            created_at: 0,
+            updated_at: 0,
+            server_id: Some("0123456789abcdef".into()),
+        };
+        repo::upsert_server(&r.svc.store, &row).await.unwrap();
+        let path = file(&r, "f.bin", 3 * CHUNK).await;
+        let (_, home) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        let before = puts(&r);
+        let (_, there) = send(&r, &path, &private, "ph2", "msg-2").await;
+        assert!(puts(&r) > before, "a file of the home set goes up anew for a private server");
+        assert_ne!(there.key, home.key);
+        // A file fetched from a server not mine goes up anew too.
+        let mut foreign = home.clone();
+        foreign.servers = vec!["https://other.example/x".into()];
+        known_only(&r, &foreign, now_secs(), false).await;
+        let before = puts(&r);
+        send(&r, &path, "chat", "ph3", "msg-3").await;
+        assert!(puts(&r) > before, "a server not mine is never asked");
+        assert_eq!(deletes(&r), 0);
+
+        // A private server's first, then the home set, which has no server there.
+        let r = small_rig().await;
+        server_at_memory(&r, "server-0123456789abcdef", Some("0123456789abcdef")).await;
+        let path = file(&r, "g.bin", 3 * CHUNK).await;
+        send(&r, &path, &private, "ph1", "msg-1").await;
+        let before = puts(&r);
+        send(&r, &path, &private, "ph2", "msg-2").await;
+        assert_eq!(puts(&r), before, "to its own server's chat: as its chunks");
+        send(&r, &path, "chat", "ph3", "msg-3").await;
+        assert!(puts(&r) > before, "a file of a private server never goes to the home set");
+        assert_eq!(deletes(&r), 0);
+    }
+
+    /// An upload that stored chunks of its own and stopped goes on with
+    /// them under its own key, even when the same file went up whole since.
+    #[tokio::test]
+    async fn an_upload_that_kept_its_chunks_goes_on_with_them() {
+        let r = small_rig().await;
+        server_at_memory(&r, "home", None).await;
+        let path = file(&r, "h.bin", 10 * CHUNK).await;
+        let t = r.svc.queue_upload(&path, "chat", "ph-kept").await.unwrap();
+        hang_after(&r, 4);
+        let job = upload_job(&r, &t.id);
+        until(async || state_of(&r, &t.id).await.chunks_done() == 4).await;
+        r.svc.pause(&t.id).await.unwrap();
+        assert_eq!(job.await.unwrap().unwrap(), None);
+        let kept = state_of(&r, &t.id).await;
+        *r.backend.put_gate.lock().unwrap() = None;
+
+        let (_, whole) = send(&r, &path, "chat", "ph1", "msg-1").await;
+        assert_ne!(whole.key, kept.key);
+        let before = puts(&r);
+        let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
+        assert_eq!(d.key, kept.key, "its own key");
+        assert!(puts(&r) > before, "the rest of its chunks go up");
+        assert_ne!(d.chunks, whole.chunks);
     }
 }

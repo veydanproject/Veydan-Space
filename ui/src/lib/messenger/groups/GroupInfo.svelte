@@ -18,6 +18,8 @@
   import { membersKey } from '../i18n';
   import { groupError, moderationError } from './errors';
   import Icon from '$lib/core/Icon.svelte';
+  import PqMark from '../pq/PqMark.svelte';
+  import { pqStore } from '../pq/pqStore.svelte';
   import PanelHead from '../shared/PanelHead.svelte';
   import ContextMenu, { type MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
   import Avatar from '../contacts/Avatar.svelte';
@@ -517,6 +519,7 @@
             <Icon name={group.kind === 'public' ? 'world' : 'lock-square-rounded'} size={14} />
             <span>{$t(group.kind === 'public' ? 'msg_group_kind_public' : 'msg_group_kind_private')} ·
             {$t(membersKey(group.members.length), { n: String(group.members.length) })}</span>
+            {#if group.kind !== 'public'}<PqMark mark={pqStore.groupMark(group.id)} applies={pqStore.groupApplies[group.id] !== false} group />{/if}
           </div>
         </div>
         {#if manager}

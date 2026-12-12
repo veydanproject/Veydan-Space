@@ -1935,6 +1935,110 @@ async fn a_vault_with_kinds_no_part_owns_is_not_offered_and_refused_at_once() {
     assert_eq!((updated.types_unknown.len(), updated.remedy.as_deref()), (0, Some(crate::vault::remedy::RECREATE)));
 }
 
+/// №12 of the review of 2026-12-12: words issued anew while trusted
+/// people are set up on the device go to the same set, and the remedy
+/// «issue the words anew» came back each time. The status leads through
+/// the owner's four steps instead, by what this device does — turn them
+/// off, issue the words anew, re-encrypt the vault, set them up again —
+/// each the first one not done, and through the real look, start and
+/// moves of the devices. A device with no set has no steps.
+#[tokio::test]
+async fn the_four_steps_lead_the_vault_out_of_the_way_of_the_trusted_people() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    settings::set(w.a.db(), LAYOUT_KEY, "2").await.unwrap();
+    let set = serde_json::json!({ "k": 2, "n": 3, "generation": 1, "people": [], "updated_at": 1 }).to_string();
+    let people = |on: bool| {
+        let (a, set) = (&w.a, set.clone());
+        async move {
+            match on {
+                true => a.boxed.put(crate::social::KEY_TRUSTEES, set.as_bytes()).await.unwrap(),
+                false => a.boxed.delete(crate::social::KEY_TRUSTEES).await.unwrap(),
+            }
+            crate::vault::note_trusted_here(a.db(), &a.boxed).await;
+        }
+    };
+    let step = |s: &VaultStatus| (s.remedy.clone(), s.trusted_step);
+    let reissue = Some(crate::vault::remedy::REISSUE_WORDS.to_string());
+    // `a` keeps the words, their shares went classically to the people set
+    // up on it: the vault is exposed to them.
+    crate::vault::note_exposed(w.a.db(), &w.old, crate::vault::exposed::ESCROW_SHARES).await;
+    crate::vault::note_shares(w.a.db(), "the words of a", true).await;
+    people(true).await;
+    assert_eq!(step(&w.settle(&w.a).await), (reissue.clone(), 1));
+    // Issued anew with the set in place, the words go to it again: the
+    // same remedy, still the first step (the circle the person was in).
+    crate::vault::note_shares(w.a.db(), "words dealt to the same set", true).await;
+    assert_eq!(step(&w.settle(&w.a).await), (reissue.clone(), 1));
+    assert_eq!(w.settle(&w.b).await.trusted_step, 0, "no set on b");
+
+    // 1. Turned off: the words are next.
+    people(false).await;
+    assert_eq!(step(&w.settle(&w.a).await), (reissue.clone(), 2));
+    // 2. Issued anew with nobody to share them: the re-encryption is next.
+    crate::vault::note_shares(w.a.db(), "words of nobody", false).await;
+    assert_eq!(step(&w.settle(&w.a).await), (Some(crate::vault::remedy::RECREATE.to_string()), 3));
+    // 3. Started as the card starts it: the step stands while the course
+    // runs, until this device is in the vault made anew.
+    let course = w.start(&w.a, None).await.unwrap();
+    assert_eq!(course.stage, stage::SWITCHED, "{course:?}");
+    assert_eq!(w.settle(&w.a).await.trusted_step, 3);
+    w.a.sync().await;
+    w.b.sync().await;
+    w.a.sync().await;
+    let status = w.settle(&w.a).await;
+    assert!(status.closed && status.warning.is_none(), "{status:?}");
+    assert_eq!(status.trusted_step, 4, "the people are to be set up again");
+    // 4. Set up again: the steps are done, and turning them off beside a
+    // closed vault begins none.
+    people(true).await;
+    assert_eq!(w.settle(&w.a).await.trusted_step, 0);
+    people(false).await;
+    assert_eq!(w.settle(&w.a).await.trusted_step, 0);
+    assert_eq!(w.settle(&w.b).await.trusted_step, 0);
+}
+
+/// №13 of the review of 2026-12-12: the seed phrase was issued on a phone
+/// that is gone, and the other devices keep none. They were told to
+/// re-encrypt on «the device that keeps your seed phrase», which is no
+/// more. Words issued here lead to the re-encryption here — said
+/// (`reissue_here`) only where its start then follows: not on a device
+/// whose vault keeps kinds of record no part of it owns, which is told
+/// where it is done. Through the real look and the real start.
+#[tokio::test]
+async fn new_words_are_offered_here_only_where_the_vault_is_made_anew_here_next() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    settings::set(w.a.db(), LAYOUT_KEY, "2").await.unwrap();
+    let binding = config::load_binding(w.a.db()).await.unwrap();
+    let vmk = Vmk::from_base64(&binding.vmk_b64).unwrap();
+    let chat = Device::without_things(w.folder.path()).await;
+    veydan_sync_host::join::bind(chat.db(), chat.sync.registry(), &w.old, &vmk).await.unwrap();
+    chat.sync().await;
+    for d in [&w.a, &chat] {
+        crate::vault::note_exposed(d.db(), &w.old, crate::vault::exposed::ESCROW_SHARES).await;
+    }
+    let elsewhere = Some(crate::vault::remedy::REISSUE_WORDS_ELSEWHERE.to_string());
+
+    // No words here, no card of a device that keeps them.
+    let status = w.settle(&w.a).await;
+    assert_eq!((status.remedy.clone(), status.reissue_here), (elsewhere.clone(), true), "{status:?}");
+    let status = w.settle(&chat).await;
+    assert_eq!((status.remedy.clone(), status.reissue_here), (elsewhere.clone(), false), "{status:?}");
+    assert_eq!(status.types_unknown, ["thing"]);
+    // What words issued on Chat would lead to: no re-encryption there.
+    crate::vault::note_shares(chat.db(), "words issued on chat", false).await;
+    assert_eq!(w.settle(&chat).await.remedy, None);
+
+    // Words issued on `a`, as the reissue notes them: the re-encryption is
+    // offered here, and its start is not refused.
+    crate::vault::note_shares(w.a.db(), "words issued on a", false).await;
+    let status = w.settle(&w.a).await;
+    assert_eq!((status.remedy.as_deref(), status.reissue_here), (Some(crate::vault::remedy::RECREATE), false));
+    let course = w.start(&w.a, None).await.unwrap();
+    assert_eq!(course.stage, stage::SWITCHED, "{course:?}");
+}
+
 /// The time of the escrow in the origin of the vault made anew is put by
 /// the clock of the device that wrote it, which is not the creator's:
 /// that the field is there is enough (fifth review, C). A device whose
@@ -2096,7 +2200,7 @@ impl Refresh for EscrowOf<'_> {
     fn refresh(&self, force: bool) -> BoxFuture<'_, Result<bool, CloudError>> {
         Box::pin(async move {
             let sources =
-                crate::escrow::Sources { lock: &self.lock, db: self.device.db(), signer: &TestSigner, pq: None, api: None };
+                crate::escrow::Sources { lock: &self.lock, db: self.device.db(), signer: &TestSigner, pq: None, api: None, notes: None };
             // As `recovery::refresh_escrow_with` of the app.
             crate::overwritten::refresh(&sources, &self.store, &self.device.boxed, force).await
         })
@@ -2191,7 +2295,7 @@ async fn a_root_that_names_the_vault_again_lets_the_escrow_be_written() {
     assert!(w.b.cycle().await.is_err());
     assert_eq!(w.b.bound().await, w.old);
     let lock = veydan_lock::Lock::new(w.b.db().clone());
-    let sources = crate::escrow::Sources { lock: &lock, db: w.b.db(), signer: &TestSigner, pq: None, api: None };
+    let sources = crate::escrow::Sources { lock: &lock, db: w.b.db(), signer: &TestSigner, pq: None, api: None, notes: None };
     let params = veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 0 };
     let refused = crate::escrow::gather(&sources, 1, params).await.expect_err("pointed away");
     assert!(refused.is(crate::escrow::words::VAULT_MOVED), "{refused}");
@@ -2266,7 +2370,7 @@ async fn the_twelve_words_reach_the_vault_made_anew() {
     assert!(w.b.cycle().await.is_err());
     assert_eq!(w.b.bound().await, w.old);
     let lock = veydan_lock::Lock::new(w.b.db().clone());
-    let sources = crate::escrow::Sources { lock: &lock, db: w.b.db(), signer: &TestSigner, pq: None, api: None };
+    let sources = crate::escrow::Sources { lock: &lock, db: w.b.db(), signer: &TestSigner, pq: None, api: None, notes: None };
     let refused = crate::escrow::gather(&sources, 1, veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 0 }).await.expect_err("refused");
     assert!(refused.is(crate::escrow::words::VAULT_MOVED), "{refused}");
     // It moves: the escrow it writes names the vault made anew.
@@ -2277,6 +2381,82 @@ async fn the_twelve_words_reach_the_vault_made_anew() {
     assert_eq!(keys.vault_id, c.to_id);
     let gathered = crate::escrow::gather(&sources, 1, veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 0 }).await;
     assert!(!gathered.is_err_and(|e| e.is(crate::escrow::words::VAULT_MOVED)));
+}
+
+/// Row 278 of §11 of internal/pq-plan.md (the live check of 2026-12-12):
+/// the words in force, minutes after «Перешифровать сейф», answered
+/// `vault_unreachable` once of three on clean devices. Step 3 of a restore
+/// and of a link signs with the nsec in memory, and `vault::take` reads
+/// again the manifest `locate` has just read: one request twice, within a
+/// second. vstore takes each event once (`401 auth_replay`), and an event
+/// the nsec in memory signed held nothing that changes within a second —
+/// the second read was refused, and the vault was «out of reach»: in the
+/// catalogue of a vault made anew nearly always, at the root whenever the
+/// first read came back within its second. Here the way of the app
+/// (`recovery::take_on_cloud`: the real storage of Veydan Cloud, the real
+/// signer in memory) against a server that takes each event once: the
+/// vault at the root; after the re-creation, with the escrow naming the
+/// vault before (the device that keeps the words has not moved yet) and
+/// naming the vault made anew (it moved and wrote its escrow again); and
+/// after a cycle of the device that made it, in the new vault. The trusted
+/// people dealt after it change the escrow alone, not this step.
+#[tokio::test]
+async fn the_words_take_the_vault_from_a_host_that_takes_each_signature_once() {
+    let _turn = TURN.lock().await;
+    let w = World::new().await;
+    let fake = crate::fake::Fake::start(0).await;
+    fake.spend_events_once();
+    // What the storage of the account holds, served by the host.
+    let serve = |w: &World| {
+        for key in fake.objects().into_keys() {
+            fake.remove_object(&key);
+        }
+        for (key, bytes) in w.objects() {
+            fake.put_object(&key, &bytes);
+        }
+    };
+    let take = |vault_id: &str, vmk: &Vmk, key: Option<VaultKey>| {
+        let (hosts, sync) = (vec![fake.vault_base()], veydan_recovery::SyncKeys::cloud(vault_id.to_string(), vmk.0));
+        async move {
+            let signer: Arc<dyn Signer> = Arc::new(crate::restore::MemorySigner::new(Zeroizing::new(NSEC)).expect("an nsec"));
+            crate::recovery::take_on_cloud(&hosts, signer, &sync, key.as_ref(), "restored").await
+        }
+    };
+    let things = |taken: crate::restore::Taken| async move {
+        let read = taken.engine.read_every_log().await.unwrap();
+        read.ops.iter().filter(|op| op.entity_type == "thing").count()
+    };
+    let named = config::load_binding(w.b.db()).await.unwrap();
+    let vmk = Vmk::from_base64(&named.vmk_b64).unwrap();
+
+    serve(&w);
+    let taken = take(&w.old, &vmk, None).await.expect("the vault at the root");
+    assert_eq!((taken.sync.vault_id.as_str(), taken.moves), (w.old.as_str(), 0));
+    assert_eq!(things(taken).await, 4);
+
+    let status = w.start(&w.a, None).await.unwrap();
+    assert_eq!(status.stage, stage::SWITCHED);
+    let c = w.a.course().await.unwrap();
+    let made = w.a.boxed.get(KEY_TO).await.unwrap().unwrap();
+    let vmk_new = Vmk(<[u8; 32]>::try_from(made.as_slice()).unwrap());
+    serve(&w);
+    let k1 = || Some(VaultKey { generation: 1, key: Zeroizing::new(K1) });
+    let taken = take(&w.old, &vmk, k1()).await.expect("the successor of the vault the escrow names");
+    assert_eq!((taken.sync.vault_id.as_str(), taken.moves), (c.to_id.as_str(), 1));
+    assert_eq!(things(taken).await, 4);
+    let taken = take(&c.to_id, &vmk_new, None).await.expect("the vault made anew, in its catalogue");
+    assert_eq!((taken.sync.vault_id.as_str(), taken.moves), (c.to_id.as_str(), 0));
+    assert_eq!(things(taken).await, 4);
+
+    // The device that made it moves in its cycles and writes there.
+    w.a.run("INSERT INTO things (id, name) VALUES ('t-5', 'thing 5')").await;
+    w.a.sync().await;
+    assert_eq!(w.a.bound().await, c.to_id);
+    serve(&w);
+    let taken = take(&c.to_id, &vmk_new, None).await.expect("the vault made anew after a cycle");
+    assert_eq!(things(taken).await, 5);
+    let taken = take(&w.old, &vmk, k1()).await.expect("its successor after a cycle");
+    assert_eq!((taken.sync.vault_id.as_str(), taken.moves), (c.to_id.as_str(), 1));
 }
 
 /// The walls of the plan and a closed lock pause the course and lose
@@ -3350,7 +3530,7 @@ impl<'x> EscrowOf<'x> {
     /// app runs it.
     async fn check(&self) -> bool {
         self.device.on(config::CLOUD_BACKEND).await;
-        let sources = crate::escrow::Sources { lock: &self.lock, db: self.device.db(), signer: &TestSigner, pq: None, api: None };
+        let sources = crate::escrow::Sources { lock: &self.lock, db: self.device.db(), signer: &TestSigner, pq: None, api: None, notes: None };
         let out = crate::overwritten::check(&sources, &self.store, &self.device.boxed).await.expect("the check");
         self.device.on("folder").await;
         out
@@ -4790,7 +4970,7 @@ async fn no_escrow_names_the_vault_of_the_account_before() {
     let db = w.b.db();
     w.b.on(config::CLOUD_BACKEND).await;
     let lock = veydan_lock::Lock::new(db.clone());
-    let sources = crate::escrow::Sources { lock: &lock, db, signer: &TestSigner, pq: None, api: None };
+    let sources = crate::escrow::Sources { lock: &lock, db, signer: &TestSigner, pq: None, api: None, notes: None };
     let params = veydan_recovery::RecoveryParams { k: 0, n: 0, generation: 0 };
     let switching = |e: &CloudError| e.is(crate::escrow::words::ACCOUNT_SWITCHING);
     settings::set(db, config::VAULT_ACCOUNT_KEY, &"cd".repeat(32)).await.unwrap();

@@ -4,7 +4,9 @@
 
 import { describe, expect, it } from 'vitest';
 import { mockCommand } from '$lib/core/api';
-import { IDLE_REQUEST, NO_TRUSTEES, type CloudHelpView, type CloudRequestView, type CloudTrustees } from '$lib/cloud/api';
+import { IDLE_REQUEST, NO_TRUSTEES, type CloudHelpView, type CloudRecoveryKeyStatus, type CloudRequestView, type CloudTrustees } from '$lib/cloud/api';
+import { forcesReissue, needsReissueFirst } from '$lib/cloud/accessWords';
+import { stepWay } from '$lib/cloud/vaultWords';
 import {
   AlertsStore,
   daysBetween,
@@ -14,6 +16,8 @@ import {
   HelpStore,
   forgetLockRequest,
   lockRequestRunning,
+  needUpdateNames,
+  pickMark,
   RecoverStore,
   runsForLock,
   sharesSent,
@@ -130,6 +134,94 @@ describe('the trusted people', () => {
     mockCommand('cloud_trustees_check', configured);
     await store.check();
     expect(store.status.alive).toBe(2);
+  });
+});
+
+describe('someone whose app is before the protection (variant A, 2026-12-12)', () => {
+  const cid = people[2].pubkey;
+  /** The asks the store started on its own have answered. */
+  const settled = () => new Promise((done) => setTimeout(done, 0));
+
+  it('is named in the order of the picker, by name or by key, and marked on their row', () => {
+    expect(needUpdateNames(people, [people[3].pubkey, cid])).toEqual(['Cid', 'Dan']);
+    expect(needUpdateNames([{ pubkey: '55'.repeat(32), name: ' ' }], ['55'.repeat(32)])).toEqual([shortKey('55'.repeat(32))]);
+    expect(needUpdateNames(people, [])).toEqual([]);
+    expect(pickMark([cid], cid)).toBe('cloud_trustee_needs_update');
+    expect(pickMark([cid], people[0].pubkey)).toBeNull();
+    expect(socialErrorKey({ code: 'trustee_needs_update', message: '', request_id: null })).toBe('cloud_social_err_trustee_needs_update');
+  });
+
+  it('is asked when chosen and taken out of the chosen; chosen again, asked again', async () => {
+    let named: string[] = [cid];
+    const asked: unknown[] = [];
+    mockCommand('cloud_trustees_status', NO_TRUSTEES);
+    mockCommand('cloud_contacts_approved', people);
+    mockCommand('cloud_trustees_need_update', (args: { people: string[] }) => {
+      asked.push(args.people);
+      return args.people.filter((p) => named.includes(p));
+    });
+    const store = new TrusteesStore();
+    await store.load();
+    store.startFromStatus();
+    for (const p of people.slice(0, 3)) store.toggle(p.pubkey);
+    await settled();
+    expect(asked).toEqual([[people[0].pubkey], [people[1].pubkey], [cid]]);
+    expect(store.chosen).toEqual([people[0].pubkey, people[1].pubkey]);
+    expect(store.needUpdate).toEqual([cid]);
+    expect(store.ready).toBe(false);
+    // Cid updated: chosen again, he stays.
+    named = [];
+    store.toggle(cid);
+    await store.askUpdate([cid]);
+    expect(store.chosen).toEqual(people.slice(0, 3).map((p) => p.pubkey));
+    expect(store.needUpdate).toEqual([]);
+  });
+
+  it('a key not known yet is not named', async () => {
+    mockCommand('cloud_contacts_approved', people);
+    mockCommand('cloud_trustees_need_update', refuse('no_relay'));
+    const store = new TrusteesStore();
+    await store.load();
+    store.chosen = [cid];
+    await store.askUpdate([cid]);
+    expect(store.chosen).toEqual([cid]);
+    expect(store.needUpdate).toEqual([]);
+  });
+
+  it('a refused setup names who, and leads to no new seed phrase', async () => {
+    mockCommand('cloud_trustees_status', configured);
+    mockCommand('cloud_contacts_approved', people);
+    mockCommand('cloud_trustees_need_update', (args: { people: string[] }) => args.people.filter((p) => p === cid));
+    mockCommand('cloud_trustees_setup', refuse('trustee_needs_update'));
+    const store = new TrusteesStore();
+    await store.load();
+    // A set in place with Cid in it (dealt before the protection): the picker asks of it at once.
+    store.startFromStatus();
+    await settled();
+    expect(store.chosen).toEqual([people[0].pubkey, people[1].pubkey]);
+    expect(needUpdateNames(store.approved, store.needUpdate)).toEqual(['Cid']);
+    // The setup itself refuses (a picker that did not ask): named, no error left, no new words.
+    store.chosen = people.slice(0, 3).map((p) => p.pubkey);
+    store.needUpdate = [];
+    expect(await store.save()).toBe(false);
+    expect(store.needUpdate).toEqual([cid]);
+    expect(store.chosen).toEqual([people[0].pubkey, people[1].pubkey]);
+    expect(store.error).toBeNull();
+    expect(needsReissueFirst(null, { code: 'trustee_needs_update', message: '', request_id: null })).toBe(false);
+    // Nobody named after the refusal (the answer did not come): the sentence of the code says it.
+    mockCommand('cloud_trustees_need_update', refuse('no_relay'));
+    store.chosen = people.slice(0, 3).map((p) => p.pubkey);
+    store.needUpdate = [];
+    expect(await store.save()).toBe(false);
+    expect(socialErrorKey(store.error)).toBe('cloud_social_err_trustee_needs_update');
+  });
+
+  it('step 4 opens the picker: words that carried the secret alone ask for no new ones', () => {
+    expect(stepWay(4)).toBe('trustees');
+    // Rust no longer says `shares_need_reissue` for words that only carried the secret (escrow::needs_reissue).
+    const words = { shares_need_reissue: false } as CloudRecoveryKeyStatus;
+    expect(forcesReissue(words, false)).toBe(false);
+    expect(needsReissueFirst(words, null)).toBe(false);
   });
 });
 

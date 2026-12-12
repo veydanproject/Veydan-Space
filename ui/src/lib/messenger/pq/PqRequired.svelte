@@ -9,7 +9,8 @@
   copy of the secret — the 12 words of Veydan Cloud, or the backup line without it. The words are issued,
   shown and checked right here, by the component the module Cloud gives through the seam
   (`seams/words.svelte.ts`, row 213 of §11): words of before the protection are issued anew, and «Done» waits
-  while words are on their card; the key backup is the way without that module, or on the person's choice.
+  while words are on their card; the key backup is the way without that module, on the person's choice, or at once
+  where new words could not carry the key (trusted people would get their parts without it, rows 276, 277 of §11).
   It is shown by `messenger_pq_status` alone (pq/logic.ts `requiredScreen`), closes when a copy is kept and the
   person says done, and does not come back. A device that lost its secret gets «Confirm this device» in its
   place, which leaves by itself when the status says it holds the secret. A window overlay of the module (as
@@ -30,7 +31,7 @@
   import { groupCallStore } from '../calls/groupCallStore.svelte';
   import { messengerStore } from '../store.svelte';
   import { pqStore } from './pqStore.svelte';
-  import { copyKept, copyWaits, mayFinish, mayPostponeWait, requiredOpen, vaultStepLeft, waitKey, waitTitle, withheldNote, wordsKept } from './logic';
+  import { copyStep, copyWaits, mayPostponeWait, requiredOpen, vaultStepLeft, waitKey, waitTitle, withheldNote, wordsKept, wordsWithheld } from './logic';
   import { recoveryWords } from '../seams/words.svelte';
   import PqConfirm from './PqConfirm.svelte';
   import PqLine from './PqLine.svelte';
@@ -59,18 +60,29 @@
   /** With Cloud the 12 words are the copy; the line is the way out when they cannot carry the secret. */
   const withWords = $derived(pqStore.cloud && !!Words);
   let viaLine = $state(false);
-  const wordsWay = $derived(withWords && !viaLine);
   /** A key backup is shown and the person has not said it is kept: «Done» waits for the tick. */
   let lineWaiting = $state(false);
   /** The 12 words are on their card and not confirmed: «Done» waits for them too, until the status says they are in force. */
   let wordsWaiting = $state(false);
   /** The three words were checked and the words are being put in force: no copy is asked for meanwhile (F18b of the second QA). */
   let wordsSaving = $state(false);
+  /**
+   * New words would carry no protection key either: the trusted people in place would get their parts without it again
+   * (rows 276, 277 of §11 of internal/pq-plan.md). Said before any words are issued, and the key backup is the way at once;
+   * words already on their card stay there until they are done.
+   */
+  const barred = $derived(wordsWithheld(status) && !wordsWaiting && !wordsSaving);
+  const wordsWay = $derived(withWords && !viaLine && !barred);
   /** What is on the card of the way taken: words left on their card when the person turned to the key backup hold nothing. */
   const waits = $derived(copyWaits(status, !wordsWay && lineWaiting, wordsWay && wordsWaiting));
-  /** «Saved» only once the person said so: a key backup shown and not ticked is not saved yet (D3 of the second QA). */
-  const kept = $derived(!!status && copyKept(status) && !waits);
-  const finishable = $derived(mayFinish(status, !waits));
+  /**
+   * «Saved» and an open «Done» only on a copy the status counts, and it counts a key backup made here only once the person
+   * said it is kept (D3 of the second QA; №1 of the review of 2026-12-12): a screen left before the tick — another device
+   * confirmed, a call, the lock, the words — comes back with neither, and the line offers a new backup.
+   */
+  const step = $derived(copyStep(status, waits));
+  const kept = $derived(step.saved);
+  const finishable = $derived(step.finishable);
   const withheld = $derived(withheldNote(status));
 
   /** The wait has gone on past ten seconds: «Later» is offered whatever the wait is for. */
@@ -124,7 +136,13 @@
             <b>{$t('msg_pq_step_devices')}</b>
           </div>
           <p>{$t('msg_pq_step_devices_text')}</p>
-          <a class="btn btn-ghost" href="/cloud/add-device">{$t('msg_pq_confirm_other')}</a>
+          <!-- Linking goes over the servers of Veydan only: with the user's own ones the other device takes the key
+               backup made below (task 10 of the review of 2026-12-12). -->
+          {#if messengerStore.serversMode === 'own'}
+            <p>{$t('msg_pq_confirm_other_own')}</p>
+          {:else}
+            <a class="btn btn-ghost" href="/cloud/add-device">{$t('msg_pq_confirm_other')}</a>
+          {/if}
         </section>
 
         <section class="step">
@@ -142,9 +160,12 @@
             {#if !wordsKept(status) && !wordsSaving}<button class="btn btn-ghost" onclick={() => (viaLine = true)}>{$t('msg_pq_use_line')}</button>{/if}
           {:else}
             <p>{$t('msg_pq_step_line_text')}</p>
+            <!-- Why not the words: their parts are with the trusted people, and new ones would be too (rows 276, 277). -->
+            {#if withWords && barred && withheld}<p class="note">{$t(withheld)}</p>{/if}
             <PqLine onwait={(w) => (lineWaiting = w)} />
-            <!-- Back to the words, for one who chose the key backup and changed their mind (D3 of the second QA). -->
-            {#if withWords}<button class="btn btn-ghost" onclick={() => (viaLine = false)}>{$t('msg_pq_use_words')}</button>{/if}
+            <!-- Back to the words, for one who chose the key backup and changed their mind (D3 of the second QA); not to
+                 words that cannot carry the key. -->
+            {#if withWords && !barred}<button class="btn btn-ghost" onclick={() => (viaLine = false)}>{$t('msg_pq_use_words')}</button>{/if}
           {/if}
         </section>
 

@@ -42,13 +42,13 @@
       <span class="text">{$t('msg_pq_strip')}</span>
       {#if strip.waiting > 0}<span class="count">{$t('msg_pq_strip_waiting', { n: String(strip.waiting) })}</span>{/if}
     </div>
-    <button class="btn btn-ghost" onclick={() => pqStore.reconfirm()}>{$t('msg_pq_confirm_btn')}</button>
+    <button class="btn btn-ghost act" onclick={() => pqStore.reconfirm()}>{$t('msg_pq_confirm_btn')}</button>
   </div>
 {/if}
 
 <style>
   .strip {
-    display: flex; align-items: center; gap: var(--sp-3); min-height: 44px; margin: var(--sp-2) 0;
+    display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); min-height: 44px; margin: var(--sp-2) 0;
     padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-lg);
     background: var(--bubble-in-bg); border: 1px solid var(--bubble-in-border);
     font-size: var(--fs-sm); color: var(--text-2);
@@ -57,7 +57,9 @@
     flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px;
     border-radius: var(--radius-sm); background: var(--accent-bg); color: var(--accent-text);
   }
-  .body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .body { flex: 1 1 11rem; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  /* A narrow list: the button does not squeeze the text, it stands under it. */
+  .act { margin-left: auto; flex-shrink: 0; }
   .text { line-height: var(--lh-snug); }
   .count { font-size: var(--fs-xs); color: var(--text-3); }
 </style>

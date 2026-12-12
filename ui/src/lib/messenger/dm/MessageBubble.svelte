@@ -3,6 +3,7 @@
 <!-- Additional terms of the licence (its section 7): NOTICE.md -->
 
 <script lang="ts">
+  import PqHint from '../pq/PqHint.svelte';
   import { untrack, type Snippet } from 'svelte';
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
@@ -146,7 +147,7 @@
       {#if m.edited_at && !m.deleted}<span>{$t('msg_message_edited')}</span>{/if}
       <span>{clock(m.created_at)}</span>
       <!-- Sealed without the layer in a chat that is marked: the one quiet sign. Hybrid and unknown carry none. -->
-      {#if classicalInProtected(m.seal, pqMarked) && !m.deleted}<span class="seal" title={$t('msg_pq_seal_classical')} aria-label={$t('msg_pq_seal_classical')} role="img"><Icon name="lock-open" size={12} /></span>{/if}
+      {#if classicalInProtected(m.seal, pqMarked) && !m.deleted}<span class="seal"><PqHint text={$t('msg_pq_seal_classical')}><Icon name="lock-open" size={12} /></PqHint></span>{/if}
       {#if out && !m.deleted}
         <span class="status {shown}" title={statusTitle}>{#key statusIcon}<Icon name={statusIcon} size={14} />{/key}</span>
       {/if}

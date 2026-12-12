@@ -6,7 +6,8 @@
   «Шифрование» of a person (internal/pq-plan.md 7а), in the panel of a chat and in the card of a contact: the way
   the messages go and why; their protection key as this device took it — when, when the network last confirmed it,
   its fingerprint, its changes; the safety code of the pair and whether it was checked. Without a key of the person
-  there is nothing to compare: no code.
+  there is nothing to compare: no code. Without one and without a word of the relays it is «not known yet»; on a device
+  to be confirmed it says so, and that the code is checked after it (the owner's words of 2026-12-12).
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
@@ -15,7 +16,7 @@
   import { messengerStore } from '../store.svelte';
   import { pqStore } from './pqStore.svelte';
   import { date } from '../shared/time';
-  import { codeState, fingerprint } from './safety';
+  import { changeRows, codeState, fingerprint, lostWay, wayWords } from './safety';
   import SafetyCode from './SafetyCode.svelte';
 
   interface Props {
@@ -31,7 +32,11 @@
   let changesOpen = $state(false);
 
   const hybrid = $derived(view?.way === 'hybrid');
+  const unconfirmed = $derived(view?.way === 'unconfirmed');
+  const words = $derived(wayWords(view?.way));
   const check = $derived(view ? codeState(view) : 'unverified');
+  /** A check that no longer stands, on a device that shows no code now: said here too (№9 of the review, point 3). */
+  const lostNoCode = $derived(lostWay(view));
 </script>
 
 {#if view}
@@ -39,12 +44,20 @@
     <span class="label">{$t('msg_pq_sec_title')}</span>
 
     <div class="way" class:on={hybrid}>
-      <Icon name={hybrid ? 'shield-check' : 'shield-off'} size={20} />
+      <Icon name={hybrid ? 'shield-check' : unconfirmed || view.way === 'unknown' ? 'shield-question' : 'shield-off'} size={20} />
       <div class="way-text">
-        <span class="way-title">{$t(hybrid ? 'msg_pq_sec_hybrid' : 'msg_pq_sec_classical')}</span>
-        <span class="hint">{$t(hybrid ? 'msg_pq_sec_hybrid_sub' : view.way === 'classical_last' ? 'msg_pq_sec_last_classical' : view.way === 'classical_device' ? 'msg_pq_sec_device' : 'msg_pq_sec_no_key')}</span>
+        <span class="way-title">{$t(words.title as 'msg_pq_sec_hybrid')}</span>
+        <span class="hint">{$t(words.hint as 'msg_pq_sec_hybrid_sub')}</span>
+        {#if unconfirmed}
+          <span class="hint">{$t('msg_pq_sec_unconfirmed_code')}</span>
+          <!-- DS-STUB: a button under the line of the way (the block has its button in the row of the code alone); it leads to the confirming of this device. -->
+          <button class="btn btn-sm btn-primary confirm" type="button" onclick={() => pqStore.reconfirm()}>{$t('msg_pq_confirm_btn')}</button>
+        {/if}
       </div>
     </div>
+    {#if lostNoCode === 'confirm' || lostNoCode === 'wait'}
+      <Notice tone="warn">{$t(lostNoCode === 'confirm' ? 'msg_pq_sec_lost_unconfirmed' : 'msg_pq_sec_lost')}</Notice>
+    {/if}
 
     {#if view.key}
       <div class="rows">
@@ -64,7 +77,7 @@
           </button>
           {#if changesOpen}
             <ul class="changes">
-              {#each [...view.changes].reverse() as c (c.at)}<li>{$t('msg_pq_sec_changed_at', { date: date(c.at) })}</li>{/each}
+              {#each changeRows(view.changes) as row (row.id)}<li>{$t('msg_pq_sec_changed_at', { date: date(row.change.at) })}</li>{/each}
             </ul>
           {/if}
         {/if}
@@ -102,6 +115,7 @@
   .way-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .way-title { font-size: var(--fs-sm); font-weight: var(--fw-bold); color: var(--text); }
   .hint { font-size: var(--fs-xs); line-height: var(--lh-snug); color: var(--text-3); }
+  .confirm { align-self: flex-start; margin-top: var(--sp-2); }
   .rows { display: flex; flex-direction: column; gap: var(--sp-2); padding-top: var(--sp-3); border-top: 1px solid var(--border-2); }
   .row { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .k { font-size: var(--fs-xs); font-weight: var(--fw-bold); color: var(--text-2); }

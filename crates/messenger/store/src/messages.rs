@@ -763,6 +763,69 @@ pub async fn set_outbox_local_id(store: &Store, id: &str, local_id: Option<&str>
     Ok(())
 }
 
+/// The row of `msg_outbox` that sends my own copy of the message `id`
+/// (`outbox_self_id`, migration 058); the peer's is `outbox_local_id`.
+pub async fn set_outbox_self_id(store: &Store, id: &str, local_id: &str) -> Result<()> {
+    sqlx::query("UPDATE msg_messages SET outbox_self_id = ? WHERE id = ?")
+        .bind(local_id)
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// The row of `msg_outbox` that sends my own copy of the message `id`, if
+/// one was named ([`set_outbox_self_id`]).
+pub async fn outbox_self_id(store: &Store, id: &str) -> Result<Option<String>> {
+    let found: Option<Option<String>> = sqlx::query_scalar("SELECT outbox_self_id FROM msg_messages WHERE id = ?")
+        .bind(id)
+        .fetch_optional(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(found.flatten())
+}
+
+/// Which copy of a message a row of `msg_outbox` sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyOf {
+    /// The peer's (`outbox_local_id`).
+    Peer,
+    /// Mine, for my other devices (`outbox_self_id`).
+    Mine,
+}
+
+/// The message whose copy the row `local_id` of `msg_outbox` sends, and
+/// which copy; `None`: the row sends no copy of a message kept here.
+pub async fn of_outbox(store: &Store, local_id: &str) -> Result<Option<(MessageRow, CopyOf)>> {
+    let peer = sqlx::query_as::<_, MessageRow>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM msg_messages WHERE outbox_local_id = ?")))
+        .bind(local_id)
+        .fetch_optional(store.pool())
+        .await
+        .map_err(storage)?;
+    if let Some(row) = peer {
+        return Ok(Some((row, CopyOf::Peer)));
+    }
+    let mine = sqlx::query_as::<_, MessageRow>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM msg_messages WHERE outbox_self_id = ?")))
+        .bind(local_id)
+        .fetch_optional(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(mine.map(|row| (row, CopyOf::Mine)))
+}
+
+/// The gift wrap of the peer's copy of the message `id` is `wire_id` now
+/// (sealed anew before it left).
+pub async fn set_wire_id(store: &Store, id: &str, wire_id: &str) -> Result<()> {
+    sqlx::query("UPDATE msg_messages SET wire_id = ? WHERE id = ?")
+        .bind(wire_id)
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 /// Hidden edit/delete rows that arrived before their target.
 pub async fn pending_for_target(store: &Store, target_id: &str) -> Result<Vec<MessageRow>> {
     sqlx::query_as::<_, MessageRow>(sqlx::AssertSqlSafe(format!(

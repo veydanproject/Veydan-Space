@@ -13,7 +13,7 @@ import type { CloudError, CloudRecoveryKeyStatus } from '$lib/cloud/api';
 export interface LockWordsLine {
   key: TranslationKey;
   tone: 'ok' | 'warn' | 'info';
-  /** `other` leads to new words: the existing reissue. */
+  /** `other` leads to new words: the existing reissue, the button of the row (the note carries none of its own, row 281). */
   reissue: boolean;
 }
 
@@ -57,7 +57,7 @@ export function lockWordsLine(s: CloudRecoveryKeyStatus | null): LockWordsLine |
 export interface EscrowNote {
   key: TranslationKey;
   tone: 'warn' | 'info';
-  /** New words are the way on (the existing reissue). */
+  /** New words are the way on (the existing reissue, the button of the row: the note carries none of its own, row 281). */
   reissue: boolean;
 }
 
@@ -71,13 +71,17 @@ export function escrowNotes(s: CloudRecoveryKeyStatus | null): EscrowNote[] {
   const notes: EscrowNote[] = [];
   if (s.escrow_unreadable) notes.push({ key: 'cloud_escrow_unreadable_note', tone: 'warn', reissue: true });
   if (s.escrow_exposed_to_shares) notes.push({ key: 'cloud_escrow_exposed_note', tone: 'warn', reissue: true });
+  // New words would carry no secret either: the trusted people in place would get their parts without it again. The note
+  // says why and where the way is (the key backup, the steps of the vault), never «issue new words» (rows 276, 277, 281).
+  const ahead: EscrowNote = { key: 'cloud_escrow_withheld_steps_note', tone: 'info', reissue: false };
+  const stuck = s.new_words_withheld === 'shares';
   // Words issued before shares were counted, or whose shares went out without the post-quantum seal: the escrow
   // carries no secret, so these words do not restore the protection (rows 44, 52, 64).
   if (!s.escrow_exposed_to_shares && (s.escrow_pq_withheld === 'shares' || s.escrow_pq_withheld === 'shares_unknown')) {
-    notes.push({ key: 'cloud_escrow_withheld_note', tone: 'info', reissue: true });
+    notes.push(stuck ? ahead : { key: 'cloud_escrow_withheld_note', tone: 'info', reissue: true });
   }
   // Answers to questions do not restore the protection either; a write the server refuses is said, not hidden.
-  if (s.escrow_pq_withheld === 'answers') notes.push({ key: 'cloud_escrow_answers_note', tone: 'info', reissue: true });
+  if (s.escrow_pq_withheld === 'answers') notes.push(stuck ? ahead : { key: 'cloud_escrow_answers_note', tone: 'info', reissue: true });
   if (s.escrow_blocked) notes.push({ key: 'cloud_escrow_blocked_note', tone: 'warn', reissue: false });
   return notes;
 }

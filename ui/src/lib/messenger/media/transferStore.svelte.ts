@@ -8,21 +8,13 @@
 // Bubbles read their own entry, the header's count and its list those of their chat.
 
 import {
-  messengerApi, transferProgress, type MessengerTransferProgress, type MessengerUiEvent, type TransferStatus,
+  messengerApi, transferProgress, type MessengerTransferProgress, type MessengerUiEvent,
 } from '../api';
-import { retriable } from './transferLabel';
+import { countTransfers, finished, type TransferCounts } from './transferLabel';
 
 /** A finished transfer stays this long after its last event, so its end is seen. */
 export const DROP_AFTER_MS = 3000;
-const FINISHED: TransferStatus[] = ['done', 'cancelled'];
-
-export interface TransferCounts {
-  up: number;
-  down: number;
-  failed: number;
-  /** What "retry all" takes up: failed, waiting for its next attempt, or paused by the closing of the app. */
-  retriable: number;
-}
+export type { TransferCounts };
 
 class TransferStore {
   /** By transfer id, oldest first. */
@@ -37,7 +29,7 @@ class TransferStore {
   private era = 0;
 
   /** Every transfer under way, paused or failed, newest first. */
-  list = $derived(Object.values(this.byId).filter((p) => !FINISHED.includes(p.status)).reverse());
+  list = $derived(Object.values(this.byId).filter((p) => !finished(p)).reverse());
 
   /** The transfers of one chat, newest first: a chat shows only its own. */
   listOf(chatId: string): MessengerTransferProgress[] {
@@ -46,13 +38,7 @@ class TransferStore {
 
   /** How many of one chat's transfers go up, come down, failed. */
   countsOf(chatId: string): TransferCounts {
-    const c = { up: 0, down: 0, failed: 0, retriable: 0 };
-    for (const p of this.listOf(chatId)) {
-      if (p.status === 'failed') c.failed++;
-      else c[p.direction]++;
-      if (retriable(p)) c.retriable++;
-    }
-    return c;
+    return countTransfers(this.listOf(chatId));
   }
 
   get(messageId: string): MessengerTransferProgress | null {
@@ -77,7 +63,7 @@ class TransferStore {
     const timer = this.timers.get(p.transfer_id);
     if (timer) clearTimeout(timer);
     this.timers.delete(p.transfer_id);
-    if (FINISHED.includes(p.status)) this.timers.set(p.transfer_id, setTimeout(() => this.drop(p.transfer_id), DROP_AFTER_MS));
+    if (finished(p)) this.timers.set(p.transfer_id, setTimeout(() => this.drop(p.transfer_id), DROP_AFTER_MS));
   }
 
   private drop(transferId: string) {
@@ -120,7 +106,7 @@ class TransferStore {
   /** A cancel of the transfer went through: its entry goes now, unless an event ended it already. One nothing ran may be told late. */
   cancelled(transferId: string) {
     const p = this.byId[transferId];
-    if (p && !FINISHED.includes(p.status)) this.drop(transferId);
+    if (p && !finished(p)) this.drop(transferId);
   }
 
   forget(messageId: string) {

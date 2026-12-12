@@ -14,7 +14,9 @@ import {
   acceptableOf, vaultWordOf, EVERY_KIND, holdsEveryKind, typesUnknownKey, typesUnknownShown,
   anewPhase, asksDropNew, canRecreate, deleteOldView, exposedKeys, isStale, KNOWN_CODES, elsewhereKey, markLabel, oldBuild, pauseKey, pauseOffersWords, readOnShow, recreateConfirmKeys, refusalText, runningKey, sentenceKey, shouldPoll, startArgs, vaultKind, waitsCopy, warningKey, wordKey,
   moveCount, moveLineKey, moveRuns, notMovedHere, remedyOf, startChecks, stateKey, whyKey,
+  TRUSTED_STEP_KEYS, TRUSTEES_HREF, elsewhereLines, stepWay, trustedStep,
 } from '$lib/cloud/vaultWords';
+import { translations } from '$lib/cloud/i18n';
 
 const status = (over: Partial<CloudVaultStatus> = {}): CloudVaultStatus => ({
   storage: 'cloud', vault: 'v2', opens: true, why_not: null, closed: true, exposed: [], generation: 1, since: 1, move: null, old_left: false, server_ready: true, ...over,
@@ -137,7 +139,8 @@ describe('the card of the vault', () => {
     expect(remedyOf(status({ warning: 'vault_exposed', remedy: 'a_newer_word' as never }))).toBeNull();
     const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
     expect(card).toContain("remedy === 'reissue_words_elsewhere'");
-    expect(card).toContain("$t('cloud_vault_remedy_reissue_elsewhere')");
+    expect(card).toContain('elsewhereLines(status, EVERY_KIND)');
+    expect(elsewhereLines(exposed, true)).toEqual({ keys: ['cloud_vault_remedy_reissue_elsewhere'], words: false });
     for (const lang of ['en', 'ru'] as const) {
       locale.set(lang);
       expect(get(t)('cloud_vault_remedy_reissue_elsewhere')).not.toBe('cloud_vault_remedy_reissue_elsewhere');
@@ -145,6 +148,85 @@ describe('the card of the vault', () => {
     locale.set('en');
     // Words of an older build are taken as shared: the reason says so, not only «trusted people».
     expect(get(t)('cloud_vault_exp_escrow_shares')).toContain('earlier version');
+  });
+});
+
+describe('a seed phrase on no living device (№13 of the review of 2026-12-12)', () => {
+  const exposed = (over: Partial<CloudVaultStatus> = {}) =>
+    status({ closed: false, exposed: ['escrow_shares'], warning: 'vault_exposed', remedy: 'reissue_words_elsewhere', ...over });
+
+  it('offers a new seed phrase here only where the re-encryption here can follow it', () => {
+    expect(elsewhereLines(exposed({ reissue_here: true }), false)).toEqual({ keys: ['cloud_vault_remedy_reissue_here'], words: true });
+    expect(elsewhereLines(exposed({ reissue_here: true }), true)).toEqual({ keys: ['cloud_vault_remedy_reissue_here'], words: true });
+    // Kinds of records this app does not hold: Veydan Space on a computer does it, the seed phrase is issued there too.
+    expect(elsewhereLines(exposed({ types_unknown: ['password'] }), false)).toEqual({ keys: ['cloud_vault_remedy_reissue_in_space'], words: false });
+    // Space on a computer holds every kind: the kinds come from a newer version, the app is updated.
+    expect(elsewhereLines(exposed({ types_unknown: ['newer'] }), true)).toEqual({
+      keys: ['cloud_vault_remedy_reissue_elsewhere', 'cloud_w_vault_types_unknown'],
+      words: false,
+    });
+    // Anything else in the way (a course, the holder, the line): the device that keeps the seed phrase, as before.
+    expect(elsewhereLines(exposed(), false)).toEqual({ keys: ['cloud_vault_remedy_reissue_elsewhere'], words: false });
+    expect(elsewhereLines(exposed({ reissue_here: false }), true).words).toBe(false);
+  });
+
+  it("says the owner's sentence, and where the vault is re-encrypted, in both built-in languages", () => {
+    expect(translations.ru.cloud_vault_remedy_reissue_here).toBe(
+      'Перешифровать сейф можно на устройстве, где хранится ваша сид-фраза. Если его больше нет, выпустите новую сид-фразу здесь. Прежняя перестанет действовать.',
+    );
+    expect(translations.ru.cloud_vault_remedy_reissue_go).toBe('Новая сид-фраза');
+    for (const key of ['cloud_vault_remedy_reissue_here', 'cloud_vault_remedy_reissue_in_space'] as const) {
+      expect(translations.ru[key]).toContain('сейф');
+      expect(translations.ru[key]).toContain('сид-фраз');
+      expect(translations.ru[key]).not.toContain('хранилищ');
+      expect(translations.en[key]).toContain('seed phrase');
+    }
+    expect(translations.ru.cloud_vault_remedy_reissue_in_space).toContain('Veydan Space на компьютере');
+    expect(translations.en.cloud_vault_remedy_reissue_in_space).toContain('Veydan Space on a computer');
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toContain('elsewhere?.words && onwords');
+    const reminder = readFileSync(new URL('./VaultReminder.svelte', import.meta.url), 'utf8');
+    expect(reminder).toContain("way === 'words_elsewhere' && !elsewhere?.words ? undefined : button");
+  });
+});
+
+describe('the four steps of the trusted people (№12 of the review of 2026-12-12)', () => {
+  it('take the first step not done from the status, and nothing else', () => {
+    for (const n of [1, 2, 3, 4] as const) expect(trustedStep(status({ trusted_step: n }))).toBe(n);
+    for (const n of [0, 5, undefined]) expect(trustedStep(status({ trusted_step: n }))).toBeNull();
+    expect(trustedStep(null)).toBeNull();
+  });
+
+  it('lead to the trusted people, the seed phrase, the re-encryption, the trusted people', () => {
+    expect([1, 2, 3, 4].map((n) => stepWay(n as 1 | 2 | 3 | 4))).toEqual(['trustees', 'words', 'recreate', 'trustees']);
+    expect(TRUSTEES_HREF).toBe('/cloud/trustees');
+    const route = readFileSync(new URL('../../routes/cloud/trustees/+page.svelte', import.meta.url), 'utf8');
+    expect(route).toContain('<Trustees />');
+  });
+
+  it("are the owner's words, in order", () => {
+    expect(translations.ru.cloud_vault_steps_title).toBe('Чтобы перешифровать сейф');
+    expect(TRUSTED_STEP_KEYS.map((key) => translations.ru[key])).toEqual([
+      'Выключите доверенных людей.',
+      'Выпустите новую сид-фразу.',
+      'Перешифруйте сейф.',
+      'Добавьте доверенных снова, если хотите.',
+    ]);
+    // Why they are turned off at all: said under the title (the owner, 2026-12-12).
+    expect(translations.ru.cloud_vault_steps_why).toBe('Доверенные люди хранят части вашей сид-фразы. Пока они включены, новая сид-фраза уйдёт им же.');
+    expect(translations.ru.cloud_vault_steps_go).toBe('Начать');
+    for (const key of [...TRUSTED_STEP_KEYS, 'cloud_vault_steps_title', 'cloud_vault_steps_why', 'cloud_vault_steps_go'] as const) {
+      expect(translations.en[key], key).toBeTruthy();
+      expect(translations.en[key], key).not.toBe(translations.ru[key]);
+    }
+  });
+
+  it('stand in the card in place of «issue a new seed phrase first», and the last one once the vault is closed', () => {
+    const card = readFileSync(new URL('./VaultCard.svelte', import.meta.url), 'utf8');
+    expect(card).toMatch(/\{#if step && step !== 4\}[\s\S]*<TrustedSteps \{step\} ongo=\{stepGo\(step\)\} \/>[\s\S]*\{:else if remedy === 'reissue_words'\}/);
+    expect(card).toContain("{:else if status && canRecreate(status) && step !== 3}");
+    expect(card).toContain('{#if step === 4}');
+    expect(card).toContain("|| step === 4);");
   });
 });
 

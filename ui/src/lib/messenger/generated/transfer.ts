@@ -15,9 +15,10 @@ export type Progress = { transfer_id: string, message_id: string | null, chat_id
  */
 direction: "up" | "down", 
 /**
- * queued | running | waiting_retry | paused | done | failed | cancelled
+ * queued | running | waiting_retry | paused | done | failed | cancelled |
+ * gone (a download whose file no server holds any more, `err.gone`)
  */
-status: "queued" | "running" | "waiting_retry" | "paused" | "done" | "failed" | "cancelled", 
+status: "queued" | "running" | "waiting_retry" | "paused" | "done" | "failed" | "cancelled" | "gone", 
 /**
  * Plaintext bytes: confirmed chunks and part of those in flight. A
  * run starts where the last one stopped until it knows better (it
@@ -60,7 +61,7 @@ retry_at_ms: number | null,
 attempt: number, file_name: string, mime: string, };
 
 /** A transfer as `messenger_media_transfers` and `messenger_media_transfer` read it. */
-export type TransferView = { id: string, direction: "up" | "down", message_id: string | null, chat_id: string | null, file_name: string, mime: string, size: number, status: "queued" | "running" | "waiting_retry" | "paused" | "done" | "failed" | "cancelled", done_bytes: number, 
+export type TransferView = { id: string, direction: "up" | "down", message_id: string | null, chat_id: string | null, file_name: string, mime: string, size: number, status: "queued" | "running" | "waiting_retry" | "paused" | "done" | "failed" | "cancelled" | "gone", done_bytes: number, 
 /**
  * Uploads: runs started. Downloads: runs that ended failed, -1 once
  * cancelled.
@@ -68,7 +69,8 @@ export type TransferView = { id: string, direction: "up" | "down", message_id: s
 attempts: number, 
 /**
  * Always an `err.*` code; `err.interrupted` for a transfer paused
- * because its app closed, which starts again by itself.
+ * because its app closed, which starts again by itself; `err.gone` for
+ * a download whose file no server holds any more (`gone`).
  */
 failure_reason: string | null, local_path: string | null, stage: TransferStage, chunks_done: number, chunks_total: number, chunk_size: number, 
 /**

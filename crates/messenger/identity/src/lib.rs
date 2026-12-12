@@ -153,6 +153,12 @@ pub struct CreatedIdentity {
     /// absent for an `ncryptsec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_generation: Option<u32>,
+    /// The mark of the key of that secret (hex SHA-256 of its ML-KEM key,
+    /// as the record of the account shows it; no secret is in it), filled
+    /// by the messenger runtime: with the generation, what names the
+    /// backup when the person says it is kept. Absent for an `ncryptsec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_mark: Option<String>,
 }
 
 /// What a device stores as the post-quantum secret of its account
@@ -247,7 +253,7 @@ impl IdentityService {
         // Asked again: the backup took its seconds.
         self.ensure_absent().await?;
         let identity = self.persist(&keys).await?;
-        Ok(CreatedIdentity { identity, ncryptsec, pq_generation: None })
+        Ok(CreatedIdentity { identity, ncryptsec, pq_generation: None, pq_mark: None })
     }
 
     /// [`Self::create`] for an account protected from its first moment
@@ -283,7 +289,7 @@ impl IdentityService {
                 return Err(e);
             }
         }
-        Ok((CreatedIdentity { identity, ncryptsec: backup, pq_generation: Some(pq.generation) }, pq))
+        Ok((CreatedIdentity { identity, ncryptsec: backup, pq_generation: Some(pq.generation), pq_mark: None }, pq))
     }
 
     /// The key becomes the identity of this device. With an identity here

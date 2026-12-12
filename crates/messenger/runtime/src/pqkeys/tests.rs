@@ -304,7 +304,11 @@ async fn a_record_round_trips_and_garbage_or_another_version_is_dropped() {
     let (_dir, rt) = offline().await;
     let anna = Keys::generate();
     let key = fresh_key();
-    assert!(heard(&rt, &record(&anna, &content(&key, 1), 100)).await.is_empty(), "a first key tells nothing");
+    // A first key is no change of the key: no line in the chat, but the
+    // page reads the person again (№5 of the review of 2026-12-12).
+    let told = heard(&rt, &record(&anna, &content(&key, 1), 100)).await;
+    let [Effect::Emit(ev)] = told.as_slice() else { panic!("{told:?}") };
+    assert_eq!((ev.name.as_str(), &ev.payload), (UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": pk(&anna).as_hex(), "key": true })));
     assert_eq!(rt.pq_key_of(&pk(&anna)).await.unwrap(), Some((key.clone(), 1)));
 
     let bob = Keys::generate();
@@ -385,13 +389,19 @@ async fn peers_agree_on_one_of_two_keys_under_a_generation_in_either_order() {
     let (stands, other) = two_keys();
     let (of_stands, of_other) = (record(&anna, &content(&stands, 1), 100), record(&anna, &content(&other, 1), 101));
 
+    // The first key of anna on a device is told as such, never as a change
+    // (`pq.peer_key`, №5 of the review of 2026-12-12).
+    let first_key = |told: Vec<Effect>| {
+        let [Effect::Emit(ev)] = told.as_slice() else { panic!("{told:?}") };
+        assert_eq!((ev.name.as_str(), &ev.payload), (UI_EVENT_PQ_PEER_KEY, &serde_json::json!({ "peer": who.as_hex(), "key": true })));
+    };
     // The one that stands first, then the other: refused.
     let (_d1, first) = offline().await;
-    assert!(heard(&first, &of_stands).await.is_empty());
+    first_key(heard(&first, &of_stands).await);
     assert!(heard(&first, &of_other).await.is_empty());
     // The other first: the one that stands takes its place, quietly.
     let (_d2, second) = offline().await;
-    assert!(heard(&second, &of_other).await.is_empty());
+    first_key(heard(&second, &of_other).await);
     assert_eq!(second.pq_key_of(&who).await.unwrap(), Some((other.clone(), 1)));
     // No «key changed» while the two devices settle; the page alone is
     // told to read the safety code again, which is of the key of now
@@ -1877,8 +1887,10 @@ fn no_handler_builds_a_note_to_my_devices_under_the_gate() {
 
 mod account;
 mod claim;
+mod clock;
 mod enable;
 pub(crate) mod families;
+mod queue;
 mod quorum;
 mod safety;
 mod session;

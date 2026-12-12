@@ -133,6 +133,10 @@ impl PqAccount for PqSeam {
         Box::pin(async move { self.runtime()?.pq_escrow_noted(generation, withheld).await.map_err(from_runtime) })
     }
 
+    fn escrow_replaced(&self) -> SeamFuture<'_, ()> {
+        Box::pin(async move { self.runtime()?.pq_escrow_replaced().await.map_err(from_runtime) })
+    }
+
     fn vault_keys(&self) -> SeamFuture<'_, VaultKeys> {
         Box::pin(async move {
             let keys = self.runtime()?.pq_vault_keys().await.map_err(from_runtime)?;
@@ -189,12 +193,16 @@ impl PqAccount for PqSeam {
         Box::pin(async move { Ok(Some(pqaccount::key_mark(&pq.secret))) })
     }
 
+    // What the copies made here carry of the secret of the account: 0 while
+    // this device keeps a secret the account does not stand for (№23 of the
+    // review of 2026-12-12), so that its card does not tell the others of a
+    // copy of the account's key under the same number.
     fn backup_generation(&self) -> SeamFuture<'_, Option<u32>> {
-        Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.backup_generation) })
+        Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.backup_carried()) })
     }
 
     fn escrow_generation(&self) -> SeamFuture<'_, Option<u32>> {
-        Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.escrow_generation) })
+        Box::pin(async move { Ok(self.runtime()?.pq_status().await.map_err(from_runtime)?.escrow_carried()) })
     }
 
     fn hold_enabling(&self) -> Box<dyn std::any::Any + Send + Sync> {

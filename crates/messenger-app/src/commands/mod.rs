@@ -441,22 +441,25 @@ fn serve(
 /// The type of the chunks of a file of a chat (`messenger_media::ChunkTypes`)
 /// by how long the account at work keeps its media, as the module `cloud`
 /// says through its seam `CloudPlan`: brief below the free days; without
-/// the module, without an account or when it cannot say, as bytes.
+/// the module, without an account or when it cannot say, as bytes. The
+/// same days say how long a file of mine goes again as its chunks
+/// (`messenger_media::reuse`), as the channels read them.
 struct PlanChunkTypes(tauri::AppHandle);
 
 #[async_trait::async_trait]
 impl messenger_media::ChunkTypes for PlanChunkTypes {
     async fn chunk_type(&self) -> &'static str {
-        let days = match veydan_shell::seams::seam::<dyn veydan_shell::seams::CloudPlan, _, _>(&self.0) {
-            Some(plan) => plan.media_retention_days().await.unwrap_or(None),
-            None => None,
-        };
-        chunk_type_of(days)
+        chunk_type_of(veydan_shell::seams::media_retention_days(&self.0).await)
+    }
+
+    async fn retention_days(&self) -> Option<u64> {
+        veydan_shell::seams::media_retention_days(&self.0).await
     }
 }
 
-/// `messenger_media::backend::chunk_type` of the seam's days (`None`: no
-/// account, or not known) against the free retention of the app.
+/// `messenger_media::backend::chunk_type` of the seam's days (the free
+/// ones without an account, `None` when not known) against the free
+/// retention of the app.
 fn chunk_type_of(days: Option<u64>) -> &'static str {
     messenger_media::backend::chunk_type(days, veydan_shell::seams::FREE_MEDIA_RETENTION_DAYS)
 }
@@ -1039,17 +1042,21 @@ async fn import_identity(
     Ok((identity, rt.refresh_signer().await.map_err(map_err)?))
 }
 
+/// The key backup under `password`: `{line, generation, mark}` — one
+/// string of either kind, `vbackup1…` with the post-quantum secret when
+/// this device is its rightful holder, else the `ncryptsec1…` an account
+/// always got (`pq_backup_export`), and what names the secret it carries
+/// (`generation` 0 and `mark` null without one). Making it notes no copy:
+/// the person says it is kept with `messenger_pq_backup_kept`, given the
+/// same `generation` and `mark`.
 #[tauri::command]
 pub async fn messenger_identity_export(
     password: String,
     messenger: tauri::State<'_, MessengerState>,
-) -> CmdResult<String> {
+) -> CmdResult<messenger_runtime::pqaccount::PqBackupMade> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         backup_password(&password)?;
-        // One string of either kind: `vbackup1…` with the post-quantum
-        // secret when this device is its rightful holder, else the
-        // `ncryptsec1…` an account always got (`pq_backup_export`).
         messenger.runtime()?.pq_backup_export(&password).await.map_err(map_err)
     })
     .await
@@ -2395,11 +2402,13 @@ pub async fn messenger_media_transfers(messenger: tauri::State<'_, MessengerStat
 }
 
 /// "Retry all": what failed or what the closing of the app paused goes on,
-/// never a pause the user made. How many transfers started again.
+/// never a pause the user made; only that of the chat `chat_id` when one is
+/// named (the panel of a chat), else that of every chat. How many transfers
+/// started again.
 #[tauri::command]
-pub async fn messenger_media_retry_failed(messenger: tauri::State<'_, MessengerState>) -> CmdResult<u32> {
+pub async fn messenger_media_retry_failed(chat_id: Option<String>, messenger: tauri::State<'_, MessengerState>) -> CmdResult<u32> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
-    Box::pin(async move { messenger.runtime()?.media_retry_failed().await.map_err(map_err) }).await
+    Box::pin(async move { messenger.runtime()?.media_retry_failed(chat_id.as_deref()).await.map_err(map_err) }).await
 }
 
 #[tauri::command]
@@ -3017,9 +3026,8 @@ mod tests {
     }
 
     /// The chunks of a chat file are brief only for an account that keeps
-    /// its media above none and below the free days; no account (`None`
-    /// from the seam), a seam that fails (also `None`), the free days, more
-    /// and no limit go as bytes.
+    /// its media above none and below the free days; no account (the free
+    /// days), a seam that fails (`None`), more and no limit go as bytes.
     #[test]
     fn the_chunks_of_a_chat_file_are_brief_only_below_the_free_days() {
         use messenger_media::backend::{BRIEF_TYPE, CHUNK_TYPE};

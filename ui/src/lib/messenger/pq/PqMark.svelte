@@ -12,6 +12,7 @@
 <script lang="ts">
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
+  import PqHint from './PqHint.svelte';
   import type { PqMark } from '../api';
   import { markShown } from './logic';
 
@@ -31,13 +32,9 @@
 </script>
 
 {#if shown}
-  <span class="pq" {title} aria-label={title} role="img">
-    <Icon name="shield-check" size={14} />
-  </span>
+  <span class="pq"><PqHint text={title}><Icon name="shield-check" size={14} /></PqHint></span>
 {:else if why}
-  <span class="pq off" title={$t('msg_pq_mark_peer_classical')} aria-label={$t('msg_pq_mark_peer_classical')} role="img">
-    <Icon name="shield-off" size={14} />
-  </span>
+  <span class="pq off"><PqHint text={$t('msg_pq_mark_peer_classical')}><Icon name="shield-off" size={14} /></PqHint></span>
 {/if}
 
 <style>

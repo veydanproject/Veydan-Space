@@ -342,4 +342,13 @@ describe('what is said of the words in force on this device (N3 of the second QA
     expect(wordsHereLine(status(null), false)).toEqual({ key: 'cloud_recovery_in_force', date: null });
     expect(wordsHereLine(null, false)).toEqual({ key: 'cloud_recovery_in_force', date: null });
   });
+
+  // №3 of the review of 2026-12-12, the review of the seams: the words of this device were replaced on another one, and the
+  // screen of the protection counts the words in force by that device's card. Their date here, or the restore by them, is
+  // not what is in force.
+  it('names neither the date nor the restore of words of this device replaced on another one', () => {
+    const replaced = { words_issued_at: 1_765_000_000, replaced_elsewhere: true } as CloudRecoveryKeyStatus;
+    expect(wordsHereLine(replaced, false)).toEqual({ key: 'cloud_recovery_in_force', date: null });
+    expect(wordsHereLine(replaced, true)).toEqual({ key: 'cloud_recovery_in_force', date: null });
+  });
 });

@@ -21,6 +21,7 @@
 //!   written anew as a JPEG by the platform's decoder.
 //! - `control`: pause, cancel and "retry now" of a running transfer.
 //! - `progress`: stages, counts, speed and the events the host sees.
+//! - `reuse`: the same file sent again as the chunks the servers hold.
 //! - `runs`: a run as another process with the same data folder sees it.
 //! - `service`: configured servers, the transfer table, scheduling.
 //! - `webm`: the `AlphaMode` of a WebM without alpha put to 0 (a circle
@@ -37,6 +38,7 @@ pub mod descriptor;
 pub mod download;
 pub mod prepare;
 pub mod progress;
+pub mod reuse;
 pub mod runs;
 pub mod service;
 pub mod sigv4;

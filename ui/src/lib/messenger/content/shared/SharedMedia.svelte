@@ -80,7 +80,10 @@
   .strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: var(--sp-3) var(--sp-3) var(--sp-2); }
   .cell { aspect-ratio: 1; border-radius: var(--radius-sm); overflow: hidden; }
   /* Small places: the picture or its colour, no file names. */
-  .cell :global(.placeholder-name), .cell :global(.size), .cell :global(.center) { display: none; }
+  .cell :global(.placeholder-name), .cell :global(.size), .cell :global(.center:not(.gone)) { display: none; }
+  /* A gone file stays recognisable in a small place: its mark is smaller, not hidden. */
+  .cell :global(.center.gone) { width: 24px; height: 24px; margin: -12px 0 0 -12px; }
+  .cell :global(.center.gone svg) { width: 14px; height: 14px; }
   .rows { list-style: none; margin: 0; padding: 0; }
   /* A hairline between two lines, over the top of the lower one (inside its height). */
   .rows li + li { position: relative; }

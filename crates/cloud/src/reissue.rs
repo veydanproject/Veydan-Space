@@ -676,8 +676,10 @@ async fn finish(env: &Env<'_>, pending: &Pending) -> Result<(), CloudError> {
     // shares are out is what the remedy of the vault status reads
     // (eleventh review, 2). Told only once the box holds them, so that the
     // look it wakes reads the new words (thirteenth review, C); a finish
-    // made again at the next start tells it then.
-    let out = escrow::shares_of(env.boxed, &pending.address).await? != escrow::Shares::Never;
+    // made again at the next start tells it then. Shares that all went
+    // hybrid hold nothing back (`escrow::shares_reach`, №12 of the review
+    // of 2026-12-12).
+    let out = escrow::shares_reach(env.boxed, &pending.address).await?;
     crate::vault::note_shares(env.sources.db, &pending.address, out).await;
     escrow::save_state(
         env.boxed,
@@ -1319,6 +1321,9 @@ async fn ended_elsewhere(env: &Env<'_>, pending: &Pending) -> CloudError {
     if let Err(e) = escrow::mark_replaced(env.boxed).await {
         return e;
     }
+    // What the messenger was told of the escrow of these words is of words
+    // no longer in force (`escrow::note`).
+    escrow::note(&env.sources, env.boxed).await;
     if let Err(e) = give_up(env, pending).await {
         return e;
     }
@@ -1368,6 +1373,9 @@ async fn finish_replaced(env: &Env<'_>, pending: &mut Pending) -> Result<Confirm
     if let Err(e) = escrow::mark_replaced(env.boxed).await {
         eprintln!("cloud: that the words were replaced elsewhere is found by the next look: {e}");
     }
+    // `finish` told the messenger what the escrow of these words carries:
+    // other words took their place, and it is told so (`escrow::note`).
+    escrow::note(&env.sources, env.boxed).await;
     Ok(Confirmed { generation: pending.generation, trustees_stale: None })
 }
 
@@ -2045,8 +2053,6 @@ async fn prepare_as(env: &Env<'_>, current_secret: &str, for_shares: bool, room:
     // `set: "hybrid"` (`Social::send_shares`): the mark leaves `worded` to
     // that first send (review of the branch, 1).
     let held = escrow::held_of(&env.sources).await?;
-    let unconfirmed = matches!(held, veydan_shell::seams::PqHeld::Unconfirmed { .. });
-    let protected = !matches!(held, veydan_shell::seams::PqHeld::None);
     // A secret the account has not settled on goes into no escrow, and the
     // words are issued all the same: their escrow carries none until the
     // record of this device came back, and the write that follows puts it
@@ -2057,13 +2063,9 @@ async fn prepare_as(env: &Env<'_>, current_secret: &str, for_shares: bool, room:
     if unsettled && form == Some(true) {
         return Err(escrow::unsettled());
     }
-    let how = match form {
-        Some(true) if unconfirmed => escrow::NewKey::Classical,
-        Some(true) => escrow::NewKey::Hybrid { worded: protected },
-        Some(false) => escrow::NewKey::Classical,
-        None if for_shares || in_place => escrow::NewKey::ForShares,
-        None => escrow::NewKey::Never,
-    };
+    // The rule `escrow::new_words_withhold` tells the screens by before
+    // anything is issued (rows 276, 277 of §11 of internal/pq-plan.md).
+    let how = escrow::NewKey::of(form, &held, for_shares, in_place);
     // The words in force carry a secret, and the new ones — of a key no
     // share of which is to leave, which may carry one — would carry none
     // while the account has not settled on the secret of this device:
@@ -2477,6 +2479,7 @@ mod tests {
                 signer: self.signer.as_ref(),
                 pq: self.pq.as_ref().map(|pq| pq as &dyn veydan_shell::seams::PqAccount),
                 api: self.api.as_ref().map(|api| api as &dyn crate::api::CloudApi),
+                notes: None,
             }
         }
 
@@ -3131,9 +3134,11 @@ mod tests {
 
     /// cloud-recovery.md 8.7, §14.5: shares of the words that all went
     /// hybrid with `set: "hybrid"` are out, yet nobody who recorded them
-    /// can rebuild the key of the vault: the status hears the shares are
-    /// out, the vault notes no way round its passphrase. Once a share came
-    /// back classically, the next write notes one.
+    /// can rebuild the key of the vault: the vault notes no way round its
+    /// passphrase, and the status hears of no share that holds its remedy
+    /// back (№12 of the review of 2026-12-12: it heard «out» and sent the
+    /// person to new words, dealt to the same set, for good). Once a share
+    /// came back classically, the next write notes both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hybrid_set_of_the_words_leaves_the_vault_unexposed() {
         let device = Device::new(false).await;
@@ -3147,7 +3152,7 @@ mod tests {
         assert_eq!(escrow::shares_withhold(&device.boxed, &state.address).await, Ok(None));
 
         crate::overwritten::refresh(&sources, &device.store, &device.boxed, true).await.expect("refresh");
-        assert_eq!(crate::vault::shares_out(&device.db).await, Some(true));
+        assert_eq!(crate::vault::shares_out(&device.db).await, Some(false), "no share that may rebuild the words");
         assert!(crate::vault::exposed_of(&device.db, &vault).await.is_empty(), "no way round the passphrase");
 
         let answers = escrow::ClassicalAnswers { indexes: vec![1], k: 2 };
@@ -3157,7 +3162,52 @@ mod tests {
             crate::vault::exposed_of(&device.db, &vault).await,
             [crate::vault::exposed::ESCROW_SHARES]
         );
+        assert_eq!(crate::vault::shares_out(&device.db).await, Some(true));
         device.db.close().await;
+    }
+
+    /// №12 of the review of 2026-12-12: words issued anew on a device with
+    /// trusted people set up go to the same set. The vault heard «shares
+    /// out» after every such reissue, whatever the wraps, and its remedy
+    /// stayed «issue the words anew» for good. Now: every trusted person
+    /// with a key record — the new words leave hybrid, and the vault hears
+    /// of no share that may rebuild them (it is made anew next, its key
+    /// within reach of none of them); someone without one — classical
+    /// again, and out (the screen leads through the four steps then); the
+    /// set turned off — the words issued anew have no share out at all.
+    /// Through the real reissue and the real escrow pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn words_issued_anew_for_a_hybrid_set_let_the_vault_be_made_anew() {
+        let y = Device::with_pq().await;
+        first_setup(&y.env(&NoShares), PIN, false).await.expect("first");
+        y.people_set_up(2, 3).await;
+        y.pq().hold(1, PQS);
+        reset_of_a_mismatch(&y.db, &y.lock).await;
+        assert!(y.refresh().await.expect("refresh"));
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(true), "classical shares out");
+
+        reissue(&y.env(&Formed(Ok(Some(false)))), PIN, false).await.expect("reissue");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(true), "dealt classically to the same set");
+        y.refresh().await.expect("refresh");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(true));
+
+        reissue(&y.env(&Formed(Ok(Some(true)))), PIN, false).await.expect("reissue");
+        let address = y.state().await.address;
+        assert!(escrow::shares_hybrid(&y.boxed, &address).await.expect("hybrid"));
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(false), "every share hybrid: none holds the vault back");
+        y.refresh().await.expect("refresh");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(false), "and the escrow pass says the same");
+
+        // The owner's four steps, for a set with someone without a key
+        // record: turned off, the words issued anew go to nobody.
+        reissue(&y.env(&Formed(Ok(Some(false)))), PIN, false).await.expect("reissue");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(true));
+        y.people_turned_off().await;
+        reissue(&y.env(&NoShares), PIN, false).await.expect("reissue");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(false));
+        y.refresh().await.expect("refresh");
+        assert_eq!(crate::vault::shares_out(&y.db).await, Some(false));
+        y.db.close().await;
     }
 
     /// §4: a change of the lock after the issue — a reset, a new key —
@@ -3959,7 +4009,10 @@ mod tests {
         assert!(plain.sealed_off);
         let state = device.state().await;
         assert_eq!((state.pq_generation, state.pq_withheld.as_deref()), (0, Some(escrow::WITHHELD_SHARES)));
-        assert_eq!(device.pq().last_note(), Some((0, Some(escrow::WITHHELD_SHARES.to_string()))));
+        // The messenger is told no word: no trusted people are set up
+        // here, so new words would carry the secret, and its screen offers
+        // them (rows 276, 277 of §11 of internal/pq-plan.md).
+        assert_eq!(device.pq().last_note(), Some((0, None)));
         // Once issued, always issued: the mark is not taken back.
         escrow::mark_shares(&device.boxed, &address, false).await.expect("mark");
         assert_eq!(escrow::shares_of(&device.boxed, &address).await.expect("shares"), escrow::Shares::Issued);
@@ -3976,6 +4029,9 @@ mod tests {
         let (version, plain) = device.plain_of(&next.words).await;
         assert_eq!((version, carried(&plain)), (2, None));
         assert_eq!(device.state().await.pq_withheld.as_deref(), Some(escrow::WITHHELD_SHARES));
+        // Words issued again while they are set up would leave the same
+        // way: the screen is told `shares`, and offers no new words.
+        assert_eq!(device.pq().last_note(), Some((0, Some(escrow::WITHHELD_SHARES.to_string()))));
 
         // The trusted people are turned off and words are issued anew: of
         // this key no share exists, and the secret is in again.
@@ -4228,7 +4284,10 @@ mod tests {
         assert_eq!(y.shares().await, escrow::Shares::Issued);
         let state = y.state().await;
         assert_eq!((state.pq_generation, state.pq_withheld.as_deref()), (0, Some(escrow::WITHHELD_SHARES)));
-        assert_eq!(y.pq().last_note(), Some((0, Some(escrow::WITHHELD_SHARES.to_string()))));
+        // The people are X's, not Y's: new words issued on Y would deal no
+        // share and carry the secret, so its messenger is told no word and
+        // offers them (rows 276, 277 of §11 of internal/pq-plan.md).
+        assert_eq!(y.pq().last_note(), Some((0, None)));
         assert!(!y.check().await.expect("check"), "its own write stands");
 
         // X turns its trusted people off (`Social::disable`).
@@ -4360,7 +4419,10 @@ mod tests {
         assert!(!escrow::carried_at(&y.boxed, &address).await.expect("carried"));
         let state = y.state().await;
         assert_eq!((state.pq_generation, state.pq_withheld.as_deref()), (0, Some(escrow::WITHHELD_SHARES)));
-        assert_eq!(y.pq().last_note(), Some((0, Some(escrow::WITHHELD_SHARES.to_string()))));
+        // Nobody is set up yet: words issued plainly now would carry the
+        // secret, and the messenger is told no word (rows 276, 277 of §11
+        // of internal/pq-plan.md).
+        assert_eq!(y.pq().last_note(), Some((0, None)));
 
         // The people are set up under the new words.
         y.people_set_up(2, 3).await;
@@ -4370,9 +4432,12 @@ mod tests {
         // changed lock, a secret made anew, the people turned off.
         reset_of_a_mismatch(&y.db, &y.lock).await;
         y.refresh().await.expect("refresh");
+        // Now new words would go to them as well: `shares`.
+        assert_eq!(y.pq().last_note(), Some((0, Some(escrow::WITHHELD_SHARES.to_string()))));
         y.pq().hold(2, PQS_NEXT);
         y.refresh().await.expect("refresh");
         y.people_turned_off().await;
+        assert_eq!(y.pq().last_note(), Some((0, None)), "turned off: new words would carry it again");
         y.check().await.expect("check");
         assert_eq!(carried(&y.plain_of(&next.words).await.1), None);
         assert!(!escrow::carried_at(&y.boxed, &address).await.expect("carried"));
@@ -7341,12 +7406,17 @@ mod tests {
     /// tells the device at once that its own were replaced — the screen
     /// says «issued on another device» without waiting for the daily
     /// look, and a reissue is refused until asked anew.
+    ///
+    /// And the messenger is told at once that nothing is known here of the
+    /// words in force, never what the escrow of the words replaced carried
+    /// (№3 of the review of 2026-12-12, the review of the seams).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_confirmation_that_ended_tells_the_device_its_words_were_replaced() {
-        let a = Device::new(true).await;
+        let a = Device::with_pq().await;
         let shares = Shares::default();
         let env_a = a.env(&shares);
         first_setup(&env_a, PIN, false).await.expect("first");
+        assert_eq!(a.pq().kept_note(), Some((0, None)), "the words in force carry no secret");
         let stale = prepare_anyway(&env_a, PIN, false).await.expect("issued anew on A");
         *shares.fail.lock().expect("fail") = true;
         confirm(&env_a, &stale.token, None).await.expect_err("the people do not answer");
@@ -7364,6 +7434,7 @@ mod tests {
         assert_eq!(ended.code, words::ISSUED_ELSEWHERE);
         assert!(load_pending(&a.boxed).await.expect("pending").is_none());
         assert!(escrow::replaced_elsewhere(&a.boxed).await.expect("state"), "told at once");
+        assert_eq!(a.pq().kept_note(), None, "and the messenger with it");
         assert_eq!(prepare(&env_a, PIN, false).await.expect_err("replaced").code, words::ISSUED_ELSEWHERE);
         assert!(!a.objects().contains(&stale.token), "nothing is written back");
         a.db.close().await;
@@ -7567,13 +7638,16 @@ mod tests {
     /// another set took their place in the storage, and nothing of that
     /// set is touched. For words issued anew (their escrow had replaced
     /// the others) and for an ordinary reissue. And the try that could
-    /// write neither the mark nor the end does not answer «done».
+    /// write neither the mark nor the end does not answer «done». The
+    /// messenger of that device is told that nothing is known there of the
+    /// words in force, not what the escrow of the finished words carried
+    /// (№3 of the review of 2026-12-12, the review of the seams).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn words_the_lock_is_under_are_not_given_up_when_others_were_confirmed_since() {
         for anew in [true, false] {
-            let a = Device::new(true).await;
+            let a = Device::with_pq().await;
             first_setup(&a.env(&NoShares), PIN, false).await.expect("first");
-            let c = Device::at(a.vstore.clone(), true).await;
+            let c = a.beside(true).await;
             // Issued anew on a device without words, or the device with
             // the words in force issues its next ones.
             let (dying, other) = if anew { (&c, &a) } else { (&a, &c) };
@@ -7610,6 +7684,7 @@ mod tests {
             assert_eq!(escrow::load_rk(&dying.boxed).await.expect("rk"), Some(rk), "anew {anew}: the box holds the words of the lock");
             assert_eq!(dying.state().await.address, shown.token);
             assert!(escrow::replaced_elsewhere(&dying.boxed).await.expect("state"), "anew {anew}: the device knows");
+            assert_eq!(dying.pq().told.lock().expect("told").last(), Some(&None), "anew {anew}: and its messenger");
             assert!(opens_the_lock(dying, &shown.words).await);
             assert_eq!(a.objects(), vec![last.token.clone()], "anew {anew}: nothing of the other set is touched");
             pass(dying, &env).await;

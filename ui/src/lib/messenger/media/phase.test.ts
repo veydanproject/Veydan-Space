@@ -27,4 +27,15 @@ describe('the phase of an attachment', () => {
     expect(bubblePhase(mine('failed'), true, null)).toBe('upload_failed');
     expect(bubblePhase({ out: true, status: 'sent', id: 'e1' }, true, null)).toBe('here');
   });
+
+  it('shows a file gone from the server calmly, unless it is here or a try is under way', () => {
+    expect(bubblePhase(theirs, false, null, true)).toBe('gone');
+    expect(bubblePhase(theirs, false, down('gone'), true)).toBe('gone');
+    expect(bubblePhase(theirs, true, null, true)).toBe('here');
+    for (const status of ['queued', 'running', 'waiting_retry'] as const) {
+      expect(bubblePhase(theirs, false, down(status), true), status).toBe('downloading');
+    }
+    expect(bubblePhase({ out: true, status: 'uploading', id: 'local:1' }, false, null, true)).toBe('uploading');
+    expect(bubblePhase(theirs, false, null, false)).toBe('remote');
+  });
 });

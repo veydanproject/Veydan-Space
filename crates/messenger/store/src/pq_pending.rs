@@ -14,9 +14,12 @@
 //! the table is held to [`MAX_ROWS`] wraps and [`MAX_BYTES`] of events
 //! ([`put`]). A wrap whose own expiration (NIP-40, on its outside) passed
 //! is worth nothing and goes, and so does one kept longer than
-//! [`MAX_AGE_SECS`] ([`prune`]). Over a bound some wrap kept goes rather
-//! than the one that comes: a flood then costs what was waiting, never
-//! what comes after it, and has to go on to keep doing harm.
+//! [`MAX_AGE_SECS`] ([`prune`]) — but never on one reading of the clock:
+//! a sweep marks a wrap past its term, and a sweep [`OVER_CONFIRM_SECS`]
+//! or more after it, that still finds it so, drops it (**Past its term**
+//! below). Over a bound some wrap kept goes rather than the one that
+//! comes: a flood then costs what was waiting, never what comes after it,
+//! and has to go on to keep doing harm.
 //!
 //! **Eviction order.** While a class is over one of its bounds, wraps of
 //! that class go in this order, and the wrap just put never does:
@@ -47,6 +50,31 @@
 //! a device without a key, or one whose secret is not the account's: there
 //! every wrap is as likely as the next, and only step 2 holds.
 //!
+//! **Past its term** (row 24 of the review of 2026-12-12). A clock that
+//! jumps a month ahead, once, would otherwise drop at the next sweep
+//! every wrap that waits for the secret of the account, and one that was
+//! behind when the wrap came would drop it early once set right. So:
+//!
+//! - a wrap is past its term when its own expiration is not after now, or
+//!   when the later of when it came here (`received_at`, this device's
+//!   clock) and its date (`created_at`, the clock of its sender, up to two
+//!   days back by NIP-59) is more than [`MAX_AGE_SECS`] before now: two
+//!   clocks must say it is old, so a wrap that came while this clock was
+//!   behind keeps its month from the date its sender gave it (a date
+//!   further ahead counts as [`MAX_AGE_SECS`] after it came: a wrap dated
+//!   in years to come is kept two months at most, not for ever);
+//! - a sweep marks a wrap past its term (`over_at`, migration 058), and
+//!   takes the mark away from one that is not past it any more (the clock
+//!   was set right); a mark ahead of the clock is made again now;
+//! - a wrap goes only at a sweep that finds it past its term and marked
+//!   [`OVER_CONFIRM_SECS`] or more before: two readings of the clock, a
+//!   day apart, both after the jump. A clock that stays wrong for that day
+//!   cannot be told from a month that went by, and a wrap then goes a
+//!   day after its term, never earlier;
+//! - a marked wrap is not opened ([`untried`] passes it): one whose own
+//!   expiration passed is not shown after it, as before; once its mark
+//!   goes it is tried again ([`Swept::cleared`]).
+//!
 //! **Two classes.** The wraps of this device ([`put_mine`], named when
 //! they are made) and everything else. Each is held to bounds of its own
 //! ([`MAX_MINE_ROWS`] and [`MAX_MINE_BYTES`] for the first) by the same
@@ -68,6 +96,9 @@ pub const MAX_BYTES: i64 = 32 * 1024 * 1024;
 /// for more than a month takes the older history from the archive or from
 /// nowhere, as a new device does.
 pub const MAX_AGE_SECS: i64 = 30 * 86_400;
+/// How long after a sweep found a wrap past its term another must still
+/// find it so before it goes (the module's **Past its term**).
+pub const OVER_CONFIRM_SECS: i64 = 86_400;
 /// The bounds of the wraps this device made itself ([`put_mine`]): its own
 /// copies and the notes to its other devices, sealed to a key of the
 /// account it cannot open with. Apart from the others, so that a device
@@ -348,25 +379,64 @@ pub async fn count(store: &Store, tried_with: Option<&str>) -> Result<i64> {
         .map_err(storage)
 }
 
-/// Drops the wraps whose own expiration passed and those kept longer than
-/// [`MAX_AGE_SECS`]. How many went.
-pub async fn prune(store: &Store, now: i64) -> Result<u64> {
-    let res = sqlx::query("DELETE FROM msg_pq_pending WHERE (expires_at IS NOT NULL AND expires_at <= ?) OR received_at < ?")
+/// The condition «past its term» at the clock `?1` (the module's **Past
+/// its term**): its own expiration is not after now, or the later of when
+/// it came and its date (counted at most [`MAX_AGE_SECS`] past when it
+/// came) is more than [`MAX_AGE_SECS`] (`?2`) before now.
+const OVER: &str =
+    "((expires_at IS NOT NULL AND expires_at <= ?1) OR MAX(received_at, MIN(created_at, received_at + ?2)) < ?1 - ?2)";
+
+/// What a sweep ([`prune`]) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// The wraps that went.
+    pub gone: u64,
+    /// The wraps whose mark went (the clock was set right): they are to be
+    /// tried again ([`untried`] passed them while they were marked).
+    pub cleared: u64,
+}
+
+/// One sweep at the clock `now` (the module's **Past its term**): the
+/// wraps past their term and marked so [`OVER_CONFIRM_SECS`] or more
+/// before go; the others past it are marked (a mark ahead of the clock is
+/// made again now); the mark of one no longer past it goes.
+pub async fn prune(store: &Store, now: i64) -> Result<Swept> {
+    let mut tx = store.pool().begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+    let cleared = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE msg_pq_pending SET over_at = NULL WHERE over_at IS NOT NULL AND NOT {OVER}")))
         .bind(now)
-        .bind(now - MAX_AGE_SECS)
-        .execute(store.pool())
+        .bind(MAX_AGE_SECS)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+    let gone = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM msg_pq_pending WHERE {OVER} AND over_at IS NOT NULL AND over_at <= ?1 - ?3")))
+        .bind(now)
+        .bind(MAX_AGE_SECS)
+        .bind(OVER_CONFIRM_SECS)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE msg_pq_pending SET over_at = ?1 WHERE {OVER} AND (over_at IS NULL OR over_at > ?1)")))
+        .bind(now)
+        .bind(MAX_AGE_SECS)
+        .execute(&mut *tx)
         .await
         .map_err(storage)?;
-    Ok(res.rows_affected())
+    tx.commit().await.map_err(storage)?;
+    Ok(Swept { gone, cleared })
 }
 
 /// Up to `limit` wraps kept and not tried with the key `tag` names, in the
 /// order they came, after the row `after` (0 for the start): `(seq,
 /// event)`. A row whose event does not read is `None`; its `seq` still
-/// moves the caller on.
+/// moves the caller on. A wrap the last sweep found past its term is not
+/// among them ([`prune`]): it is not opened while it waits to go, and is
+/// tried again once a sweep takes the mark away ([`Swept::cleared`]).
 pub async fn untried(store: &Store, tag: &str, after: i64, limit: i64) -> Result<Vec<(i64, Option<RawEvent>)>> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT seq, source_json, raw_json FROM msg_pq_pending WHERE seq > ? AND raw_json != '' AND tried IS NOT ? ORDER BY seq LIMIT ?",
+        "SELECT seq, source_json, raw_json FROM msg_pq_pending
+         WHERE seq > ? AND raw_json != '' AND tried IS NOT ? AND over_at IS NULL ORDER BY seq LIMIT ?",
     )
     .bind(after)
     .bind(tag)
@@ -570,11 +640,103 @@ mod tests {
         put(&s, &raw(2, 4), Some(now + 60), None, now - 10).await.unwrap();
         put(&s, &raw(3, 4), None, None, now - MAX_AGE_SECS - 1).await.unwrap();
         put(&s, &raw(4, 4), None, None, now - MAX_AGE_SECS + 60).await.unwrap();
-        assert_eq!(prune(&s, now).await.unwrap(), 2);
+        // The first sweep that finds them past their term only marks them.
+        assert_eq!(prune(&s, now).await.unwrap().gone, 0);
+        assert_eq!(count(&s, None).await.unwrap(), 4);
+        // Another the same day still keeps them; one a day later drops them.
+        assert_eq!(prune(&s, now + OVER_CONFIRM_SECS - 1).await.unwrap().gone, 0);
+        assert_eq!(prune(&s, now + OVER_CONFIRM_SECS).await.unwrap().gone, 2);
         assert_eq!(tried_of(&s, &raw(1, 4).id).await.unwrap(), None);
         assert_eq!(tried_of(&s, &raw(3, 4).id).await.unwrap(), None);
         assert_eq!(count(&s, None).await.unwrap(), 2);
-        assert_eq!(prune(&s, now).await.unwrap(), 0);
+        assert_eq!(prune(&s, now + OVER_CONFIRM_SECS).await.unwrap().gone, 0);
+    }
+
+    /// A wrap of number `n` dated `created_at` by its sender.
+    fn dated(n: u64, created_at: i64) -> RawEvent {
+        RawEvent { created_at: Timestamp(created_at), ..raw(n, 4) }
+    }
+
+    async fn over_at(s: &Store, n: u64) -> Option<i64> {
+        sqlx::query_scalar("SELECT over_at FROM msg_pq_pending WHERE event_id = ?")
+            .bind(format!("{n:064x}"))
+            .fetch_one(s.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Row 24 of the review of 2026-12-12: a clock that jumps a month
+    /// ahead, once, drops nothing that waits; set right, it takes the marks
+    /// away, and a wrap that is really past its term still goes, a day
+    /// after a sweep first found it so.
+    #[tokio::test]
+    async fn a_clock_ahead_for_one_reading_drops_nothing_that_waits() {
+        let s = Store::open_in_memory().await.unwrap();
+        let now = 1_800_000_000;
+        put(&s, &dated(1, now - 100), None, None, now - 60).await.unwrap();
+        put(&s, &dated(2, now - 100), Some(now + 3_600), None, now - 60).await.unwrap();
+        put(&s, &dated(3, now - MAX_AGE_SECS - 10), None, None, now - MAX_AGE_SECS - 5).await.unwrap();
+        // The clock jumps 40 days ahead: every wrap seems past its term.
+        let ahead = now + 40 * 86_400;
+        assert_eq!(prune(&s, ahead).await.unwrap().gone, 0, "one reading drops nothing");
+        assert_eq!(over_at(&s, 1).await, Some(ahead));
+        assert_eq!(over_at(&s, 2).await, Some(ahead));
+        assert!(ids(&s, "1:aa").await.is_empty(), "a marked wrap is not opened");
+        // Set right: the marks of those not past their term go, the one
+        // really past it is marked anew at the right time.
+        assert_eq!(prune(&s, now + 600).await.unwrap(), Swept { gone: 0, cleared: 2 });
+        assert_eq!(ids(&s, "1:aa").await, [format!("{:064x}", 1), format!("{:064x}", 2)], "tried again");
+        assert_eq!(over_at(&s, 1).await, None);
+        assert_eq!(over_at(&s, 2).await, None);
+        assert_eq!(over_at(&s, 3).await, Some(now + 600), "a mark ahead of the clock is made again now");
+        assert_eq!(count(&s, None).await.unwrap(), 3);
+        // A day later the old one goes, and only it.
+        assert_eq!(prune(&s, now + 600 + OVER_CONFIRM_SECS).await.unwrap().gone, 1);
+        assert_eq!(kept(&s).await, set([1, 2]));
+        // The sweep a day later found the expiration of the second past on
+        // a right clock and marked it: a jump now is its second reading.
+        // The first is only marked again, from scratch.
+        assert_eq!(prune(&s, ahead).await.unwrap().gone, 1);
+        assert_eq!(over_at(&s, 1).await, Some(ahead));
+        assert_eq!(prune(&s, now + 2 * 86_400).await.unwrap().gone, 0);
+        assert_eq!(over_at(&s, 1).await, None);
+        assert_eq!(kept(&s).await, set([1]));
+    }
+
+    /// The clock was behind when the wrap came: its own date keeps it its
+    /// month once the clock is set right; a date years ahead buys it two
+    /// months at most.
+    #[tokio::test]
+    async fn a_wrap_that_came_while_the_clock_was_behind_keeps_its_month() {
+        let s = Store::open_in_memory().await.unwrap();
+        let now = 1_800_000_000;
+        let day = 86_400;
+        // Came while the clock read 20 days behind; dated by its sender now.
+        put(&s, &dated(1, now - 3_600), None, None, now - 20 * day).await.unwrap();
+        // Came on a right clock 40 days ago; dated then.
+        put(&s, &dated(2, now - 40 * day), None, None, now - 40 * day).await.unwrap();
+        // Dated ten years ahead: one came 61 days ago, one 10 days ago.
+        put(&s, &dated(3, now + 3_650 * day), None, None, now - 61 * day).await.unwrap();
+        put(&s, &dated(4, now + 3_650 * day), None, None, now - 10 * day).await.unwrap();
+        // 25 days on, 45 since the first came by the clock of then: its own
+        // date keeps it; the second and the third are past their term.
+        let later = now + 25 * day;
+        assert_eq!(prune(&s, later).await.unwrap().gone, 0);
+        assert_eq!(prune(&s, later + OVER_CONFIRM_SECS).await.unwrap().gone, 2);
+        assert_eq!(kept(&s).await, set([1, 4]));
+    }
+
+    /// A wrap of this device named before its event came (`put_mine`)
+    /// keeps the same rule.
+    #[tokio::test]
+    async fn a_named_wrap_of_this_device_goes_on_two_readings_too() {
+        let s = Store::open_in_memory().await.unwrap();
+        let now = 1_800_000_000;
+        put_mine(&s, &raw(5, 4).id, now - MAX_AGE_SECS - 100, None, now - MAX_AGE_SECS - 100).await.unwrap();
+        assert_eq!(prune(&s, now).await.unwrap().gone, 0);
+        assert!(waits(&s, &raw(5, 4).id).await.unwrap().is_some());
+        assert_eq!(prune(&s, now + OVER_CONFIRM_SECS).await.unwrap().gone, 1);
+        assert!(waits(&s, &raw(5, 4).id).await.unwrap().is_none());
     }
 
     #[tokio::test]

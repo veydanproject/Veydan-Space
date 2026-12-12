@@ -9,13 +9,17 @@
   import Icon from '$lib/core/Icon.svelte';
   import { isMobile } from '$lib/core/platform';
   import { appLock } from '$lib/core/lock/store.svelte';
-  import { linkErrorKey, OldDeviceLink } from '$lib/cloud/link.svelte';
+  import { linkErrorKey, OldDeviceLink, sentOutcome } from '$lib/cloud/link.svelte';
+  import Notice from '$lib/core/ui/Notice.svelte';
   import { sentenceKey } from '$lib/cloud/vaultWords';
   import Actions from '$lib/cloud/Actions.svelte';
   import QrScanner from '$lib/core/ui/QrScanner.svelte';
   import StateView from '$lib/cloud/StateView.svelte';
   import Steps from '$lib/cloud/Steps.svelte';
   import WordChips from '$lib/cloud/WordChips.svelte';
+
+  /** Where «Done» leads: the page the person came from (task 17 of the review of 2026-12-12). */
+  let { doneHref = '/cloud' }: { doneHref?: string } = $props();
 
   const link = new OldDeviceLink();
   let input = $state('');
@@ -33,6 +37,9 @@
   const needsPassword = $derived(appLock.status.enabled);
   const comparing = $derived(link.phase === 'compare' || link.phase === 'sending');
   const steps = $derived([$t('cloud_link_step_code'), $t('cloud_link_step_compare'), $t('common_done')]);
+  /** What the backend said went: the protection key, or why it did not (task 11 of the review of 2026-12-12). */
+  const outcome = $derived(sentOutcome(link.sentAs));
+  const noKey = $derived(outcome === 'no_key_here' ? 'cloud_link_sent_no_key_here' : outcome === 'no_key_old' ? 'cloud_link_sent_no_key_old' : null);
 
   /**
    * «Далее»: the words as the field holds them at this moment. On a phone the keyboard may still hold the last
@@ -90,9 +97,10 @@
 
 {#if link.phase === 'sent' && link.sent === 'taken'}
   <StateView tone="ok" title={$t('cloud_link_taken_title')}>
-    <p>{$t('cloud_link_taken_text')}</p>
+    <p>{outcome === 'with_key' ? $t('cloud_link_taken_key') : $t('cloud_link_taken_text')}</p>
+    {#if noKey}<Notice tone="warn">{$t(noKey)}</Notice>{/if}
     {#snippet actions()}
-      <Actions><a class="btn btn-primary" href="/cloud">{$t('common_done')}</a></Actions>
+      <Actions><a class="btn btn-primary" href={doneHref}>{$t('common_done')}</a></Actions>
     {/snippet}
   </StateView>
 {:else if link.phase === 'sent' && link.sent === 'unanswered'}
@@ -101,9 +109,10 @@
        says it is in, and the person is sent to look at it (QA 2026-12-10 round 3, D8). -->
   <StateView tone="warn" title={$t('cloud_link_unanswered_title')}>
     <p>{$t('cloud_link_unanswered_text')}</p>
+    {#if noKey}<Notice tone="warn">{$t(noKey)}</Notice>{/if}
     {#snippet actions()}
       <Actions>
-        <a class="btn btn-ghost" href="/cloud">{$t('common_done')}</a>
+        <a class="btn btn-ghost" href={doneHref}>{$t('common_done')}</a>
         <button class="btn btn-primary" type="button" onclick={() => link.reset()}>{$t('cloud_link_again')}</button>
       </Actions>
     {/snippet}
@@ -111,8 +120,10 @@
 {:else if link.phase === 'sent'}
   <StateView tone="info" title={$t('cloud_link_sent_title')}>
     <p class="wait"><span class="spinner" aria-hidden="true"></span>{$t('cloud_link_sent_text')}</p>
+    <!-- Known the moment it went: the person learns at once that the other device will still have to be confirmed. -->
+    {#if noKey}<Notice tone="warn">{$t(noKey)}</Notice>{/if}
     {#snippet actions()}
-      <Actions><a class="btn btn-ghost" href="/cloud">{$t('common_done')}</a></Actions>
+      <Actions><a class="btn btn-ghost" href={doneHref}>{$t('common_done')}</a></Actions>
     {/snippet}
   </StateView>
 {:else if link.phase === 'mismatch'}
