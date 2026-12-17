@@ -6,6 +6,8 @@
 // pages are read until it is shown, or until the chat has no more.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import listSource from './ChatList.svelte?raw';
+import storeSource from '../store.svelte.ts?raw';
 
 /** A turn of the event loop: the calls the opening made have all been made. */
 const turn = () => new Promise<void>((done) => setTimeout(done, 0));
@@ -287,5 +289,38 @@ describe('the unread of the navigation', () => {
       { id: 'group:e', unread: 3, mode: 'group', archived: false, is_muted: false },
     ] as never;
     expect(chatStore.totalUnread).toBe(5);
+  });
+});
+
+// The list is «no chats yet» only once it was read: at the start of the app an
+// empty list said so for a moment and then filled, as if the app drew itself anew.
+describe('whether the list was read', () => {
+  it('is not until the first read, and again not after the store is emptied', async () => {
+    chatStore.reset();
+    expect(chatStore.loaded).toBe(false);
+    await chatStore.loadChats();
+    expect(chatStore.chats).toEqual([]);
+    expect(chatStore.loaded).toBe(true);
+    chatStore.reset();
+    expect(chatStore.loaded).toBe(false);
+  });
+
+  it('stays unread when the read fails', async () => {
+    chatStore.reset();
+    const { messengerApi } = await import('../api');
+    vi.mocked(messengerApi.chats.list).mockRejectedValueOnce(new Error('locked'));
+    await expect(chatStore.loadChats()).rejects.toThrow('locked');
+    expect(chatStore.loaded).toBe(false);
+  });
+
+  it('is what both empty states of the list wait for', () => {
+    // The list of a phone and the narrow covers of a computer.
+    expect(listSource).toContain('{#if chatStore.loaded && !foundBlock && !(q && waiting)}');
+    expect(listSource).toContain('{#if host || chatStore.loaded}');
+  });
+
+  it('is what the first screen of the app waits for (core/ui/firstScreen)', () => {
+    expect(storeSource).toContain('holdFirstScreen(this._promise.then(() => this._chatsRead))');
+    expect(storeSource).toContain('this._chatsRead = chatStore.loadChats().catch(() => {});');
   });
 });

@@ -201,6 +201,11 @@ export interface MessengerChat {
    */
   bot?: boolean;
   /**
+   * The peer is a bot: the pinned one, or a key whose profile says so. Anybody may say it of
+   * themselves: the label «бот» and nothing to trust; the official one is `bot` alone.
+   */
+  is_bot?: boolean;
+  /**
    * The network bans the peer (a key its signed manifest names): `mode` is
    * `blocked` for good, there is no way back, and the screen says why.
    * A group is closed the same way (a confirmed case of harm to a child).

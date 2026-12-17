@@ -9,6 +9,7 @@
   import Icon from '$lib/core/Icon.svelte';
   import ContextMenu, { type MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
   import Avatar from '../contacts/Avatar.svelte';
+  import BotLabel from '../contacts/BotLabel.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import AlbumBubble from './AlbumBubble.svelte';
   import QuickReactions from './QuickReactions.svelte';
@@ -1496,7 +1497,7 @@
     {#snippet identity()}
       <Avatar url={chat.picture} label={chat.title} seed={chat.peer_pubkey ?? chat.id} size={40} online={presence === 'online'} />
       <div class="who">
-        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}<PqMark mark={pqMark} applies={pqApplies} group={isGroup} verified={pqVerified} />{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
+        <div class="title"><span class="t-name">{chat.title}</span>{#if chat.is_bot}<BotLabel official={chat.bot} />{/if}{#if chat.server_id && !phone}<ServerLabel server={chat.server_id} info />{/if}<PqMark mark={pqMark} applies={pqApplies} group={isGroup} verified={pqVerified} />{#if chat.is_muted}<span class="dim"><Icon name="bell-off" size={12} /></span>{/if}</div>
         <div class="sub">
                     {#if chat.server_id && phone}<ServerLabel server={chat.server_id} size="icon" info />{/if}
           <span class="sub-text">{#if !sessionActive}{$t('msg_chat_locked')}

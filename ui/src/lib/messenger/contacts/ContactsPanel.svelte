@@ -19,6 +19,8 @@
   import MyQrButton from '../invites/MyQrButton.svelte';
   import ScanQrButton from '../invites/ScanQrButton.svelte';
   import { contactHaystacks, matchesQuery } from '../shared/search';
+  import { chatStore } from '../chats/chatStore.svelte';
+  import BotLabel from './BotLabel.svelte';
 
   interface Props {
     onchat?: (pubkey: string) => void;
@@ -87,6 +89,9 @@
     editNote = c.note ?? '';
   }
 
+
+  /** The bot of Veydan Cloud, by the key built into the app. */
+  const official = $derived(chatStore.chats.find((c) => c.bot)?.peer_pubkey ?? null);
 </script>
 
 <div class="contacts" class:card={!compact} class:compact>
@@ -118,7 +123,7 @@
               <button class="list-row" aria-expanded="true" onclick={() => toggle(c)}>
                 <Avatar url={c.profile?.picture ?? null} label={contactLabel(c)} seed={c.pubkey} size={48} />
                 <span class="list-row-body">
-                  <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span></span>
+                  <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span>{#if c.profile?.bot || c.pubkey === official}<BotLabel official={c.pubkey === official} />{/if}</span>
                   <span class="list-row-bottom">
                     {#if c.profile?.nip05}
                       <!-- The result of Verify stays here: the sheet that ran it is closed by then. -->
@@ -141,7 +146,7 @@
             <button class="list-row" aria-expanded="false" onclick={() => toggle(c)}>
               <Avatar url={c.profile?.picture ?? null} label={contactLabel(c)} seed={c.pubkey} size={48} />
               <span class="list-row-body">
-                <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span></span>
+                <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span>{#if c.profile?.bot || c.pubkey === official}<BotLabel official={c.pubkey === official} />{/if}</span>
                 <span class="list-row-bottom"><span class="list-row-line">{c.profile?.nip05 || `${c.npub.slice(0, 16)}…`}</span></span>
               </span>
             </button>
@@ -158,6 +163,7 @@
             <span class="info">
               <span class="name">
                 {contactLabel(c)}
+                {#if c.profile?.bot || c.pubkey === official}<BotLabel official={c.pubkey === official} />{/if}
                 {#if c.followed}<span class="tag">{$t('msg_contacts_following')}</span>{/if}
               </span>
               <span class="meta">

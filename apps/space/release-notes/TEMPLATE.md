@@ -12,6 +12,10 @@ For the people who use Veydan Space: what changed for them, never how.
 - Start a line with the part of the app it is about: Browser, SSH, Notes, Passwords, Chat, Calls, Backup, Tor, Sync, Interface — Space holds all of them, so the note covers every part that changed.
 - Nothing of the app changed: one line under "## Improved",
   "- Maintenance update: the same app, built again."
+- The app is on iOS: beside X.Y.Z.md goes X.Y.Z.ru.md, the same lines in
+  Russian under "## Новое", "## Улучшено", "## Исправлено" (at most 200
+  characters a line), in the words of the app's Russian screens: the App
+  Store shows "What's New" in both languages.
 
 Examples:
 - Calls: improved the stability of the connection during calls.

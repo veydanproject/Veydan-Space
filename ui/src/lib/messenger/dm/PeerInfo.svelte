@@ -12,6 +12,7 @@
   import { reportStore } from '../shared/report.svelte';
   import PanelHead from '../shared/PanelHead.svelte';
   import Avatar from '../contacts/Avatar.svelte';
+  import BotLabel from '../contacts/BotLabel.svelte';
   import CopyField from '../identity/CopyField.svelte';
   import MessageContent from '../content/MessageContent.svelte';
   import BioView from '../contacts/BioView.svelte';
@@ -64,6 +65,7 @@
           <Avatar url={chat.picture} label={chat.title} seed={chat.peer_pubkey ?? chat.id} size={60} {online} />
           <div class="hero-text">
             <div class="name">{chat.title}</div>
+            {#if chat.is_bot}<BotLabel official={chat.bot} full />{/if}
             {#if chat.server_id}<ServerLabel server={chat.server_id} size="md" info />{/if}
             {#if presenceText}<div class="sub" class:online>{presenceText}</div>{/if}
             {#if name && name !== chat.title}<div class="sub">{name}</div>{/if}

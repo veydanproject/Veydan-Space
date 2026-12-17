@@ -4,10 +4,17 @@
 
 package net.veydan.shell
 
+import android.app.UiModeManager
 import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.ViewTreeObserver
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -17,6 +24,8 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -29,7 +38,10 @@ import org.json.JSONArray
  * What the MainActivity of every product does (internal/platform-spec.md 13.4):
  * edge-to-edge drawing, the insets of the system bars and the keyboard
  * handed to the page as CSS variables, and the bridge `VeydanChrome` the
- * page sets the look of the bars through. A base class is impossible —
+ * page sets the look of the bars through, and the first screen: the window
+ * is not drawn until the page says it has drawn its own (`pageShown`), so
+ * the system's splash (the icon, Android 12+) or the theme's background
+ * stays instead of an empty white WebView. A base class is impossible —
  * `TauriActivity` is generated into the package of each product —, so the
  * activity passes `onCreate` and `onWebViewCreate` here.
  */
@@ -39,19 +51,56 @@ class ActivityDelegate(private val activity: ComponentActivity) {
   private var insetsScriptHandler: ScriptHandler? = null
   private var webView: WebView? = null
 
+  /** The window is not drawn until the page has shown its first screen, or `HOLD_MAX_MS` has passed. */
+  private var holding = true
+  private val main = Handler(Looper.getMainLooper())
+  private val holdFirstFrame = ViewTreeObserver.OnPreDrawListener { !holding }
+
   /** Whether the page takes pictures a keyboard inserts (the composer of a chat is focused): set through the bridge. */
   @Volatile private var takesPictures: Boolean = false
 
-  /** Before `super.onCreate`: light icons and scrims until the page reports its theme. */
+  /**
+   * Before `super.onCreate`: the icons of the bars by the system's theme (the background of
+   * the window follows it, values-night) until the page reports its own; the first frame held.
+   */
   fun onCreate() {
     activity.enableEdgeToEdge(
-      statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-      navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+      statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+      navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
     )
+    // After the activity's own onCreate: the window and its views exist, nothing is drawn yet.
+    activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+      override fun onCreate(owner: LifecycleOwner) {
+        owner.lifecycle.removeObserver(this)
+        if (!holding) return
+        activity.window.decorView.viewTreeObserver.addOnPreDrawListener(holdFirstFrame)
+        main.postDelayed({ showWindow() }, HOLD_MAX_MS)
+      }
+    })
+  }
+
+  /** The window is drawn from now on. Once; on the UI thread. */
+  private fun showWindow() {
+    if (!holding) return
+    holding = false
+    main.removeCallbacksAndMessages(null)
+    val decor = activity.window.decorView
+    decor.viewTreeObserver.removeOnPreDrawListener(holdFirstFrame)
+    decor.invalidate()
+  }
+
+  /** The background of the theme (`colorBackground`: the page's `--bg`), for what the page has not drawn yet. */
+  private fun themeBackground(): Int {
+    val value = TypedValue()
+    return if (activity.theme.resolveAttribute(android.R.attr.colorBackground, value, true) &&
+      value.type >= TypedValue.TYPE_FIRST_COLOR_INT && value.type <= TypedValue.TYPE_LAST_COLOR_INT
+    ) value.data else Color.TRANSPARENT
   }
 
   fun onWebViewCreate(webView: WebView) {
     this.webView = webView
+    // Not the white of a WebView where the page has not drawn yet.
+    webView.setBackgroundColor(themeBackground())
     webView.addJavascriptInterface(ChromeBridge(), "VeydanChrome")
     receivePictures(webView)
 
@@ -147,6 +196,21 @@ class ActivityDelegate(private val activity: ComponentActivity) {
     webView.evaluateJavascript(script, null)
   }
 
+  /**
+   * The app's own theme (its setting, not the system's) as the night mode of the app, for the
+   * next start: Android 12+ draws the splash before any code of the app runs, by that mode, and
+   * the window's background follows it (values-night). Only when it changes: the system keeps it.
+   * `uiMode` is in the activity's `configChanges`, so the change does not recreate it.
+   */
+  private fun rememberAppTheme(light: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val mode = if (light) UiModeManager.MODE_NIGHT_NO else UiModeManager.MODE_NIGHT_YES
+    if (prefs.getInt(KEY_NIGHT_MODE, -1) == mode) return
+    activity.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(mode) ?: return
+    prefs.edit().putInt(KEY_NIGHT_MODE, mode).apply()
+  }
+
   private fun applyLightBars(light: Boolean) {
     val window = activity.window
     val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -182,11 +246,31 @@ class ActivityDelegate(private val activity: ComponentActivity) {
       takesPictures = takes && onUi(false) { view -> ownPage(view) }
     }
 
+    /**
+     * The page has put its first screen in the document: the window is drawn once that
+     * state is ready to draw (`postVisualStateCallback`), so the splash gives way to the
+     * page, not to an empty WebView. Later calls change nothing.
+     */
+    @JavascriptInterface
+    fun pageShown() {
+      activity.runOnUiThread {
+        val view = webView ?: return@runOnUiThread
+        if (!holding || !ownPage(view)) return@runOnUiThread
+        view.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
+          override fun onComplete(requestId: Long) = showWindow()
+        })
+        // The callback comes only with a frame of the WebView; should none come, not for long.
+        main.postDelayed({ showWindow() }, VISUAL_STATE_MAX_MS)
+      }
+    }
+
     @JavascriptInterface
     fun setLightBars(light: Boolean) {
       activity.runOnUiThread {
         val view = webView ?: return@runOnUiThread
-        if (ownPage(view)) applyLightBars(light)
+        if (!ownPage(view)) return@runOnUiThread
+        applyLightBars(light)
+        rememberAppTheme(light)
       }
     }
 
@@ -213,5 +297,15 @@ class ActivityDelegate(private val activity: ComponentActivity) {
     /** Where Tauri serves the pages on Android, a dev build too (it proxies the dev server). */
     const val HOST = "tauri.localhost"
     val OWN_ORIGINS = setOf("http://$HOST", "https://$HOST")
+
+    /** The longest the window waits for the page's first screen (a slow phone, a page that failed). */
+    const val HOLD_MAX_MS = 5_000L
+
+    /** The night mode last given to the system (`rememberAppTheme`). */
+    const val PREFS = "veydan.shell"
+    const val KEY_NIGHT_MODE = "app_night_mode"
+
+    /** The longest it waits for the WebView once the page said its screen is there. */
+    const val VISUAL_STATE_MAX_MS = 500L
   }
 }

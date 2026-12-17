@@ -35,8 +35,10 @@
       activeId = regs.find((r) => r.action.panel)?.action.id ?? null;
     });
   });
+  // The chat by its value: a context made anew for the same chat changes nothing here.
+  const chatId = $derived(ctx.chatId);
   $effect(() => {
-    const chat = ctx.chatId;
+    const chat = chatId;
     untrack(() => gate.moveTo(chat));
   });
   onDestroy(() => gate.destroy());
@@ -50,7 +52,8 @@
   let panelBar = $state.raw<Snippet | null>(null);
   $effect(() => {
     const r = open ? active : null;
-    ctx.chatId;
+    // Another chat is another panel; the same chat read again is not (the choice in it stays).
+    chatId;
     untrack(() => {
       gate.show(r?.action.id ?? null);
       ticket = r ? gate.panel(r) : null;

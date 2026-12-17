@@ -28,6 +28,8 @@ run-name: ${{ contains(github.ref_name, '-rc.') && 'RC' || 'Release' }} ${{ gith
 # to open testing on Google Play, and moves the bundle of the last rc to
 # production on a release (scripts/release/play.mjs); without the secret
 # PLAY_SERVICE_ACCOUNT_JSON it sends nothing and the owner uploads by hand.
+# On a release the job `appstore` sends the iOS build of the run, already
+# in TestFlight, to App Review (scripts/release/appstore.mjs).
 on:
   push:
     tags: ['v*']
@@ -665,6 +667,11 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    # For the job appstore: whether the build went to TestFlight, and its
+    # build number (a re-run of appstore alone keeps these of this attempt).
+    outputs:
+      signed: ${{ steps.apple.outputs.signed }}
+      build_number: ${{ steps.signed_build.outputs.build_number }}
     env:
       PRODUCT: ${{ needs.meta.outputs.product }}
       # The archive of libwebrtc for the phone: LiveKit's of the same commit
@@ -772,7 +779,8 @@ jobs:
       # automatic signing (internal/platform-spec.md 13.6), each from its
       # secret in the env of this step alone, and the key of App Store
       # Connect as a file of the run, removed below whatever happens.
-      - name: Build, signed for App Store Connect (scripts/ios/build.sh)
+      - id: signed_build
+        name: Build, signed for App Store Connect (scripts/ios/build.sh)
         if: steps.apple.outputs.signed == 'true'
         env:
           TAURI_APP_PATH: ${{ github.workspace }}/apps/${{ needs.meta.outputs.product }}
@@ -796,13 +804,15 @@ jobs:
           # (Tauri's --build-number would append a fourth to X.Y.Z).
           build_number="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.0"
           echo "iOS build number: $build_number" >> "$GITHUB_STEP_SUMMARY"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
           bash scripts/ios/build.sh "$PRODUCT" device-signed \
             --config "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"$build_number\"}}}"
 
       # TestFlight: the signed .ipa to App Store Connect with the same key,
       # which altool reads from ./private_keys/AuthKey_<id>.p8; the id and
       # the issuer name the key, the .p8 is the secret and stays a file.
-      # Processing and the testers are the owner's, in App Store Connect.
+      # The testers are the owner's, in App Store Connect; App Review of a
+      # release is the job appstore.
       - name: Upload to App Store Connect (TestFlight)
         if: steps.apple.outputs.signed == 'true'
         env:
@@ -967,3 +977,37 @@ jobs:
           NOTES_SOURCE: ${{ needs.meta.outputs.notes_file }}
           BUNDLE_DIR: play-bundle
         run: node scripts/release/play.mjs ship
+
+  # The App Store (scripts/release/appstore.mjs ship), on a release only,
+  # once it is published on GitHub: the build the job ios of this run
+  # uploaded to TestFlight becomes version X.Y.Z and goes to App Review,
+  # "What's New" from the note in English and from its Russian copy
+  # (X.Y.Z.ru.md), released by Apple as soon as it is approved, to everyone
+  # at once. An rc sends nothing more: TestFlight has it. An app with no
+  # version on the App Store yet is left alone (its first version is sent by
+  # hand). It waits for Apple to process the build, up to 90 minutes. A red
+  # job leaves the release on GitHub as it is: "Re-run failed jobs" of this
+  # run once the cause is gone, or App Store Connect by hand.
+  appstore:
+    needs: [meta, ios, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.meta.outputs.kind == 'release' && needs.ios.outputs.signed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: App Review (release)
+        env:
+          IOS_API_ISSUER: ${{ secrets.IOS_API_ISSUER }}
+          IOS_API_KEY_ID: ${{ secrets.IOS_API_KEY_ID }}
+          IOS_API_KEY_P8: ${{ secrets.IOS_API_KEY_P8 }}
+          KIND: ${{ needs.meta.outputs.kind }}
+          PRODUCT: ${{ needs.meta.outputs.product }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD_NUMBER: ${{ needs.ios.outputs.build_number }}
+          NOTES_SOURCE: ${{ needs.meta.outputs.notes_file }}
+        run: node scripts/release/appstore.mjs ship

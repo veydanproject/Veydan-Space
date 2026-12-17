@@ -23,6 +23,7 @@
   import BioView from './BioView.svelte';
   import SocialLinks from './SocialLinks.svelte';
   import Avatar from './Avatar.svelte';
+  import BotLabel from './BotLabel.svelte';
   import PeerChats from '../servers/PeerChats.svelte';
   import PeerSecurity from '../pq/PeerSecurity.svelte';
 
@@ -94,6 +95,7 @@
     <Avatar url={contact.profile?.picture ?? null} label={name} seed={contact.pubkey} size={72} />
     <div class="who-words">
     <h2 class="name">{name}</h2>
+    {#if contact.profile?.bot || chat?.bot}<BotLabel official={chat?.bot} full />{/if}
     {#if contact.nickname && contact.profile && contact.nickname.trim() !== (contact.profile.display_name || contact.profile.name)}
       <span class="sub">{contact.profile.display_name || contact.profile.name}</span>
     {/if}

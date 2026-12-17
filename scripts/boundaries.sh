@@ -626,7 +626,11 @@ fi
 #    is pure (nostr, chacha20, hkdf, hmac, sha2, serde: no store, network or
 #    framework), so one crate serves both. Not in "builtOn": publish.mjs
 #    turns those into dependencies on Veydan-Link by tag.
-INFRA_EDGES="services/cloud:crates/messenger/evidence"
+#
+#    And crates/messenger/giftwrap with crates/pq (the owner, 2026-12-14):
+#    the DMs of the bots of vcloud are sealed by the one code that seals
+#    those of the app, to the post-quantum key of the receiver. Pure too.
+INFRA_EDGES="services/cloud:crates/messenger/evidence services/cloud:crates/messenger/giftwrap services/cloud:crates/pq"
 while IFS=$'\t' read -r infra_name infra_dir infra_on; do
   [ -n "$infra_name" ] || continue
   for edge in $INFRA_EDGES; do

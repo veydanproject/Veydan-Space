@@ -76,6 +76,12 @@ export function inSight(): boolean {
 
 class ChatStore {
   chats = $state<MessengerChat[]>([]);
+  /**
+   * The list was read since the start (or the lock, a logout): until then an empty
+   * `chats` is not «no chats yet» — the list shows nothing rather than say so and
+   * then fill (a start looked like the app drawing itself anew).
+   */
+  loaded = $state(false);
   activeId = $state<string | null>(null);
   messages = $state<MessengerMessage[]>([]);
   hasMore = $state(false);
@@ -126,6 +132,7 @@ class ChatStore {
 
   async loadChats() {
     this.chats = await messengerApi.chats.list(true);
+    this.loaded = true;
     this.readTails().catch(() => {});
   }
 
@@ -545,6 +552,7 @@ class ChatStore {
 
   reset() {
     this.chats = [];
+    this.loaded = false;
     this.tailCards = {};
     this._tailsSeen.clear();
     this.openSearch = null;

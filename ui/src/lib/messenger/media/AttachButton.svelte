@@ -16,6 +16,7 @@
   import Icon from '$lib/core/Icon.svelte';
   import { MAX_SEND_BYTES } from '../api';
   import AttachSheet from '../attach/AttachSheet.svelte';
+  import { composerContext } from '../attach/context.svelte';
   import { mediaLibrary } from '../attach/library';
   import type { AttachContext, AttachResult, AttachSurface } from '../seams/attach.svelte';
 
@@ -33,14 +34,17 @@
   const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
   let sheet = $state(false);
 
-  /** What this composer takes (`files`; a new kind of content is added here with its handler). */
-  const ctx: AttachContext = $derived({
-    surface,
-    chatId,
+  /**
+   * What this composer takes (`files`; a new kind of content is added here with its handler).
+   * The same object while the chat is the same: the chat comes here anew at every read of the
+   * list, and a new context would make the panel on show again (attach/context.svelte).
+   */
+  const ctxOf = composerContext(() => surface, () => chatId, {
     accepts: ['files'],
     // One album holds 64 files (messenger-dm `MAX_BATCH`); the size is the send limit.
     limits: { maxBytes: MAX_SEND_BYTES, maxCount: 64 },
   });
+  const ctx: AttachContext = $derived(ctxOf());
 
   // The sheet takes the place of the keyboard.
   function openSheet() {

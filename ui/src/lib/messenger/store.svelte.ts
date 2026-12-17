@@ -23,6 +23,7 @@ import {
   type MessengerUiEvent,
   type OwnPrivateView,
 } from './api';
+import { holdFirstScreen } from '$lib/core/ui/firstScreen';
 import { avatarStore } from './contacts/avatars.svelte';
 import { chatStore, inSight, lockSight } from './chats/chatStore.svelte';
 import { focusLease } from './chats/focus.svelte';
@@ -96,6 +97,8 @@ class MessengerStore {
   loaded = $state(false);
   loading = $state(false);
   private _promise: Promise<void> | null = null;
+  /** The first read of the list of chats by `refresh` (the first screen waits for it). */
+  private _chatsRead: Promise<void> | null = null;
   private _unlisten: (() => void)[] = [];
 
   /** Show the nav entry only when compiled, enabled and the runtime started. */
@@ -139,6 +142,8 @@ class MessengerStore {
     if (this.loaded) return;
     if (this._promise) return this._promise;
     this._promise = this.refresh().finally(() => { this._promise = null; });
+    // The first screen of the app shows the list read, not an empty one that fills (core/firstScreen).
+    holdFirstScreen(this._promise.then(() => this._chatsRead));
     return this._promise;
   }
 
@@ -161,7 +166,7 @@ class MessengerStore {
         this.contacts = contacts;
         this.ownProfile = ownProfile;
         if (identity) {
-          chatStore.loadChats().catch(() => {});
+          this._chatsRead = chatStore.loadChats().catch(() => {});
           // The row of requests above the chats shows their count.
           requestStore.load().catch(() => {});
           groupStore.load().catch(() => {});

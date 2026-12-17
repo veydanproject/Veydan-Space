@@ -26,6 +26,11 @@ export interface ChromeBridge {
   setTakesPictures?: (takes: boolean) => void;
   /** Where the page handles a drag from the edge of the screen itself (CSS pixels); an empty rectangle gives it back. */
   setGestureExclusion?: (left: number, top: number, width: number, height: number) => void;
+  /**
+   * The first screen is in the document (Android): until then the window keeps the splash
+   * and the background of the theme, not an empty white page.
+   */
+  pageShown?: () => void;
 }
 
 const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

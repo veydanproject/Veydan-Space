@@ -10,7 +10,12 @@
 //
 //   node scripts/release/notes.mjs check <product> [X.Y.Z]
 //       the note of the version (VERSION by default) is there and follows
-//       the rules; scripts/push.sh runs it before an rc and a release
+//       the rules, and its Russian copy X.Y.Z.ru.md too when it is there;
+//       scripts/push.sh runs it before an rc and a release
+//   node scripts/release/notes.mjs check-ru <product> [X.Y.Z]
+//       the Russian copy is there and follows the rules: scripts/ship.mjs
+//       asks it of a product with iOS (the App Store shows "What's New" in
+//       Russian too; scripts/release/appstore.mjs)
 //   node scripts/release/notes.mjs body <file> [--kind rc|release]
 //       the text of the release on GitHub (and of latest.json)
 //   node scripts/release/notes.mjs draft <product>
@@ -21,7 +26,9 @@
 // order, only those that have something; each line "- " and one short
 // sentence, said for the people who use the app — what changed for them,
 // never how: no code, file names, commit ids, links, versions of libraries
-// or words of the build.
+// or words of the build. The Russian copy X.Y.Z.ru.md says the same lines in
+// Russian under "## Новое", "## Улучшено", "## Исправлено", in the words of
+// the app's Russian screens, at most MAX_LINE_RU characters a line.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -30,8 +37,17 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 export const SECTIONS = ['New', 'Improved', 'Fixed'];
+/** The sections of the Russian copy, in the same order. */
+export const SECTIONS_RU = ['Новое', 'Улучшено', 'Исправлено'];
 export const MAX_LINES = 15;
 export const MAX_LINE = 140;
+/** Russian says the same in more letters. */
+export const MAX_LINE_RU = 200;
+/** The languages of a note: the sections and the longest line of each. */
+export const LANGS = {
+  en: { sections: SECTIONS, max: MAX_LINE, suffix: '.md' },
+  ru: { sections: SECTIONS_RU, max: MAX_LINE_RU, suffix: '.ru.md' },
+};
 
 /** Words of the build and the code: a note says what changed for a person, not how. */
 const TECHNICAL = [
@@ -50,7 +66,8 @@ export function strip(text) {
 }
 
 /** What is wrong with a note: an empty list is a note that may be published. */
-export function problems(text) {
+export function problems(text, { lang = 'en' } = {}) {
+  const { sections: SECTIONS, max: MAX_LINE } = LANGS[lang];
   const out = [];
   const body = strip(text);
   if (!body) return ['the note is empty'];
@@ -80,7 +97,8 @@ export function problems(text) {
     lines++;
     if (!s) { out.push(`${at}: an empty line of the template`); continue; }
     if (s.length > MAX_LINE) out.push(`${at}: ${s.length} characters, at most ${MAX_LINE}: say it shorter`);
-    if (/[Ѐ-ӿ]/.test(s)) out.push(`${at}: the note is in English`);
+    if (lang === 'en' && /[Ѐ-ӿ]/.test(s)) out.push(`${at}: the note is in English`);
+    if (lang === 'ru' && !/[Ѐ-ӿ]/.test(s)) out.push(`${at}: the Russian copy is in Russian`);
     if (/`/.test(s)) out.push(`${at}: no code`);
     if (/https?:\/\/|www\./i.test(s)) out.push(`${at}: no links`);
     if (/\b[\w-]+\.(rs|ts|js|mjs|svelte|toml|json|md|ya?ml|sh|kt|gradle|lock)\b/i.test(s) || /\b[\w-]+\/[\w-]+\/[\w./-]+/.test(s)) out.push(`${at}: no file names`);
@@ -105,12 +123,21 @@ export function releaseBody(text, { kind = 'release' } = {}) {
 
 const manifest = () => JSON.parse(fs.readFileSync(path.join(ROOT, 'products.json'), 'utf8'));
 
-/** apps/<product>/release-notes/<version>.md of the monorepo (the version of VERSION by default). */
-export function noteFile(product, version = null) {
+/** apps/<product>/release-notes/<version>.md (.ru.md: the Russian copy) of the monorepo (the version of VERSION by default). */
+export function noteFile(product, version = null, lang = 'en') {
   const target = manifest().targets[product];
   if (!target || target.kind !== 'product') throw new Error(`'${product}' is not a product of products.json`);
   const v = version ?? fs.readFileSync(path.join(ROOT, target.app, 'VERSION'), 'utf8').trim();
-  return { app: target.app, version: v, file: path.join(target.app, 'release-notes', `${v}.md`) };
+  return { app: target.app, version: v, file: path.join(target.app, 'release-notes', `${v}${LANGS[lang].suffix}`) };
+}
+
+/** The Russian copy beside a note file (X.Y.Z.md → X.Y.Z.ru.md). */
+export const russianOf = (file) => file.replace(/\.md$/, '.ru.md');
+
+/** What is wrong with one file of a note: missing, or its problems. */
+function fileProblems(full, lang) {
+  if (!fs.existsSync(full)) return null;
+  return problems(fs.readFileSync(full, 'utf8'), { lang });
 }
 
 function git(args) {
@@ -144,21 +171,29 @@ function draft(product) {
 
 function main(argv) {
   const [command, ...rest] = argv;
-  if (command === 'check') {
+  if (command === 'check' || command === 'check-ru') {
     const [product, version] = rest;
     const { file } = noteFile(product, version ?? null);
-    const full = path.join(ROOT, file);
-    if (!fs.existsSync(full)) {
+    const ru = russianOf(file);
+    const found = fileProblems(path.join(ROOT, file), 'en');
+    if (found === null) {
       console.error(`notes: ${file} is missing — write the release note from ${path.join(path.dirname(file), 'TEMPLATE.md')} (node scripts/release/notes.mjs draft ${product}) and merge it before an rc or a release`);
       return 1;
     }
-    const found = problems(fs.readFileSync(full, 'utf8'));
-    if (found.length) {
-      console.error(`notes: ${file}:`);
-      for (const p of found) console.error(`  ${p}`);
+    const foundRu = fileProblems(path.join(ROOT, ru), 'ru');
+    if (foundRu === null && command === 'check-ru') {
+      console.error(`notes: ${ru} is missing — the same note in Russian ("## Новое", "## Улучшено", "## Исправлено"), for "What's New" of the App Store`);
       return 1;
     }
-    console.log(`notes: ${file} ok`);
+    let bad = 0;
+    for (const [f, list] of [[file, found], [ru, foundRu ?? []]]) {
+      if (!list.length) continue;
+      bad++;
+      console.error(`notes: ${f}:`);
+      for (const p of list) console.error(`  ${p}`);
+    }
+    if (bad) return 1;
+    console.log(`notes: ${file}${foundRu === null ? '' : ` and ${ru}`} ok`);
     return 0;
   }
   if (command === 'body') {
@@ -178,7 +213,7 @@ function main(argv) {
     console.log(draft(rest[0]));
     return 0;
   }
-  console.error('usage: notes.mjs check <product> [X.Y.Z] | body <file> [--kind rc|release] | draft <product>');
+  console.error('usage: notes.mjs check|check-ru <product> [X.Y.Z] | body <file> [--kind rc|release] | draft <product>');
   return 2;
 }
 

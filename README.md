@@ -1,16 +1,20 @@
 <p align="center">
-  <img src="docs/images/logo.png" width="112" alt="Veydan Space logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" width="380" alt="The logo of Veydan Space: Life. Work. Connection.">
+  </picture>
 </p>
 
 <h1 align="center">Veydan Space</h1>
 
 <p align="center">
   <b>One workspace for many accounts.</b><br>
-  Isolated browser profiles, proxies, SSH, notes, passwords, chat and calls — in one local-first app.
+  Isolated browser profiles, proxies, SSH, notes, passwords, chat and calls — in one local-first app.<br>
+  <a href="#post-quantum-protection">Post-quantum protection</a> of direct messages, private groups, calls and your cloud vault.
 </p>
 
 <p align="center">
-  <a href="https://github.com/veydanproject/Veydan-Space/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/veydanproject/Veydan-Space?style=flat-square&color=1e9bff&label=release"></a>
+  <a href="https://github.com/veydanproject/Veydan-Space/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/veydanproject/Veydan-Space?style=flat-square&color=2a6fd6&label=release"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Windows%20·%20macOS%20·%20Linux%20·%20Android%20·%20iOS-0b0d14?style=flat-square">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-0b0d14?style=flat-square"></a>
 </p>
@@ -21,6 +25,8 @@
 
 <p align="center">
   <a href="https://github.com/veydanproject/Veydan-Space/releases/latest"><b>Download</b></a> ·
+  <a href="https://play.google.com/store/apps/details?id=net.veydan.mobile">Google Play</a> ·
+  <a href="https://apps.apple.com/app/id6836577843">App Store</a> ·
   <a href="#features">Features</a> ·
   <a href="#on-your-phone">On your phone</a> ·
   <a href="#privacy-and-security">Privacy</a> ·
@@ -29,7 +35,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.jpg">
-  <img alt="Veydan Space: a workspace board on the computer and the home screen on a phone" src="docs/images/hero-light.jpg">
+  <img alt="Veydan Space: a workspace board on the computer and the chats on a phone" src="docs/images/hero-light.jpg">
 </picture>
 
 ## Why Veydan Space
@@ -48,6 +54,10 @@ it.
   needed, and there is no telemetry.
 - **Sync your way** — through your folder, S3 bucket or WebDAV, or the free
   Veydan Cloud. Everything is encrypted on the device before it leaves.
+- **Ready for quantum computers** — direct messages, private groups and calls
+  between two people also use ML-KEM-768, a NIST standard, and your Veydan
+  Cloud vault a post-quantum secret of its own.
+  [What is covered](#post-quantum-protection).
 
 ## Features
 
@@ -59,13 +69,13 @@ your tags, a **table**, and a **topology graph** of profiles and their
 proxies.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-home-dark.png">
-  <img alt="Workspaces" src="docs/images/screen-home-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-home-dark.webp">
+  <img alt="Workspaces" src="docs/images/screen-home-light.webp">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-topology-dark.png">
-  <img alt="The topology of a workspace: profiles and the proxies they use" src="docs/images/screen-topology-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-topology-dark.webp">
+  <img alt="The topology of a workspace: profiles and the proxies they use" src="docs/images/screen-topology-light.webp">
 </picture>
 
 ### Isolated browser profiles
@@ -87,13 +97,13 @@ cross-contaminate:
 - Camoufox is **downloaded and updated for you**.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-profile-dark.png">
-  <img alt="A browser profile: its OS, proxy, locale, passwords, notes and 2FA" src="docs/images/screen-profile-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-profile-dark.webp">
+  <img alt="A browser profile: its OS, proxy, locale, passwords, notes and 2FA" src="docs/images/screen-profile-light.webp">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-profile-edit-dark.png">
-  <img alt="Editing a profile: browser, proxy and fingerprint" src="docs/images/screen-profile-edit-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-profile-edit-dark.webp">
+  <img alt="Editing a profile: browser, proxy and fingerprint" src="docs/images/screen-profile-edit-light.webp">
 </picture>
 
 ### Proxies
@@ -105,8 +115,8 @@ line before saving. Proxy settings **fail closed**: if a profile's proxy is
 missing, the profile does not connect directly and expose your real IP.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-proxies-dark.png">
-  <img alt="Proxies" src="docs/images/screen-proxies-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-proxies-dark.webp">
+  <img alt="Proxies" src="docs/images/screen-proxies-light.webp">
 </picture>
 
 ### SSH terminal and file manager
@@ -126,8 +136,8 @@ A complete SSH client, not just a tunnel:
   interrupted transfers, permissions, keyboard shortcuts.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-ssh-dark.png">
-  <img alt="SSH connections" src="docs/images/screen-ssh-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-ssh-dark.webp">
+  <img alt="SSH connections" src="docs/images/screen-ssh-light.webp">
 </picture>
 
 ### Notes
@@ -139,8 +149,8 @@ and a note can be attached to a workspace or a profile so it shows up where
 you need it. The same notes are in [Veydan Notes](https://github.com/veydanproject/Veydan-Notes).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-notes-dark.png">
-  <img alt="Notes" src="docs/images/screen-notes-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-notes-dark.webp">
+  <img alt="Notes" src="docs/images/screen-notes-light.webp">
 </picture>
 
 ### Passwords and 2FA
@@ -150,26 +160,32 @@ SHA-1/256/512) and a password generator. Passwords can be linked to a
 workspace or a profile. The same vault is in [Veydan Pass](https://github.com/veydanproject/Veydan-Pass).
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-passwords-dark.png">
-  <img alt="Passwords, one-time codes and the password generator" src="docs/images/screen-passwords-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-passwords-dark.webp">
+  <img alt="Passwords, one-time codes and the password generator" src="docs/images/screen-passwords-light.webp">
 </picture>
 
 ### Chat
 
 End-to-end encrypted chat on the Nostr protocol, built in: direct messages,
-groups, channels, photos, files, voice and video messages, and voice and
-video calls, one to one or in a group, with screen sharing from a computer.
+groups, channels, bots, photos, files, voice and video messages, and voice
+and video calls, one to one or in a group, with screen sharing from a
+computer.
 No phone number — your identity is a key only you hold. Add the server of
 your team and talk with its people in private chats and groups that live
-on that server alone. With people whose app has it, direct messages with
-their files, and the keys of private groups, are also sealed with
-post-quantum encryption ([how it works](crates/pq/SCHEME.md)). Also
+on that server alone. Direct messages, private groups and calls between two
+people also have post-quantum protection when everyone's app is updated
+([what is covered](#post-quantum-protection)). Also
 available on its own as
 [Veydan Chat](https://github.com/veydanproject/Veydan-Chat).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/screen-chat-dark.webp">
+  <img alt="A conversation with formatted text, reactions and a photo" src="docs/images/screen-chat-light.webp">
+</picture>
+
 ### Sync, lock and the rest
 
-- **Sync (beta)** — point the app at a folder your cloud client already
+- **Sync** — point the app at a folder your cloud client already
   mirrors (Dropbox, Seafile…), an S3-compatible bucket (MinIO, R2…) or a
   WebDAV share. Everything is encrypted on the device before it leaves; one
   passphrase joins your other devices.
@@ -180,7 +196,9 @@ available on its own as
   activation key.
 - **Backup** — full encrypted backups of all app data on a computer, by
   hand or on a schedule, and restore from them.
-- **App lock** — PIN or password, auto-lock when you step away.
+- **App lock** — PIN or password, auto-lock when you step away, and after
+  three wrong tries a wait that grows each time. If you forget it, your seed
+  phrase or the trusted people you chose let you back in without losing data.
 - **Automatic, signed updates.**
 - **15 languages**, the language of the system on the first start; light and dark themes.
 
@@ -188,16 +206,20 @@ available on its own as
 
 Veydan Space for Android and iPhone carries your notes, passwords, one-time
 codes, the password generator, chat and calls, synced with your computer.
+Share a photo, a file or a text from any other app straight into a chat, and
+on Android into a new note. On an unfolded phone or a small tablet the list and the open item
+stand side by side.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/phones-dark.png">
-  <img alt="Veydan Space on Android: home, passwords, one-time codes and notes" src="docs/images/phones-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/phones-dark.webp">
+  <img alt="Veydan Space on a phone: home, chats, one-time codes and notes" src="docs/images/phones-light.webp">
 </picture>
 
 ## Download
 
 Get the latest version from the
 **[releases page](https://github.com/veydanproject/Veydan-Space/releases/latest)**.
+Under its icon the app is called **vSpace**.
 
 | Platform | What to download |
 |---|---|
@@ -205,15 +227,14 @@ Get the latest version from the
 | **macOS** — Apple Silicon | the `.dmg` marked `aarch64` |
 | **macOS** — Intel | the `.dmg` marked `x64` |
 | **Linux** (x64) | `.AppImage`, or `.deb` / `.rpm` for your distribution |
-| **Android** 8.0 and newer (64-bit ARM) | the `.apk` |
-| **iPhone** — iOS 15 and newer | through TestFlight: the `.ipa` of a release is signed for Apple's App Store |
+| **Android** 8.0 and newer (64-bit ARM) | [Google Play](https://play.google.com/store/apps/details?id=net.veydan.mobile), or the `.apk` |
+| **iPhone** — iOS 15 and newer | [**vSpace - by Veydan** on the App Store](https://apps.apple.com/app/id6836577843) (the `.ipa` of a release is the same app, signed for the store: it does not install by itself) |
 
-If macOS refuses to open the app on the first launch, right-click it and
-choose **Open**.
+The macOS app is signed with our Developer ID and notarized by Apple.
 
 The app updates itself when a new version comes out. Installed from a
 `.deb` or `.rpm`? The app tells you about the new version, and you install it
-from the releases page.
+from the releases page. An app from a store is updated by the store.
 Every release comes with a short note of what is new, improved and fixed:
 read it on the releases page before you update.
 
@@ -228,14 +249,6 @@ each protection does.
   Cloud that passphrase is made from the key of your account and, once a
   copy of your post-quantum key exists off the device, from that key too;
   to protect what the vault held before, make it anew when the app offers.
-- **Post-quantum protection in chat and calls.** From version 5.3.0 direct
-  messages with their files, and the keys of private groups, are also
-  sealed with ML-KEM-768 (the NIST standard FIPS 203), and a call between
-  two people with updated apps uses a post-quantum key exchange. Earlier
-  messages, people on other Nostr apps or older versions, your public key
-  and signatures stay classical, and public groups and channels are not
-  covered; a chat without the protection shows no mark. Each new device of
-  yours is confirmed once. [How it works](crates/pq/SCHEME.md).
 - **The app's own connections to servers**, TLS and SSH (not those of
   browser profiles), offer a post-quantum key exchange (X25519 with
   ML-KEM-768), used when the server supports it.
@@ -250,6 +263,37 @@ each protection does.
 - **Proxies fail closed** — a profile or SSH connection set to use a proxy
   never falls back to a direct connection.
 - **No telemetry.**
+
+### Post-quantum protection
+
+On for everyone from version 5.3.0, with no switch. ML-KEM-768 (the NIST
+standard FIPS 203) works together with the classical encryption: to open a
+message, both have to be broken.
+
+| What | Post-quantum protection |
+|---|---|
+| **Direct messages**, with their files, voice and reactions | yes, when the other person has version 5.3.0 or newer |
+| **Private groups** | yes, when every member has it: the key of the group is sealed this way to each of them, and the group shows the mark |
+| **Calls between two people** | yes, when both apps are updated |
+| **Group calls** in a private group | sound and picture are as protected as the key of the group |
+| **Veydan Cloud vault** | yes, its password is made from your post-quantum secret too; make an older vault anew when the app offers |
+| **Adding a device** | yes, your post-quantum secret never travels by a path that your account key alone opens |
+| **The app's own connections**, TLS and SSH | yes, when the server supports it; the connections of browser profiles are not the app's own |
+| **Public groups and channels** | no: a public group's key is in its link, and channels are not covered yet |
+| **Your public key and signatures** | no, they stay classical, as everywhere on Nostr |
+
+It covers what is sent from the moment both sides have it. A person on
+another Nostr app, or on an older version, gets the classical encryption, and
+their chat shows no protection mark; so does a group with such a member. The
+chat archive and the group keys kept in Veydan Cloud are only as strong as
+the vault of each person in the chat.
+
+A new device of yours is confirmed once: from another of your devices, with a
+key backup, or with your seed phrase when its copy carries the protection
+("Copies for recovery" in the app shows it).
+
+[How it works, and its limits](crates/pq/SCHEME.md). The scheme has not had
+an external audit yet.
 
 ## Where your data lives
 

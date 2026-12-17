@@ -51,6 +51,11 @@ pub struct ChatView {
     /// call, no reaction and no «add to contacts» in it.
     #[serde(default)]
     pub bot: bool,
+    /// The peer of a direct chat is a bot: the pinned one, or a key whose
+    /// kind 0 says `bot: true`. Any account may say it of itself: the label
+    /// «бот», and nothing to trust (`bot` alone is the official one).
+    #[serde(default)]
+    pub is_bot: bool,
     /// The network bans the peer of a direct chat (`DmService::is_banned`):
     /// `mode` is `blocked`, and the screen may say that the person was
     /// removed from the network. Of a `group:` chat: the network closes

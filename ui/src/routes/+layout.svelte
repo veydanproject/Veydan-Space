@@ -12,6 +12,8 @@
   import { product } from '$lib/core/product';
   import { answerWithin, isMobileOs, retryOnce, START_TIMEOUT_MS, started as startWorked, wrongPlatform } from '$lib/core/start';
   import { updateRequired } from '$lib/core/store/update-required.svelte';
+  import { chromeBridge } from '$lib/core/ui/chrome';
+  import { firstScreenSettled } from '$lib/core/ui/firstScreen';
 
   let { children }: { children: Snippet } = $props();
 
@@ -115,6 +117,10 @@
   const started = startOrSayWhy();
   void started.then((view) => {
     shellReady = 'Shell' in view;
+    // The phone's window shows the splash until this screen is drawn (the shell, the
+    // screen of an error or of an update): after the `{#await}` has put it in place and
+    // the modules have what it shows (the list of chats), at most a second more.
+    setTimeout(() => void firstScreenSettled().then(() => chromeBridge()?.pageShown?.()), 0);
   });
 </script>
 

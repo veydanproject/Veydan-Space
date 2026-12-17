@@ -373,7 +373,7 @@ export function buildDemo(): DemoData {
   // alert to the owner of an installation is words, everything else a card, one of each type.
   const cloudBot = hex('c1');
   const cb = `dm:${cloudBot}`;
-  chats.push({ id: cb, kind: 'dm', peer_pubkey: cloudBot, peer_npub: npub(cloudBot, 'vcloud'), title: 'VCLOUD', picture: null, is_contact: false, is_muted: false, unread: 0, last_message_at: null, last_preview: null, pinned: false, archived: false, mode: 'full_chat', can_send: true, bot: true });
+  chats.push({ id: cb, kind: 'dm', peer_pubkey: cloudBot, peer_npub: npub(cloudBot, 'vcloud'), title: 'VCLOUD', picture: null, is_contact: false, is_muted: false, unread: 0, last_message_at: null, last_preview: null, pinned: false, archived: false, mode: 'full_chat', can_send: true, bot: true, is_bot: true });
   // Its profile lists commands: the «/» menu of the chat.
   const bots: MessengerProfile[] = [
     profile(cloudBot, 'VCLOUD', '', null, {
@@ -410,7 +410,7 @@ export function buildDemo(): DemoData {
   // pressed a moment ago (waits for the bot), and the question that waits for an answer.
   const paw = hex('d2');
   const pc = `dm:${paw}`;
-  chats.push({ id: pc, kind: 'dm', peer_pubkey: paw, peer_npub: npub(paw, 'qwenpaw'), title: 'QwenPaw', picture: null, is_contact: true, is_muted: false, unread: 0, last_message_at: null, last_preview: null, pinned: false, archived: false, mode: 'full_chat', can_send: true });
+  chats.push({ id: pc, kind: 'dm', peer_pubkey: paw, peer_npub: npub(paw, 'qwenpaw'), title: 'QwenPaw', picture: null, is_contact: true, is_muted: false, unread: 0, last_message_at: null, last_preview: null, pinned: false, archived: false, mode: 'full_chat', can_send: true, is_bot: true });
   bots.push(profile(paw, 'QwenPaw', 'An assistant on the Bot SDK.', null, { bot: true }));
   messages[pc] = [
     msg(pc, ME, now - 900, 'Прочитай мои заметки к встрече'),

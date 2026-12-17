@@ -479,16 +479,19 @@ impl DmService {
         let chat = DmPeer::of_row(&r);
         let peer = chat.as_ref().map(|c| c.key.clone());
         let (mut title, mut picture, mut is_contact) = (String::new(), None, false);
+        let mut says_bot = false;
         let mut npub = None;
         if let Some(pk) = &peer {
             npub = PublicKey::from_hex(pk.as_hex()).ok().and_then(|p| p.to_bech32().ok());
             if let Some(c) = self.contacts.get(pk).await? {
                 title = c.label();
                 picture = c.profile.as_ref().and_then(|p| p.picture.clone());
+                says_bot = c.profile.as_ref().is_some_and(|p| p.bot);
                 is_contact = true;
             } else if let Some(p) = self.profiles.get(pk).await? {
                 title = p.label();
                 picture = p.picture.clone();
+                says_bot = p.bot;
             }
             if title.trim().is_empty() {
                 let n = npub.clone().unwrap_or_else(|| pk.as_hex().to_string());
@@ -505,6 +508,7 @@ impl DmService {
             Some(c) => self.mode_of(&r.id, c).await?,
             None => (crate::relationship::ScreenMode::FullChat, true),
         };
+        let pinned_bot = chat.as_ref().is_some_and(|c| self.is_bot_chat(c));
         Ok(ChatView {
             id: r.id,
             kind: r.kind,
@@ -525,7 +529,8 @@ impl DmService {
             archived: r.archived,
             mode: mode.as_str().into(),
             can_send,
-            bot: chat.as_ref().is_some_and(|c| self.is_bot_chat(c)),
+            bot: pinned_bot,
+            is_bot: pinned_bot || says_bot,
             banned: match &peer {
                 Some(pk) => self.is_banned(pk).await?,
                 None => false,
@@ -5562,6 +5567,23 @@ mod tests {
         all
     }
 
+    /// «Бот» follows the profile; the official one is the pinned key alone.
+    #[tokio::test]
+    async fn a_profile_that_says_bot_labels_the_chat_and_makes_nobody_official() {
+        let (pin, other) = (Keys::generate(), Keys::generate());
+        let me = pinned(&pin).await;
+        let them = key_of_keys(&other);
+        me.receive(&written(&other, &me, "hi", 1_000_001)).await;
+        let id = chats::dm_chat_id(them.as_hex(), None);
+        let chat = me.dm.chat(&id).await.unwrap().unwrap();
+        assert_eq!((chat.bot, chat.is_bot), (false, false), "no profile yet: nobody said so");
+        me.dm.profiles.apply_event(&them, Timestamp(10), r#"{"name":"Veydan","bot":true}"#).await.unwrap();
+        let chat = me.dm.chat(&id).await.unwrap().unwrap();
+        assert_eq!((chat.bot, chat.is_bot), (false, true), "a bot by its word, not ours by its name");
+        me.dm.profiles.apply_event(&them, Timestamp(11), r#"{"name":"Veydan"}"#).await.unwrap();
+        assert!(!me.dm.chat(&id).await.unwrap().unwrap().is_bot);
+    }
+
     #[tokio::test]
     async fn the_pinned_bot_writes_into_a_full_chat_without_a_request() {
         let bot = Keys::generate();
@@ -5578,6 +5600,7 @@ mod tests {
         let chat = me.dm.chat(&chats::dm_chat_id(bot_pk.as_hex(), None)).await.unwrap().expect("the first card makes the chat");
         assert_eq!((chat.mode.as_str(), chat.can_send, chat.unread), ("full_chat", true, 1));
         assert!(chat.bot, "the UI is told whose chat it is");
+        assert!(chat.is_bot, "labelled a bot by the pin, whatever its profile says");
         assert!(!chat.is_contact, "the bot is not put into the address book");
         assert_eq!(chat.last_preview, None, "a card has no line of its own");
         let all = me.dm.messages(&chat.id, None, 50).await.unwrap();

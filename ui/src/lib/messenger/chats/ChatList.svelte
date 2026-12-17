@@ -10,6 +10,7 @@
   import { untrack, type Snippet } from 'svelte';
   import ContextMenu, { type MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
   import Avatar from '../contacts/Avatar.svelte';
+  import BotLabel from '../contacts/BotLabel.svelte';
   import { chatStore } from './chatStore.svelte';
   import { act } from './act';
   import { presenceStore } from '../presence/presenceStore.svelte';
@@ -234,6 +235,7 @@
       <span class="list-row-body">
         <span class="list-row-top">
           <span class="list-row-name">{c.title}</span>
+          {#if c.is_bot}<BotLabel official={c.bot} />{/if}
           {#if c.kind === "group"}<span class="list-row-mark"><Icon name="users" size={14} /></span>{/if}
           {#if c.is_muted}<span class="list-row-mark"><Icon name="bell-off" size={14} /></span>{/if}
           {#if c.pinned}<span class="list-row-mark"><Icon name="pin" size={14} /></span>{/if}
@@ -271,6 +273,7 @@
       <span class="list-row-body">
         <span class="list-row-top">
           <span class="list-row-name">{c.title}</span>
+          {#if c.is_bot}<BotLabel official={c.bot} />{/if}
           {#if c.kind === "group"}<span class="list-row-mark"><Icon name="users" size={14} /></span>{/if}
           {#if c.archived}<span class="list-row-mark" title={$t('msg_search_archived')}><Icon name="archive" size={14} /></span>{/if}
           <span class="list-row-time">{listStamp(hit.last.created_at)}</span>
@@ -340,9 +343,12 @@
       {#if host && shown.length === 0 && folded === 0 && !q && host.loading?.()}
         <div class="list-cover-empty" role="status"><span class="spinner" aria-hidden="true"></span></div>
       {:else if shown.length === 0 && folded === 0 && !hits.length && !(q && waiting)}
+        <!-- Not read yet: nothing, not «no chats» that a moment later fills. -->
+        {#if host || chatStore.loaded}
         {@const icon = q ? 'search' : host ? host.icon : kind === 'group' ? 'users' : 'message-circle'}
         {@const words = q ? $t('common_nothing_found') : host ? $t(host.emptyTitle) : kind === 'group' ? $t('msg_groups_empty') : $t('msg_chats_empty')}
         <div class="list-cover-empty" role="status" aria-label={words} title={words}><Icon name={icon} size={22} /></div>
+        {/if}
       {:else}
         <ul class="covers-list">
           {#if host}{#each hostVisible as r (r.chatId)}{@render extCover(r)}{/each}{:else}{#each visible as c (c.id)}{@render chatCover(c)}{/each}{/if}
@@ -415,7 +421,8 @@
       {/if}
     {/if}
   {:else if visible.length === 0 && archived.length === 0}
-    {#if !foundBlock && !(q && waiting)}
+    <!-- Not read yet: nothing, not «no chats» that a moment later fills (the start of the app). -->
+    {#if chatStore.loaded && !foundBlock && !(q && waiting)}
     <div class="empty-state list-empty">
       <div class="empty-icon"><Icon name={q ? 'search' : kind === 'group' ? 'users' : 'message-circle'} size={22} /></div>
       <p>{q ? $t('common_nothing_found') : kind === 'group' ? $t('msg_groups_empty') : $t('msg_chats_empty')}</p>

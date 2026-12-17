@@ -14,7 +14,9 @@
   import { messengerStore } from '../store.svelte';
   import { presenceStore } from '../presence/presenceStore.svelte';
   import { contactHaystacks, matchesQuery } from '../shared/search';
+  import { chatStore } from '../chats/chatStore.svelte';
   import Avatar from './Avatar.svelte';
+  import BotLabel from './BotLabel.svelte';
 
   interface Props {
     query: string;
@@ -28,6 +30,8 @@
 
   const q = $derived(query.trim());
   const haystacks = $derived(contactHaystacks(messengerStore.contacts));
+  /** The bot of Veydan Cloud, by the key built into the app. */
+  const official = $derived(chatStore.chats.find((c) => c.bot)?.peer_pubkey ?? null);
   const contacts = $derived(
     messengerStore.contacts
       .filter((c) => !q || matchesQuery(haystacks.get(c.pubkey) ?? '', q))
@@ -66,7 +70,7 @@
           <button class="list-row" class:active={selected === c.pubkey} onclick={() => onselect(c)}>
             <Avatar url={c.profile?.picture ?? null} label={contactLabel(c)} seed={c.pubkey} size={48} online={presenceStore.status(c.pubkey) === 'online'} />
             <span class="list-row-body">
-              <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span></span>
+              <span class="list-row-top"><span class="list-row-name">{contactLabel(c)}</span>{#if c.profile?.bot || c.pubkey === official}<BotLabel official={c.pubkey === official} />{/if}</span>
               <span class="list-row-bottom"><span class="list-row-line">{c.profile?.nip05 || `${c.npub.slice(0, 16)}…`}</span></span>
             </span>
           </button>
