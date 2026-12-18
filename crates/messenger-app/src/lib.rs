@@ -246,6 +246,7 @@ pub fn module() -> Module {
                 commands::gallery::messenger_gallery_recent,
                 commands::gallery::messenger_gallery_albums,
                 commands::gallery::messenger_gallery_thumb,
+                commands::gallery::messenger_media_frame,
                 commands::gallery::messenger_gallery_forget_thumbs,
                 commands::gallery::messenger_gallery_readable,
                 commands::gallery::messenger_gallery_camera,

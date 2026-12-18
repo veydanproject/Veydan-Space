@@ -82,6 +82,13 @@ class ConvertArgs {
 }
 
 @InvokeArg
+class FrameArgs {
+  /** A video file of the app's (the cache of the messenger). */
+  var src: String? = null
+  var side: Int = 480
+}
+
+@InvokeArg
 class ForgetArgs {
   var uri: String? = null
 }
@@ -430,6 +437,28 @@ class VeydanMediaPlugin(private val activity: Activity) : Plugin(activity) {
     background(invoke) {
       Pictures.toJpeg(File(src), File(dst), args.maxPixels, args.quality)
       JSObject()
+    }
+  }
+
+  /**
+   * A frame of a video file by the phone's decoders (VideoFrame.kt):
+   * `{ jpeg (base64), width, height }`, the size as the video is shown.
+   * Refused when the phone cannot read the file or draw a frame of it.
+   */
+  @Command
+  fun frame(invoke: Invoke) {
+    val args = invoke.parseArgs(FrameArgs::class.java)
+    val src = args.src
+    if (src == null) {
+      invoke.reject("no path")
+      return
+    }
+    background(invoke) {
+      val f = VideoFrame.of(File(src), args.side.coerceIn(64, 1280))
+      JSObject()
+        .put("jpeg", android.util.Base64.encodeToString(f.jpeg, android.util.Base64.NO_WRAP))
+        .put("width", f.width)
+        .put("height", f.height)
     }
   }
 

@@ -26,6 +26,8 @@ declare namespace App {
     groupEdit?: boolean;
     /** The sheet of the paperclip is open (core/ui/sheetBack.ts). */
     attachSheet?: boolean;
+    /** The picture editor is open over the page (core/ui/image-editor/editor.svelte.ts). */
+    imageEditor?: boolean;
     /** The mode of choosing messages of a chat is on (messenger/dm/ChatWindow.svelte). */
     chooseMessages?: boolean;
     /** The search of a chat filters its conversation (messenger/dm/ChatWindow.svelte). */

@@ -379,6 +379,18 @@
           "markdownDescription": "Denies the forget_capture command without any pre-configured scope."
         },
         {
+          "description": "Enables the frame command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-frame",
+          "markdownDescription": "Enables the frame command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the frame command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-frame",
+          "markdownDescription": "Denies the frame command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pick_system command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pick-system",

@@ -306,6 +306,44 @@ pub async fn messenger_gallery_save_picture(png: String, name: String, app: taur
     }
 }
 
+/// The longer side of a frame `messenger_media_frame` makes, as poster.ts takes one.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const FRAME_SIDE: u32 = 480;
+
+/// A frame of the video of a message on this device, by the phone's own
+/// decoders, as a `data:` url of a JPEG: the preview of a video that came
+/// with none and that the WebView draws no frame of (a codec its engine
+/// does not take; a user, 2026-12-18). Android only; `None` elsewhere (a
+/// computer and iOS draw the frame in the page), for what is not a video
+/// on this device, and when the phone cannot draw one either.
+#[tauri::command]
+pub async fn messenger_media_frame(
+    message_id: String,
+    app: tauri::AppHandle,
+    messenger: tauri::State<'_, super::MessengerState>,
+) -> CmdResult<Option<String>> {
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        #[cfg(target_os = "android")]
+        {
+            let rt = messenger.runtime_unlocked().await?;
+            let Some((path, mime)) = rt.media_playable(&message_id).await.map_err(super::map_err)? else {
+                return Ok(None);
+            };
+            if !mime.starts_with("video/") {
+                return Ok(None);
+            }
+            Ok(app.veydan_media().frame(&path, FRAME_SIDE).await.ok().map(|f| format!("data:image/jpeg;base64,{}", f.jpeg)))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (message_id, app, messenger);
+            Ok(None)
+        }
+    })
+    .await
+}
+
 /// Whether the phone hands `picked` (a path, as `picked_path` leaves it,
 /// or an address) over to be copied in before anything reads it: Android's
 /// `content://`; on iOS an item of the grid (`ph://`) or a file the plugin

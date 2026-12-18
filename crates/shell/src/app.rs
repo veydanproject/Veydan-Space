@@ -314,7 +314,9 @@ fn open_windows<R: Runtime>(app: &tauri::AppHandle<R>, labels: &[String]) -> tau
 ///   Tauri has no setting of it: every swipe "back" did nothing;
 /// - the page does not bounce past its ends: the lists scroll inside the
 ///   page, and a pull of the whole web view showed the bare background
-///   behind it.
+///   behind it;
+/// - the scroll view adds no inset of the safe area, and the page takes the
+///   whole height again when the keyboard goes ([`ios_keyboard_hidden`]).
 #[cfg(target_os = "ios")]
 fn ios_webview<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let done = window.with_webview(|webview| {
@@ -338,11 +340,57 @@ fn ios_webview<R: Runtime>(window: &tauri::WebviewWindow<R>) {
                         let _: () = msg_send![&*effect, setHidden: true];
                     }
                 }
+                // No inset of the safe area on the scroll view (UIScrollViewContentInsetAdjustmentNever):
+                // the page covers the whole screen (viewport-fit=cover) and keeps off the edges by
+                // env(safe-area-inset-*), which WebKit takes from the view itself. The automatic inset
+                // is what WebKit adds the keyboard's to (bugs.webkit.org 292603).
+                let _: () = msg_send![&*scroll, setContentInsetAdjustmentBehavior: 2isize];
             }
         }
+        ios_keyboard_hidden(webview.inner().cast());
     });
     if let Err(e) = done {
         eprintln!("shell: the web view keeps its defaults: {e}");
+    }
+}
+
+/// The page at the whole height again once the keyboard has gone. WebKit of
+/// iOS 26 may keep the page as short as it was over the keyboard after the
+/// keyboard has gone: a user's iPhone 15, 2026-12-18, the page ended 85 pt
+/// above the bottom of the screen and the web view's own white showed below
+/// it, the bar of the sections not at the bottom (bugs.webkit.org 301857,
+/// 292603). A change of the frame makes WebKit measure the view anew: one
+/// point shorter and back, within one pass of the main loop, nothing drawn
+/// in between.
+#[cfg(target_os = "ios")]
+fn ios_keyboard_hidden(webview: *mut objc2_ui_kit::UIView) {
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    use std::ptr::NonNull;
+    // SAFETY: the WKWebView of the window (a UIView), alive on the main
+    // thread where `with_webview` runs this; retained here for the block.
+    let Some(view) = (unsafe { Retained::retain(webview) }) else {
+        return;
+    };
+    let relayout = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let frame = view.frame();
+        let mut shorter = frame;
+        shorter.size.height -= 1.0;
+        view.setFrame(shorter);
+        view.setFrame(frame);
+    });
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: a name of UIKit, no object to filter by, no queue: the block
+    // runs on the thread that posts, the main one. The observer stays for
+    // the life of the process, as the window does.
+    unsafe {
+        std::mem::forget(center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_ui_kit::UIKeyboardDidHideNotification),
+            None,
+            None,
+            &relayout,
+        ));
     }
 }
 

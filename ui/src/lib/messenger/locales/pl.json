@@ -690,6 +690,7 @@
     "msg_media_save_as": "Zapisz jako",
     "msg_media_prev": "Poprzednie",
     "msg_media_next": "Następne",
+    "msg_media_no_picture": "Tego filmu nie można odtworzyć na tym urządzeniu. Zapisz go i otwórz w galerii.",
     "msg_media_zoom_in": "Powiększ",
     "msg_media_zoom_out": "Pomniejsz",
     "msg_media_zoom": "Powiększenie",

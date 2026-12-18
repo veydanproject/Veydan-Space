@@ -156,6 +156,15 @@ struct PathsAnswer {
     paths: Vec<String>,
 }
 
+/// A frame of a video (`frame`): a JPEG as base64, and the size of the
+/// video as it is shown.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VideoFrame {
+    pub jpeg: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Access to the gallery bridge.
 pub struct VeydanMedia<R: Runtime> {
     handle: PluginHandle<R>,
@@ -279,6 +288,15 @@ impl<R: Runtime> VeydanMedia<R> {
             "quality": quality,
         });
         self.call::<serde_json::Value>("convert", args).await.map(|_| ())
+    }
+
+    /// A frame of the video file at `src` by the phone's own decoders, `side`
+    /// pixels at most on its longer side (Android: MediaMetadataRetriever),
+    /// for a video the webview draws none of. Refused when the phone cannot
+    /// read it; iOS has no such command (its WebKit draws the frame).
+    pub async fn frame(&self, src: &Path, side: u32) -> Result<VideoFrame> {
+        let args = serde_json::json!({ "src": src.to_string_lossy(), "side": side });
+        self.call("frame", args).await
     }
 
     /// `text` into another app: `send` the system's list of apps, `sms`

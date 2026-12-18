@@ -690,6 +690,7 @@
     "msg_media_save_as": "Зберегти як",
     "msg_media_prev": "Попереднє",
     "msg_media_next": "Наступне",
+    "msg_media_no_picture": "Це відео не відтворюється на цьому пристрої. Збережіть його й відкрийте в галереї.",
     "msg_media_zoom_in": "Збільшити",
     "msg_media_zoom_out": "Зменшити",
     "msg_media_zoom": "Масштаб",

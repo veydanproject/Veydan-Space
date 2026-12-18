@@ -28,9 +28,11 @@
     share?: number;
     /** The sheet's actions: under the scrolling body, always in sight (the owner's rule: the buttons stay at the foot, the middle scrolls). */
     footer?: Snippet;
+    /** Above the full-screen layers (the media viewer, the picture editor): a question asked from one of them must be seen over it. */
+    over?: boolean;
   }
 
-  let { open, title = '', onclose, onback, closable = true, titleAside, expandable = false, label, share = 0.95, children, footer }: Props = $props();
+  let { open, title = '', onclose, onback, closable = true, titleAside, expandable = false, label, share = 0.95, children, footer, over = false }: Props = $props();
 
   let sheetEl = $state<HTMLDivElement>();
   let dragY = $state(0);
@@ -90,10 +92,11 @@
 
 {#if open}
   <!-- On the body: a sheet opened from inside a glass bar (backdrop-filter makes a box for `fixed`) would sit on the bar instead of the screen. -->
-  <div class="m-dim" use:portal in:backdropIn out:backdropOut onclick={onclose} role="presentation"></div>
+  <div class="m-dim" class:over use:portal in:backdropIn out:backdropOut onclick={onclose} role="presentation"></div>
   <div
     bind:this={sheetEl}
     class="m-sheet"
+    class:over
     use:portal
     in:sheetIn
     out:sheetOut
@@ -156,6 +159,8 @@
     overflow: hidden;
     transition: transform var(--dur-base) var(--ease-drawer);
   }
+  .m-dim.over { z-index: calc(var(--z-modal) + 1); }
+  .m-sheet.over { z-index: calc(var(--z-modal) + 2); }
   .m-sheet.dragging { transition: none; }
   .m-sheet.full { border-radius: 0; padding-top: var(--sat); }
   .m-sheet.full .body { flex: 1 1 auto; }

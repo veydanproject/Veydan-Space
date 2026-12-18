@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "convert",
     "share_text",
     "save_picture",
+    "frame",
     // iOS only: an item of the grid written out as a file to import.
     "export",
 ];

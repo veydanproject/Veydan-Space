@@ -196,6 +196,32 @@ Denies the forget_capture command without any pre-configured scope.
 <tr>
 <td>
 
+`veydan-media:allow-frame`
+
+</td>
+<td>
+
+Enables the frame command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`veydan-media:deny-frame`
+
+</td>
+<td>
+
+Denies the frame command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `veydan-media:allow-pick-system`
 
 </td>

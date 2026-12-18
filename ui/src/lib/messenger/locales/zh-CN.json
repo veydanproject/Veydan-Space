@@ -690,6 +690,7 @@
     "msg_media_save_as": "另存为",
     "msg_media_prev": "上一个",
     "msg_media_next": "下一个",
+    "msg_media_no_picture": "此视频无法在本设备上播放。请保存后在相册中打开。",
     "msg_media_zoom_in": "放大",
     "msg_media_zoom_out": "缩小",
     "msg_media_zoom": "缩放",

@@ -24,6 +24,7 @@
   import { viewer } from './viewer.svelte';
   import { playback } from './playback.svelte';
   import { NO_POSTER, playableUrl, showFirstFrame } from './blob-url';
+  import { phoneFrame, phoneFrames } from './phoneFrame';
 
   interface Props {
     message: MessengerMessage;
@@ -60,6 +61,10 @@
   let fileAskedAgain = false;
   /** The preview the message carries, until the picture or the video itself is shown. */
   const thumbSrc = $derived(media?.thumb ? `data:image/jpeg;base64,${media.thumb}` : null);
+  /** A frame the phone drew of a video here that came with no preview (Android, phoneFrame.ts). */
+  let frame = $state<string | null>(null);
+  /** What stands for a video until it plays: its preview, else the phone's frame. */
+  const posterSrc = $derived(thumbSrc ?? frame);
   /** A blob url made here, to give back when the bubble goes. */
   let owned: string | null = null;
 
@@ -140,13 +145,22 @@
 
   /** What the viewer shows of this message, once it is here. */
   const viewable = $derived(media && src && phase === 'here' && (media.kind === 'image' || media.kind === 'video')
-    ? { messageId: m.id, kind: media.kind, src, name: media.name } : null);
+    ? { messageId: m.id, kind: media.kind, src, name: media.name, poster: media.kind === 'video' ? posterSrc : null } : null);
   // The viewer pages to this part of the album while it is here.
   $effect(() => {
     const it = viewable;
     if (!it) return;
     viewer.here.set(it.messageId, it);
     return () => { if (viewer.here.get(it.messageId) === it) viewer.here.delete(it.messageId); };
+  });
+
+  // A video here with no preview: the phone draws a frame of it (Android).
+  $effect(() => {
+    if (!phoneFrames || media?.kind !== 'video' || thumbSrc || frame || phase !== 'here') return;
+    const id = m.id;
+    let live = true;
+    void phoneFrame(id).then((url) => { if (live && url) frame = url; });
+    return () => { live = false; };
   });
 
   function view() {
@@ -290,7 +304,7 @@
     {:else if (phase === 'here' || uploading) && src && media.kind === 'video'}
       <!-- svelte-ignore a11y_media_has_caption -->
       <!-- A frame a little after the start stands for the video; the preview the message carries until then (Android draws none by itself). -->
-      <video src="{src}#t=0.1" poster={thumbSrc ?? NO_POSTER} muted playsinline preload="metadata" onerror={previewBroken}></video>
+      <video src="{src}#t=0.1" poster={posterSrc ?? NO_POSTER} muted playsinline preload="metadata" onerror={previewBroken}></video>
     {:else}
       {#if thumbSrc}<img class="blur" src={thumbSrc} alt="" aria-hidden="true" />{/if}
       <!-- The picture speaks for itself, once it has a place: only a video says what it is. -->
@@ -346,7 +360,7 @@
       </button>
     {:else if phase === 'here' && src && media.kind === 'video'}
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video class="player" {src} poster={thumbSrc ?? NO_POSTER} controls preload="metadata" playsinline></video>
+      <video class="player" {src} poster={posterSrc ?? NO_POSTER} controls preload="metadata" playsinline></video>
     {:else if phase === 'here' && src && media.kind === 'audio'}
       <audio class="audio" {src} controls preload="metadata"></audio>
     {/if}

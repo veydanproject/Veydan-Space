@@ -8,9 +8,10 @@
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import type { AttachPanelProps } from '../seams/attach.svelte';
-  import { messengerError } from '../api';
+  import { messengerApi, messengerError } from '../api';
   import { mediaLibrary } from './library';
   import { cameraAllowed, openPreview } from '../media/capture';
+  import { editPicture, editable } from '../media/edit';
   import { CAMERA_DENIED, type Album, type MediaAccess, type MediaItem } from './MediaLibrary';
   import { CAPTURE_ID, CameraPreview, GalleryModel, ThumbQueue, Viewer, durationLabel, reread, rowWindow } from './gallery.svelte';
 
@@ -200,6 +201,44 @@
 
   // ─── The viewer and the albums ───
 
+  /** A photo is being brought to the editor (the app's copy is made, the picture read): one tap at a time. */
+  let drawing = $state(false);
+
+  /**
+   * The brush of the preview: the app's own copy of the photo (a HEIC is a JPEG there) goes
+   * to the picture editor, and what comes back stands for the photo in the choice.
+   */
+  async function draw(item: MediaItem) {
+    if (drawing || item.kind !== 'image') return;
+    drawing = true;
+    note = '';
+    try {
+      let copy;
+      try {
+        copy = await messengerApi.media.importPicked(item.path);
+      } catch {
+        note = $t('imged_failed_open');
+        return;
+      }
+      if (copy.note || !copy.preview || !editable(copy.name, copy.mime)) {
+        note = $t('imged_failed_open');
+        return;
+      }
+      const out = await editPicture({ src: copy.preview, name: copy.name, mime: copy.mime });
+      // The user left the editor, or the sheet closed meanwhile: nothing goes anywhere.
+      if (!out || gone) return;
+      const result = await messengerApi.media.importBytes(out.blob, out.name);
+      if (gone) return;
+      if (!result.preview || !model.draw({ id: item.id, path: item.path, kind: item.kind }, { path: result.path, preview: result.preview })) {
+        note = $t('msg_attach_too_many', { n: String(model.max) });
+      }
+    } catch (e) {
+      note = messengerError(e);
+    } finally {
+      drawing = false;
+    }
+  }
+
   async function openAlbums() {
     choosingAlbum = true;
     if (albums) return;
@@ -271,7 +310,7 @@
         <button type="button" class="m-link more" onclick={allow}>{$t('msg_attach_more')}</button>
       {/if}
     </div>
-    {#if note}<div class="note" role="status">{note}</div>{/if}
+    {#if note && !viewer.item}<div class="note" role="status">{note}</div>{/if}
 
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="scroll" bind:this={scroller} bind:clientHeight={viewH} bind:clientWidth={viewW} onscroll={(e) => { scrollTop = (e.currentTarget as HTMLElement).scrollTop; }}>
@@ -296,7 +335,7 @@
             {:else}
               {@const item = s.item}
               <button type="button" class="tile" class:chosen={model.place(item.id) > 0} onclick={() => viewer.open(item)} aria-label={item.kind === 'video' ? $t('msg_attach_video_item', { d: durationLabel(item.duration) }) : $t('msg_attach_photo_item')}>
-                {#if thumbs.urls[item.id]}<img src={thumbs.urls[item.id]} alt="" draggable="false" decoding="async" onerror={() => thumbs.failed(item.id)} />{/if}
+                {#if model.edits[item.id]?.preview ?? thumbs.urls[item.id]}<img src={model.edits[item.id]?.preview ?? thumbs.urls[item.id]} alt="" draggable="false" decoding="async" onerror={() => thumbs.failed(item.id)} />{/if}
                 {#if item.kind === 'video'}<span class="dur">{durationLabel(item.duration)}</span>{/if}
               </button>
               {@render circle(item)}
@@ -319,10 +358,18 @@
     {#if viewer.item}
       {@const item = viewer.item}
       <div class="viewer" role="dialog" aria-label={item.kind === 'video' ? $t('msg_attach_video_item', { d: durationLabel(item.duration) }) : $t('msg_attach_photo_item')}>
-        {#if viewer.url}<img src={viewer.url} alt="" draggable="false" onerror={() => viewer.failed()} />{/if}
+        {#if model.edits[item.id]}<img src={model.edits[item.id].preview} alt="" draggable="false" />
+        {:else if viewer.url}<img src={viewer.url} alt="" draggable="false" onerror={() => viewer.failed()} />{/if}
         {#if item.kind === 'video'}<span class="play"><Icon name="play" size={28} /></span><span class="dur big">{durationLabel(item.duration)}</span>{/if}
         <button type="button" class="m-ibtn back" onclick={() => viewer.close()} aria-label={$t('common_back')}><Icon name="chevron-left" size={20} /></button>
+        {#if item.kind === 'image'}
+          <button type="button" class="m-ibtn brush" onclick={() => draw(item)} aria-disabled={drawing} aria-busy={drawing} aria-label={$t('imged_edit')} title={$t('imged_edit')}>
+            {#if drawing}<span class="spin"><Icon name="loader" size={20} /></span>{:else}<Icon name="brush" size={20} />{/if}
+          </button>
+        {/if}
         {@render circle(item)}
+        <!-- The viewer covers the panel's own line, so the word of a refusal is said here. -->
+        {#if note}<div class="note over" role="status">{note}</div>{/if}
       </div>
     {/if}
 
@@ -404,8 +451,16 @@
     background: var(--surface-drawer); display: flex; align-items: center; justify-content: center;
   }
   .viewer img { max-width: 100%; max-height: 100%; object-fit: contain; }
-  .viewer .back { position: absolute; top: var(--sp-2); left: var(--sp-2); background: var(--glass-bg); -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter); }
+  .viewer .back, .viewer .brush { position: absolute; top: var(--sp-2); background: var(--glass-bg); -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter); }
+  .viewer .back { left: var(--sp-2); }
+  /* Left of the circle of choice. */
+  .viewer .brush { right: calc(var(--sp-3) + var(--media-check-lg) + var(--sp-2)); }
+  .viewer .brush[aria-busy='true'] { pointer-events: none; }
   .viewer .pick-circle { top: var(--sp-3); right: var(--sp-3); width: var(--media-check-lg); height: var(--media-check-lg); }
+  .viewer .note.over {
+    position: absolute; left: var(--sp-3); right: var(--sp-3); bottom: var(--sp-3); padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--radius-md); background: var(--media-scrim); color: #fff;
+  }
   .play { position: absolute; color: #fff; filter: var(--media-icon-shadow); }
   .dur.big { left: var(--sp-3); bottom: var(--sp-3); font-size: var(--fs-xs); }
 

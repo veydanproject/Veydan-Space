@@ -17,6 +17,8 @@ export interface ViewerItem {
   kind: 'image' | 'video';
   src: string;
   name: string;
+  /** What stands for a video until it plays (its preview, the phone's frame); none: no mark of the webview either. */
+  poster?: string | null;
 }
 
 class Viewer {

@@ -690,6 +690,7 @@
     "msg_media_save_as": "Farklı kaydet",
     "msg_media_prev": "Önceki",
     "msg_media_next": "Sonraki",
+    "msg_media_no_picture": "Bu video bu cihazda oynatılamıyor. Kaydedin ve galeride açın.",
     "msg_media_zoom_in": "Yakınlaştır",
     "msg_media_zoom_out": "Uzaklaştır",
     "msg_media_zoom": "Yakınlaştırma",

@@ -47,7 +47,8 @@
     "dompurify": "^3.5.1",
     "html2canvas": "^1.4.1",
     "jsqr": "^1.4.0",
-    "marked": "^18.0.13"
+    "marked": "^18.0.13",
+    "perfect-freehand": "1.2.3"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.10",

@@ -38,6 +38,14 @@ export interface Chosen {
   kind: 'image' | 'video';
 }
 
+/** What a photo drawn on stands for: the app's own copy of the drawing, and a picture to show in place of the thumbnail. */
+export interface Edit {
+  /** The file in the app's `outgoing/` that goes instead of the photo's own. */
+  path: string;
+  /** The drawn picture as a `data:` url, for the tile and the viewer. */
+  preview: string;
+}
+
 export class GalleryModel {
   items = $state.raw<MediaItem[]>([]);
   /** Every page is here. */
@@ -46,6 +54,13 @@ export class GalleryModel {
   failed = $state(false);
   album = $state<string | undefined>(undefined);
   chosen = $state.raw<Chosen[]>([]);
+  /**
+   * The photos drawn on, by item id. An edit outlives the choice (a photo let
+   * go and chosen again keeps what the user drew on it) and ends with the
+   * model, which the sheet makes anew each time it opens; what the access
+   * takes away (`shut`, `check`) and `clear` take it with them.
+   */
+  edits = $state.raw<Record<string, Edit>>({});
 
   private cursor: string | undefined;
   // Moves with every new start (another album, the access changed): a page asked before is dropped.
@@ -136,6 +151,7 @@ export class GalleryModel {
     this.reset(this.album);
     this.done = true;
     this.chosen = this.chosen.filter((c) => c.id.startsWith(CAPTURE_ID));
+    this.edits = {};
   }
 
   /**
@@ -160,7 +176,10 @@ export class GalleryModel {
       }
       for (const c of ask) asked.add(c.id);
       const gone = new Set(ask.filter((c) => !ok.has(c.path)).map((c) => c.id));
-      if (gone.size) this.chosen = this.chosen.filter((c) => !gone.has(c.id));
+      if (gone.size) {
+        this.chosen = this.chosen.filter((c) => !gone.has(c.id));
+        this.forgetEdits(gone);
+      }
     }
   }
 
@@ -187,11 +206,28 @@ export class GalleryModel {
 
   clear() {
     this.chosen = [];
+    this.edits = {};
   }
 
-  /** The paths chosen, in the order they were chosen. */
+  /**
+   * A photo drawn on: `edit` is what goes in its place. The item is chosen
+   * if it was not; when the choice is full it cannot be, and then nothing is
+   * kept (`false`: the drawing is dropped, the caller says why).
+   */
+  draw(item: Chosen, edit: Edit): boolean {
+    if (!this.place(item.id) && !this.toggle(item)) return false;
+    this.edits = { ...this.edits, [item.id]: edit };
+    return true;
+  }
+
+  private forgetEdits(ids: Set<string>) {
+    if (!Object.keys(this.edits).some((id) => ids.has(id))) return;
+    this.edits = Object.fromEntries(Object.entries(this.edits).filter(([id]) => !ids.has(id)));
+  }
+
+  /** The paths chosen, in the order they were chosen; a photo drawn on gives its drawing's. */
   paths(): string[] {
-    return this.chosen.map((c) => c.path);
+    return this.chosen.map((c) => this.edits[c.id]?.path ?? c.path);
   }
 }
 

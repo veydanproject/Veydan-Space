@@ -153,6 +153,83 @@ describe('the choice', () => {
   });
 });
 
+describe('a photo drawn on', () => {
+  const pick = (i: number) => {
+    const m = mockItem(i);
+    return { id: m.id, path: m.path, kind: m.kind };
+  };
+  const drawn = (i: number) => ({ path: `/data/outgoing/${i}/drawn.png`, preview: `data:image/png;base64,${i}` });
+
+  it('goes in the photo\'s place in the choice, and chooses the photo when it was not', () => {
+    const g = new GalleryModel(makeMockLibrary('full', 10));
+    g.toggle(pick(1));
+    expect(g.draw(pick(5), drawn(5))).toBe(true);
+    expect(g.place('m5')).toBe(2);
+    expect(g.paths()).toEqual([pick(1).path, drawn(5).path]);
+    // Drawn on again: the later drawing stands.
+    expect(g.draw(pick(5), drawn(6))).toBe(true);
+    expect(g.chosen.length).toBe(2);
+    expect(g.paths()).toEqual([pick(1).path, drawn(6).path]);
+  });
+
+  it('is kept when the photo is let go and chosen again', () => {
+    const g = new GalleryModel(makeMockLibrary('full', 10));
+    g.draw(pick(3), drawn(3));
+    g.toggle(pick(3));
+    expect(g.paths()).toEqual([]);
+    g.toggle(pick(3));
+    expect(g.paths()).toEqual([drawn(3).path]);
+    expect(g.edits.m3.preview).toBe(drawn(3).preview);
+  });
+
+  it('is dropped when the choice is full: nothing is chosen, nothing is kept', () => {
+    const g = new GalleryModel(makeMockLibrary('full', 10), 'media', 1);
+    g.toggle(pick(1));
+    expect(g.draw(pick(2), drawn(2))).toBe(false);
+    expect(g.paths()).toEqual([pick(1).path]);
+    expect(g.edits.m2).toBeUndefined();
+    // A photo already chosen is drawn on without room: it takes no second place.
+    expect(g.draw(pick(1), drawn(1))).toBe(true);
+    expect(g.paths()).toEqual([drawn(1).path]);
+  });
+
+  it('survives another album and a new page, and goes with `clear`, `shut` and a model made anew', async () => {
+    const lib = makeMockLibrary('full', 500);
+    const g = new GalleryModel(lib);
+    await g.more();
+    g.draw(pick(3), drawn(3));
+    g.reset('screenshots');
+    await g.more();
+    expect(g.paths()).toEqual([drawn(3).path]);
+    g.shut();
+    expect(g.paths()).toEqual([]);
+    expect(g.edits).toEqual({});
+    g.draw(pick(4), drawn(4));
+    g.clear();
+    expect(g.edits).toEqual({});
+    // The sheet opened again starts clean.
+    expect(new GalleryModel(lib).edits).toEqual({});
+  });
+
+  it('goes when the phone no longer lets the photo be read', async () => {
+    const lib: MediaLibrary = { ...makeMockLibrary('full', 10), readable: async (paths) => paths.filter((p) => p !== pick(3).path) };
+    const g = new GalleryModel(lib);
+    g.draw(pick(3), drawn(3));
+    g.draw(pick(4), drawn(4));
+    await g.check();
+    expect(g.paths()).toEqual([drawn(4).path]);
+    expect(g.edits.m3).toBeUndefined();
+  });
+
+  it('has its brush in the preview of a photo only, and goes to the editor from the app\'s own copy', () => {
+    const script = panelSource.split('</script>')[0];
+    expect(panelSource).toMatch(/\{#if item\.kind === 'image'\}\s+<button type="button" class="m-ibtn brush"/);
+    expect(panelSource).toContain("aria-label={$t('imged_edit')}");
+    expect(script).toMatch(/importPicked\(item\.path\)[\s\S]*editPicture\([\s\S]*importBytes\(out\.blob, out\.name\)/);
+    expect(script).toContain('if (drawing || item.kind');
+  });
+});
+
 describe('the rows on the screen', () => {
   it('are those in view with a few around, within the grid', () => {
     expect(rowWindow(0, 400, 120, 1000)).toEqual({ first: 0, last: 7 });

@@ -690,6 +690,7 @@
     "msg_media_save_as": "Speichern unter",
     "msg_media_prev": "Vorheriges",
     "msg_media_next": "Nächstes",
+    "msg_media_no_picture": "Dieses Video lässt sich auf diesem Gerät nicht abspielen. Speichere es und öffne es in der Galerie.",
     "msg_media_zoom_in": "Vergrößern",
     "msg_media_zoom_out": "Verkleinern",
     "msg_media_zoom": "Zoom",

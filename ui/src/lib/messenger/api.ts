@@ -2046,6 +2046,7 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
   messenger_media_local_path: () => null,
   messenger_media_url: () => null,
   messenger_media_open: () => undefined,
+  messenger_media_frame: () => null,
   messenger_open_url: (a) => { window.open(String(a?.url), '_blank', 'noopener'); },
   // A bot of the demo answers a press in two seconds: its edit takes the buttons and says the choice.
   messenger_press: (a) => {
@@ -3303,6 +3304,8 @@ export const messengerApi = {
     url: (messageId: string) => invoke<string | null>('messenger_media_url', { messageId }),
     /** Opens with the default application; runnable files are only revealed in their folder. */
     open: (messageId: string) => invoke<void>('messenger_media_open', { messageId }),
+    /** A frame of a video on this device by the phone's own decoders (Android), as a `data:` url; `null` elsewhere or when none can be drawn. */
+    frame: (messageId: string) => invoke<string | null>('messenger_media_frame', { messageId }),
   },
 
   profiles: {

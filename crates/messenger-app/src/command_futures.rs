@@ -227,6 +227,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_gallery_recent", r5(crate::commands::gallery::messenger_gallery_recent)));
     v.push(("messenger_gallery_albums", r1(crate::commands::gallery::messenger_gallery_albums)));
     v.push(("messenger_gallery_thumb", r3(crate::commands::gallery::messenger_gallery_thumb)));
+    v.push(("messenger_media_frame", r3(crate::commands::gallery::messenger_media_frame)));
     v.push(("messenger_gallery_forget_thumbs", r1(crate::commands::gallery::messenger_gallery_forget_thumbs)));
     v.push(("messenger_gallery_readable", r2(crate::commands::gallery::messenger_gallery_readable)));
     v.push(("messenger_gallery_camera", r2(crate::commands::gallery::messenger_gallery_camera)));

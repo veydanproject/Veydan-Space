@@ -33,6 +33,8 @@
     titleAside?: Snippet;
     children: Snippet;
     footer?: Snippet;
+    /** On a phone, above the full-screen layers (BottomSheet's `over`): the app's question. */
+    over?: boolean;
   }
 
   let {
@@ -48,6 +50,7 @@
     titleAside,
     children,
     footer,
+    over = false,
   }: Props = $props();
 
   // On the phone a dialog is a bottom sheet, like every other choice there:
@@ -77,7 +80,7 @@
 {#snippet sheetFooter()}<div class="sheet-actions">{@render footer?.()}</div>{/snippet}
 
 {#if isMobile}
-  <BottomSheet open={!!open} title={header ? '' : (title ?? '')} onclose={close} {closable} {titleAside} {expandable} {label} footer={footer ? sheetFooter : undefined}>
+  <BottomSheet open={!!open} title={header ? '' : (title ?? '')} onclose={close} {closable} {titleAside} {expandable} {label} {over} footer={footer ? sheetFooter : undefined}>
     {#if header}<div class="sheet-header">{@render header()}</div>{/if}
     <div class="sheet-body" class:grow={expandable}>{@render children()}</div>
   </BottomSheet>

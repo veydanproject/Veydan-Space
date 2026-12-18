@@ -690,6 +690,7 @@
     "msg_media_save_as": "Lưu dưới dạng",
     "msg_media_prev": "Trước",
     "msg_media_next": "Tiếp",
+    "msg_media_no_picture": "Video này không phát được trên thiết bị này. Hãy lưu và mở trong thư viện ảnh.",
     "msg_media_zoom_in": "Phóng to",
     "msg_media_zoom_out": "Thu nhỏ",
     "msg_media_zoom": "Thu phóng",

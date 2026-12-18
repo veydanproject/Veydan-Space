@@ -690,6 +690,7 @@
     "msg_media_save_as": "Salva come",
     "msg_media_prev": "Precedente",
     "msg_media_next": "Successivo",
+    "msg_media_no_picture": "Questo video non si riproduce su questo dispositivo. Salvalo e aprilo nella galleria.",
     "msg_media_zoom_in": "Ingrandisci",
     "msg_media_zoom_out": "Riduci",
     "msg_media_zoom": "Zoom",

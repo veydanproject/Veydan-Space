@@ -25,7 +25,7 @@
 </script>
 
 {#if isMobile}
-  <Dialog open={q !== null} label={q?.title ?? ''} closable={false} onclose={() => confirmState.answer(false)}>
+  <Dialog open={q !== null} label={q?.title ?? ''} closable={false} over onclose={() => confirmState.answer(false)}>
     {#snippet header()}
       {#if danger}<span class="confirm-tile" aria-hidden="true"><Icon name={icon} size={20} /></span>{/if}
       <h2 class="title">{q?.title ?? ''}</h2>

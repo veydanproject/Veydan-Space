@@ -690,6 +690,7 @@
     "msg_media_save_as": "Guardar como",
     "msg_media_prev": "Anterior",
     "msg_media_next": "Siguiente",
+    "msg_media_no_picture": "Este vídeo no se puede reproducir en este dispositivo. Guárdalo y ábrelo en la galería.",
     "msg_media_zoom_in": "Acercar",
     "msg_media_zoom_out": "Alejar",
     "msg_media_zoom": "Zoom",

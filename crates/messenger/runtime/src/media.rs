@@ -1472,7 +1472,8 @@ impl MessengerRuntime {
         let mime = messenger_media::descriptor::mime_for(&name);
         let meta = tokio::fs::metadata(path).await.map_err(|_| MessengerError::Io("err.file_not_found".into()))?;
         sendable(&meta)?;
-        let picture = matches!(mime, "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif" | "image/bmp");
+        let picture = matches!(mime, "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif" | "image/bmp")
+            || inline_picture(mime);
         let preview = if picture && meta.is_file() && meta.len() <= MAX_INLINE_BYTES {
             Some(format!("data:{mime};base64,{}", B64.encode(tokio::fs::read(path).await?)))
         } else {
@@ -1495,7 +1496,7 @@ impl MessengerRuntime {
             return Err(MessengerError::Invalid("err.too_large_for_preview".into()));
         }
         let mime = self.media_mime(message_id).await?;
-        if !passive(&mime) {
+        if !passive(&mime) && !inline_picture(&mime) {
             return Ok(None);
         }
         let mut bytes = tokio::fs::read(&path).await?;
@@ -1522,8 +1523,19 @@ impl MessengerRuntime {
     }
 }
 
+/// A picture shown only from a `data:` url, which the page puts into an
+/// `<img>` alone: SVG. An `<img>` draws an SVG as a still picture, with no
+/// script and nothing fetched from outside (the secure static mode of the
+/// engines), so a picture sent as SVG is a picture, not a broken file
+/// (a user, 2026-12-18). Never `passive`: the server of the app on the
+/// loopback and the asset protocol hand a file over as a document a
+/// webview may open, where an SVG runs its scripts.
+pub fn inline_picture(mime: &str) -> bool {
+    mime == "image/svg+xml"
+}
+
 /// Types a webview renders passively: pictures, videos, sounds; never
-/// HTML or SVG.
+/// HTML or SVG (`inline_picture`).
 pub fn passive(mime: &str) -> bool {
     matches!(
         mime,
@@ -1739,6 +1751,45 @@ mod tests {
             assert!(rt.media_local_path("in-link").await.unwrap().is_none(), "a link out of the cache");
         }
         assert!(rt.media_data_url("in-elsewhere").await.unwrap().is_none());
+        rt.shutdown().await;
+    }
+
+    /// A picture sent as SVG shows as a picture: a `data:` url for an
+    /// `<img>`, never a file the webview reads by itself.
+    #[tokio::test]
+    async fn an_svg_is_shown_from_a_data_url_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let svg = rt.media.cache_dir().join("c".repeat(64)).join("logo.svg");
+        tokio::fs::create_dir_all(svg.parent().unwrap()).await.unwrap();
+        tokio::fs::write(&svg, b"<svg xmlns='http://www.w3.org/2000/svg'/>").await.unwrap();
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap();
+        let m = NewMessage {
+            id: "in-svg".into(),
+            chat_id: chat.id,
+            wire_id: None,
+            direction: messages::DIR_IN.into(),
+            status: messages::STATUS_RECEIVED.into(),
+            content_type: messages::CT_MEDIA.into(),
+            text: None,
+            envelope_json: "{}".into(),
+            sender_pubkey: "b".repeat(64),
+            reply_to_id: None,
+            target_id: None,
+            created_at: 1,
+            is_hidden: false,
+            outbox_local_id: None,
+            media_json: Some(
+                serde_json::json!({ "name": "logo.svg", "mime": "image/svg+xml", "size": 41, "kind": "image", "local_path": svg.to_string_lossy() })
+                    .to_string(),
+            ),
+        };
+        messages::insert(&rt.store, &m).await.unwrap();
+        let url = rt.media_data_url("in-svg").await.unwrap().expect("a data url");
+        assert!(url.starts_with("data:image/svg+xml;base64,"), "{url}");
+        assert!(rt.media_playable("in-svg").await.unwrap().is_none(), "never a file for the webview");
+        assert!(!passive("image/svg+xml") && !passive("text/html"));
         rt.shutdown().await;
     }
 

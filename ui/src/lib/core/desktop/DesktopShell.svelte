@@ -27,6 +27,7 @@
   import Wizard from '$lib/core/onboarding/Wizard.svelte';
   import { onboarding } from '$lib/core/onboarding/store.svelte';
   import ConfirmHost from '$lib/core/ui/ConfirmHost.svelte';
+  import ImageEditorHost from '$lib/core/ui/image-editor/ImageEditorHost.svelte';
   import ToastHost from '$lib/core/ui/ToastHost.svelte';
   import { installTooltips } from '$lib/core/ui/tooltip';
   import { installFocusMode } from '$lib/core/focusMode';
@@ -537,6 +538,8 @@
 {/if}
 <!-- The app's confirmation questions (ui/confirm.svelte.ts), above everything else. -->
 {#if !appLock.gated}
+  <!-- The picture editor any module may open (ui/image-editor/editor.svelte.ts); a confirmation comes over it. -->
+  <ImageEditorHost />
   <ConfirmHost />
 {/if}
 <ToastHost />

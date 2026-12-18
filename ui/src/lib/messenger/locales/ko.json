@@ -690,6 +690,7 @@
     "msg_media_save_as": "다른 이름으로 저장",
     "msg_media_prev": "이전",
     "msg_media_next": "다음",
+    "msg_media_no_picture": "이 동영상은 이 기기에서 재생되지 않습니다. 저장한 뒤 갤러리에서 여세요.",
     "msg_media_zoom_in": "확대",
     "msg_media_zoom_out": "축소",
     "msg_media_zoom": "배율",

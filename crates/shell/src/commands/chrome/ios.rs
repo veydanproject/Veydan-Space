@@ -58,6 +58,20 @@ pub(super) fn bars(webview: *mut c_void, controller: *mut c_void, light: bool, b
     if let (Some(root), Some(color)) = (controller.viewIfLoaded(), color.as_deref()) {
         root.setBackgroundColor(Some(color));
     }
+    // The web view's own colour, where the page draws nothing (white by
+    // default): a strip WebKit leaves under a page shorter than the screen
+    // shows the page's colour, not white (app.rs, `ios_keyboard_hidden`).
+    if let Some(color) = color.as_deref() {
+        view.setBackgroundColor(Some(color));
+        // SAFETY: `respondsToSelector:` is NSObject's; underPageBackgroundColor
+        // is WKWebView's (iOS 15+), a UIColor property.
+        unsafe {
+            let declared: bool = msg_send![view, respondsToSelector: sel!(setUnderPageBackgroundColor:)];
+            if declared {
+                let _: () = msg_send![view, setUnderPageBackgroundColor: color];
+            }
+        }
+    }
     if let Some(window) = view.window() {
         window.setOverrideUserInterfaceStyle(style);
         if let Some(color) = color.as_deref() {

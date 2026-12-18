@@ -690,6 +690,7 @@
     "msg_media_save_as": "Simpan sebagai",
     "msg_media_prev": "Sebelumnya",
     "msg_media_next": "Berikutnya",
+    "msg_media_no_picture": "Video ini tidak dapat diputar di perangkat ini. Simpan dan buka di galeri.",
     "msg_media_zoom_in": "Perbesar",
     "msg_media_zoom_out": "Perkecil",
     "msg_media_zoom": "Zoom",

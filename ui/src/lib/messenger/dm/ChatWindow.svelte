@@ -23,7 +23,8 @@
   import MediaBubble from '../media/MediaBubble.svelte';
   import AttachButton, { type AttachOptions } from '../media/AttachButton.svelte';
   import MediaViewer from '../media/MediaViewer.svelte';
-  import { viewer } from '../media/viewer.svelte';
+  import { viewer, type ViewerItem } from '../media/viewer.svelte';
+  import { editable, editPicture, messageSource, replaceByKey } from '../media/edit';
   import type { MessengerPicked, MessengerPoster, MessengerRecording, TextFormat } from "../api";
   import { posterUrl, videoPoster } from '../media/poster';
   import { chatStore } from '../chats/chatStore.svelte';
@@ -1160,6 +1161,7 @@
   const canDrop = isTauriHost && !(typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches);
   let dropOver = $state(false);
   let windowEl = $state<HTMLElement | null>(null);
+  let composer = $state<ReturnType<typeof Composer> | null>(null);
   function onChat(x: number, y: number): boolean {
     const s = navigator.userAgent.includes('Linux') ? 1 : window.devicePixelRatio || 1;
     const hit = document.elementFromPoint(x / s, y / s);
@@ -1215,6 +1217,38 @@
       }
     }
     error = [...refused, ...asFiles, ...other].join('\n');
+  }
+
+  /** A picture of a message, drawn on: it goes into the tray as a pasted one does (the loading tile, the size check, the errors). */
+  async function editViewed(item: ViewerItem) {
+    let source;
+    try { source = await messageSource(item.messageId, item.name); }
+    catch (e) { toast.error(explain(e), { action: false }); return; }
+    if (!source) { toast.error($t('imged_failed_open'), { action: false }); return; }
+    const at = chat.id;
+    const out = await editPicture(source);
+    // The user left the editor: the viewer stays as it was. Another chat was opened meanwhile (a tapped notification): the picture is not its.
+    if (!out || chat.id !== at) return;
+    viewer.dismiss();
+    await attachEach([out], (o) => o.name, (o) => messengerApi.media.importBytes(o.blob, o.name));
+    composer?.focus();
+  }
+
+  /** A picture of the tray, drawn on: the result takes the place of that entry once it is imported; until then the old one stays. */
+  async function editPicked(key: number) {
+    const file = picked.find((x) => x.key === key)?.file;
+    if (!file?.preview || file.note || !editable(file.name, file.mime)) return;
+    const out = await editPicture({ src: file.preview, name: file.name, mime: file.mime });
+    if (!out) return;
+    try {
+      const next = await messengerApi.media.importBytes(out.blob, out.name);
+      if (next.size > MAX_SEND_BYTES) throw new Error(`err.file_too_large: ${next.name}`);
+      // Removed meanwhile: the result goes nowhere.
+      picked = replaceByKey(picked, key, { file: next });
+      error = '';
+    } catch (e) {
+      error = mediaErrorCode(e) === 'err.file_too_large' ? $t('msg_xfer_too_big', { name: tooLargeName(e) ?? out.name }) : explain(e);
+    }
   }
 
   function unpick(key: number) {
@@ -1468,7 +1502,9 @@
   <div class="tray">
     {#each picked as p (p.key)}
       <div class="pick" class:picture={!!p.file?.preview} title={p.file ? `${p.file.name} · ${bytes(p.file.size, localeTag($locale))}` : undefined}>
-        {#if p.file?.preview}<img src={p.file.preview} alt={p.file.name} />
+        {#if p.file?.preview && !p.file.note && editable(p.file.name, p.file.mime)}
+          <button class="pick-edit" onclick={() => editPicked(p.key)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><img src={p.file.preview} alt={p.file.name} /></button>
+        {:else if p.file?.preview}<img src={p.file.preview} alt={p.file.name} />
         {:else if p.file}<Icon name={p.file.kind === "video" ? "video" : p.file.kind === "image" ? "image" : "file"} size={20} /><span class="pick-name">{p.file.name}</span>
         {:else}<Icon name="loader" size={18} />{/if}
         {#if p.file}<span class="pick-size">{bytes(p.file.size, localeTag($locale))}</span>{/if}
@@ -1620,7 +1656,7 @@
     <!-- Searching, nothing is written: how many the search found stands in the composer's place. -->
     {#if filtering && found}<div class="found-line" role="status">{$t(countKey('msg_search_matches', found.total, $locale), { n: String(found.total) })}</div>{/if}
   {:else if chat.can_send}
-    <Composer {replyTo} {editing} peerTitle={chat.title} disabled={!sessionActive} draftKey={chat.id} autofocus={!phone} oneditlast={editLast} onrecording={record} canRecord={canAttach}
+    <Composer bind:this={composer} {replyTo} {editing} peerTitle={chat.title} disabled={!sessionActive} draftKey={chat.id} autofocus={!phone} oneditlast={editLast} onrecording={record} canRecord={canAttach}
       oncancel={() => { replyTo = null; editing = null; }} onsend={send} tools={composerTools} {attached} attachments={picked.length ? tray : undefined}
       onpastefiles={attachFiles} onpasteclipboard={attachClipboard} canattach={canAttachNow} commands={botCommands} />
   {:else if footer}
@@ -1631,7 +1667,7 @@
   </div>
 </section>
 
-<MediaViewer />
+<MediaViewer onedit={canAttachNow ? editViewed : undefined} />
 <ForwardDialog bind:open={forward.open} chatId={chat.id} ids={forward.ids} onforwarded={stopChoosing} />
 <SelectTextDialog message={selecting} author={isGroup ? author : undefined} clear={headEl} area={phone ? null : windowEl} onclose={() => (selecting = null)} />
 <ContextMenu bind:open={menu.open} x={menu.x} y={menu.y} over={menuReact ? undefined : menu.over} items={menuReact ? [] : items} place={menuReact ? 'above' : 'point'} width={menuReact ? undefined : "288px"} header={reactable(menu.target) && !filtering ? quick : undefined} onclose={() => (menu.open = false)} />
@@ -1769,6 +1805,8 @@
   }
   .pick.picture { padding: 0; }
   .pick img { width: 100%; height: 100%; object-fit: cover; }
+  .pick-edit { display: block; width: 100%; height: 100%; padding: 0; border: none; background: none; cursor: pointer; }
+  .pick-edit:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
   .pick-name { max-width: 100%; font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pick-size {
     position: absolute; left: 3px; bottom: 3px; max-width: calc(100% - 6px); padding: 0 4px; border-radius: var(--radius-pill);
@@ -1781,7 +1819,8 @@
     position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); color: #fff;
   }
-  .unpick::before { content: ''; position: absolute; inset: -10px; }
+  /* The finger's room round the ×: out of the tile's corner, not over its middle — a tap on the middle of a picture opens the editor. */
+  .unpick::before { content: ''; position: absolute; inset: -10px -10px -4px -4px; }
   /* The look of a system line of the timeline (content/Timeline.svelte `.system`). */
   .ready-line { padding: 6px var(--sp-4); font-size: var(--fs-xs); color: var(--accent-text); background: var(--accent-bg); border-top: 1px solid var(--bubble-in-border); }
   .error-line { padding: 6px var(--sp-4); font-size: var(--fs-xs); color: var(--danger-text); background: var(--danger-bg); border-top: 1px solid var(--danger-border); }

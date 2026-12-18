@@ -250,6 +250,9 @@ importers:
       marked:
         specifier: ^18.0.13
         version: 18.0.13
+      perfect-freehand:
+        specifier: 1.2.3
+        version: 1.2.3
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^3.0.10
@@ -988,6 +991,9 @@ packages:
 
   orderedmap@2.1.1:
     resolution: {integrity: sha512-TvAWxi0nDe1j/rtMcWcIj94+Ffe6n7zhow33h40SKxmsmozs6dz/e+EajymfoFcHd7sxNn8yHM8839uixMOV6g==}
+
+  perfect-freehand@1.2.3:
+    resolution: {integrity: sha512-bHZSfqDHGNlPpgH2yxXgPHlQSPpEbo+qg7li0M78J9vNAi2yjwLeA4x79BEQhX44lEWpCLSFCeRZwpw0niiXPA==}
 
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
@@ -1792,6 +1798,8 @@ snapshots:
   obug@2.2.1: {}
 
   orderedmap@2.1.1: {}
+
+  perfect-freehand@1.2.3: {}
 
   picocolors@1.1.1: {}
 

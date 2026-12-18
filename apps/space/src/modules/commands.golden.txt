@@ -328,6 +328,7 @@ messenger_media_grant_access messenger all
 messenger_media_import messenger all
 messenger_media_import_bytes messenger all
 messenger_media_local_path messenger all
+messenger_media_frame messenger all
 messenger_media_open messenger all
 messenger_media_pause messenger all
 messenger_media_resume messenger all

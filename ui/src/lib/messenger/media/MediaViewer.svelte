@@ -16,8 +16,15 @@
   import { portal } from '$lib/core/ui/portal';
   import { isTauriHost, messengerApi } from '../api';
   import { saveFilters } from '../shared/format';
-  import { viewer } from './viewer.svelte';
-  import { anchored, FIT, percent, stepped, ZOOM_MAX, ZOOM_STEPS, type View } from './zoom';
+  import { viewer, type ViewerItem } from './viewer.svelte';
+  import { anchored, FIT, percent, stepped, ZOOM_MAX, ZOOM_STEPS, type View } from '$lib/core/ui/zoom';
+  import { NO_POSTER } from './blob-url';
+  import { watchPicture } from './noPicture';
+  import { imageEditor } from '$lib/core/ui/image-editor/editor.svelte';
+  import { canEditViewed } from './edit';
+
+  /** Given by a screen that can take a drawn picture (a composer): the header then has the brush, and it gets the shown item. */
+  let { onedit }: { onedit?: (item: ViewerItem) => void } = $props();
 
   /** How far a finger goes sideways before it pages. */
   const SWIPE_PX = 48;
@@ -35,6 +42,14 @@
   let levels = $state(false);
   /** How far the picture follows a finger that pages. */
   let drag = $state(0);
+  /** The video plays without its picture here (noPicture.ts): the viewer says so. */
+  let blind = $state(false);
+
+  /** Watches the shown video for a picture the webview cannot draw. */
+  function pictureWatch(video: HTMLVideoElement) {
+    const stop = watchPicture(video, () => { blind = true; });
+    return { destroy: stop };
+  }
 
   const zoomed = $derived(view.scale > 1.001);
   const many = $derived(viewer.items.length > 1);
@@ -42,7 +57,7 @@
   const hasNext = $derived(viewer.index >= 0 && viewer.index < viewer.items.length - 1);
   const isImage = $derived(viewer.item?.kind === 'image');
 
-  $effect(() => { if (viewer.item) { view = FIT; drag = 0; levels = false; } });
+  $effect(() => { if (viewer.item) { view = FIT; drag = 0; levels = false; blind = false; } });
   // A back (the gesture, the button) left the viewer's step of history.
   $effect(() => { void page.state.mediaViewer; viewer.left(); });
   // The screen is left: what it showed does not wait for its return.
@@ -83,7 +98,8 @@
   }
 
   function key(e: KeyboardEvent) {
-    if (!viewer.item) return;
+    // The editor is over the viewer: its keys are the editor's, and its Escape must not close what is under it.
+    if (!viewer.item || imageEditor.current) return;
     if (e.key === 'Escape') { e.stopPropagation(); if (levels) levels = false; else viewer.dismiss(); }
     else if (e.key === 'ArrowLeft' && hasPrev) { e.preventDefault(); viewer.step(-1); }
     else if (e.key === 'ArrowRight' && hasNext) { e.preventDefault(); viewer.step(1); }
@@ -241,6 +257,9 @@
           {/if}
         </div>
       {/if}
+      {#if onedit && canEditViewed(viewer.item, true)}
+        <button onclick={() => viewer.item && onedit(viewer.item)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><Icon name="brush" size={18} /></button>
+      {/if}
       <button onclick={saveAs} aria-label={$t('msg_media_save_as')} title={$t('msg_media_save_as')}><Icon name="download" size={18} /></button>
       <button onclick={() => viewer.dismiss()} aria-label={$t('common_back')} title={$t('common_back')}><Icon name="x" size={20} /></button>
     </header>
@@ -253,7 +272,16 @@
             style="transform: translate({view.x + drag}px, {view.y}px) scale({view.scale})" />
         {:else}
           <!-- svelte-ignore a11y_media_has_caption -->
-          <video src={viewer.item.src} controls autoplay playsinline onclick={(e) => e.stopPropagation()}></video>
+          <video src={viewer.item.src} poster={viewer.item.poster ?? NO_POSTER} controls autoplay playsinline use:pictureWatch
+            onclick={(e) => e.stopPropagation()}></video>
+          {#if blind}
+            <!-- DS-STUB: a notice over the dark viewer; the design system has none for it yet. -->
+            <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+            <div class="blind" role="status" onclick={(e) => e.stopPropagation()}>
+              <span>{$t('msg_media_no_picture')}</span>
+              {#if isTauriHost}<button onclick={saveAs}><Icon name="download" size={16} />{$t('msg_media_save_as')}</button>{/if}
+            </div>
+          {/if}
         {/if}
       {/key}
     </div>
@@ -301,6 +329,15 @@
   img.zoomed:active { cursor: grabbing; }
   img.smooth { transition: transform 0.18s var(--ease, ease-out); }
   video { max-width: 100%; max-height: 100%; background: #000; }
+  .blind {
+    position: absolute; left: var(--sp-4); right: var(--sp-4); top: var(--sp-4); margin: 0 auto; max-width: 420px;
+    display: flex; flex-direction: column; align-items: center; gap: var(--sp-3); padding: var(--sp-4);
+    border-radius: var(--radius-md, 14px); background: rgba(30, 30, 36, 0.92); color: #fff; text-align: center; font-size: var(--fs-sm);
+  }
+  .blind button {
+    display: inline-flex; align-items: center; gap: var(--sp-2); min-height: 40px; padding: 0 var(--sp-4); border: none;
+    border-radius: var(--radius-pill); background: rgba(255, 255, 255, 0.16); color: #fff; font: inherit; cursor: pointer;
+  }
   .nav {
     position: absolute; top: 50%; transform: translateY(-50%); width: 48px; height: 48px; border: none; border-radius: 50%;
     background: rgba(0, 0, 0, 0.45); color: #fff; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;

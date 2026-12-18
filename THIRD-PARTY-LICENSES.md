@@ -10,8 +10,8 @@ attribution requirements of the MIT, Apache-2.0, BSD, ISC, MPL-2.0 and other
 licenses under which these components are distributed.
 
 - **Rust / Cargo crates:** 916
-- **JavaScript / npm packages:** 156
-- **Total third-party components:** 1072
+- **JavaScript / npm packages:** 157
+- **Total third-party components:** 1073
 
 > Entries marked with an asterisk (`*`) are platform-specific dependencies
 > (Windows / macOS / Android / WASM targets) that are **not** compiled into the
@@ -95,7 +95,7 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 
 | License | Count |
 |---|---:|
-| MIT | 137 |
+| MIT | 138 |
 | Apache-2.0 OR MIT | 6 |
 | Apache-2.0 | 6 |
 | MIT OR Apache-2.0 | 3 |
@@ -1030,7 +1030,7 @@ Thank you to the authors of the following Cargo crates:
 
 ---
 
-## Full acknowledgements — npm packages (156)
+## Full acknowledgements — npm packages (157)
 
 Thank you to the authors of the following npm packages:
 
@@ -1147,6 +1147,7 @@ Thank you to the authors of the following npm packages:
 | nanoid | 3.3.20 | MIT |
 | obug | 2.1.3 | MIT |
 | orderedmap | 2.1.1 | MIT |
+| perfect-freehand | 1.2.3 | MIT |
 | picocolors | 1.1.1 | ISC |
 | picomatch | 4.0.4 | MIT |
 | picomatch | 4.0.7 | MIT |
