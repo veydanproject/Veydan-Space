@@ -14,6 +14,8 @@ android {
     defaultConfig {
         minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
+        // The transcode on a device or an emulator (src/androidTest), with real files and the phone's codecs.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -34,6 +36,16 @@ dependencies {
     implementation(project(":tauri-android"))
     // The permissions, asked from the live window (Permissions.kt of the shell, one for the plugins).
     implementation(project(":veydan-shell"))
+    // A video written anew with the phone's own codecs (VideoTranscode.kt).
+    // 1.10.x: 1.11 brings the Kotlin library 2.2, which the Kotlin 1.9 of
+    // the apps' builds cannot read; 1.10 brings 2.0, as the apps have.
+    implementation("androidx.media3:media3-transformer:1.10.1")
+    implementation("androidx.media3:media3-effect:1.10.1")
+    implementation("androidx.media3:media3-common:1.10.1")
+    implementation("androidx.media3:media3-container:1.10.1")
     // The decisions of MediaRules.kt, on the JVM (src/test).
     testImplementation("junit:junit:4.13.2")
+    // The transcode on an emulator (src/androidTest).
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

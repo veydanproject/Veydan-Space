@@ -7,7 +7,7 @@
 // runtime tells (`channel.media`), or, before it moves (a row read after
 // a start), one made of the row; and what each action of the line does.
 
-import type { TransferAction, TransferProgress } from '$lib/messenger/seams/shared';
+import { NOT_PREPARED, type TransferAction, type TransferProgress } from '$lib/messenger/seams/shared';
 import type { UploadProgress } from './channelStore.svelte';
 
 /** The progress of a file of mine: as told, else as its row says it. */
@@ -34,6 +34,7 @@ export function uploadProgress(u: UploadProgress): TransferProgress {
     attempt: 0,
     file_name: u.name,
     mime: '',
+    ...NOT_PREPARED,
   };
 }
 

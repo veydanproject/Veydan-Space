@@ -68,6 +68,7 @@ pub mod shared;
 pub mod tempkey;
 /// How wide I made the panes of the app, the same on every computer of mine.
 pub mod ui_prefs;
+mod video;
 /// The service notes of the module `cloud` to a contact (messenger-wire.md §3).
 pub mod cloudnotes;
 
@@ -212,6 +213,8 @@ pub struct MessengerRuntime {
     photo_slots: Arc<tokio::sync::Semaphore>,
     /// Uploads in the preparing stage now (`media::Preparing`).
     preparing: media::Preparing,
+    /// Videos written anew before their upload (`crate::video`).
+    videos: video::Videos,
     /// Calls: the service of the core and what serves it (`crate::calls`).
     calls: calls::CallsDriver,
     /// Group calls: the other service of the core, over the same engine.
@@ -282,23 +285,41 @@ impl MessengerRuntime {
     /// The runtime with the media engine of this build (`calls::default_engine`),
     /// or without one in a build that has none.
     pub async fn start(config: MessengerConfig, secrets: Arc<dyn SecretStore>) -> Result<Self> {
-        Self::start_inner(config, secrets, CallBackends::of_build()).await
+        Self::start_inner(config, secrets, CallBackends::of_build(), None).await
+    }
+
+    /// `start`, with the platform's codecs that write a video anew at its
+    /// level (messenger-media `video`) given before the session starts:
+    /// the uploads the end of the last run interrupted, taken up as the
+    /// session starts, are prepared with them too. A host that has them
+    /// starts the runtime so; `set_video_transcoder` changes them later.
+    pub async fn start_with_transcoder(
+        config: MessengerConfig,
+        secrets: Arc<dyn SecretStore>,
+        transcoder: Option<Arc<dyn media::VideoTranscoder>>,
+    ) -> Result<Self> {
+        Self::start_inner(config, secrets, CallBackends::of_build(), transcoder).await
     }
 
     /// The runtime with the media engine the host gives: the CLI pushes
     /// its sound through one, the tests take the fake of the testkit.
     pub async fn start_with_engine(config: MessengerConfig, secrets: Arc<dyn SecretStore>, engine: Arc<dyn MediaEngine>) -> Result<Self> {
-        Self::start_inner(config, secrets, CallBackends::with_engine(Some(engine))).await
+        Self::start_inner(config, secrets, CallBackends::with_engine(Some(engine)), None).await
     }
 
     /// The runtime with everything its calls are made with given by the
     /// host: the engine, the client of the nodes, the client of their
     /// rooms (the tests take the fakes of the testkit for all three).
     pub async fn start_with_backends(config: MessengerConfig, secrets: Arc<dyn SecretStore>, backends: CallBackends) -> Result<Self> {
-        Self::start_inner(config, secrets, backends).await
+        Self::start_inner(config, secrets, backends, None).await
     }
 
-    async fn start_inner(config: MessengerConfig, secrets: Arc<dyn SecretStore>, backends: CallBackends) -> Result<Self> {
+    async fn start_inner(
+        config: MessengerConfig,
+        secrets: Arc<dyn SecretStore>,
+        backends: CallBackends,
+        transcoder: Option<Arc<dyn media::VideoTranscoder>>,
+    ) -> Result<Self> {
         messenger_transport::ensure_crypto_provider();
         let store = Store::open(&config).await?;
         let identity = Arc::new(IdentityService::new(store.clone(), secrets.clone()));
@@ -471,6 +492,7 @@ impl MessengerRuntime {
             avatars,
             photo_slots: Arc::new(tokio::sync::Semaphore::new(media::PHOTO_SLOTS)),
             preparing: media::Preparing::default(),
+            videos: video::Videos::default(),
             calls,
             group_calls,
             reports: report::Reports::default(),
@@ -481,6 +503,8 @@ impl MessengerRuntime {
             pq,
             notify_waits: std::sync::atomic::AtomicBool::new(false),
         };
+        // Before the session starts: it takes up the uploads left queued.
+        rt.videos.set(transcoder);
         // Before any session: what came while the app was off is judged by
         // the bans of the manifest in use, one an update of the app brought
         // included (`banned`).
@@ -1385,6 +1409,7 @@ impl MessengerRuntime {
         // Transfers here pause, and the data folder is let go: a runtime
         // started again in this process recovers as after a restart.
         self.media.release();
+        self.videos.end();
         self.stop_session().await;
         self.group_signals.abort();
         self.calls_follow.abort();

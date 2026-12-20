@@ -11,7 +11,7 @@
 // module's own copy as it is added (`channel_media_import`), as a chat's
 // is: a HEIC is a JPEG in the tray already, or a file the tray says so of.
 
-import { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, videoPoster, type PhotoQuality } from '$lib/messenger/seams/shared';
+import { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, VideoPlans, videoPoster, type PhotoQuality, type VideoPlan } from '$lib/messenger/seams/shared';
 import { channelsApi, type ChannelPoster, type ImportedFile, type TextFormat } from './api';
 
 export interface PickedFile {
@@ -52,6 +52,19 @@ export function newBatch(): string {
 export const isPicture = (name: string) => /\.(png|jpe?g|webp|gif|heic|avif)$/i.test(name);
 /** A video by its name. */
 export const isVideo = (name: string) => /\.(mp4|m4v|mov|webm|mkv|3gp)$/i.test(name);
+
+/**
+ * What the plan of a picked video is asked of, as a chat's strip asks it: the messenger's book,
+ * through the seams, asking this module's own command (it knows the paths picked here).
+ */
+export interface PlansOf {
+  /** `undefined` while it is asked, `null` when its question failed (asked again at a later need). */
+  of(path: string, quality: PhotoQuality, size: number): VideoPlan | null | undefined;
+  readonly transcoder: boolean;
+}
+
+/** The channels' book of plans for the session: `channel_video_plan`. */
+export const channelPlans = new VideoPlans((path, quality) => channelsApi.videoPlan(path, quality));
 
 /**
  * A file whose kind its name does not tell: what the photo picker of a
@@ -132,6 +145,7 @@ export class Picked {
     private videoOf: VideoOf = takeVideo,
     private importOf: ImportOf = (path, asFile) => channelsApi.mediaImport(path, asFile),
     private posterOf: PosterOf = videoPoster,
+    private plans: PlansOf = channelPlans,
   ) {}
 
   add(paths: string[], opts: AddOpts = {}) {
@@ -146,9 +160,32 @@ export class Picked {
     }
   }
 
-  /** A photo the level applies to waits in the tray (not one «Файл» gave, which goes as it is): the choice of the level is shown. */
+  /**
+   * A photo the level applies to waits in the tray, or a video where this device compresses videos
+   * (not one «Файл» gave, which goes as it is): the choice of the level is shown.
+   */
   get pictures(): boolean {
-    return this.files.some((f) => !f.asFile && qualityApplies(f.name));
+    return this.files.some((f) => !f.asFile && (qualityApplies(f.name) || (this.holdsVideo(f) && this.plans.transcoder)));
+  }
+
+  /** A video waits that the level governs (not one «Файл» gave, and this device compresses videos): the choice says so. */
+  get videos(): boolean {
+    return this.plans.transcoder && this.files.some((f) => !f.asFile && this.holdsVideo(f));
+  }
+
+  /** A video of the tray: by its name, or the copy of a phone's file the webview reads as one. */
+  holdsVideo(f: PickedFile): boolean {
+    return !!f.url || isVideo(f.name);
+  }
+
+  /**
+   * The plan of a video of the tray at the level it goes at (Full for one «Файл» gave); `undefined`
+   * while it is asked, and for a phone's file not yet copied (its plan is asked of the copy).
+   */
+  planOf(f: PickedFile): { plan: VideoPlan | null | undefined; quality: PhotoQuality } | null {
+    if (!this.holdsVideo(f)) return null;
+    const quality = levelOf(f, this.quality);
+    return { plan: isPhoneFile(f.path) ? undefined : this.plans.of(f.path, quality, 0), quality };
   }
 
   /** What the tray tells of its files: a photo that goes as a file, by its name. */

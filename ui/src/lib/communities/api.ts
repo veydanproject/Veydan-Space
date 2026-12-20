@@ -28,7 +28,7 @@ import type {
   ImportedFile,
 } from './generated/channels';
 import type { InviteStatusView, KeeperStatus, LogEntry, LogPage, ModAction, ModSettings, QueueItem, QueuePage, ReadersPage, TicketsView } from './generated/moderation';
-import type { MdBlock, PhotoQuality } from '$lib/messenger/seams/shared';
+import { planAsker, type MdBlock, type PhotoQuality } from '$lib/messenger/seams/shared';
 import type { FeedItemViewLv, LevelInput, LevelRequestView, LevelView, NewScopeInput, ScopeSetInput, ScopeView, StaffViewLv } from './levels/types';
 
 export type * from './generated/channels';
@@ -98,6 +98,8 @@ export interface ChannelPoster {
   jpeg: string;
   width: number;
   height: number;
+  /** How long the video plays, whole milliseconds, when the webview could tell. */
+  duration_ms?: number;
 }
 
 export type ChannelRole = 'member' | 'author' | 'moderator' | 'admin' | 'owner';
@@ -305,6 +307,11 @@ export const channelsApi = {
   mediaPlay: (communityId: string, messageId: string) => call<string | null>('channel_media_play', { communityId, messageId }),
   /** A picked file made a file of the device, with where the page reads a video for its frame. */
   mediaImport: (src: string, asFile = false) => call<ImportedFile>('channel_media_import', { src, asFile }),
+  /**
+   * What a video of the tray becomes at a level, as `messenger_video_plan` answers it for a chat (the
+   * same arguments and answer): this module checks its own picked paths. `''` asks of the device alone.
+   */
+  videoPlan: planAsker((command, args) => call<unknown>(command, args), 'channel_video_plan'),
   uploads: (communityId: string) => call<UploadView[]>('channel_uploads', { communityId }),
 
   moderation: {

@@ -9,6 +9,8 @@
   tray of a chat's composer and the tray of a channel's. `keepFocus`: a press
   leaves the focus where it is (the field of a composer keeps the keyboard of
   a phone up), as the tray's other buttons do; the arrows still move the choice.
+  `videos`: a video the level governs is among the files (this device
+  compresses videos), and the group is named for photos and videos.
 -->
 <script lang="ts">
   import { tick } from 'svelte';
@@ -19,8 +21,9 @@
     value: PhotoQuality;
     onpick: (q: PhotoQuality) => void;
     keepFocus?: boolean;
+    videos?: boolean;
   }
-  let { value, onpick, keepFocus = false }: Props = $props();
+  let { value, onpick, keepFocus = false, videos = false }: Props = $props();
 
   let row = $state<HTMLElement | null>(null);
 
@@ -40,7 +43,7 @@
   const hold = (e: Event) => { if (keepFocus) e.preventDefault(); };
 </script>
 
-<div class="seg quality" role="radiogroup" aria-label={$t('msg_photo_quality')} tabindex="-1" bind:this={row} onkeydown={key}>
+<div class="seg quality" role="radiogroup" aria-label={$t(videos ? 'msg_quality_photo_video' : 'msg_photo_quality')} tabindex="-1" bind:this={row} onkeydown={key}>
   {#each PHOTO_QUALITIES as q (q)}
     <button
       type="button"

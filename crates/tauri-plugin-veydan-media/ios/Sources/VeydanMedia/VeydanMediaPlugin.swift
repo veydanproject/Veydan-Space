@@ -73,6 +73,32 @@ struct SavePictureArgs: Decodable {
   let name: String?
 }
 
+struct VideoProbeArgs: Decodable {
+  let src: String?
+}
+
+struct VideoTranscodeArgs: Decodable {
+  let id: String?
+  let src: String?
+  let dst: String?
+  let shortSide: Int?
+  let maxFps: Int?
+  let videoBps: Int?
+  let audioBps: Int?
+  /** Absent when the Rust side reads the progress by `videoProgress` instead. */
+  let onProgress: Channel?
+}
+
+struct VideoIdArgs: Decodable {
+  let id: String?
+}
+
+/** A path, or a `file://` URL, as a file URL. */
+private func fileUrl(_ path: String) -> URL {
+  if path.hasPrefix("file://"), let url = URL(string: path) { return url }
+  return URL(fileURLWithPath: path)
+}
+
 /** What a command that tells nothing answers: `{}`, as the Kotlin side's `JSObject()`. */
 private let NOTHING: JsonObject = [:]
 
@@ -104,6 +130,7 @@ class VeydanMediaPlugin: Plugin {
     return queue
   }()
   private let thumbs = Thumbs()
+  private let videos = Videos()
   /** The camera or the Photo Picker while it is open (its delegate is weak); on the main thread. */
   private var screen: NSObject?
 
@@ -356,6 +383,83 @@ class VeydanMediaPlugin: Plugin {
         maxPixels: args.maxPixels ?? 50_000_000, quality: args.quality ?? 92)
       return NOTHING
     }
+  }
+
+  // ─── Videos written anew (VideoTranscode.swift) ─────────────────────────
+
+  /** What the file at `src` is (the Rust side's `VideoInfo`): its container, codecs, size, turn, rates, HDR, sound. */
+  @objc func videoProbe(_ invoke: Invoke) throws {
+    guard let src = try invoke.parseArgs(VideoProbeArgs.self).src else {
+      invoke.reject("no path")
+      return
+    }
+    Task.detached(priority: .userInitiated) {
+      do {
+        invoke.resolve(try await VideoProbe.info(fileUrl(src)).json)
+      } catch let stop as VideoStop {
+        invoke.reject(stop.message)
+      } catch {
+        invoke.reject("\(error)")
+      }
+    }
+  }
+
+  /**
+   * The video at `src` written anew at `dst` for a level: `{ width, height,
+   * durationMs }`, the picture as it is shown. `{ permille }` on
+   * `onProgress` at most twice a second. Refused with `cancelled` (the
+   * user's `videoCancel`), `interrupted` (the app left the screen, or was
+   * off it when asked: to be written again later; Videos.swift), `busy`
+   * (one runs under this id), or a short reason; nothing is left at `dst`
+   * after any of them.
+   */
+  @objc func videoTranscode(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(VideoTranscodeArgs.self)
+    guard let id = args.id, let src = args.src, let dst = args.dst else {
+      invoke.reject("no paths")
+      return
+    }
+    guard let shortSide = args.shortSide, let maxFps = args.maxFps, let videoBps = args.videoBps,
+      (1...16384).contains(shortSide), (1...240).contains(maxFps), (1...1_000_000_000).contains(videoBps)
+    else {
+      invoke.reject("no level")
+      return
+    }
+    let audioBps = min(max(args.audioBps ?? 96_000, 8_000), 512_000)
+    let target = VideoTarget(shortSide: shortSide, maxFps: maxFps, videoBps: videoBps, audioBps: audioBps)
+    let channel = args.onProgress
+    let start = videos.start(
+      id: id, src: fileUrl(src), dst: fileUrl(dst), target: target,
+      progress: { permille in
+        let tick: JsonObject = ["permille": permille]
+        channel?.send(tick)
+      },
+      answer: { result in
+        switch result {
+        case .success(let written): invoke.resolve(written.json)
+        case .failure(let stop):
+          if stop != .cancelled { mediaLog("video transcode \(id) stopped: \(stop.message)") }
+          invoke.reject(stop.message)
+        }
+      })
+    switch start {
+    case .started: break
+    case .busy: invoke.reject("busy")
+    // Asked while the app is off the screen: the Rust side asks again later.
+    case .background: invoke.reject(VideoStop.interrupted.message)
+    }
+  }
+
+  /** The user's stop of the transcode `id`: it refuses with `cancelled`. Resolves also when nothing runs under `id`. */
+  @objc func videoCancel(_ invoke: Invoke) throws {
+    if let id = try invoke.parseArgs(VideoIdArgs.self).id { videos.cancel(id) }
+    invoke.resolve(NOTHING)
+  }
+
+  /** `{ permille }` reached by the transcode `id`, for a Rust side that asks instead of listening. */
+  @objc func videoProgress(_ invoke: Invoke) throws {
+    let id = try invoke.parseArgs(VideoIdArgs.self).id ?? ""
+    invoke.resolve(["permille": videos.progress(id)])
   }
 
   // ─── Sharing a text ──────────────────────────────────────────────────────

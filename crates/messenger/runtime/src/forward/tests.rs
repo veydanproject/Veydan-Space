@@ -449,6 +449,10 @@ async fn a_file_that_goes_up_again_keeps_its_place_and_its_preview() {
     let backend = MemoryBackend::new(SERVER);
     *backend.put_delay.lock().unwrap() = std::time::Duration::from_millis(300);
     let (_a, alice, _) = started(&backend).await;
+    // A platform that writes videos anew: a forward goes as it is, never read.
+    let info = messenger_media::video::VideoInfo { video: messenger_media::video::VideoCodec::Hevc, width: 3840, height: 2160, duration_ms: 1_000, ..Default::default() };
+    let transcoder = crate::video::fake::FakeTranscoder::new(info, 4);
+    alice.set_video_transcoder(Some(transcoder.clone()));
     let (bob, anna) = (Keys::generate(), Keys::generate());
     alice.contact_add(&hex(&bob), None).await.unwrap();
     let group = alice.group_create(GroupKind::Private, "Team", "", true, None).await.unwrap();
@@ -475,6 +479,8 @@ async fn a_file_that_goes_up_again_keeps_its_place_and_its_preview() {
     }
     assert!(!backend.is_empty(), "uploaded");
     assert!(tokio::fs::metadata(&paths[0]).await.is_ok(), "the file of the message forwarded stays");
+    let read = transcoder.probes.load(std::sync::atomic::Ordering::SeqCst) + transcoder.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(read, 0, "a forwarded video goes as it was sent");
     alice.shutdown().await;
 }
 

@@ -43,6 +43,7 @@ pub mod runs;
 pub mod service;
 pub mod sigv4;
 pub mod upload;
+pub mod video;
 pub mod webm;
 
 pub use backend::{BlobBackend, BlossomBackend, MemoryBackend, S3Backend, S3Config};

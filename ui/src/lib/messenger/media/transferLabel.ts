@@ -26,12 +26,28 @@ export interface TransferLines {
   line2: string;
 }
 
-/** The fields of a transfer its words are made of. */
+/**
+ * The fields of a transfer its words are made of. `prepared`: parts of a
+ * thousand of the preparing stage, while a video is compressed (`null` for
+ * a photo and before its first word).
+ */
 export type TransferState = Pick<
   MessengerTransferProgress,
   | 'direction' | 'status' | 'stage' | 'done_bytes' | 'total_bytes' | 'chunks_done' | 'chunks_total'
   | 'rate_bps' | 'eta_secs' | 'retry_at_ms' | 'failure_reason'
->;
+> & { prepared?: number | null };
+
+/** How far a video's compression went, whole percent rounded down; `null` when nothing tells it (a photo, not yet). */
+export function compressed(p: Pick<TransferState, 'stage' | 'prepared'> | null): number | null {
+  if (!p || p.stage !== 'preparing' || typeof p.prepared !== 'number' || !Number.isFinite(p.prepared)) return null;
+  return Math.max(0, Math.min(100, Math.floor(p.prepared / 10)));
+}
+
+/** How far the transfer went, in percent: its compression while a video is compressed, else its bytes. */
+export function progressPercent(p: TransferState | null): number {
+  if (!p) return 0;
+  return compressed(p) ?? percent(p.done_bytes, p.total_bytes);
+}
 
 /** Whole seconds until the next attempt; 0 when it is due or unknown. */
 export function secondsLeft(retryAtMs: number | null, now: number): number {
@@ -92,8 +108,10 @@ export function transferLines(p: TransferState, w: Words): TransferLines {
   switch (p.stage) {
     case 'queued':
       return { line1: t('msg_xfer_queued'), line2: size };
-    case 'preparing':
-      return { line1: t('msg_xfer_preparing'), line2: size };
+    case 'preparing': {
+      const n = compressed(p);
+      return { line1: n === null ? t('msg_xfer_preparing') : t('msg_xfer_compressing', { n: String(n) }), line2: size };
+    }
     case 'checking':
       return {
         line1: t(p.direction === 'up' ? 'msg_xfer_checking' : 'msg_xfer_checking_down'),
@@ -139,6 +157,10 @@ export function shortLine(p: TransferState | null, size: number, w: Words): stri
   if (p.status === 'waiting_retry') {
     const left = secondsLeft(p.retry_at_ms, w.now);
     return left > 0 ? duration(left, 'second', lang) : '…';
+  }
+  if (p.status === 'running' || p.status === 'queued') {
+    const n = compressed(p);
+    if (n !== null) return w.t('msg_xfer_compressing', { n: String(n) });
   }
   if (p.status === 'queued' || p.stage === 'queued' || p.stage === 'preparing') return bytes(p.total_bytes || size, lang);
   return `${percent(p.done_bytes, p.total_bytes)}%`;

@@ -270,7 +270,10 @@ impl MessengerState {
             .get_or_init(|| desktop_notify::DesktopNotify::start(self.app.clone()))
             .clone();
         let app = self.app.clone();
-        let run = MessengerRuntime::start(self.config.clone(), secrets);
+        // The platform's codecs before the session starts: the uploads it
+        // takes up (the end of the last run interrupted them) are videos
+        // written anew too (the app's setup keeps them, `gallery::offer_transcoder`).
+        let run = MessengerRuntime::start_with_transcoder(self.config.clone(), secrets, platform_transcoder(&self.app));
         self.slot
             .start(run, |rt| {
                 serve(
@@ -2053,6 +2056,10 @@ pub async fn messenger_dm_send_file(
         if !handed && !was_picked(&app, &local, rt.config().data_dir()) {
             return Err(AppError::Other(NOT_PICKED.into()));
         }
+        // The codecs that write a video anew, however the setup of the app
+        // and the start of the runtime fell (`MessengerState::start` hands
+        // them over too).
+        rt.set_video_transcoder(platform_transcoder(&app));
         rt.dm_send_file_with(
             &to,
             &local,
@@ -2118,6 +2125,47 @@ pub async fn messenger_media_import(
 
 /// `note` of a picked photo the phone could not convert: it goes as a file.
 const NOTE_UNSUPPORTED: &str = "unsupported_format";
+
+/// What a picked video becomes at `quality` (`sd`, `hd`, `full`; `sd`
+/// when unknown), for the page to say before it is sent
+/// (`messenger_media::video::Estimate`, snake_case): whether this device
+/// writes videos anew at all, whether this one goes as it is, its size,
+/// about how large it comes out, and its length. Read by the platform's
+/// transcoder where there is one (a phone), once while the file stays as
+/// it is (`ProbeCache`); a computer answers that it goes as it is. Never
+/// an error: whatever cannot be read goes as it is. Only a file the user
+/// picked is read, as `messenger_dm_send_file` takes it (`was_picked`:
+/// the copy `messenger_media_import` made, a path the picker let in);
+/// any other path, and an empty one, which asks only whether the device
+/// has a transcoder, is answered without touching it, its size 0. A
+/// channel asks `channel_video_plan`, which knows its own copies.
+#[tauri::command]
+pub async fn messenger_video_plan(
+    path: String,
+    quality: Option<String>,
+    app: tauri::AppHandle,
+    messenger: tauri::State<'_, MessengerState>,
+) -> CmdResult<messenger_media::video::Estimate> {
+    use messenger_media::video::{self, Estimate, ProbeCache};
+    let path = std::path::PathBuf::from(veydan_shell::picked_path(&path).into_owned());
+    let quality = messenger_runtime::PhotoQuality::of_name(quality.as_deref());
+    let data_dir = messenger.config.data_dir().to_path_buf();
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        let transcoder = platform_transcoder(&app);
+        if path.as_os_str().is_empty() || !was_picked(&app, &path, &data_dir) {
+            return Ok(Estimate::unread(transcoder.is_some()));
+        }
+        Ok(video::estimate(transcoder.as_deref(), &path, quality, ProbeCache::shared()).await)
+    })
+    .await
+}
+
+/// The transcoder of videos the app keeps
+/// (`messenger_media::video::PlatformTranscoder`); none on a computer.
+pub(crate) fn platform_transcoder(app: &tauri::AppHandle) -> Option<Arc<dyn messenger_media::video::VideoTranscoder>> {
+    app.try_state::<messenger_media::video::PlatformTranscoder>().map(|t| t.0.clone())
+}
 
 /// The decoder of the platform the app keeps (`gallery::offer_decoder`); none on a computer.
 fn platform_decoder(app: &tauri::AppHandle) -> Option<Arc<dyn messenger_media::common::PictureConverter>> {

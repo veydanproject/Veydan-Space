@@ -138,10 +138,12 @@ describe('the composer of a chat', () => {
   });
 
   it('shows «SD · HD · Full» at the end of the strip of picked files while a photo waits', () => {
-    // A photo «Файл» gave goes as it is: alone it shows no choice.
-    expect(windowSource).toMatch(/const pictures = \$derived\(picked\.some\(\(p\) => !p\.asFile && p\.file\?\.kind === 'image' && qualityApplies\(p\.file\.name\)\)\)/);
+    // A photo «Файл» gave goes as it is: alone it shows no choice. A video counts where this device compresses videos.
+    expect(windowSource).toMatch(/const pictures = \$derived\(picked\.some\(\(p\) => !p\.asFile && \(\(p\.file\?\.kind === 'image' && qualityApplies\(p\.file\.name\)\) \|\| \(p\.file\?\.kind === 'video' && videoPlans\.transcoder\)\)\)\)/);
     const tray = windowSource.slice(windowSource.indexOf('{#snippet tray()}'), windowSource.indexOf('{/snippet}', windowSource.indexOf('{#snippet tray()}')));
-    expect(tray).toMatch(/\{#if pictures\}<PhotoQualityPicker value=\{quality\.value\} onpick=\{\(q\) => \(quality\.value = q\)\} keepFocus \/>\{\/if\}/);
+    expect(tray).toMatch(/\{#if pictures\}<PhotoQualityPicker value=\{quality\.value\} onpick=\{\(q\) => \(quality\.value = q\)\} keepFocus videos=\{governedVideos\} \/>\{\/if\}/);
+    // Named for photos and videos while a video the level governs is picked.
+    expect(windowSource).toMatch(/const governedVideos = \$derived\(picked\.some\(\(p\) => !p\.asFile && p\.file\?\.kind === 'video'\) && videoPlans\.transcoder\);/);
     expect(windowSource).not.toMatch(/\boriginal\b/);
   });
 
@@ -169,7 +171,7 @@ describe('the composer of a chat', () => {
 
 describe('the control', () => {
   it('is a radio group with its label and three options, each saying what it means', () => {
-    expect(pickerSource).toMatch(/role="radiogroup" aria-label=\{\$t\('msg_photo_quality'\)\}/);
+    expect(pickerSource).toMatch(/role="radiogroup" aria-label=\{\$t\(videos \? 'msg_quality_photo_video' : 'msg_photo_quality'\)\}/);
     expect(pickerSource).toMatch(/\{#each PHOTO_QUALITIES as q \(q\)\}/);
     expect(pickerSource).toMatch(/role="radio"\s+aria-checked=\{value === q\}/);
     expect(pickerSource).toMatch(/title=\{hint\(q\)\}/);

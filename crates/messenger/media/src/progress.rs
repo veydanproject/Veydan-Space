@@ -149,6 +149,14 @@ pub struct Progress {
     pub attempt: u32,
     pub file_name: String,
     pub mime: String,
+    /// How far the preparing stage is, in parts of a thousand: a video
+    /// written anew at its level. `None` when it is not known (a photo,
+    /// and a video before the platform first tells it); never goes back
+    /// within one preparing.
+    /// Optional in TypeScript: the page builds events of its own.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub prepared: Option<u16>,
 }
 
 /// Receives progress; the runtime forwards it to the host.
@@ -712,6 +720,7 @@ pub(crate) mod tests {
             attempt: 0,
             file_name: "f.bin".into(),
             mime: "application/octet-stream".into(),
+            prepared: None,
         }
     }
 

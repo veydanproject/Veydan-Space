@@ -26,6 +26,7 @@ import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
@@ -89,6 +90,32 @@ class FrameArgs {
 }
 
 @InvokeArg
+class VideoProbeArgs {
+  /** A video file of the app's. */
+  var src: String? = null
+}
+
+@InvokeArg
+class VideoTranscodeArgs {
+  /** The app's name of this transcode, for `videoCancel` and `videoProgress`. */
+  var id: String? = null
+  var src: String? = null
+  /** A file that is not there, in a folder that is. */
+  var dst: String? = null
+  var shortSide: Int = 480
+  var maxFps: Int = 30
+  var videoBps: Int = 1_000_000
+  var audioBps: Int = 96_000
+  /** `{ permille }` at most twice a second; the app may instead ask `videoProgress`. */
+  var onProgress: Channel? = null
+}
+
+@InvokeArg
+class VideoIdArgs {
+  var id: String? = null
+}
+
+@InvokeArg
 class ForgetArgs {
   var uri: String? = null
 }
@@ -137,6 +164,8 @@ class VeydanMediaPlugin(private val activity: Activity) : Plugin(activity) {
   // MediaStore, the decoder and the disk off the thread that called.
   private val work = Executors.newFixedThreadPool(3)
   private val captureDir = File(activity.cacheDir, "attach-capture")
+  // Its own thread, made at the first video written anew.
+  private val videos by lazy { VideoTranscoder(activity) }
 
   override fun load(webView: WebView) {
     // What a run before left: thumbnails and shots never imported.
@@ -460,6 +489,69 @@ class VeydanMediaPlugin(private val activity: Activity) : Plugin(activity) {
         .put("width", f.width)
         .put("height", f.height)
     }
+  }
+
+  // ─── A video written anew ────────────────────────────────────────────────
+
+  /** What a video file of the app's is (VideoTranscode.kt, `VideoProbe`): the JSON of `messenger_media::video::VideoInfo`. */
+  @Command
+  fun videoProbe(invoke: Invoke) {
+    val src = invoke.parseArgs(VideoProbeArgs::class.java).src
+    if (src == null) {
+      invoke.reject("no path")
+      return
+    }
+    background(invoke) { VideoProbe.json(VideoProbe.of(File(src))) }
+  }
+
+  /**
+   * `src` written anew at `dst` as the level asks (VideoTranscode.kt):
+   * `{ width, height, durationMs }`, the picture as it is shown. Refused
+   * with `cancelled` after `videoCancel`, with a short reason when the
+   * phone could not; nothing is left at `dst` then.
+   */
+  @Command
+  fun videoTranscode(invoke: Invoke) {
+    val args = invoke.parseArgs(VideoTranscodeArgs::class.java)
+    val id = args.id
+    val src = args.src
+    val dst = args.dst
+    if (id.isNullOrEmpty() || src == null || dst == null) {
+      invoke.reject("no id or paths")
+      return
+    }
+    if (args.shortSide <= 0 || args.maxFps <= 0 || args.videoBps <= 0 || args.audioBps <= 0) {
+      invoke.reject("no level")
+      return
+    }
+    val target = VideoTarget(args.shortSide, args.maxFps, args.videoBps, args.audioBps)
+    val channel = args.onProgress
+    videos.start(id, File(src), File(dst), target, { permille -> channel?.send(JSObject().put("permille", permille)) }) { end ->
+      when (end) {
+        is TranscodeEnd.Done -> invoke.resolve(
+          JSObject().put("width", end.width).put("height", end.height).put("durationMs", end.durationMs)
+        )
+        is TranscodeEnd.Cancelled -> invoke.reject("cancelled")
+        is TranscodeEnd.Failed -> {
+          Log.w(TAG, "video not written anew: ${end.reason}")
+          invoke.reject(end.reason)
+        }
+      }
+    }
+  }
+
+  /** Stops the transcode of `id`; it is refused with `cancelled`. Answers at once, also when nothing runs under it. */
+  @Command
+  fun videoCancel(invoke: Invoke) {
+    invoke.parseArgs(VideoIdArgs::class.java).id?.let { videos.cancel(it) }
+    invoke.resolve()
+  }
+
+  /** How far the transcode of `id` is: `{ permille }`, 0 when nothing ran under it. */
+  @Command
+  fun videoProgress(invoke: Invoke) {
+    val id = invoke.parseArgs(VideoIdArgs::class.java).id
+    invoke.resolve(JSObject().put("permille", if (id == null) 0 else videos.progress(id)))
   }
 
   // ─── Sharing a text ──────────────────────────────────────────────────────

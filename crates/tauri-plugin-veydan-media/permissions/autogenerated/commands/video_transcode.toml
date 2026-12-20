@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-video-transcode"
+description = "Enables the video_transcode command without any pre-configured scope."
+commands.allow = ["video_transcode"]
+
+[[permission]]
+identifier = "deny-video-transcode"
+description = "Denies the video_transcode command without any pre-configured scope."
+commands.deny = ["video_transcode"]

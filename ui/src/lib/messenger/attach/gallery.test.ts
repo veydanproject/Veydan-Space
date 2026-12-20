@@ -395,10 +395,10 @@ describe('the sources of media', () => {
     expect(panelSource).toMatch(/done\(\{ type: 'files', paths: model\.paths\(\), quality \}\)/);
     expect(panelSource).toMatch(/done\(\{ type: 'files', paths: \[\.\.\.model\.paths\(\), \.\.\.paths\], quality \}\)/);
     expect(panelSource).not.toMatch(/original/);
-    // «SD · HD · Full» stands in the bar beside «Добавить (N)» while a picture is chosen.
-    expect(panelSource).toMatch(/const pictures = \$derived\(model\.chosen\.some\(\(c\) => c\.kind === 'image'\)\)/);
+    // «SD · HD · Full» stands in the bar beside «Добавить (N)» while a picture is chosen, or a video where this device compresses videos.
+    expect(panelSource).toMatch(/const pictures = \$derived\(model\.chosen\.some\(\(c\) => c\.kind === 'image' \|\| \(c\.kind === 'video' && videoPlans\.transcoder\)\)\)/);
     const bar = panelSource.slice(panelSource.indexOf('{#snippet addBar()}'), panelSource.indexOf('{/snippet}', panelSource.indexOf('{#snippet addBar()}')));
-    expect(bar).toMatch(/\{#if pictures\}<PhotoQualityPicker value=\{quality\} onpick=\{\(q\) => \(quality = q\)\} \/>\{\/if\}/);
+    expect(bar).toMatch(/\{#if pictures\}<PhotoQualityPicker value=\{quality\} onpick=\{\(q\) => \(quality = q\)\} videos=\{governedVideos\} \/>\{\/if\}/);
     expect(bar.indexOf('PhotoQualityPicker')).toBeLessThan(bar.indexOf('msg_attach_add'));
   });
 });

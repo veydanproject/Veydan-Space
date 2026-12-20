@@ -193,3 +193,48 @@ describe('a file gone from the server', () => {
     expect(label.countTransfers([gone])).toEqual({ up: 0, down: 0, failed: 0, retriable: 0 });
   });
 });
+
+describe('a video being compressed', () => {
+  // The runtime tells the preparing stage of a video in parts of a thousand (`prepared`); a photo's is null.
+  const making = (prepared: number | null, over: Partial<TransferState> = {}) =>
+    state({ stage: 'preparing', done_bytes: 0, total_bytes: 212 * MB, rate_bps: 0, eta_secs: null, chunks_done: 0, chunks_total: 0, prepared, ...over });
+
+  it('says how far it went, rounded down, and drives the ring with it', () => {
+    expect(transferLines(making(379), ru)).toEqual({ line1: 'Сжатие 37 %', line2: '212 МБ' });
+    expect(transferLines(making(379), words('en')).line1).toBe('Compressing 37%');
+    expect(label.progressPercent(making(379))).toBe(37);
+    expect(label.progressPercent(making(999))).toBe(99);
+    expect(label.progressPercent(making(1000))).toBe(100);
+    // Never out of 0–100, whatever comes.
+    expect(label.compressed(making(-5))).toBe(0);
+    expect(label.compressed(making(4000))).toBe(100);
+    // As the runtime tells it while its turn has not come: still queued.
+    expect(transferLines(making(0, { status: 'queued' }), ru).line1).toBe('Сжатие 0 %');
+  });
+
+  it('says it on the picture too, under the ring', () => {
+    expect(shortLine(making(379), 0, ru)).toBe('Сжатие 37 %');
+    expect(oneLine(making(379), label.transferLines(making(379), ru), ru)).toBe('Сжатие 37 %');
+  });
+
+  it('says what a photo says before its first word, and after the stage the upload counts again', () => {
+    expect(transferLines(making(null), ru).line1).toBe('Подготовка: сжатие фото');
+    expect(shortLine(making(null), 0, ru)).toBe('212 МБ');
+    expect(label.compressed(making(null))).toBeNull();
+    expect(label.progressPercent(making(null))).toBe(0);
+    const up = state({ prepared: 1000 });
+    expect(label.compressed(up)).toBeNull();
+    expect(label.progressPercent(up)).toBe(41);
+  });
+
+  it('keeps the pause and the cancel of an upload', () => {
+    expect(transferActions(making(379))).toEqual(['pause', 'cancel']);
+    expect(transferLines(making(379, { status: 'paused' }), ru).line1).toBe('Пауза');
+  });
+
+  it('is told by a progress made without the field (an older core, a row read before a start)', () => {
+    const old = state({ stage: 'preparing' });
+    delete (old as { prepared?: unknown }).prepared;
+    expect(label.compressed(old)).toBeNull();
+  });
+});

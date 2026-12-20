@@ -421,10 +421,139 @@ impl messenger_media::common::PictureConverter for PhoneDecoder {
     }
 }
 
+/// The transcoder of the platform for the videos of a sending, kept by the
+/// app for the chats and the channels alike
+/// (`messenger_media::video::PlatformTranscoder`): the phone's own codecs
+/// through the plugin (Android: Media3 Transformer; iOS: AVFoundation);
+/// none on a computer, where a video goes as it is.
+pub(crate) fn offer_transcoder(app: &tauri::AppHandle) {
+    #[cfg(mobile)]
+    {
+        let transcoder: Arc<dyn messenger_media::video::VideoTranscoder> = Arc::new(PhoneTranscoder(app.clone()));
+        app.manage(messenger_media::video::PlatformTranscoder(transcoder));
+    }
+    #[cfg(not(mobile))]
+    let _ = app;
+}
+
+/// How long the phone is given to read what a video is: it reads the
+/// file's index (and at most counts its samples), a few seconds on a slow
+/// phone; longer is a phone that hangs, and the video goes as it is.
+#[cfg(mobile)]
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The limits on a phone (`messenger_media::video::drive`). A stall of two
+/// minutes: the progress moves by a tenth of a per cent, a per cent at the
+/// least (Media3), which takes a slow phone well under a minute even for an
+/// hour of 4K.
+#[cfg(mobile)]
+const PHONE_LIMITS: messenger_media::video::PhoneLimits = messenger_media::video::PhoneLimits {
+    poll: std::time::Duration::from_millis(500),
+    ask: std::time::Duration::from_secs(5),
+    cancel_wait: std::time::Duration::from_secs(10),
+    stall: std::time::Duration::from_secs(120),
+};
+
+/// What a refusal of `videoTranscode` means: the message the phone's side
+/// gave (`rejection`, exactly as it wrote it: the plugin's
+/// `VIDEO_CANCELLED` and `VIDEO_INTERRUPTED`, which a computer does not
+/// build), or else the error's text.
+#[cfg_attr(not(mobile), allow(dead_code))]
+fn transcode_error(rejection: Option<&str>, text: String) -> messenger_media::video::TranscodeError {
+    use messenger_media::video::TranscodeError;
+    match rejection {
+        Some("cancelled") => TranscodeError::Cancelled,
+        Some("interrupted") => TranscodeError::Interrupted,
+        Some(why) => TranscodeError::Failed(why.to_string()),
+        None => TranscodeError::Failed(text),
+    }
+}
+
+/// The phone's codecs, through the plugin. The progress is asked of the
+/// phone (`videoProgress`), the same on both phones; `PROBE_LIMIT` and
+/// `PHONE_LIMITS` bound every wait.
+#[cfg(mobile)]
+struct PhoneTranscoder(tauri::AppHandle);
+
+#[cfg(mobile)]
+#[async_trait::async_trait]
+impl messenger_media::video::VideoTranscoder for PhoneTranscoder {
+    async fn probe(&self, src: &std::path::Path) -> Result<messenger_media::video::VideoInfo, String> {
+        let info = tokio::time::timeout(PROBE_LIMIT, self.0.veydan_media().video_probe(src))
+            .await
+            .map_err(|_| format!("the phone did not read the file in {} s", PROBE_LIMIT.as_secs()))?
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(info).map_err(|e| format!("the phone's answer: {e}"))
+    }
+
+    async fn transcode(
+        &self,
+        src: &std::path::Path,
+        dst: &std::path::Path,
+        target: messenger_media::video::Target,
+        progress: messenger_media::video::OnProgress,
+        cancel: messenger_media::video::Cancel,
+    ) -> Result<messenger_media::video::Transcoded, messenger_media::video::TranscodeError> {
+        use messenger_media::video::{drive, Driven, TranscodeError, Transcoded};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if cancel.is_cancelled() {
+            return Err(TranscodeError::Cancelled);
+        }
+        let id = format!("video-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let media = self.0.veydan_media();
+        let asked = tauri_plugin_veydan_media::VideoTarget {
+            short_side: target.short_side,
+            max_fps: target.max_fps,
+            video_bps: target.video_bps,
+            audio_bps: target.audio_bps,
+        };
+        let call = media.video_transcode(&id, src, dst, asked);
+        let id = id.as_str();
+        let ask = move || async move { media.video_progress(id).await.ok() };
+        let stop = move || async move {
+            let _ = media.video_cancel(id).await;
+        };
+        let answer = match drive(call, ask, stop, &cancel, |p| progress(p), PHONE_LIMITS).await {
+            Driven::Answered(answer) => answer.map_err(|e| transcode_error(e.rejection(), e.to_string())),
+            Driven::Cancelled => Err(TranscodeError::Cancelled),
+            // Never `Failed`: a stall must not send the original (an iPhone
+            // app frozen and thawed sees its clock jump); the runtime writes
+            // it anew from the start.
+            Driven::Stalled => Err(TranscodeError::Interrupted),
+        };
+        match answer {
+            Ok(done) => {
+                progress(1000);
+                Ok(Transcoded { width: done.width, height: done.height, duration_ms: done.duration_ms })
+            }
+            Err(e) => {
+                // Whatever the phone left (one given up on may still write), and a file finished as the cancel came.
+                let _ = tokio::fs::remove_file(dst).await;
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
+
+    /// The words of the phone's refusal, as both phones write them.
+    #[test]
+    fn a_refusal_of_the_phone_is_read_by_its_word() {
+        use messenger_media::video::TranscodeError;
+        assert_eq!(transcode_error(Some("cancelled"), "media bridge: cancelled".into()), TranscodeError::Cancelled);
+        assert_eq!(transcode_error(Some("interrupted"), "media bridge: interrupted".into()), TranscodeError::Interrupted);
+        assert_eq!(
+            transcode_error(Some("ERROR_CODE_DECODING_FAILED: decoder"), "x".into()),
+            TranscodeError::Failed("ERROR_CODE_DECODING_FAILED: decoder".into())
+        );
+        // Only the whole word: a reason that holds it is a failure.
+        assert!(matches!(transcode_error(Some("not cancelled"), "x".into()), TranscodeError::Failed(_)));
+        assert_eq!(transcode_error(None, "media bridge: the webview is unreachable".into()), TranscodeError::Failed("media bridge: the webview is unreachable".into()));
+    }
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)

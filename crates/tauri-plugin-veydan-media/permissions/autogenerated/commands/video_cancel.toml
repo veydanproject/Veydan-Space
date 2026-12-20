@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-video-cancel"
+description = "Enables the video_cancel command without any pre-configured scope."
+commands.allow = ["video_cancel"]
+
+[[permission]]
+identifier = "deny-video-cancel"
+description = "Denies the video_cancel command without any pre-configured scope."
+commands.deny = ["video_cancel"]

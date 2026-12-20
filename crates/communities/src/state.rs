@@ -2197,6 +2197,10 @@ impl CommunitiesState {
 mod join_path_tests;
 
 #[cfg(test)]
+#[path = "notes_sync_tests.rs"]
+mod notes_sync_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use communities_core::db::channels::ChannelRow;

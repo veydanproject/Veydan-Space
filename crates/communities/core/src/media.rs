@@ -39,10 +39,17 @@ use crate::service::{ChannelService, Outcome};
 use crate::state::{ChannelState, Content, MAX_PICTURE_CHARS, SCOPE_EVERYONE};
 use crate::wire::{self, Links};
 use messenger_core::{MessengerError, PubKey, Result, TextFormat};
-use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE};
+use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE, RUN};
 use messenger_media::descriptor::{chunk_size_for, mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
 use messenger_media::download::{self, DownloadOutcome};
 use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
+use messenger_media::video::{self, Cancel, TranscodeError, VideoInfo, VideoPlan};
+/// The platform's codecs a host gives (`CommunityService::set_video_transcoder`).
+pub use messenger_media::video::VideoTranscoder;
+
+/// How long a transcode the system interrupted (an iPhone whose app left
+/// the screen) waits before it is tried once more.
+const INTERRUPTED_AGAIN: Duration = Duration::from_secs(2);
 pub use messenger_media::prepare::PhotoQuality;
 pub use messenger_media::prepare::Poster;
 use messenger_media::progress::{Live, ProgressMeter, TransferStage};
@@ -317,6 +324,11 @@ pub struct UploadMeta {
     /// The outline of a voice message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waveform: Option<Vec<u8>>,
+    /// A video that goes as it is though its level asked for it to be
+    /// written anew: the platform could not. Kept with the row, never on
+    /// the message (the descriptor names its own fields).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncompressed: bool,
 }
 
 fn is_sd(q: &PhotoQuality) -> bool {
@@ -414,6 +426,7 @@ fn base_progress(id: &str, community_id: &str, direction: &str, name: &str, done
         attempt: 0,
         file_name: name.to_string(),
         mime: mime_for(name).to_string(),
+        prepared: None,
     }
 }
 
@@ -511,6 +524,10 @@ impl ChannelService {
             // A video shows the frame the page took, and keeps its place.
             MediaKind::Video => {
                 if let Some(p) = poster {
+                    // The length the page knew, unless the recording says its own.
+                    if carried.duration_ms.is_none() {
+                        carried.duration_ms = p.duration();
+                    }
                     let (thumb, dim) = tokio::task::spawn_blocking(move || of_poster(&p)).await.unwrap_or_default();
                     (carried.thumb, carried.dim) = (thumb, dim);
                 }
@@ -788,6 +805,148 @@ impl ChannelService {
         Ok(row)
     }
 
+    /// The platform's codecs that write a video anew at the level of its
+    /// post (messenger-media `video`), as the host gives them; `None` takes
+    /// them away. Heard by every file prepared from now on.
+    pub fn set_video_transcoder(&self, transcoder: Option<Arc<dyn VideoTranscoder>>) {
+        *self.transcoder.write().unwrap_or_else(|e| e.into_inner()) = transcoder;
+    }
+
+    fn video_transcoder(&self) -> Option<Arc<dyn VideoTranscoder>> {
+        self.transcoder.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A video picked (never a recording) written anew before its first
+    /// chunk at its level (`video::plan`) by the platform's transcoder, as a
+    /// chat's is: into `dir` as `<n>-<name>.mp4`, the row and what it
+    /// carries follow it (its name, size, picture and length) when it is
+    /// smaller than the source, and a copy the app made of the source (in
+    /// `dir` too) goes. One at a time with the chats (`video_slots`); the
+    /// page hears the preparing stage and how far it is
+    /// (`Progress::prepared`). A pause or a cancel of the upload stops it at
+    /// once (`control`), and nothing of it is left: the next send writes it
+    /// from the start. One the system interrupted is written again after
+    /// `INTERRUPTED_AGAIN`, for as long as the upload is not stopped;
+    /// whatever else fails, the file goes as it is
+    /// (`UploadMeta::uncompressed` when the platform could not write it).
+    async fn transcoded(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink, control: &Control) -> Result<UploadRow> {
+        let name = carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path)));
+        let video = MediaKind::from_mime(mime_for(&name)) == MediaKind::Video;
+        if !video || carried.quality == PhotoQuality::Full || row.done > 0 || parse_state(&row.state_json).is_some() {
+            return Ok(row);
+        }
+        let Some(transcoder) = self.video_transcoder() else { return Ok(row) };
+        let source = PathBuf::from(&row.path);
+        loop {
+            let Ok(info) = transcoder.probe(&source).await else { return Ok(row) };
+            let target = match video::plan(&info, carried.quality) {
+                VideoPlan::AsIs => {
+                    if Self::fill_from_probe(carried, &info) {
+                        row.meta_json = carried.to_json();
+                        db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
+                    }
+                    return Ok(row);
+                }
+                VideoPlan::Transcode(target) => target,
+            };
+            let mut told = base_progress(&row.id, &row.community_id, "up", &name, 0, u64::try_from(row.total).unwrap_or(0));
+            (told.status, told.stage) = ("running".into(), TransferStage::Preparing);
+            // From nothing: the page then says it is a video being written anew, not a photo made smaller.
+            sink.progress(Progress { prepared: Some(0), ..told.clone() });
+            let Ok(slot) = self.video_slots.acquire().await else { return Ok(row) };
+            // Paused or cancelled while it waited.
+            if control.get() != RUN {
+                return Ok(row);
+            }
+            let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "video".into());
+            let made = safe_name(&format!("{stem}.mp4"));
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let part = dir.join(format!("{nanos}-{made}.part"));
+            if tokio::fs::create_dir_all(dir).await.is_err() {
+                return Ok(row);
+            }
+            let tell = |v: u16| sink.progress(Progress { prepared: Some(v), ..told.clone() });
+            let stop = async {
+                control.stopped().await;
+            };
+            let done = video::transcode_told(transcoder.as_ref(), &source, &part, target, &Cancel::new(), tell, stop).await;
+            drop(slot);
+            let done = match done {
+                Ok(done) => done,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    match e {
+                        // Again from the start, for as long as the upload
+                        // is not stopped; a pause meanwhile is heard at once.
+                        TranscodeError::Interrupted if control.get() == RUN => {
+                            tokio::select! {
+                                () = tokio::time::sleep(INTERRUPTED_AGAIN) => {}
+                                _ = control.stopped() => {}
+                            }
+                            if control.get() != RUN {
+                                return Ok(row);
+                            }
+                            continue;
+                        }
+                        TranscodeError::Failed(why) => {
+                            tracing::warn!(error = %why, "a video goes as it is");
+                            carried.uncompressed = true;
+                            // What the platform read of it stays true: its size and its length.
+                            Self::fill_from_probe(carried, &info);
+                            row.meta_json = carried.to_json();
+                            db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
+                        }
+                        _ => {}
+                    }
+                    return Ok(row);
+                }
+            };
+            let total = u64::try_from(row.total).unwrap_or(0);
+            let Some((path, len)) = video::keep_if_smaller(&part, total).await else {
+                if Self::fill_from_probe(carried, &info) {
+                    row.meta_json = carried.to_json();
+                    db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
+                }
+                return Ok(row);
+            };
+            // Cancelled as it ended: the row is gone, and so goes the file.
+            if db::content::upload(&self.env.db, &row.id).await?.is_none() {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Ok(row);
+            }
+            carried.name = Some(made);
+            carried.dim = Some((done.width, done.height)).filter(|(w, h)| *w > 0 && *h > 0).or(Some(video::output_dim(&info, target)).filter(|(w, _)| *w > 0));
+            if let Some(d) = Some(done.duration_ms).filter(|d| *d > 0).or(Some(info.duration_ms).filter(|d| *d > 0)) {
+                carried.duration_ms = Some(d);
+            }
+            row.path = path.to_string_lossy().into_owned();
+            row.total = i64::try_from(len).unwrap_or(i64::MAX);
+            row.meta_json = carried.to_json();
+            db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
+            if source.parent() == Some(dir) {
+                let _ = tokio::fs::remove_file(&source).await;
+            }
+            return Ok(row);
+        }
+    }
+
+    /// The length of a video the platform read (over the one the page
+    /// knew) and its picture where what it carries says none. Whether
+    /// anything changed.
+    fn fill_from_probe(carried: &mut UploadMeta, info: &VideoInfo) -> bool {
+        let mut changed = false;
+        if info.duration_ms > 0 && carried.duration_ms != Some(info.duration_ms) {
+            carried.duration_ms = Some(info.duration_ms);
+            changed = true;
+        }
+        let (w, h) = info.upright();
+        if carried.dim.is_none() && w > 0 && h > 0 {
+            carried.dim = Some((w, h));
+            changed = true;
+        }
+        changed
+    }
+
     /// Uploads the file of a placeholder through the messenger's engine:
     /// to every host of the channel, from the chunks they hold already
     /// (after a pause, a failure or the end of the app), with the
@@ -814,8 +973,11 @@ impl ChannelService {
         }
         let reg = self.register(upload_id).ok_or_else(|| invalid("the file is on its way already"))?;
         let row = match outgoing {
-            Some(dir) => self.smaller(row, &mut carried, dir, sink).await?,
-            None => row,
+            Some(dir) if recorded.is_none() => {
+                let row = self.smaller(row, &mut carried, dir, sink).await?;
+                self.transcoded(row, &mut carried, dir, sink, &reg.control).await?
+            }
+            _ => row,
         };
         let name = safe_name(&carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path))));
         let kind = recorded.unwrap_or_else(|| MediaKind::from_mime(mime_for(&name)));
@@ -839,9 +1001,12 @@ impl ChannelService {
         // The same file stored before and whole on the hosts of the channel:
         // a new message of those chunks, nothing goes up again.
         let resuming = lock(&last).is_some();
-        let reused = if resuming { None } else { self.reused(keys, &row, &state.storage, &meter).await };
+        // Paused or cancelled while it was being prepared: nothing goes up.
+        let word = reg.control.get();
+        let reused = if resuming || word != RUN { None } else { self.reused(keys, &row, &state.storage, &meter).await };
         let fresh = reused.is_none();
         let ending = match reused {
+            _ if word != RUN => Ending::Stopped(word),
             Some(d) => Ending::Done(d),
             None => tokio::select! {
                 ending = self.upload_runs(&row, keys, &backend, &reg.control, &meter, &last) => ending,
@@ -1676,5 +1841,9 @@ mod quality_tests {
         assert_eq!(old.quality, PhotoQuality::Full);
         assert_eq!(UploadMeta::parse(&old.to_json()).quality, PhotoQuality::Full, "written again");
         assert_eq!(UploadMeta::parse(r#"{"name":"a.jpg"}"#).quality, PhotoQuality::Sd);
+        // A video that went as it is says so with its row, only when it did.
+        assert!(!UploadMeta::default().to_json().contains("uncompressed"));
+        let marked = UploadMeta { uncompressed: true, ..UploadMeta::default() }.to_json();
+        assert!(UploadMeta::parse(&marked).uncompressed, "{marked}");
     }
 }

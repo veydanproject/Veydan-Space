@@ -4371,6 +4371,7 @@ mod tests {
             .with("transfer_id", "t1")
             .with("original", true)
             .with("quality", "full")
+            .with("uncompressed", true)
             // Would keep Bob's app from fetching the file by itself.
             .with("gone", true);
         let p = alice.dm.media_finish(&alice.keys, &ph.id, envelope, media_fields("cat.png")).await.unwrap();

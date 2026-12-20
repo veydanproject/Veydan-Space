@@ -475,6 +475,54 @@
           "markdownDescription": "Denies the thumb command without any pre-configured scope."
         },
         {
+          "description": "Enables the video_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-video-cancel",
+          "markdownDescription": "Enables the video_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the video_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-video-cancel",
+          "markdownDescription": "Denies the video_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the video_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-video-probe",
+          "markdownDescription": "Enables the video_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the video_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-video-probe",
+          "markdownDescription": "Denies the video_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the video_progress command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-video-progress",
+          "markdownDescription": "Enables the video_progress command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the video_progress command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-video-progress",
+          "markdownDescription": "Denies the video_progress command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the video_transcode command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-video-transcode",
+          "markdownDescription": "Enables the video_transcode command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the video_transcode command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-video-transcode",
+          "markdownDescription": "Denies the video_transcode command without any pre-configured scope."
+        },
+        {
           "description": "No command of the gallery bridge is exposed to the web page.",
           "type": "string",
           "const": "default",

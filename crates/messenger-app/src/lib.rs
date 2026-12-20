@@ -241,6 +241,7 @@ pub fn module() -> Module {
                 commands::messenger_media_server_check,
                 commands::messenger_dm_send_file,
                 commands::messenger_media_import,
+                commands::messenger_video_plan,
                 commands::gallery::messenger_gallery_access,
                 commands::gallery::messenger_gallery_request,
                 commands::gallery::messenger_gallery_recent,
@@ -341,6 +342,7 @@ fn setup(app: &mut tauri::App) -> SetupResult {
     eprintln!("messenger setup: the state is made");
     // The phone's decoder of HEIC, for the photos of chats and of channels (commands/gallery.rs).
     commands::gallery::offer_decoder(app.handle());
+    commands::gallery::offer_transcoder(app.handle());
     #[cfg(mobile)]
     eprintln!("messenger setup: the decoder is offered");
     let media_server = media_server::MediaServer::default();

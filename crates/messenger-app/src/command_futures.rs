@@ -222,6 +222,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_media_server_check", r2(crate::commands::messenger_media_server_check)));
     v.push(("messenger_dm_send_file", r10(crate::commands::messenger_dm_send_file)));
     v.push(("messenger_media_import", r4(crate::commands::messenger_media_import)));
+    v.push(("messenger_video_plan", r4(crate::commands::messenger_video_plan)));
     v.push(("messenger_gallery_access", r1(crate::commands::gallery::messenger_gallery_access)));
     v.push(("messenger_gallery_request", r1(crate::commands::gallery::messenger_gallery_request)));
     v.push(("messenger_gallery_recent", r5(crate::commands::gallery::messenger_gallery_recent)));

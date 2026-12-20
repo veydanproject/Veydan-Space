@@ -2554,7 +2554,7 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
     let video = dir.path().join("clip.mp4");
     std::fs::write(&video, vec![9u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
     let frame = messenger_avatar::photo_jpeg(&decoded, 480, 80);
-    let poster = crate::media::Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080 };
+    let poster = crate::media::Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080, duration_ms: Some(42_000) };
     use crate::media::PhotoQuality;
     // HD keeps a photo of 2000 at its size; it writes it again only when
     // its file is over HD's largest one.
@@ -2591,10 +2591,210 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
     assert!(original.thumb.is_some());
     let clip = d(&sent[2]);
     assert_eq!((clip.kind, clip.dim), (messenger_media::MediaKind::Video, Some((1920, 1080))));
+    assert_eq!(clip.duration_ms, Some(42_000), "the length the page knew");
     assert!(clip.thumb.as_deref().is_some_and(messenger_media::descriptor::valid_thumb), "the frame as a preview");
     let hd = d(&sent[3]);
     assert_eq!(hd.dim, Some((pw, ph)), "HD: within its side, never made smaller in its sides");
     assert_eq!(hd.size == photo.len() as u64, !hd_prepares, "HD: as it is within its file");
+}
+
+/// A transcoder of the tests: the order of things, not the codecs.
+#[derive(Default)]
+struct FakeVideo {
+    info: messenger_media::video::VideoInfo,
+    out_len: usize,
+    fail: std::sync::atomic::AtomicBool,
+    gate: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
+    probes: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
+    running: std::sync::atomic::AtomicUsize,
+    cancelled: std::sync::atomic::AtomicUsize,
+    /// How many of the next transcodes the system interrupts.
+    interrupts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl messenger_media::video::VideoTranscoder for FakeVideo {
+    async fn probe(&self, _src: &std::path::Path) -> Result<messenger_media::video::VideoInfo, String> {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        Ok(self.info)
+    }
+
+    async fn transcode(
+        &self,
+        _src: &std::path::Path,
+        dst: &std::path::Path,
+        target: messenger_media::video::Target,
+        progress: messenger_media::video::OnProgress,
+        cancel: messenger_media::video::Cancel,
+    ) -> Result<messenger_media::video::Transcoded, messenger_media::video::TranscodeError> {
+        use messenger_media::video::TranscodeError;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(dst, b"half").map_err(|e| TranscodeError::Failed(e.to_string()))?;
+        progress(200);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let gate = lock(&self.gate).clone();
+        if let Some(gate) = gate {
+            tokio::select! {
+                permit = gate.acquire() => drop(permit),
+                _ = cancel.cancelled() => {}
+            }
+        }
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        if cancel.is_cancelled() {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+            return Err(TranscodeError::Cancelled);
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(TranscodeError::Failed("no encoder".into()));
+        }
+        if self.interrupts.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(TranscodeError::Interrupted);
+        }
+        std::fs::write(dst, vec![9u8; self.out_len]).map_err(|e| TranscodeError::Failed(e.to_string()))?;
+        progress(1000);
+        let (width, height) = messenger_media::video::output_dim(&self.info, target);
+        Ok(messenger_media::video::Transcoded { width, height, duration_ms: self.info.duration_ms + 7 })
+    }
+}
+
+/// A video of a post goes at the level of the post, as a chat's: written
+/// anew in SD by the platform (the preparing stage told with how far it
+/// is), its name, size, picture and length those of the new file; in Full
+/// as it is, not even read; as it is when the platform could not write
+/// it, nothing of that on the message. A pause while it is written anew
+/// stops it and leaves nothing; the next send writes it from the start.
+#[tokio::test]
+async fn a_video_of_a_post_is_written_anew_at_its_level() {
+    use crate::media::{NewFile, PhotoQuality, Sink};
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    let info = messenger_media::video::VideoInfo {
+        container: messenger_media::video::Container::Mov,
+        video: messenger_media::video::VideoCodec::Hevc,
+        width: 3840,
+        height: 2160,
+        video_bps: 40_000_000,
+        duration_ms: 60_000,
+        ..Default::default()
+    };
+    let fake = std::sync::Arc::new(FakeVideo { info, out_len: 2_000, ..FakeVideo::default() });
+    owner.svc.set_video_transcoder(Some(fake.clone()));
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, vec![1u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
+    let parts = || std::fs::read_dir(&outgoing).into_iter().flatten().flatten().filter(|e| e.path().to_string_lossy().ends_with(".part")).count();
+
+    let mut sent = Vec::new();
+    let mut told_sd = Vec::new();
+    for (quality, fail) in [(PhotoQuality::Sd, false), (PhotoQuality::Full, false), (PhotoQuality::Hd, true)] {
+        fake.fail.store(fail, Ordering::SeqCst);
+        let poster = Some(crate::media::Poster { jpeg: String::new(), width: 3840, height: 2160, duration_ms: Some(59_000) });
+        let file = NewFile { quality, poster, ..NewFile::at(&clip) };
+        let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+        let told = std::sync::Mutex::new(Vec::new());
+        let (id, _) = owner
+            .svc
+            .media_send(&owner.keys, &row.id, Some(&outgoing), &Sink(|p: crate::media::Progress| lock(&told).push((p.stage, p.prepared))))
+            .await
+            .unwrap_or_else(|e| panic!("send: {e}"));
+        if quality == PhotoQuality::Sd {
+            told_sd = told.into_inner().unwrap_or_else(|e| e.into_inner());
+        }
+        sent.push(id);
+    }
+    assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (2, 2), "Full is not read");
+    assert_eq!(told_sd.first().map(|t| t.0), Some(messenger_media::TransferStage::Preparing));
+    let prepared: Vec<u16> = told_sd.iter().filter_map(|t| t.1).collect();
+    assert_eq!(prepared.last(), Some(&1000), "{prepared:?}");
+    assert_eq!(parts(), 0);
+    assert!(clip.exists(), "the user's own file stays");
+    w.pump(&all).await;
+    let page = history(&reader, &cid, 10, None).await;
+    let item = |id: &str| page.items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post")).media_json.clone().unwrap_or_default();
+    let d = |id: &str| messenger_media::MediaDescriptor::from_envelope(&Envelope::parse(&item(id)).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"));
+    let sd = d(&sent[0]);
+    assert_eq!((sd.name.as_str(), sd.mime.as_str(), sd.size), ("clip.mp4", "video/mp4", 2_000));
+    assert_eq!((sd.dim, sd.duration_ms), (Some((854, 480)), Some(60_007)), "the platform's, not the page's");
+    let full = d(&sent[1]);
+    assert_eq!((full.name.as_str(), full.size, full.duration_ms), ("clip.mov", 50_000, Some(59_000)));
+    let failed = d(&sent[2]);
+    assert_eq!((failed.name.as_str(), failed.size), ("clip.mov", 50_000), "as it is");
+    for id in &sent {
+        let wire = item(id);
+        assert!(!wire.contains("uncompressed") && !wire.contains("quality"), "{wire}");
+    }
+
+    // A pause while it is written anew.
+    fake.fail.store(false, Ordering::SeqCst);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *lock(&fake.gate) = Some(gate.clone());
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, NewFile::at(&clip)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    let pause = async {
+        while fake.running.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(owner.svc.media_pause(&row.id));
+    };
+    let (paused, _) = tokio::join!(owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &Sink(|_| {})), pause);
+    assert!(paused.is_err_and(|e| e.to_string().contains(crate::media::UPLOAD_PAUSED)));
+    assert_eq!(fake.cancelled.load(Ordering::SeqCst), 1);
+    assert_eq!(parts(), 0, "nothing of it is left");
+    gate.add_permits(100);
+    owner.svc.media_retry(&row.id).await.unwrap_or_else(|e| panic!("resume: {e}"));
+    let (id, _) = owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 4, "written from the start");
+    w.pump(&all).await;
+    let page = history(&reader, &cid, 10, None).await;
+    let again = page.items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post"));
+    assert!(again.media_json.as_deref().is_some_and(|j| j.contains("clip.mp4")));
+}
+
+/// A transcode of a post's video the system interrupted is written again
+/// from the start, as often as it is interrupted while the upload runs,
+/// and the file written anew goes, not the source.
+#[tokio::test]
+async fn a_video_of_a_post_whose_transcode_was_interrupted_is_written_again() {
+    use crate::media::{NewFile, Sink};
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    let info = messenger_media::video::VideoInfo {
+        container: messenger_media::video::Container::Mov,
+        video: messenger_media::video::VideoCodec::Hevc,
+        width: 3840,
+        height: 2160,
+        video_bps: 40_000_000,
+        duration_ms: 60_000,
+        ..Default::default()
+    };
+    let fake = std::sync::Arc::new(FakeVideo { info, out_len: 2_000, interrupts: 2.into(), ..FakeVideo::default() });
+    owner.svc.set_video_transcoder(Some(fake.clone()));
+    let clip = dir.path().join("long.mov");
+    std::fs::write(&clip, vec![1u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
+
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, NewFile::at(&clip)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    let (id, _) = owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    let parts = std::fs::read_dir(&outgoing).into_iter().flatten().flatten().filter(|e| e.path().to_string_lossy().ends_with(".part")).count();
+    assert_eq!(parts, 0);
+    w.pump(&all).await;
+    let page = history(&reader, &cid, 10, None).await;
+    let post = page.items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post"));
+    let d = messenger_media::MediaDescriptor::from_envelope(&Envelope::parse(post.media_json.as_deref().unwrap_or_default()).unwrap_or_else(|e| panic!("{e}")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((d.name.as_str(), d.size), ("long.mp4", 2_000));
+    assert!(!post.media_json.as_deref().unwrap_or_default().contains("uncompressed"));
 }
 
 /// A voice message and a video circle recorded in the app go as a chat's
@@ -2851,7 +3051,7 @@ async fn a_video_of_a_post_and_of_a_comment_carries_its_frame_also_sent_again() 
     let rgba: Vec<u8> = (0..320 * 180u32).flat_map(|i| [(i % 251) as u8, 90, 160, 255]).collect();
     let png = messenger_avatar::png_of_rgba(320, 180, &rgba).unwrap_or_else(|e| panic!("png: {e:?}"));
     let frame = messenger_avatar::photo_jpeg(&messenger_avatar::decode(&png).unwrap_or_else(|e| panic!("{e:?}")), 320, 80);
-    let poster = || Some(crate::media::Poster { jpeg: B64.encode(&frame), width: 960, height: 2142 });
+    let poster = || Some(crate::media::Poster { jpeg: B64.encode(&frame), width: 960, height: 2142, duration_ms: None });
     let send = |caption: Option<&'static str>, post: Option<String>| {
         let (svc, keys, cid, copy, outgoing, poster) = (owner.svc.clone(), owner.keys.clone(), cid.clone(), copy.clone(), outgoing.clone(), poster());
         async move {

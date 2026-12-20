@@ -111,12 +111,28 @@ pub const MAX_POSTER_B64: usize = 1024 * 1024;
 pub const PHOTO_SLOTS: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 1 } else { 2 };
 
 /// A frame of a video the UI took from the picked file, shown before the
-/// file is fetched: a JPEG (base64) and the size of the video.
+/// file is fetched: a JPEG (base64) and the size of the video, and its
+/// length when the UI knows it (`<video>` read it). What the platform
+/// reads of the file, or the transcoder writes, takes the place of the
+/// length.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Poster {
     pub jpeg: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+/// The longest video a length handed over by the UI may say: a day, as a
+/// recording's (anything longer is no length).
+pub const MAX_DURATION_MS: u64 = 24 * 3600 * 1000;
+
+impl Poster {
+    /// The length the UI said, when it is one.
+    pub fn duration(&self) -> Option<u64> {
+        self.duration_ms.filter(|d| (1..=MAX_DURATION_MS).contains(d))
+    }
 }
 
 /// A preview of a picture (any the avatar crate reads), written anew as a

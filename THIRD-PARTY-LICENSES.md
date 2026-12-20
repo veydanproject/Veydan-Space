@@ -9,9 +9,9 @@ Veydan Space, together with its license. It is provided to satisfy the
 attribution requirements of the MIT, Apache-2.0, BSD, ISC, MPL-2.0 and other
 licenses under which these components are distributed.
 
-- **Rust / Cargo crates:** 916
+- **Rust / Cargo crates:** 918
 - **JavaScript / npm packages:** 157
-- **Total third-party components:** 1073
+- **Total third-party components:** 1075
 
 > Entries marked with an asterisk (`*`) are platform-specific dependencies
 > (Windows / macOS / Android / WASM targets) that are **not** compiled into the
@@ -39,7 +39,7 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 | License | Count |
 |---|---:|
 | MIT OR Apache-2.0 | 319 |
-| MIT | 164 |
+| MIT | 166 |
 | MIT OR Apache-2.0 (platform dep) | 117 |
 | Apache-2.0 OR MIT | 111 |
 | MIT (platform dep) | 31 |
@@ -105,7 +105,7 @@ their file-level copyleft imposes no obligations on Veydan Space's own code.
 
 ---
 
-## Full acknowledgements — Rust crates (916)
+## Full acknowledgements — Rust crates (918)
 
 Thank you to the authors of the following Cargo crates:
 
@@ -184,6 +184,7 @@ Thank you to the authors of the following Cargo crates:
 | brotli | 8.0.4 | BSD-3-Clause AND MIT |
 | brotli-decompressor | 5.0.3 | BSD-3-Clause OR MIT |
 | bs58 | 0.5.1 | MIT OR Apache-2.0 |
+| btreecap | 0.1.0 | MIT |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.0 | Zlib OR Apache-2.0 OR MIT |
 | byteorder | 1.5.0 | Unlicense OR MIT |
@@ -553,6 +554,7 @@ Thank you to the authors of the following Cargo crates:
 | nostr | 0.45.10 | MIT |
 | nostr-database | 0.45.2 | MIT |
 | nostr-gossip | 0.45.1 | MIT |
+| nostr-memory | 0.45.2 | MIT |
 | nostr-sdk | 0.45.7 | MIT |
 | notify | 8.2.0 | CC0-1.0 |
 | notify-types | 2.1.0 | MIT OR Apache-2.0 |

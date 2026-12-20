@@ -58,7 +58,15 @@ retry_at_ms: number | null,
 /**
  * Automatic retries made in this run.
  */
-attempt: number, file_name: string, mime: string, };
+attempt: number, file_name: string, mime: string, 
+/**
+ * How far the preparing stage is, in parts of a thousand: a video
+ * written anew at its level. `None` when it is not known (a photo,
+ * and a video before the platform first tells it); never goes back
+ * within one preparing.
+ * Optional in TypeScript: the page builds events of its own.
+ */
+prepared?: number | null, };
 
 /** A transfer as `messenger_media_transfers` and `messenger_media_transfer` read it. */
 export type TransferView = { id: string, direction: "up" | "down", message_id: string | null, chat_id: string | null, file_name: string, mime: string, size: number, status: "queued" | "running" | "waiting_retry" | "paused" | "done" | "failed" | "cancelled" | "gone", done_bytes: number, 

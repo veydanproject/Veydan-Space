@@ -8,14 +8,16 @@
   square of itself, any other file with its icon and name, each with a
   way to take it out; the words typed go as their caption. At the end of
   the row, while a photo waits, the level its photos go at («SD · HD ·
-  Full», SD at every new sending), as a chat's tray has it. Below it, what
-  it tells of them (a photo that goes as a file).
+  Full», SD at every new sending), as a chat's tray has it; a video says
+  what it becomes at that level. Below it, what it tells of them (a photo
+  that goes as a file).
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import { PhotoQualityPicker } from '$lib/messenger/seams/shared';
   import PickedNotes from './PickedNotes.svelte';
+  import PickedVideoSize from './PickedVideoSize.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
 
   let { picked }: { picked: Picked } = $props();
@@ -28,12 +30,13 @@
     <div class="pick" class:picture={!!preview} title={p.name}>
       {#if preview}<img src={preview} alt={p.name} draggable="false" onerror={() => picked.failed(p.path)} />
       {:else}<Icon name={pickedIcon(p.name)} size={20} /><span class="pick-name">{p.name}</span>{/if}
+      <PickedVideoSize {picked} file={p} />
       <button class="unpick" tabindex="-1" onpointerdown={(e) => e.preventDefault()} onmousedown={(e) => e.preventDefault()} onclick={() => picked.remove(p.key)}
         aria-label={$t('msg_attach_remove')} title={$t('msg_attach_remove')}><Icon name="x" size={12} /></button>
     </div>
   {/each}
 </div>
-{#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => (picked.quality = q)} keepFocus />{/if}
+{#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => (picked.quality = q)} keepFocus videos={picked.videos} />{/if}
 </div>
 <PickedNotes {picked} />
 
@@ -49,6 +52,9 @@
   .pick.picture { padding: 0; }
   .pick img { display: block; width: 100%; height: 100%; object-fit: cover; user-select: none; }
   .pick-name { max-width: 100%; font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A video with no picture and its size: the icon over the badge; the name stays in the title. */
+  .pick:not(.picture):has(:global(.vsize)) { justify-content: flex-start; padding-top: 8px; }
+  .pick:not(.picture):has(:global(.vsize)) .pick-name { display: none; }
   .unpick {
     position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border: none; border-radius: 50%; padding: 0; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); color: #fff;

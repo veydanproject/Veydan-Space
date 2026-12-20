@@ -13,6 +13,7 @@
   import { cameraAllowed, openPreview } from '../media/capture';
   import { editPicture, editable } from '../media/edit';
   import PhotoQualityPicker from '../media/PhotoQualityPicker.svelte';
+  import { videoPlans } from '../media/videoPlans.svelte';
   import { DEFAULT_PHOTO_QUALITY, type PhotoQuality } from '../media/photoQuality';
   import { CAMERA_DENIED, type Album, type MediaAccess, type MediaItem } from './MediaLibrary';
   import { CAPTURE_ID, CameraPreview, GalleryModel, ThumbQueue, Viewer, durationLabel, reread, rowWindow } from './gallery.svelte';
@@ -169,8 +170,10 @@
 
   /** The level the chosen photos go at: SD at every opening of the panel; the composer keeps it for this sending. */
   let quality = $state<PhotoQuality>(DEFAULT_PHOTO_QUALITY);
-  /** The level applies to a picture: shown while one is chosen. */
-  const pictures = $derived(model.chosen.some((c) => c.kind === 'image'));
+  /** The level applies to a picture, and to a video where this device compresses videos: shown while one is chosen. */
+  const pictures = $derived(model.chosen.some((c) => c.kind === 'image' || (c.kind === 'video' && videoPlans.transcoder)));
+  /** A video the level governs is chosen: the choice is named for photos and videos. */
+  const governedVideos = $derived(model.chosen.some((c) => c.kind === 'video') && videoPlans.transcoder);
 
   function add() {
     if (model.chosen.length) done({ type: 'files', paths: model.paths(), quality });
@@ -280,7 +283,7 @@
 
 {#snippet addBar()}
   <div class="add-bar">
-    {#if pictures}<PhotoQualityPicker value={quality} onpick={(q) => (quality = q)} />{/if}
+    {#if pictures}<PhotoQualityPicker value={quality} onpick={(q) => (quality = q)} videos={governedVideos} />{/if}
     <button type="button" class="m-btn-grad add" onclick={add}>{$t('msg_attach_add', { n: String(model.chosen.length) })}</button>
   </div>
 {/snippet}

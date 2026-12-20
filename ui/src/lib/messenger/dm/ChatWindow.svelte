@@ -25,6 +25,8 @@
   import PhotoQualityPicker from '../media/PhotoQualityPicker.svelte';
   import { levelOf, qualityApplies } from '../media/photoQuality';
   import { QualityChoice } from '../media/qualityChoice.svelte';
+  import { planLabel } from '../media/videoPlan';
+  import { videoPlans } from '../media/videoPlans.svelte';
   import MediaViewer from '../media/MediaViewer.svelte';
   import { viewer, type ViewerItem } from '../media/viewer.svelte';
   import { editable, editPicture, messageSource, replaceByKey } from '../media/edit';
@@ -1100,8 +1102,21 @@
   const attached = $derived(picked.length === 0 ? null : picked.some((p) => !p.file) ? 'loading' : 'ready');
   /** The level the photos of this sending go at (the owner's per-send choice, 2026-12-19): SD at every new sending. */
   const quality = new QualityChoice();
-  /** The choice is shown while a photo it applies to is picked (one «Файл» gave goes as it is). */
-  const pictures = $derived(picked.some((p) => !p.asFile && p.file?.kind === 'image' && qualityApplies(p.file.name)));
+  /**
+   * The choice is shown while a photo it applies to is picked, or a video where this device compresses
+   * videos (one «Файл» gave goes as it is). Videos alone where they go as they are: no choice.
+   */
+  const pictures = $derived(picked.some((p) => !p.asFile && ((p.file?.kind === 'image' && qualityApplies(p.file.name)) || (p.file?.kind === 'video' && videoPlans.transcoder))));
+  /** A video the choice governs is picked: the choice is named for photos and videos. */
+  const governedVideos = $derived(picked.some((p) => !p.asFile && p.file?.kind === 'video') && videoPlans.transcoder);
+
+  /** What a picked video becomes at the level it goes at: its size, what it comes out as, or that it goes as it is here. */
+  function videoLine(p: { file: MessengerPicked | null; asFile?: boolean }) {
+    if (p.file?.kind !== 'video') return null;
+    const level = levelOf(p, quality.value);
+    const label = planLabel(videoPlans.of(p.file.path, level, p.file.size), level, p.file.size, (n) => bytes(n, localeTag($locale)));
+    return { ...label, note: label.uncompressed ? $t('msg_video_not_compressed') : '' };
+  }
 
   /** The name of a picked path, for a note before the file is read: `content://…/IMG_1.jpg` too. */
   function pathName(path: string): string {
@@ -1520,19 +1535,24 @@
   <div class="tray-row">
   <div class="tray">
     {#each picked as p (p.key)}
-      <div class="pick" class:picture={!!p.file?.preview} title={p.file ? `${p.file.name} · ${bytes(p.file.size, localeTag($locale))}` : undefined}>
+      {@const vid = videoLine(p)}
+      <div class="pick" class:picture={!!p.file?.preview}
+        title={p.file ? [p.file.name, vid?.line || bytes(p.file.size, localeTag($locale)), vid?.note ? $t('msg_video_not_compressed_hint') : ''].filter(Boolean).join(' · ') : undefined}>
         {#if p.file?.preview && !p.file.note && editable(p.file.name, p.file.mime)}
           <button class="pick-edit" onclick={() => editPicked(p.key)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><img src={p.file.preview} alt={p.file.name} /></button>
         {:else if p.file?.preview}<img src={p.file.preview} alt={p.file.name} />
         {:else if p.file}<Icon name={p.file.kind === "video" ? "video" : p.file.kind === "image" ? "image" : "file"} size={20} /><span class="pick-name">{p.file.name}</span>
         {:else}<Icon name="loader" size={18} />{/if}
-        {#if p.file}<span class="pick-size">{bytes(p.file.size, localeTag($locale))}</span>{/if}
+        {#if vid}
+          <!-- A video: its size and what it becomes at the level chosen, or that it goes as it is here; one line more, in the same badge. -->
+          <span class="pick-size video"><span>{vid.size}</span>{#if vid.to}<span>{vid.to}</span>{:else if vid.note}<span class="pick-note">{vid.note}</span>{:else if vid.pending}<span aria-hidden="true">&nbsp;</span>{/if}</span>
+        {:else if p.file}<span class="pick-size">{bytes(p.file.size, localeTag($locale))}</span>{/if}
         <button class="unpick" tabindex="-1" onpointerdown={(e) => e.preventDefault()} onmousedown={(e) => e.preventDefault()} onclick={() => unpick(p.key)}
           aria-label={$t("msg_attach_remove")} title={$t("msg_attach_remove")}><Icon name="x" size={12} /></button>
       </div>
     {/each}
   </div>
-  {#if pictures}<PhotoQualityPicker value={quality.value} onpick={(q) => (quality.value = q)} keepFocus />{/if}
+  {#if pictures}<PhotoQualityPicker value={quality.value} onpick={(q) => (quality.value = q)} keepFocus videos={governedVideos} />{/if}
   </div>
 {/snippet}
 
@@ -1834,6 +1854,13 @@
     background: rgba(0, 0, 0, 0.55); color: #fff; pointer-events: none;
   }
   .pick:not(.picture) .pick-name { margin-bottom: 12px; }
+  /* A video's badge: the size and what it becomes on one line each, the quiet word a step back. */
+  .pick-size.video { display: flex; flex-direction: column; border-radius: var(--radius-xs); }
+  .pick-size.video > span { overflow: hidden; text-overflow: ellipsis; }
+  .pick-note { opacity: 0.8; }
+  /* A video with no frame: its icon over the two lines; the name stays in the title. */
+  .pick:not(.picture):has(.pick-size.video) { justify-content: flex-start; padding-top: 10px; }
+  .pick:not(.picture):has(.pick-size.video) .pick-name { display: none; }
   .error-line { white-space: pre-line; }
   .unpick {
     position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%; cursor: pointer;

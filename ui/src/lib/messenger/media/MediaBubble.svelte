@@ -13,7 +13,7 @@
   import { saveAs as saveToPlace } from '$lib/core/ui/saveAs';
   import { mediaTitle } from '../push/wording';
   import Icon from '$lib/core/Icon.svelte';
-  import { isTauriHost, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
+  import { NOT_PREPARED, isTauriHost, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
   import { bytes, fileIcon, saveFilters } from '../shared/format';
   import { mediaErrorText } from './errors';
   import { bubblePhase } from './phase';
@@ -95,9 +95,11 @@
       transfer_id: media.transfer_id ?? '', message_id: m.id, chat_id: m.chat_id, direction: 'up', status,
       done_bytes: 0, total_bytes: media.size, failure_reason: m.failure_reason, local_path: media.local_path ?? null,
       stage: 'queued', chunks_done: 0, chunks_total: 0, chunk_size: 0, rate_bps: 0, eta_secs: null, retry_at_ms: null,
-      attempt: 0, file_name: media.name, mime: media.mime,
+      attempt: 0, file_name: media.name, mime: media.mime, ...NOT_PREPARED,
     };
   });
+  /** A video of mine that could not be compressed goes as it is: said quietly beside its size while it goes. */
+  const note = $derived(uploading && media?.uncompressed ? $t('msg_video_not_compressed') : '');
   const failed = $derived(shown?.status === 'failed');
 
   // A failure told by a call is old news once the transfer goes on (an
@@ -297,7 +299,7 @@
 
 {#snippet status(look: 'compact' | 'line', overlay = false)}
   {#if media}
-    <TransferStatus p={shown} {look} {overlay} title={media.name} name={mediaTitle(media.kind, media.name, $t)} size={media.size} chunks={media.chunks} messageId={m.id} {busy}
+    <TransferStatus p={shown} {look} {overlay} title={media.name} name={mediaTitle(media.kind, media.name, $t)} size={media.size} chunks={media.chunks} messageId={m.id} {busy} {note}
       ondownload={() => download(true)} />
   {/if}
 {/snippet}

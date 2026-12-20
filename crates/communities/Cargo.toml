@@ -62,3 +62,6 @@ tauri-plugin-veydan-media = { path = "../tauri-plugin-veydan-media" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # The post-quantum secret of an account in the test of the wake (src/wake.rs).
 veydan-pq = { path = "../pq" }
+# The relay of the tests of the notes through the messenger's real pool
+# (src/notes_sync_tests.rs), as crates/messenger/transport has it.
+nostr-sdk = { version = "0.45", default-features = false, features = ["ring", "rustls-tls-webpki-roots", "local-relay"] }

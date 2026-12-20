@@ -5,8 +5,9 @@
 // The level a photo is sent at, chosen for one sending (the owner,
 // 2026-12-19): SD by default, made smaller (1280 on its longer side), HD
 // sharper and larger (2560), Full the file as it is. The same names as
-// the messenger's (`messenger_media::prepare::PhotoQuality`); a video, a
-// GIF and any other file go as they are whatever is chosen.
+// the messenger's (`messenger_media::prepare::PhotoQuality`). A video takes
+// the same level where this device compresses videos (videoPlan.ts); a GIF
+// and any other file go as they are whatever is chosen.
 
 /** `sd` (the default) | `hd` | `full`. */
 export type PhotoQuality = 'sd' | 'hd' | 'full';

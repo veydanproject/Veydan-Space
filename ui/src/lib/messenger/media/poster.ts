@@ -16,6 +16,14 @@ export function frameTime(duration: number): number {
   return Math.min(1, Math.max(0.1, (Number.isFinite(duration) ? duration : 0) / 10));
 }
 
+/**
+ * How long a video plays, whole milliseconds, as its `<video>` tells it in
+ * seconds; `undefined` when it does not (a stream, a file it cannot read).
+ */
+export function durationMs(seconds: number): number | undefined {
+  return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : undefined;
+}
+
 /** A frame as a picture the composer can show. */
 export function posterUrl(p: MessengerPoster): string {
   return `data:image/jpeg;base64,${p.jpeg}`;
@@ -23,8 +31,8 @@ export function posterUrl(p: MessengerPoster): string {
 
 /**
  * A frame of the video the webview reads at `url` (the app's server on the
- * loopback, as `messenger_media_import` gave it); `null` when it cannot
- * read or draw it in time.
+ * loopback, as `messenger_media_import` gave it), with how long the video
+ * plays when the webview tells it; `null` when it cannot read or draw it in time.
  */
 export function videoPoster(url: string, timeoutMs = 5000): Promise<MessengerPoster | null> {
   return new Promise((resolve) => {
@@ -58,7 +66,8 @@ export function videoPoster(url: string, timeoutMs = 5000): Promise<MessengerPos
         canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
         const url = canvas.toDataURL('image/jpeg', 0.8);
         const jpeg = url.startsWith('data:image/jpeg') ? url.slice(url.indexOf(',') + 1) : '';
-        finish(jpeg ? { jpeg, width: w, height: h } : null);
+        const ms = durationMs(video.duration);
+        finish(jpeg ? { jpeg, width: w, height: h, ...(ms ? { duration_ms: ms } : {}) } : null);
       } catch {
         finish(null);
       }

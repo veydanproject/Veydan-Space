@@ -310,6 +310,12 @@ pub struct ChannelService {
     pub(crate) retry_delays: Arc<Vec<std::time::Duration>>,
     /// Photos made smaller at once (messenger-media `PHOTO_SLOTS`).
     pub(crate) photo_slots: Arc<tokio::sync::Semaphore>,
+    /// Videos written anew at once: the slots of the process, shared with
+    /// the chats (messenger-media `video::shared_slots`).
+    pub(crate) video_slots: Arc<tokio::sync::Semaphore>,
+    /// The platform's codecs that write a video anew at its level, as the
+    /// host gives them (`set_video_transcoder`); none: a video goes as it is.
+    pub(crate) transcoder: Arc<std::sync::RwLock<Option<Arc<dyn messenger_media::video::VideoTranscoder>>>>,
     /// Channels an epoch was asked for now (`rotate_now`): taken by the
     /// next turn of their keeper, never waiting for its lock.
     rotate_asked: Arc<std::sync::Mutex<HashMap<String, Vec<Option<String>>>>>,
@@ -476,6 +482,8 @@ impl ChannelService {
             chunk_slots: Arc::new(tokio::sync::Semaphore::new(messenger_media::control::CHUNK_SLOTS)),
             retry_delays: Arc::new(messenger_media::service::RETRY_DELAYS.to_vec()),
             photo_slots: Arc::new(tokio::sync::Semaphore::new(messenger_media::prepare::PHOTO_SLOTS)),
+            video_slots: messenger_media::video::shared_slots(),
+            transcoder: Arc::default(),
             rotate_asked: Arc::default(),
             settle: Arc::default(),
             bundles_checked: Arc::default(),

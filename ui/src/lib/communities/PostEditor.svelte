@@ -27,6 +27,7 @@
   import { AttachButton, PhotoQualityPicker, onKeyboard, onPhone, myKey, type MdBlock } from '$lib/messenger/seams/shared';
   import FeedPost from './FeedPost.svelte';
   import PickedNotes from './PickedNotes.svelte';
+  import PickedVideoSize from './PickedVideoSize.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
   import { channelsApi, mediaOf, type ChannelDetail, type FeedItemView, type TextFormat } from './api';
   import { channelError } from './errors';
@@ -305,6 +306,7 @@
         <div class="thumb" class:picture={!!pic} title={f.name}>
           {#if pic}<img src={pic} alt={f.name} draggable="false" onerror={() => picked?.failed(f.path)} />
           {:else}<Icon name={pickedIcon(f.name)} size={20} /><span class="t-name">{f.name}</span>{/if}
+          <PickedVideoSize {picked} file={f} />
           <button class="unpick" onclick={() => picked?.remove(f.key)} aria-label={$t('chan_editor_remove')} title={$t('chan_editor_remove')}><Icon name="x" size={12} /></button>
         </div>
       {/each}
@@ -315,7 +317,7 @@
         </div>
       {/if}
     </div>
-    {#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => picked && (picked.quality = q)} keepFocus />{/if}
+    {#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => picked && (picked.quality = q)} keepFocus videos={picked.videos} />{/if}
     </div>
     <PickedNotes {picked} />
     {#if files.length}<p class="hint">{$t('chan_editor_media_hint')}</p>{/if}
@@ -487,6 +489,9 @@
   .thumb.picture, .thumb.locked:has(img) { padding: 0; }
   .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; user-select: none; }
   .t-name { max-width: 100%; font-size: var(--fs-xs); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A video with no picture and its size: the icon over the badge; the name stays in the title. */
+  .thumb:not(.picture):has(:global(.vsize)) { justify-content: flex-start; padding-top: 12px; }
+  .thumb:not(.picture):has(:global(.vsize)) .t-name { display: none; }
   .unpick, .lock {
     position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border: none; border-radius: 50%; padding: 0;
     display: inline-flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); color: #fff;

@@ -39,8 +39,13 @@ export { default as MediaViewer } from '../media/MediaViewer.svelte';
 export { default as TransferStatus } from '../media/TransferStatus.svelte';
 export { default as PhotoQualityPicker } from '../media/PhotoQualityPicker.svelte';
 export { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, type PhotoQuality } from '../media/photoQuality';
+/** What a picked video becomes at a level, as a chat's strip of picked files tells it; whether this device compresses videos. */
+export { planAsker, planLabel, type AskPlan, type PlanLabel, type VideoPlan } from '../media/videoPlan';
+export { VideoPlans, videoPlans } from '../media/videoPlans.svelte';
 export type { TransferAction } from '../media/transferLabel';
 export type { MessengerTransferProgress as TransferProgress } from '../api';
+/** `prepared` of a progress a module makes by hand: nothing of the preparing stage is known. */
+export { NOT_PREPARED } from '../api';
 /** A frame of a video the composer sends, as a chat's composer takes it. */
 export { videoPoster } from '../media/poster';
 /** Sound and video play from `blob:`, never from `data:` (the page's `media-src`). */

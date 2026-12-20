@@ -208,6 +208,6 @@ describe('the level of the photos of a channel\'s tray', () => {
 
   it('reaches the command as `options.quality`, and the tray shows the control', () => {
     expect(apiSource).toMatch(/options: \{ quality: opts\.quality \?\? 'sd', as_file:/);
-    expect(traySource).toMatch(/\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => \(picked\.quality = q\)\} keepFocus \/>\{\/if\}/);
+    expect(traySource).toMatch(/\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => \(picked\.quality = q\)\} keepFocus videos=\{picked\.videos\} \/>\{\/if\}/);
   });
 });

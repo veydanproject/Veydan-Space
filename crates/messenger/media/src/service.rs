@@ -250,6 +250,7 @@ pub fn progress_of(v: &TransferView) -> Progress {
         attempt: 0,
         file_name: v.file_name.clone(),
         mime: v.mime.clone(),
+        prepared: None,
     }
 }
 
@@ -1209,6 +1210,25 @@ impl MediaService {
             sink.progress(p);
         }
         Ok(())
+    }
+
+    /// How far the preparing stage `emit_stage` told is (`Progress::prepared`,
+    /// parts of a thousand): the event of that stage again with it, and
+    /// views read meanwhile say it too. Nothing once that stage is over or
+    /// was never told; never a smaller number than told already. From any
+    /// thread: nothing is read from the database.
+    pub fn tell_prepared(&self, id: &str, prepared: u16, sink: &dyn ProgressSink) {
+        let p = {
+            let mut views = self.live_views.lock().unwrap();
+            let Some(p) = views.get_mut(id).filter(|p| p.stage == TransferStage::Preparing) else { return };
+            let prepared = prepared.min(1000);
+            if p.prepared.is_some_and(|told| told >= prepared) {
+                return;
+            }
+            p.prepared = Some(prepared);
+            p.clone()
+        };
+        sink.progress(p);
     }
 
     /// The stage `emit_stage` told is over: views say what the row says,
@@ -2983,14 +3003,23 @@ mod tests {
     }
 
     /// The chunks of a download go over the kept connections of the real
-    /// fetcher: as many as go at once, not one each (a TCP and TLS
+    /// fetcher: about as many as go at once, not one each (a TCP and TLS
     /// handshake and a start from nothing every chunk, which a phone's long
     /// round trips paid most).
+    ///
+    /// Not exactly as many: the client opens a connection for a request
+    /// that finds none free, also while another is still being opened, and
+    /// keeps both. A chunk that ends before its neighbour's connection is
+    /// up hands its own over, and its next chunk opens one more: seen as a
+    /// fifth connection once in about a thousand runs on a loaded machine.
+    /// So the bound is twice the chunks that go at once, for six times as
+    /// many chunks.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_chunks_of_a_download_share_kept_connections() {
+        const CHUNKS: usize = 6 * WORKERS;
         let mut r = rig().await;
         r.svc.chunk_size = Some(CHUNK as u64);
-        let path = file(&r, "many.bin", 12 * CHUNK).await;
+        let path = file(&r, "many.bin", CHUNKS * CHUNK).await;
         let t = r.svc.queue_upload(&path, "chat", "ph").await.unwrap();
         let d = r.svc.run_upload(&t.id, &r.keys, None, &Sink::default()).await.unwrap().unwrap();
         let (base, connections) = serve_blobs(r.backend.clone()).await;
@@ -3001,9 +3030,9 @@ mod tests {
         let fetcher = HttpFetcher::inside();
         let out = crate::download::fetch_and_join(&fetcher, &d, &[base], &cache, &tmp, &ctx, &|_, _| {}).await.unwrap();
         let crate::download::DownloadOutcome::Done(out) = out else { panic!("{out:?}") };
-        assert_eq!(tokio::fs::read(out).await.unwrap(), content(12 * CHUNK));
+        assert_eq!(tokio::fs::read(out).await.unwrap(), content(CHUNKS * CHUNK));
         let opened = connections.load(Ordering::SeqCst);
-        assert!((1..=WORKERS).contains(&opened), "{opened} connections for 12 chunks, {WORKERS} at once");
+        assert!((1..=2 * WORKERS).contains(&opened), "{opened} connections for {CHUNKS} chunks, {WORKERS} at once");
     }
 
     #[tokio::test]

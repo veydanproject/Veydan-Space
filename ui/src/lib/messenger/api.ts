@@ -551,6 +551,8 @@ export interface MessengerMedia {
   dim?: [number, number];
   /** The file's storage period ended on the server: it is gone for ever (the runtime sets it, a later download clears it). */
   gone?: boolean;
+  /** A video of mine that could not be compressed and goes as it is (this device only, while it is sent). */
+  uncompressed?: boolean;
 }
 
 export function mediaOf(m: MessengerMessage): MessengerMedia | null {
@@ -569,6 +571,7 @@ export function mediaOf(m: MessengerMessage): MessengerMedia | null {
     thumb: typeof f.thumb === "string" && f.thumb ? f.thumb : undefined,
     dim: dimOf(f.dim),
     gone: f.gone === true ? true : undefined,
+    uncompressed: f.uncompressed === true ? true : undefined,
   };
 }
 
@@ -613,9 +616,16 @@ export function transferProgress(v: MessengerTransfer): MessengerTransferProgres
     done_bytes: v.done_bytes, total_bytes: v.size, failure_reason: v.failure_reason, local_path: v.local_path,
     stage: v.stage ?? (v.direction === 'up' ? 'uploading' : 'downloading'), chunks_done: v.chunks_done ?? 0,
     chunks_total: v.chunks_total ?? 0, chunk_size: v.chunk_size ?? 0, rate_bps: v.rate_bps ?? 0, eta_secs: v.eta_secs ?? null,
-    retry_at_ms: v.retry_at_ms ?? null, attempt: v.attempts, file_name: v.file_name, mime: v.mime,
+    retry_at_ms: v.retry_at_ms ?? null, attempt: v.attempts, file_name: v.file_name, mime: v.mime, ...NOT_PREPARED,
   };
 }
+
+/**
+ * `prepared` of a progress made here, not told by the runtime: nothing of
+ * the preparing stage is known. Spread, so a progress written by hand has
+ * the field whether the generated type names it yet or not.
+ */
+export const NOT_PREPARED: { prepared: null } = { prepared: null };
 
 export interface MessengerMediaServer {
   id: string;
@@ -671,6 +681,8 @@ export interface MessengerPoster {
   jpeg: string;
   width: number;
   height: number;
+  /** How long the video plays, whole milliseconds, when the webview could tell. */
+  duration_ms?: number;
 }
 
 /** A voice message or a video circle as the recorder produced it. */
@@ -3299,6 +3311,11 @@ export const messengerApi = {
     /** `captionFmt`: `md` when the caption is written in Markdown. */
     sendFile: (to: string, path: string, caption?: string, batch?: MessengerBatch, quality: PhotoQuality = 'sd', poster: MessengerPoster | null = null, captionFmt: TextFormat | null = null) =>
       invoke<MessengerMessage>('messenger_dm_send_file', { to, path, caption: caption?.trim() || null, captionFmt: caption?.trim() ? captionFmt : null, batch: batch?.id ?? null, pos: batch?.pos ?? null, quality, poster }),
+    /**
+     * What a picked video becomes at a level (`media/videoPlan.ts`): whether this device compresses videos,
+     * whether this one goes as it is, about how large it comes out. Read through `videoPlans`, never thrown at a page.
+     */
+    videoPlan: (path: string, quality: PhotoQuality) => invoke<unknown>('messenger_video_plan', { path, quality }),
     /** Starts the fetch and answers at once; the transfer is followed by its events (`MessengerDownloadStart`). */
     download: (messageId: string, manual: boolean) => invoke<MessengerDownloadStart>('messenger_media_download', { messageId, manual }),
     /** The file is on a server only its sender named (neither the project's nor mine): fetched only by hand. */

@@ -43,6 +43,8 @@ let package = Package(
       // (the products name them in bundle.iOS.frameworks too).
       linkerSettings: [
         .linkedFramework("AVFoundation"),
+        .linkedFramework("AudioToolbox"),
+        .linkedFramework("CoreMedia"),
         .linkedFramework("CryptoKit"),
         .linkedFramework("ImageIO"),
         .linkedFramework("Photos"),

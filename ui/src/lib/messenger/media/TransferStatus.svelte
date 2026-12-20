@@ -8,19 +8,21 @@
   a circle, a voice message), `line`, a file in a message: the mark is its
   main action with the ring round it, one line of words, and `full`, two
   lines of words, the buttons and a thin bar (the list of transfers). `p` is `null` while the
-  file is elsewhere and nothing fetches it.
+  file is elsewhere and nothing fetches it. While a video is compressed the ring and the bar
+  follow the compression («Сжатие 37 %»), then the upload. `note`: a quiet word beside the size
+  («без сжатия»: a video that could not be compressed goes as it is).
 -->
 <script lang="ts">
   import { t, locale, localeTag } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import { messengerApi, type MessengerTransferProgress } from '../api';
   import { confirmStore } from '../shared/confirm.svelte';
-  import { bytes, percent } from '../shared/format';
+  import { bytes } from '../shared/format';
   import { mediaErrorText } from './errors';
   import { transferStore } from './transferStore.svelte';
   import FileLine from './FileLine.svelte';
   import {
-    oneLine, remoteLines, shortLine, transferActions, transferLines, type TransferAction, type TransferKey, type Translate, type Words,
+    oneLine, progressPercent, remoteLines, shortLine, transferActions, transferLines, type TransferAction, type TransferKey, type Translate, type Words,
   } from './transferLabel';
 
   interface Props {
@@ -46,8 +48,10 @@
      * (the channels of communities, through the seams); without it the messenger's runtime is asked.
      */
     act?: (a: TransferAction) => Promise<unknown>;
+    /** A quiet word beside the size while it goes («без сжатия»). */
+    note?: string;
   }
-  let { p, look, overlay = false, title, name, size, chunks, messageId = null, ondownload, busy = false, onask, act }: Props = $props();
+  let { p, look, overlay = false, title, name, size, chunks, messageId = null, ondownload, busy = false, onask, act, note = '' }: Props = $props();
 
   /** An upload with more than this sent asks before it is cancelled: its message goes too. */
   const ASK_ABOVE = 20 * 1024 * 1024;
@@ -79,7 +83,7 @@
 
   const words = $derived<Words>({ t: $t as unknown as Translate, locale: $locale, now });
   const lines = $derived(p ? transferLines(p, words) : remoteLines(size, chunks, words));
-  const pct = $derived(p ? percent(p.done_bytes, p.total_bytes) : 0);
+  const pct = $derived(progressPercent(p));
   const actions = $derived(transferActions(p));
   const main = $derived(actions[0] ?? null);
   /** `line`: the mark is the action that is not the cancel; the cancel has its own place. */
@@ -165,7 +169,7 @@
 
 {#if look === 'line'}
   <div class="line-wrap" class:failed>
-    <FileLine {name} {title} sub={oneLine(p, lines, words)} {failed} mark={lineMark} right={actions.includes('cancel') ? lineCancel : undefined} />
+    <FileLine {name} {title} sub={[oneLine(p, lines, words), note].filter(Boolean).join(' · ')} {failed} mark={lineMark} right={actions.includes('cancel') ? lineCancel : undefined} />
     {#if error}<span class="error-msg">{error}</span>{/if}
   </div>
 {:else if look === 'compact'}
@@ -188,14 +192,14 @@
         <Icon name="x" size={12} />
       </button>
     {/if}
-    {#if pill}<span class="pill">{pill}</span>{/if}
+    {#if pill}<span class="pill">{pill}{#if note}<span class="note">{` · ${note}`}</span>{/if}</span>{/if}
   </div>
 {:else}
   <div class="full" class:failed>
     <div class="row">
       <span class="lines" aria-live="polite">
         {#if lines.line1}<span class="l1">{lines.line1}</span>{/if}
-        {#if lines.line2}<span class="l2">{lines.line2}</span>{/if}
+        {#if lines.line2 || note}<span class="l2">{[lines.line2, note].filter(Boolean).join(' · ')}</span>{/if}
         {#if error}<span class="error-msg">{error}</span>{/if}
       </span>
       {#if actions.length}
@@ -264,6 +268,8 @@
   .overlay .mini { position: absolute; top: 6px; left: 6px; background: rgba(0, 0, 0, 0.5); color: #fff; }
   .pill { font-size: var(--fs-xs); color: var(--text-3); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .overlay .pill { color: #fff; background: rgba(0, 0, 0, 0.45); padding: 1px 6px; border-radius: var(--radius-pill); }
+  /* The quiet word beside the size: the pill's own colour, a step back. */
+  .pill .note { opacity: 0.8; }
 
   /* Full: words, buttons, a thin bar. The buttons go under the words when the place is narrow. */
   .full { display: flex; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }

@@ -20,6 +20,11 @@ const COMMANDS: &[&str] = &[
     "share_text",
     "save_picture",
     "frame",
+    // A video written anew at the level of a sending (both phones).
+    "video_probe",
+    "video_transcode",
+    "video_progress",
+    "video_cancel",
     // iOS only: an item of the grid written out as a file to import.
     "export",
 ];

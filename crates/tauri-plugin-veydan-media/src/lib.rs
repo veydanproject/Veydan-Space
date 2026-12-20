@@ -12,8 +12,10 @@
 //! reads rows, never whole files, and asks the user for nothing before a
 //! tap. It also hands a text to another app (the system's list of apps,
 //! SMS, a letter) for «Поделиться» (ROO-173), and puts a picture of the
-//! app (a QR code of «Сохранить», ROO-297) into the gallery. The app's
-//! Rust code calls it; nothing is open to the page.
+//! app (a QR code of «Сохранить», ROO-297) into the gallery, and writes a
+//! picked video anew at the level of a sending with the phone's own codecs
+//! (`video_*`: H.264 + AAC in MP4). The app's Rust code calls it; nothing
+//! is open to the page.
 //!
 //! On iOS the Swift side (`ios/`, stage Э5b) takes the same commands and
 //! answers the same JSON with PhotoKit, `UIImagePickerController`,
@@ -66,6 +68,17 @@ pub enum Error {
     /// read it, or the phone could not write it out.
     #[error("not_accessible")]
     NotAccessible,
+}
+
+impl Error {
+    /// The message of the phone's refusal, as its side wrote it
+    /// (`invoke.reject("cancelled")`): `None` for an error of the bridge itself.
+    pub fn rejection(&self) -> Option<&str> {
+        match self {
+            Error::Invoke(tauri::plugin::mobile::PluginInvokeError::InvokeRejected(e)) => e.message.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -164,6 +177,39 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
 }
+
+/// What a level asks of a video written anew (`video_transcode`): the
+/// shorter side, frames a second, bits a second of the picture and of the
+/// sound, at most.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTarget {
+    pub short_side: u32,
+    pub max_fps: u32,
+    pub video_bps: u32,
+    pub audio_bps: u32,
+}
+
+/// A video written anew: the picture as it is shown, and how long it is.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTranscoded {
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct PermilleAnswer {
+    #[serde(default)]
+    permille: u16,
+}
+
+/// The phone's refusal of a transcode the app cancelled (`video_cancel`).
+pub const VIDEO_CANCELLED: &str = "cancelled";
+/// The phone's refusal of a transcode the system stopped before its end
+/// (iOS: the time in the background was taken away).
+pub const VIDEO_INTERRUPTED: &str = "interrupted";
 
 /// Access to the gallery bridge.
 pub struct VeydanMedia<R: Runtime> {
@@ -297,6 +343,51 @@ impl<R: Runtime> VeydanMedia<R> {
     pub async fn frame(&self, src: &Path, side: u32) -> Result<VideoFrame> {
         let args = serde_json::json!({ "src": src.to_string_lossy(), "side": side });
         self.call("frame", args).await
+    }
+
+    /// What the video file at `src` is, read by the phone (Android:
+    /// MediaExtractor; iOS: AVFoundation): the JSON of the app's
+    /// `VideoInfo` (`container`, `video`, `width`, `height`, `rotation`,
+    /// `fps`, `videoBps`, `hdr`, `audio`, `durationMs`), as it came.
+    /// Refused when the phone does not read it.
+    pub async fn video_probe(&self, src: &Path) -> Result<serde_json::Value> {
+        self.call("videoProbe", serde_json::json!({ "src": src.to_string_lossy() })).await
+    }
+
+    /// The video at `src` written anew at `dst` with the phone's own codecs
+    /// (Android: Media3 Transformer; iOS: AVFoundation) as H.264 + AAC in
+    /// MP4 with its index first, as `target` asks. `id` names it for
+    /// [`VeydanMedia::video_cancel`] and [`VeydanMedia::video_progress`].
+    /// Refused with [`VIDEO_CANCELLED`] after a cancel, with
+    /// [`VIDEO_INTERRUPTED`] when the system stopped it (iOS), with a short
+    /// reason when the phone could not ([`Error::rejection`]); nothing is
+    /// left at `dst` then.
+    pub async fn video_transcode(&self, id: &str, src: &Path, dst: &Path, target: VideoTarget) -> Result<VideoTranscoded> {
+        let args = serde_json::json!({
+            "id": id,
+            "src": src.to_string_lossy(),
+            "dst": dst.to_string_lossy(),
+            "shortSide": target.short_side,
+            "maxFps": target.max_fps,
+            "videoBps": target.video_bps,
+            "audioBps": target.audio_bps,
+        });
+        self.call("videoTranscode", args).await
+    }
+
+    /// How far the transcode `id` is, in parts of a thousand; 0 when
+    /// nothing runs under it (the phone keeps the last of the ones that
+    /// ended for a while).
+    pub async fn video_progress(&self, id: &str) -> Result<u16> {
+        Ok(self.call::<PermilleAnswer>("videoProgress", serde_json::json!({ "id": id })).await?.permille.min(1000))
+    }
+
+    /// Stops the transcode `id`: its [`VeydanMedia::video_transcode`] is
+    /// refused with [`VIDEO_CANCELLED`] once its file is gone. Answers at
+    /// once, also when nothing runs under it; a cancel that comes before
+    /// its transcode stops it as it starts.
+    pub async fn video_cancel(&self, id: &str) -> Result<()> {
+        self.call::<serde_json::Value>("videoCancel", serde_json::json!({ "id": id })).await.map(|_| ())
     }
 
     /// `text` into another app: `send` the system's list of apps, `sms`

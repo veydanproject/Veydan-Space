@@ -974,6 +974,9 @@ pub(crate) fn spawn_send(d: &Driver, keys: nostr::key::Keys, community_id: Strin
         let days = media_retention_days(&task.app).await;
         task.service.set_media_retention_days(days);
         task.service.set_media_chunk_type(chunk_type_of(days));
+        // The platform's codecs write a video anew at the level of its post,
+        // as a chat's; where there are none it goes as it is.
+        task.service.set_video_transcoder(platform_transcoder(&task.app));
         match task.service.media_send(&keys, &upload, Some(&outgoing), &sink).await {
             Ok((_, outcome)) => {
                 // Sent: my post shows the file from where it went (a copy
@@ -1246,8 +1249,51 @@ async fn common_copy(
     }
 }
 
+/// What a picked video becomes at `quality` (`sd`, `hd`, `full`; `sd`
+/// when unknown) in a post or a comment, as the messenger's
+/// `messenger_video_plan` answers it for a chat, with the same arguments
+/// and the same answer (`messenger_media::video::Estimate`): the
+/// platform's transcoder reads it, once while the file stays as it is.
+/// Only a file `channel_media_send` would take as it is is read: a copy
+/// of this module (`own_copy`, as `channel_media_import` makes it) or a
+/// file of the disk the user picked (`open_source`). Any other path, one
+/// the phone hands over by its URI, and an empty one, which asks only
+/// whether the device has a transcoder, are answered without touching
+/// them, their size 0. Never an error.
+#[tauri::command]
+pub async fn channel_video_plan(
+    path: String,
+    quality: Option<String>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CommunitiesState>,
+) -> CmdResult<messenger_media::video::Estimate> {
+    use messenger_media::video::{self, Estimate, ProbeCache};
+    use tauri::Manager;
+    let src = veydan_shell::picked_path(&path).into_owned();
+    let quality = communities_core::media::PhotoQuality::of_name(quality.as_deref());
+    let transcoder = platform_transcoder(&app);
+    let picked = match state.driver() {
+        Ok(d) if !src.is_empty() => own_copy(&d.files.join(OUTGOING_DIR), &src).or_else(|| {
+            let disk = !handed_over(&app, &src) && app.state::<Shell>().open_source(&src).is_ok();
+            Some(std::path::PathBuf::from(&src)).filter(|p| disk && p.is_file())
+        }),
+        _ => None,
+    };
+    let Some(picked) = picked else { return Ok(Estimate::unread(transcoder.is_some())) };
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { Ok(video::estimate(transcoder.as_deref(), &picked, quality, ProbeCache::shared()).await) }).await
+}
+
 /// `note` of a photo the phone could not bring to a common format, as a chat's.
 const NOTE_UNSUPPORTED: &str = "unsupported_format";
+
+/// The codecs of the platform that write a video anew (messenger-media
+/// `video::PlatformTranscoder`, which the host keeps on a phone); none on
+/// a computer.
+fn platform_transcoder(app: &tauri::AppHandle) -> Option<std::sync::Arc<dyn messenger_media::video::VideoTranscoder>> {
+    use tauri::Manager;
+    app.try_state::<messenger_media::video::PlatformTranscoder>().map(|t| t.0.clone())
+}
 
 /// The decoder of pictures the messenger's host keeps for the app; none on a computer.
 fn platform_decoder(app: &tauri::AppHandle) -> Option<std::sync::Arc<dyn messenger_media::common::PictureConverter>> {
@@ -1611,6 +1657,7 @@ mod command_futures {
         v.push(("channel_media_wake", r2::<String, S, _>(channel_media_wake)));
         v.push(("channel_media_play", r4::<String, String, tauri::AppHandle, S, _>(channel_media_play)));
         v.push(("channel_media_import", r4::<String, Option<bool>, tauri::AppHandle, S, _>(channel_media_import)));
+        v.push(("channel_video_plan", r4::<String, Option<String>, tauri::AppHandle, S, _>(channel_video_plan)));
         v.push(("channel_media_fetch_cancel", r2::<String, S, _>(channel_media_fetch_cancel)));
         v.push(("channel_uploads", r2::<String, S, _>(channel_uploads)));
         v.push(("channel_scopes", r2::<String, S, _>(levels::channel_scopes)));

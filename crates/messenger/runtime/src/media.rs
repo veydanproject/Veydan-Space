@@ -8,8 +8,10 @@
 //! events.
 //!
 //! A photo is made smaller before its upload to the level the user chose
-//! (`PhotoQuality`: SD by default, HD, or Full, the file as it is): the
-//! transfer is in the preparing stage meanwhile. Transfers the closing of the app interrupted
+//! (`PhotoQuality`: SD by default, HD, or Full, the file as it is), and a
+//! video is written anew to it where the platform gives its codecs
+//! (`set_video_transcoder`): the transfer is in the preparing stage
+//! meanwhile. Transfers the closing of the app interrupted
 //! start again by themselves once a session runs, and a transfer waiting
 //! for its next attempt makes it at once when the relays come back; one
 //! whose attempts ran out while the connection was lost starts again then.
@@ -55,6 +57,9 @@ const OUTGOING_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3
 /// frame of a video: the same for chats, groups and channels.
 pub use messenger_media::prepare::{PhotoQuality, Poster, PHOTO_HD_MAX_BYTES, PHOTO_HD_QUALITY, PHOTO_HD_SIDE, PHOTO_MAX_BYTES, PHOTO_QUALITY, PHOTO_SIDE};
 use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
+use messenger_media::video::{self, TranscodeError, VideoInfo, VideoPlan};
+/// The platform's codecs a host gives (`MessengerRuntime::set_video_transcoder`).
+pub use messenger_media::video::VideoTranscoder;
 
 /// What a transfer is in while it is not over.
 const NOT_OVER: [&str; 5] = [ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY, ST_PAUSED, ST_FAILED];
@@ -319,7 +324,24 @@ struct UploadJob {
     photo_slots: Arc<Semaphore>,
     /// See `Preparing`; shared by every upload of the runtime.
     preparing: Preparing,
+    /// The transcoder, its slots and the words to stop each transcode
+    /// (`crate::video`); shared by every upload of the runtime.
+    videos: crate::video::Videos,
 }
+
+/// The local mark of a video sent as it is though its level asked for it
+/// to be written anew: the platform could not (`TranscodeError::Failed`).
+/// Kept on the placeholder only, as the level is (messenger-dm
+/// `LOCAL_FIELDS`): never on the message that goes.
+pub const FIELD_UNCOMPRESSED: &str = "uncompressed";
+
+/// How long a transcode the system interrupted (an iPhone whose app left
+/// the screen) waits before it starts again from the beginning: a frozen
+/// app does not run it, and it keeps a loop from spinning.
+const INTERRUPTED_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a transcode looks at its row, for a pause or a cancel from
+/// another process (one of this runtime is heard at once, `Videos::stop`).
+const ROW_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The uploads in the preparing stage now, by transfer. Only one job
 /// prepares a transfer: a pause and a resume while it waits for its slot
@@ -341,24 +363,30 @@ impl UploadJob {
         let _ = self.ui.send(updated_event(chat_id, message_id));
     }
 
-    /// Before its first run a photo is made smaller (`smaller_photo`) to
-    /// the level its placeholder keeps (`PhotoQuality::of_fields`; an
-    /// older app's `original: true` is `full`), unless that is Full: the
-    /// transfer is in the
+    /// Before its first run a photo is made smaller (`smaller_photo`), and
+    /// a video picked is written anew when the platform can (`transcode`;
+    /// never a recording), to the level its placeholder keeps
+    /// (`PhotoQuality::of_fields`; an older app's `original: true` is
+    /// `full`), unless that is Full: the transfer is in the
     /// preparing stage meanwhile, and the transfer and the placeholder
     /// follow the new file. One resumed before it ran goes back to the
     /// queue first, so that a pause or a cancel meanwhile is heard. Only
     /// one job prepares a transfer (`Preparing`): another one steps aside,
-    /// and the one that prepares it goes on with it.
-    /// Whatever fails, the file goes as it is.
+    /// and the one that prepares it goes on with it. One whose row names
+    /// the file an earlier run prepared (`follow_the_row`) is not prepared
+    /// again. Whatever fails, the file goes as it is.
     async fn prepare(&self, transfer_id: &str, placeholder: &str, chat_id: &str, sink: &UiSink) -> Prepared {
         let Ok(Some(t)) = self.media.transfer(transfer_id).await else { return Prepared::GoOn };
         let Ok(Some(ph)) = self.dm.message(placeholder).await else { return Prepared::GoOn };
         let fields = ph.media.unwrap_or_else(|| serde_json::json!({}));
-        let fields = self.follow_the_row(&t, placeholder, chat_id, fields).await;
-        let photo = fields.get("kind").and_then(|v| v.as_str()) == Some(MediaKind::Image.as_str());
+        let (fields, followed) = self.follow_the_row(&t, placeholder, chat_id, fields).await;
+        let kind = fields.get("kind").and_then(|v| v.as_str());
+        let photo = kind == Some(MediaKind::Image.as_str());
+        // A video picked (never a circle, which is a recording) and a
+        // platform that writes one anew.
+        let transcoder = if kind == Some(MediaKind::Video.as_str()) { self.videos.transcoder() } else { None };
         let full = PhotoQuality::of_fields(&fields) == PhotoQuality::Full;
-        if !photo || full || t.attempts > 0 || t.done_bytes > 0 {
+        if followed || !(photo || transcoder.is_some()) || full || t.attempts > 0 || t.done_bytes > 0 {
             return Prepared::GoOn;
         }
         {
@@ -376,11 +404,15 @@ impl UploadJob {
         }
         let prepared = loop {
             let _ = self.media.emit_stage(transfer_id, TransferStage::Preparing, sink).await;
-            let prepared = self.make_smaller(&t, placeholder, chat_id, fields.clone()).await;
+            let prepared = match &transcoder {
+                Some(tr) => self.transcode(&t, placeholder, chat_id, fields.clone(), tr.clone(), sink).await,
+                None => self.make_smaller(&t, placeholder, chat_id, fields.clone()).await,
+            };
             let mut preparing = self.preparing.lock().await;
             // Paused and resumed meanwhile: the job of the resume stepped
-            // aside for this one, which prepares it again.
-            if prepared == Prepared::Stopped && self.queued(transfer_id).await {
+            // aside for this one, which prepares it again. Not once the
+            // runtime ends: the row stays queued for the next start.
+            if prepared == Prepared::Stopped && !self.videos.ended() && self.queued(transfer_id).await {
                 continue;
             }
             preparing.remove(transfer_id);
@@ -414,20 +446,40 @@ impl UploadJob {
     }
 
     /// The row of the upload names another file than its placeholder: a
-    /// photo was made smaller and the app ended before the placeholder was
-    /// told. The placeholder follows the row, so the message says what is
-    /// sent, and a copy the app made of the first file goes. Its fields
-    /// as they are then.
-    async fn follow_the_row(&self, t: &TransferView, placeholder: &str, chat_id: &str, fields: serde_json::Value) -> serde_json::Value {
-        let Some(sent) = t.local_path.as_deref() else { return fields };
-        let Some(named) = fields.get("local_path").and_then(|v| v.as_str()).map(String::from) else { return fields };
+    /// photo was made smaller, or a video written anew, and the app ended
+    /// before the placeholder was told. The placeholder follows the row, so
+    /// the message says what is sent: a video's picture and length as the
+    /// platform reads the new file (over the source's), a picture's size as
+    /// its file says. A copy the app made of the first file goes. Its
+    /// fields as they are then, and whether it followed: the file of the
+    /// row is prepared already.
+    async fn follow_the_row(
+        &self,
+        t: &TransferView,
+        placeholder: &str,
+        chat_id: &str,
+        mut fields: serde_json::Value,
+    ) -> (serde_json::Value, bool) {
+        let Some(sent) = t.local_path.as_deref() else { return (fields, false) };
+        let Some(named) = fields.get("local_path").and_then(|v| v.as_str()).map(String::from) else { return (fields, false) };
         if named == sent {
-            return fields;
+            return (fields, false);
         }
-        let dim = picture_size(Path::new(sent)).await;
+        let video = fields.get("kind").and_then(|v| v.as_str()) == Some(MediaKind::Video.as_str());
+        let probed = match self.videos.transcoder() {
+            Some(transcoder) if video => transcoder.probe(Path::new(sent)).await.ok(),
+            _ => None,
+        };
+        let dim = match &probed {
+            Some(info) => Some(info.upright()).filter(|(w, h)| *w > 0 && *h > 0),
+            None => picture_size(Path::new(sent)).await,
+        };
+        if let Some(info) = probed.filter(|i| i.duration_ms > 0) {
+            fields["duration_ms"] = info.duration_ms.into();
+        }
         let fields = self.point_at(placeholder, chat_id, fields, t, dim).await;
         drop_own_copy(&self.outgoing, Path::new(&named)).await;
-        fields
+        (fields, true)
     }
 
     /// The placeholder names the file `t` sends now: its name, type, size,
@@ -506,6 +558,160 @@ impl UploadJob {
         // Nothing refers to the full-size copy any more.
         drop_own_copy(&self.outgoing, &source).await;
         Prepared::GoOn
+    }
+
+    /// The placeholder's fields with the length of a video the platform
+    /// read (over the one the page knew) and its size where they say none
+    /// yet; told when they changed.
+    async fn fill_from_probe(&self, placeholder: &str, chat_id: &str, mut fields: serde_json::Value, info: &VideoInfo) -> serde_json::Value {
+        let mut changed = false;
+        if info.duration_ms > 0 && fields.get("duration_ms").and_then(|v| v.as_u64()) != Some(info.duration_ms) {
+            fields["duration_ms"] = info.duration_ms.into();
+            changed = true;
+        }
+        let (w, h) = info.upright();
+        if fields.get("dim").is_none_or(|d| d.is_null()) && w > 0 && h > 0 {
+            fields["dim"] = serde_json::json!([w, h]);
+            changed = true;
+        }
+        if changed && messenger_store::messages::set_media_json(self.dm.store(), placeholder, &fields.to_string()).await.is_ok() {
+            self.updated(chat_id, placeholder);
+        }
+        fields
+    }
+
+    /// See `prepare`: the video of `t` written anew at its level
+    /// (messenger-media `video::plan`) by the platform's `transcoder`, when
+    /// that is worth it. One at a time (`VIDEO_SLOTS`, with the channels):
+    /// the others stay in the preparing stage meanwhile, and the page hears
+    /// how far it is (`Progress::prepared`). The new file is written as
+    /// `<name>.mp4.part` in a folder of `outgoing/` and named `<name>.mp4`
+    /// once whole; it takes the place of the source only when it is
+    /// smaller, the row first, then the placeholder (its size, length and
+    /// type), and a copy the app made of the source goes. A pause or a
+    /// cancel stops it at once (`Videos::stop`; one from another process
+    /// within `ROW_LOOK`), and nothing of it is left: a resume writes it
+    /// from the start. One the system interrupted starts again by itself
+    /// while the row is queued. One the platform could not write goes as
+    /// it is, marked `FIELD_UNCOMPRESSED` on the placeholder.
+    async fn transcode(
+        &self,
+        t: &TransferView,
+        placeholder: &str,
+        chat_id: &str,
+        fields: serde_json::Value,
+        transcoder: Arc<dyn VideoTranscoder>,
+        sink: &UiSink,
+    ) -> Prepared {
+        let transfer_id = t.id.as_str();
+        let source = PathBuf::from(t.local_path.clone().unwrap_or_default());
+        let quality = PhotoQuality::of_fields(&fields);
+        let mut fields = fields;
+        loop {
+            let Ok(info) = transcoder.probe(&source).await else { return Prepared::GoOn };
+            let target = match video::plan(&info, quality) {
+                VideoPlan::AsIs => {
+                    self.fill_from_probe(placeholder, chat_id, fields, &info).await;
+                    return Prepared::GoOn;
+                }
+                VideoPlan::Transcode(target) => target,
+            };
+            // It will be written anew: the page says so while it waits its turn.
+            self.media.tell_prepared(transfer_id, 0, sink);
+            // Held until the new file is written, or not.
+            let Ok(slot) = self.videos.slots.clone().acquire_owned().await else { return Prepared::GoOn };
+            // Known before the row is read: a pause after the read stops it.
+            let running = self.videos.start(transfer_id);
+            // A pause or a cancel came while it waited; or the row names
+            // another file already, and that one goes.
+            match self.media.transfer(transfer_id).await {
+                Ok(Some(now)) if now.status == ST_QUEUED && now.local_path == t.local_path => {}
+                Ok(Some(now)) if now.status == ST_QUEUED => return Prepared::GoOn,
+                _ => return Prepared::Stopped,
+            }
+            if running.cancel.is_cancelled() {
+                return Prepared::Stopped;
+            }
+            // How far it is starts again from nothing: told so, and the
+            // page says it is a video being written anew.
+            let _ = self.media.emit_stage(transfer_id, TransferStage::Preparing, sink).await;
+            self.media.tell_prepared(transfer_id, 0, sink);
+            let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty());
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = self.outgoing.join(format!("{stamp:x}"));
+            let part = dir.join(format!("{}.mp4.part", stem.as_deref().unwrap_or("video")));
+            if tokio::fs::create_dir_all(&dir).await.is_err() {
+                return Prepared::GoOn;
+            }
+            let media = self.media.clone();
+            let tell = |v: u16| media.tell_prepared(transfer_id, v, sink);
+            // A pause or a cancel from another process changes the row alone.
+            let row_stops = async {
+                loop {
+                    tokio::time::sleep(ROW_LOOK).await;
+                    if !self.queued(transfer_id).await {
+                        return;
+                    }
+                }
+            };
+            let done = video::transcode_told(transcoder.as_ref(), &source, &part, target, &running.cancel, tell, row_stops).await;
+            drop(running);
+            drop(slot);
+            let done = match done {
+                Ok(done) => done,
+                Err(TranscodeError::Cancelled) => {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    return Prepared::Stopped;
+                }
+                Err(TranscodeError::Interrupted) => {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    if self.videos.ended() {
+                        return Prepared::Stopped;
+                    }
+                    tokio::time::sleep(INTERRUPTED_AGAIN).await;
+                    if self.videos.ended() || !self.queued(transfer_id).await {
+                        return Prepared::Stopped;
+                    }
+                    continue;
+                }
+                Err(TranscodeError::Failed(why)) => {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    eprintln!("messenger media: the video of {transfer_id} goes as it is: {why}");
+                    fields[FIELD_UNCOMPRESSED] = true.into();
+                    if messenger_store::messages::set_media_json(self.dm.store(), placeholder, &fields.to_string()).await.is_ok() {
+                        self.updated(chat_id, placeholder);
+                    }
+                    // What the platform read of it stays true: its size and its length.
+                    self.fill_from_probe(placeholder, chat_id, fields, &info).await;
+                    return Prepared::GoOn;
+                }
+            };
+            // Not smaller than the source: the source goes.
+            let Some((path, _)) = video::keep_if_smaller(&part, t.size).await else {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                self.fill_from_probe(placeholder, chat_id, fields, &info).await;
+                return Prepared::GoOn;
+            };
+            // The row first: should the app end before the placeholder is
+            // told, the next run tells it (`follow_the_row`).
+            let view = match self.media.replace_file(transfer_id, &path).await {
+                Ok(Some(v)) => v,
+                other => {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    // Not queued any more: paused or cancelled meanwhile.
+                    return if matches!(other, Ok(None)) { Prepared::Stopped } else { Prepared::GoOn };
+                }
+            };
+            let duration = Some(done.duration_ms).filter(|d| *d > 0).or(Some(info.duration_ms).filter(|d| *d > 0));
+            if let Some(d) = duration {
+                fields["duration_ms"] = d.into();
+            }
+            let dim = Some((done.width, done.height)).filter(|(w, h)| *w > 0 && *h > 0).or(Some(video::output_dim(&info, target)).filter(|(w, _)| *w > 0));
+            self.point_at(placeholder, chat_id, fields, &view, dim).await;
+            // Nothing refers to the copy of the source any more.
+            drop_own_copy(&self.outgoing, &source).await;
+            return Prepared::GoOn;
+        }
     }
 
     /// The message could not go out: the transfer has failed (a retry
@@ -819,7 +1025,17 @@ impl MessengerRuntime {
             outgoing: self.outgoing(),
             photo_slots: self.photo_slots.clone(),
             preparing: self.preparing.clone(),
+            videos: self.videos.clone(),
         }
+    }
+
+    /// The platform's codecs, which write a video anew at the level it is
+    /// sent at (messenger-media `video`), as the host gives them; `None`
+    /// takes them away. Heard by every upload that prepares from now on,
+    /// those taken up after a restart too. Without them every video goes
+    /// as it is.
+    pub fn set_video_transcoder(&self, transcoder: Option<Arc<dyn VideoTranscoder>>) {
+        self.videos.set(transcoder);
     }
 
     /// Where the app keeps the files it sends from: copies of what was
@@ -1040,9 +1256,19 @@ impl MessengerRuntime {
                 fields[PhotoQuality::FIELD] = quality.as_str().into();
             }
         }
-        // A video shows the frame the UI took, and keeps its place.
+        // A video shows the frame the UI took, keeps its place and says
+        // its length when the UI knew it (what the platform reads or
+        // writes says it better, `UploadJob::transcode`). One sent in HD
+        // or as it is says so, as a photo does: the upload writes it anew
+        // at that level or not at all.
         if fields["kind"] == MediaKind::Video.as_str() {
+            if quality != PhotoQuality::Sd {
+                fields[PhotoQuality::FIELD] = quality.as_str().into();
+            }
             if let Some(p) = poster {
+                if let Some(d) = p.duration().filter(|_| fields.get("duration_ms").is_none()) {
+                    fields["duration_ms"] = d.into();
+                }
                 let (thumb, dim) = tokio::task::spawn_blocking(move || of_poster(&p)).await.unwrap_or_default();
                 if let Some(thumb) = thumb {
                     fields["thumb"] = thumb.into();
@@ -1311,6 +1537,8 @@ impl MessengerRuntime {
         if self.media.pause(transfer_id).await? != Paused::Here {
             return Ok(());
         }
+        // A video being written anew stops at once.
+        self.videos.stop(transfer_id);
         let Some(t) = self.media.transfer(transfer_id).await? else { return Ok(()) };
         UiSink(self.ui.clone()).progress(progress_of(&t));
         if let Some(mid) = t.message_id.as_deref().filter(|m| t.direction == DIR_UP && m.starts_with("local:")) {
@@ -1364,6 +1592,8 @@ impl MessengerRuntime {
         if outcome != Cancelled::Here {
             return Ok(());
         }
+        // A video being written anew stops at once.
+        self.videos.stop(transfer_id);
         self.tell(transfer_id).await?;
         if let Some(t) = self.media.transfer(transfer_id).await?.filter(|t| t.direction == DIR_UP) {
             if let Some(mid) = t.message_id.filter(|m| m.starts_with("local:")) {
@@ -2071,7 +2301,8 @@ mod tests {
     }
 
     /// A video goes with the frame the UI took, written anew as a small
-    /// JPEG, and with its size; a frame that is no picture is left out.
+    /// JPEG, with its size and the length the UI knew (no transcoder here:
+    /// the file as it is); a frame that is no picture is left out.
     #[tokio::test]
     async fn a_video_goes_with_its_frame() {
         let dir = tempfile::tempdir().unwrap();
@@ -2087,7 +2318,7 @@ mod tests {
         image::DynamicImage::ImageRgb8(picture(640, 360))
             .write_to(&mut std::io::Cursor::new(&mut frame), image::ImageFormat::Jpeg)
             .unwrap();
-        let poster = Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080 };
+        let poster = Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080, duration_ms: Some(12_345) };
 
         let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(poster)).await.unwrap();
         let t = transfer_of(&ph);
@@ -2098,13 +2329,14 @@ mod tests {
         let thumb = B64.decode(m["thumb"].as_str().expect("a preview")).unwrap();
         assert_ne!(thumb, frame, "written anew");
         assert_eq!(messenger_avatar::upright_size(&thumb), Some((160, 90)));
+        assert_eq!(m["duration_ms"].as_u64(), Some(12_345), "the length the UI knew goes with it");
 
-        let bad = Poster { jpeg: B64.encode(b"<svg onload=alert(1)>"), width: 0, height: 5 };
+        let bad = Poster { jpeg: B64.encode(b"<svg onload=alert(1)>"), width: 0, height: 5, duration_ms: Some(0) };
         let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(bad)).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
-        assert!(m.get("thumb").is_none() && m.get("dim").is_none(), "{m}");
+        assert!(m.get("thumb").is_none() && m.get("dim").is_none() && m.get("duration_ms").is_none(), "{m}");
         rt.shutdown().await;
     }
 
@@ -3451,6 +3683,484 @@ mod tests {
         assert_eq!(m["dim"], serde_json::json!([640, 480]));
         assert_eq!(m["size"].as_u64(), Some(std::fs::metadata(&jpeg).unwrap().len()));
         assert!(big.exists(), "the picked file stays");
+        rt.shutdown().await;
+    }
+
+    use crate::video::fake::{Answer, FakeTranscoder};
+    use messenger_media::video::{AudioCodec, AudioInfo, Container, VideoCodec};
+    use std::sync::atomic::Ordering;
+
+    /// A phone's video: HEVC of 4K at 40 Mbit/s, a minute, with sound.
+    fn phone_video() -> VideoInfo {
+        VideoInfo {
+            container: Container::Mov,
+            video: VideoCodec::Hevc,
+            width: 3840,
+            height: 2160,
+            rotation: 0,
+            fps: 30.0,
+            video_bps: 40_000_000,
+            hdr: false,
+            audio: Some(AudioInfo { codec: AudioCodec::Aac, bps: 128_000, channels: 2, sample_rate: 48_000 }),
+            duration_ms: 60_000,
+        }
+    }
+
+    /// A video every app plays, already about as small as SD asks.
+    fn common_video() -> VideoInfo {
+        VideoInfo { container: Container::Mp4, video: VideoCodec::H264, width: 640, height: 360, video_bps: 800_000, duration_ms: 30_000, ..phone_video() }
+    }
+
+    /// `fake` is the platform's transcoder of `rt`, with slots of its own:
+    /// the tests of the process run at once.
+    fn use_transcoder(rt: &mut MessengerRuntime, fake: &Arc<FakeTranscoder>) {
+        rt.videos.slots = Arc::new(Semaphore::new(video::VIDEO_SLOTS));
+        rt.set_video_transcoder(Some(fake.clone()));
+    }
+
+    /// A file of `len` bytes at `path`, its folder made.
+    fn file_at(path: &Path, len: usize) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; len]).unwrap();
+        path.to_path_buf()
+    }
+
+    /// The unfinished files of transcodes left anywhere in `dir`.
+    fn parts(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(parts(&path));
+            } else if path.to_string_lossy().ends_with(".part") {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// The events told so far of `transfer`.
+    fn told_of(events: &mut broadcast::Receiver<UiEvent>, transfer: &str) -> Vec<Progress> {
+        let mut told = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if ev.name == UI_EVENT_TRANSFER && ev.payload["transfer_id"] == transfer {
+                told.push(serde_json::from_value(ev.payload).unwrap());
+            }
+        }
+        told
+    }
+
+    /// What went on the wire of the message that took the place of the
+    /// placeholder of `transfer`.
+    async fn wire_of(rt: &MessengerRuntime, transfer: &str) -> String {
+        let id = rt.media.transfer(transfer).await.unwrap().unwrap().message_id.unwrap();
+        messages::get(rt.store(), &id).await.unwrap().unwrap().envelope_json
+    }
+
+    async fn prepared_by_nobody(rt: &MessengerRuntime, transfer: &str) -> bool {
+        !rt.preparing.lock().await.contains(transfer)
+    }
+
+    /// A phone's video sent in SD is written anew before its upload (the
+    /// preparing stage, its progress told and never going back): the row,
+    /// the placeholder and the message name the new MP4, with its size,
+    /// picture and length (the platform's, not the length the page knew);
+    /// the copy the app made of the source goes, and nothing unfinished is
+    /// left. In HD the same at HD's bounds. The level is never on the wire.
+    #[tokio::test]
+    async fn a_video_is_written_anew_at_its_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        // As `messenger_media_import` copies a phone's pick.
+        let copy = file_at(&outgoing.join("7a").join("IMG_0001.MOV"), 50_000);
+        let poster = Poster { jpeg: String::new(), width: 3840, height: 2160, duration_ms: Some(59_000) };
+
+        let mut events = rt.ui_events();
+        let ph = rt.dm_send_file_with(&peer, &copy, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(poster)).await.unwrap();
+        assert_eq!(ph.media.as_ref().unwrap()["duration_ms"].as_u64(), Some(59_000), "the page's length until the platform tells it");
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["mime"].as_str()), (Some("IMG_0001.mp4"), Some("video/mp4")));
+        assert_eq!(m["size"].as_u64(), Some(2_000));
+        assert_eq!(m["dim"], serde_json::json!([854, 480]));
+        assert_eq!(m["duration_ms"].as_u64(), Some(60_007), "the length the transcoder wrote");
+        assert!(m.get("quality").is_none() && m.get(FIELD_UNCOMPRESSED).is_none(), "{m}");
+        let local = PathBuf::from(m["local_path"].as_str().unwrap());
+        assert!(local.starts_with(&outgoing) && local.extension().is_some_and(|e| e == "mp4"), "{local:?}");
+        assert_eq!(std::fs::metadata(&local).unwrap().len(), 2_000);
+        assert_eq!(rt.media.transfer(&t).await.unwrap().unwrap().local_path.as_deref(), Some(local.to_string_lossy().as_ref()));
+        assert!(!copy.parent().unwrap().exists(), "the copy of the source went");
+        assert!(parts(&outgoing).is_empty());
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!(fake.asked.lock().unwrap()[0].1, video::SD);
+
+        let told = told_of(&mut events, &t);
+        assert_eq!(told.first().map(|p| p.stage), Some(TransferStage::Preparing), "{told:?}");
+        let prepared: Vec<u16> = told.iter().filter(|p| p.stage == TransferStage::Preparing).filter_map(|p| p.prepared).collect();
+        assert!(prepared.windows(2).all(|w| w[0] <= w[1]), "never goes back: {prepared:?}");
+        assert_eq!(prepared.last(), Some(&1000), "the last word is told: {prepared:?}");
+        assert!(told.iter().filter(|p| p.stage != TransferStage::Preparing).all(|p| p.prepared.is_none()));
+        assert_eq!(told.last().unwrap().status, "done");
+
+        // HD: at HD's bounds; the level kept with the upload, never on the wire.
+        let film = file_at(&dir.path().join("film.mov"), 50_000);
+        let ph = rt.dm_send_file(&peer, &film, None, None, PhotoQuality::Hd).await.unwrap();
+        assert_eq!(ph.media.as_ref().unwrap()["quality"], "hd");
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["dim"].clone()), (Some("film.mp4"), serde_json::json!([1280, 720])));
+        assert_eq!(fake.asked.lock().unwrap()[1].1, video::HD);
+        assert!(m.get("quality").is_none(), "{m}");
+        let wire = wire_of(&rt, &t).await;
+        assert!(!wire.contains("quality") && !wire.contains(FIELD_UNCOMPRESSED) && !wire.contains("local_path"), "{wire}");
+        assert!(film.exists(), "the user's own file stays");
+        rt.shutdown().await;
+    }
+
+    /// A video the level asks nothing of goes as it is, its picture and
+    /// length read by the platform; in Full nothing is even read; without a
+    /// transcoder every video goes as it did before the levels.
+    #[tokio::test]
+    async fn a_video_its_level_asks_nothing_of_goes_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(common_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let clip = file_at(&dir.path().join("clip.mp4"), 50_000);
+
+        // The page knew a length; the platform's is the one that goes.
+        let poster = Poster { jpeg: String::new(), width: 0, height: 0, duration_ms: Some(29_000) };
+        let ph = rt.dm_send_file_with(&peer, &clip, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(poster)).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("clip.mp4"), Some(50_000)));
+        assert_eq!((m["dim"].clone(), m["duration_ms"].as_u64()), (serde_json::json!([640, 360]), Some(30_000)), "read by the platform");
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
+
+        // Full: not read at all, however large.
+        *fake.info.lock().unwrap() = phone_video();
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Full).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        assert_eq!(sent(&rt, &t).await["size"].as_u64(), Some(50_000));
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
+
+        // No transcoder: as it is.
+        rt.set_video_transcoder(None);
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("clip.mp4"), Some(50_000)));
+        assert!(m.get("dim").is_none(), "nothing read: {m}");
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
+        rt.shutdown().await;
+    }
+
+    /// A pause while a video is written anew stops the transcode at once
+    /// and leaves nothing of it; the resume writes it from the start and
+    /// the upload ends. A cancel stops it the same way and leaves nothing
+    /// at all: no unfinished file, no copy of the source, no placeholder.
+    #[tokio::test]
+    async fn a_pause_or_a_cancel_stops_a_video_being_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        let copy = file_at(&outgoing.join("8b").join("trip.mov"), 50_000);
+
+        let gate = fake.hold();
+        let ph = rt.dm_send_file(&peer, &copy, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || fake.running.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(parts(&outgoing).len(), 1, "half written");
+        rt.media_pause(&t).await.unwrap();
+        until(async || fake.cancelled.load(Ordering::SeqCst) == 1).await;
+        until(async || prepared_by_nobody(&rt, &t).await).await;
+        assert_eq!(status_of(&rt, &t).await, "paused");
+        assert!(parts(&outgoing).is_empty(), "nothing of it is left");
+        assert!(copy.exists(), "the source waits for the resume");
+
+        gate.add_permits(100);
+        rt.media_resume(&t).await.unwrap();
+        until(async || status_of(&rt, &t).await == "done").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "written from the start");
+        assert_eq!(sent(&rt, &t).await["name"].as_str(), Some("trip.mp4"));
+        assert!(parts(&outgoing).is_empty());
+
+        // A cancel.
+        fake.hold();
+        let copy = file_at(&outgoing.join("9c").join("again.mov"), 50_000);
+        let ph = rt.dm_send_file(&peer, &copy, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || fake.running.load(Ordering::SeqCst) == 1).await;
+        rt.media_cancel(&t).await.unwrap();
+        until(async || fake.cancelled.load(Ordering::SeqCst) == 2).await;
+        until(async || prepared_by_nobody(&rt, &t).await).await;
+        assert_eq!(status_of(&rt, &t).await, "cancelled");
+        assert!(parts(&outgoing).is_empty());
+        assert!(!copy.parent().unwrap().exists(), "the copy of the source went with it");
+        assert!(rt.dm.message(&ph.id).await.unwrap().is_none(), "the placeholder went");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+        rt.shutdown().await;
+    }
+
+    /// A video the platform could not write anew goes as it is: its
+    /// placeholder says so (`FIELD_UNCOMPRESSED`), the message does not.
+    #[tokio::test]
+    async fn a_video_the_platform_could_not_write_goes_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        fake.script.lock().unwrap().push_back(Answer::Fail);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let clip = file_at(&dir.path().join("clip.mov"), 50_000);
+        // The upload waits, so that the placeholder is seen.
+        let gate = Arc::new(Semaphore::new(0));
+        *backend.put_gate.lock().unwrap() = Some(gate.clone());
+
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || rt.dm.message(&ph.id).await.unwrap().and_then(|m| m.media).is_some_and(|f| f[FIELD_UNCOMPRESSED] == true)).await;
+        gate.add_permits(1000);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("clip.mov"), Some(50_000)));
+        // What the platform read of the file goes with it: the picture as it is shown and the length.
+        let read = phone_video();
+        let (w, h) = read.upright();
+        assert_eq!(m["dim"], serde_json::json!([w, h]), "{m}");
+        assert_eq!(m["duration_ms"].as_u64(), Some(read.duration_ms), "{m}");
+        assert!(m.get(FIELD_UNCOMPRESSED).is_none(), "{m}");
+        assert!(!wire_of(&rt, &t).await.contains(FIELD_UNCOMPRESSED));
+        assert!(parts(&cfg.data_dir().join("outgoing")).is_empty());
+        rt.shutdown().await;
+    }
+
+    /// A video written anew that is no smaller than its source: the source
+    /// goes, and nothing of the new one is left.
+    #[tokio::test]
+    async fn a_video_no_smaller_written_anew_goes_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 60_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let clip = file_at(&dir.path().join("small.mov"), 50_000);
+
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("small.mov"), Some(50_000)));
+        assert_eq!(m["dim"], serde_json::json!([3840, 2160]), "as the platform read the source");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        let outgoing = cfg.data_dir().join("outgoing");
+        assert!(parts(&outgoing).is_empty());
+        assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 0, "no folder of it either");
+        rt.shutdown().await;
+    }
+
+    /// One video is written anew at a time: the next waits in the
+    /// preparing stage, and a photo sent meanwhile does not wait for it.
+    #[tokio::test]
+    async fn videos_are_written_anew_one_at_a_time_and_photos_do_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let gate = fake.hold();
+        let mut ts = Vec::new();
+        for name in ["one.mov", "two.mov"] {
+            let clip = file_at(&dir.path().join(name), 50_000);
+            ts.push(transfer_of(&rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Sd).await.unwrap()));
+        }
+        until(async || fake.running.load(Ordering::SeqCst) == 1).await;
+        for t in &ts {
+            until(async || rt.media.transfer(t).await.unwrap().unwrap().stage == TransferStage::Preparing).await;
+        }
+        let big = dir.path().join("photo.png");
+        picture(1600, 1200).save(&big).unwrap();
+        let photo = transfer_of(&rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap());
+        until(async || status_of(&rt, &photo).await == "done").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "the second video waits for the first");
+
+        gate.add_permits(100);
+        for t in &ts {
+            until(async || status_of(&rt, t).await == "done").await;
+        }
+        assert_eq!((fake.calls.load(Ordering::SeqCst), fake.most_at_once.load(Ordering::SeqCst)), (2, 1));
+        rt.shutdown().await;
+    }
+
+    /// A transcode the system interrupted (an iPhone that took the time
+    /// away) is written again from the start, by itself, and the file
+    /// written anew goes, not the source.
+    #[tokio::test]
+    async fn a_video_whose_transcode_was_interrupted_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        fake.script.lock().unwrap().push_back(Answer::Interrupt);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let clip = file_at(&dir.path().join("long.mov"), 50_000);
+
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("long.mp4"), Some(2_000)));
+        assert!(m.get(FIELD_UNCOMPRESSED).is_none());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        assert!(parts(&cfg.data_dir().join("outgoing")).is_empty());
+        rt.shutdown().await;
+    }
+
+    /// A video circle is a recording: never read nor written anew.
+    #[tokio::test]
+    async fn a_circle_is_never_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+
+        let rec = Recording { kind: MediaKind::Circle, mime: "video/mp4".into(), duration_ms: Some(4_000), waveform: None, bytes: vec![3u8; 40_000] };
+        let ph = rt.dm_send_recording(&peer, rec, None).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["kind"].as_str(), m["size"].as_u64(), m["duration_ms"].as_u64()), (Some("circle"), Some(40_000), Some(4_000)));
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (0, 0));
+        rt.shutdown().await;
+    }
+
+    /// The placeholder of a video picked, as `dm_send_file_with` makes it,
+    /// and its upload queued, both left as the end of a run leaves them.
+    async fn video_left_by_the_last_run(rt: &MessengerRuntime, source: &Path) -> (String, String) {
+        let keys = rt.session_keys().await.unwrap();
+        let peer = PubKey::parse(&Keys::generate().public_key().to_hex()).unwrap();
+        let fields = serde_json::json!({
+            "name": source.file_name().unwrap().to_string_lossy(), "mime": "video/quicktime", "kind": "video",
+            "dim": [3840, 2160], "duration_ms": 59_000,
+            "size": std::fs::metadata(source).unwrap().len(), "local_path": source.to_string_lossy(),
+        });
+        let ph = rt.dm.media_placeholder(&keys, &peer, fields, None, TextFormat::Plain).await.unwrap();
+        let t = rt.media.queue_upload(source, &ph.chat_id, &ph.id).await.unwrap().id;
+        (t, ph.id)
+    }
+
+    /// A video upload the end of the last run left queued is taken up as
+    /// the next run's session starts, and the transcoder the host gives at
+    /// the start writes it anew first: the source never goes.
+    #[tokio::test]
+    async fn a_video_left_by_the_last_run_is_written_anew_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let secrets = Arc::new(MemorySecretStore::unlocked());
+        let rt = runtime(&cfg, &secrets).await;
+        rt.dm().set_gate(false);
+        with_session(&rt).await;
+        let outgoing = cfg.data_dir().join("outgoing");
+        let copy = file_at(&outgoing.join("7a").join("IMG_0002.MOV"), 50_000);
+        let (t, placeholder) = video_left_by_the_last_run(&rt, &copy).await;
+        transfers::set_status(&rt.store, &t, transfers::ST_PAUSED, Some(transfers::REASON_INTERRUPTED)).await.unwrap();
+        rt.shutdown().await;
+
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        let rt = MessengerRuntime::start_with_transcoder(cfg.clone(), secrets.clone(), Some(fake.clone())).await.unwrap();
+        // Nothing was set after the start: the session took the upload up
+        // with the transcoder it was given.
+        until(async || rt.media.transfer(&t).await.unwrap().unwrap().local_path.is_some_and(|p| p.ends_with(".mp4"))).await;
+        until(async || {
+            let m = rt.dm.message(&placeholder).await.unwrap().unwrap().media.unwrap();
+            m["name"].as_str() == Some("IMG_0002.mp4")
+        })
+        .await;
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 1));
+        let m = rt.dm.message(&placeholder).await.unwrap().unwrap().media.unwrap();
+        assert_eq!((m["mime"].as_str(), m["size"].as_u64()), (Some("video/mp4"), Some(2_000)));
+        rt.shutdown().await;
+    }
+
+    /// The app ended after the row of an upload took the video written
+    /// anew and before its placeholder did: the next run tells the
+    /// placeholder, with the picture and the length the platform reads of
+    /// the new file, and does not write it anew again.
+    #[tokio::test]
+    async fn a_placeholder_behind_its_row_follows_it_with_the_new_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        // What the platform reads of the file written anew.
+        let written = VideoInfo { container: Container::Mp4, video: VideoCodec::H264, width: 854, height: 480, video_bps: 1_000_000, duration_ms: 60_007, ..phone_video() };
+        let fake = FakeTranscoder::new(written, 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let outgoing = cfg.data_dir().join("outgoing");
+        let copy = file_at(&outgoing.join("7a").join("IMG_0003.MOV"), 50_000);
+        let mp4 = file_at(&outgoing.join("5e").join("IMG_0003.mp4"), 2_000);
+        let (t, _) = video_left_by_the_last_run(&rt, &copy).await;
+        assert!(rt.media.replace_file(&t, &mp4).await.unwrap().is_some());
+        transfers::set_status(&rt.store, &t, transfers::ST_PAUSED, Some(transfers::REASON_INTERRUPTED)).await.unwrap();
+
+        assert_eq!(rt.resume_interrupted().await.unwrap(), 1);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["mime"].as_str()), (Some("IMG_0003.mp4"), Some("video/mp4")));
+        assert_eq!(m["size"].as_u64(), Some(2_000));
+        assert_eq!(m["dim"], serde_json::json!([854, 480]));
+        assert_eq!(m["duration_ms"].as_u64(), Some(60_007));
+        assert_eq!(m["local_path"].as_str(), Some(mp4.to_string_lossy().as_ref()));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "not written anew again");
+        assert!(!copy.parent().unwrap().exists(), "the copy of the source went");
         rt.shutdown().await;
     }
 }

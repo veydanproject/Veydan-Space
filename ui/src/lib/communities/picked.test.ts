@@ -269,6 +269,73 @@ describe('the extended editor of a post', () => {
     const files = editorSource.slice(editorSource.indexOf('<div class="tray-row">'), editorSource.indexOf('<PickedNotes {picked} />'));
     expect(files).toMatch(/\{#each files as f \(f\.key\)\}/);
     // After the strip of files (and its button to add), in the row with it.
-    expect(files).toMatch(/<\/div>\s*\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => picked && \(picked\.quality = q\)\} keepFocus \/>\{\/if\}\s*<\/div>\s*$/);
+    expect(files).toMatch(/<\/div>\s*\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => picked && \(picked\.quality = q\)\} keepFocus videos=\{picked\.videos\} \/>\{\/if\}\s*<\/div>\s*$/);
+  });
+});
+
+describe('a video of the tray and the level of its sending', () => {
+  const MB = 1024 * 1024;
+  /** The messenger's book of plans as the tray reads it: this device compresses videos or not. */
+  function plans(transcoder: boolean) {
+    const of = vi.fn((_path: string, quality: string) =>
+      transcoder
+        ? { transcoder, as_is: quality === 'full', size: 212 * MB, expected: quality === 'full' ? null : quality === 'hd' ? 20 * MB : 8 * MB, duration_ms: 60_000 }
+        : { transcoder, as_is: true, size: 212 * MB, expected: null, duration_ms: null });
+    return { of, transcoder };
+  }
+
+  it('shows the choice for videos alone where this device compresses them; not where they go as they are', () => {
+    const phone = new Picked(async () => null, undefined, undefined, undefined, plans(true));
+    phone.add(['/clip.mp4']);
+    expect(phone.pictures).toBe(true);
+    // The choice is named for photos and videos where it governs a video.
+    expect(phone.videos).toBe(true);
+    const desk = new Picked(async () => null, undefined, undefined, undefined, plans(false));
+    desk.add(['/clip.mp4']);
+    expect(desk.pictures).toBe(false);
+    // A photo beside it shows the choice anyway.
+    desk.add(['/a.jpg']);
+    expect(desk.pictures).toBe(true);
+    expect(desk.videos).toBe(false);
+  });
+
+  it('a video «Файл» gave shows no choice and is asked of at Full', () => {
+    const book = plans(true);
+    const picked = new Picked(async () => null, undefined, undefined, undefined, book);
+    picked.add(['/clip.mp4'], { asFile: true });
+    expect(picked.pictures).toBe(false);
+    expect(picked.planOf(picked.files[0])).toMatchObject({ quality: 'full', plan: { as_is: true } });
+  });
+
+  it('asks the plan of a video at the level chosen, again when it changes; never of a photo or of a phone\'s file not copied yet', () => {
+    const book = plans(true);
+    const picked = new Picked(async () => null, undefined, undefined, undefined, book);
+    picked.add(['/clip.mp4', '/a.jpg']);
+    expect(picked.planOf(picked.files[0])).toMatchObject({ quality: 'sd', plan: { expected: 8 * MB } });
+    picked.quality = 'hd';
+    expect(picked.planOf(picked.files[0])).toMatchObject({ quality: 'hd', plan: { expected: 20 * MB } });
+    expect(picked.planOf(picked.files[1])).toBeNull();
+    expect(book.of.mock.calls.map((c) => c.slice(0, 2))).toEqual([['/clip.mp4', 'sd'], ['/clip.mp4', 'hd']]);
+    const phone = new Picked(async () => null, undefined, () => new Promise<ImportedFile>(() => {}), undefined, book);
+    phone.add(['content://media/picker/0/video/12.mp4']);
+    expect(phone.planOf(phone.files[0])).toEqual({ quality: 'sd', plan: undefined });
+  });
+
+  it('is asked of the channels\' own command, a chat\'s of the messenger\'s', async () => {
+    const api = (await import('./api.ts?raw')).default;
+    expect(api).toMatch(/videoPlan: planAsker\(\(command, args\) => call<unknown>\(command, args\), 'channel_video_plan'\)/);
+    const tray = (await import('./picked.svelte.ts?raw')).default;
+    expect(tray).toMatch(/export const channelPlans = new VideoPlans\(\(path, quality\) => channelsApi\.videoPlan\(path, quality\)\);/);
+    expect(tray).toMatch(/private plans: PlansOf = channelPlans,/);
+    expect(tray).not.toMatch(/messenger_video_plan|\bvideoPlans\b/);
+  });
+
+  it('the line of its tile is the messenger\'s, in both trays', async () => {
+    const tray = (await import('./PickedTray.svelte?raw')).default;
+    expect(tray).toMatch(/<PickedVideoSize \{picked\} file=\{p\} \/>/);
+    expect(editorSource).toMatch(/<PickedVideoSize \{picked\} file=\{f\} \/>/);
+    const line = (await import('./PickedVideoSize.svelte?raw')).default;
+    expect(line).toMatch(/import \{ bytes, planLabel \} from '\$lib\/messenger\/seams\/shared';/);
+    expect(line).toMatch(/msg_video_not_compressed/);
   });
 });
