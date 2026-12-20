@@ -2598,6 +2598,204 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
     assert_eq!(hd.size == photo.len() as u64, !hd_prepares, "HD: as it is within its file");
 }
 
+/// A camera's photo of 2000 by 1500, as a large JPEG.
+fn camera_photo() -> Vec<u8> {
+    let (pw, ph) = (2000u32, 1500u32);
+    let rgba: Vec<u8> = (0..pw * ph).flat_map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i % 13) as u8 * 19, 255]).collect();
+    let png = messenger_avatar::png_of_rgba(pw, ph, &rgba).unwrap_or_else(|e| panic!("png: {e:?}"));
+    messenger_avatar::photo_jpeg(&messenger_avatar::decode(&png).unwrap_or_else(|e| panic!("{e:?}")), pw, 95)
+}
+
+/// The descriptor of the post `id` as `n` reads it.
+async fn descriptor_of(n: &Node, cid: &str, id: &str) -> messenger_media::MediaDescriptor {
+    let page = history(n, cid, 10, None).await;
+    let item = page.items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post"));
+    messenger_media::MediaDescriptor::from_envelope(&Envelope::parse(item.media_json.as_deref().unwrap_or("")).unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A photo planned as it was picked and posted once it is made: its row
+/// is born with the photo made (its name, size and picture), no preparing
+/// stage is told, what goes is that very file, and the copy of the source
+/// goes at once.
+#[tokio::test]
+async fn a_photo_planned_ahead_is_posted_as_it_was_made() {
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    std::fs::create_dir_all(&outgoing).unwrap_or_else(|e| panic!("{e}"));
+    // The copy a phone's pick makes.
+    let copy = outgoing.join("1734-photo.jpeg");
+    let photo = camera_photo();
+    std::fs::write(&copy, &photo).unwrap_or_else(|e| panic!("{e}"));
+    let (jpeg, _) = messenger_media::prepare::smaller_photo(&copy, crate::media::PhotoQuality::Sd).unwrap_or_else(|| panic!("made smaller"));
+
+    let plan = owner.svc.photo_plan(&copy, crate::media::PhotoQuality::Sd, &outgoing).await;
+    assert_eq!(plan, crate::media::PhotoPlan { as_is: false, size: photo.len() as u64, expected: jpeg.len() as u64, dim: Some((1280, 960)) });
+    let file = crate::media::NewFile { name: Some("photo.jpeg"), copies: Some(&outgoing), ..crate::media::NewFile::at(&copy) };
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    assert_eq!(row.total, jpeg.len() as i64, "born with the size that goes");
+    assert_eq!(std::fs::read(&row.path).unwrap_or_default(), jpeg);
+    assert!(!copy.exists(), "the copy of the source went");
+    let stages = std::sync::Mutex::new(Vec::new());
+    let (id, _) = owner
+        .svc
+        .media_send(&owner.keys, &row.id, Some(&outgoing), &crate::media::Sink(|p: crate::media::Progress| lock(&stages).push((p.stage, p.total_bytes))))
+        .await
+        .unwrap_or_else(|e| panic!("send: {e}"));
+    assert!(lock(&stages).iter().all(|(s, total)| *s != messenger_media::TransferStage::Preparing && *total == jpeg.len() as u64), "{:?}", lock(&stages));
+    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 1, "made once");
+    w.pump(&all).await;
+    let d = descriptor_of(&reader, &cid, &id).await;
+    assert_eq!((d.name.as_str(), d.mime.as_str(), d.size, d.dim), ("photo.jpg", "image/jpeg", jpeg.len() as u64, Some((1280, 960))));
+}
+
+/// A post paused while its photo is still being made ahead keeps that
+/// photo for its next send, which takes it as it is; one cancelled then
+/// drops it, and nothing of it is made or left.
+#[tokio::test]
+async fn a_post_stopped_while_its_photo_is_made_ahead_keeps_or_drops_it() {
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    let photo = camera_photo();
+    let count = || std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0);
+    use crate::media::PhotoQuality;
+    use messenger_media::prepare::{Ahead, MadeIn};
+    let slots = owner.svc.photo_slots.clone();
+    let preparing = |stages: &std::sync::Mutex<Vec<messenger_media::TransferStage>>| lock(stages).contains(&messenger_media::TransferStage::Preparing);
+
+    // Paused.
+    let picked = dir.path().join("photo.jpeg");
+    std::fs::write(&picked, &photo).unwrap_or_else(|e| panic!("{e}"));
+    let taken = slots.clone().acquire_many_owned(messenger_media::prepare::PHOTO_SLOTS as u32).await.unwrap_or_else(|e| panic!("{e}"));
+    let plan = tokio::spawn({
+        let (picked, made_in, slots) = (picked.clone(), MadeIn::Files(outgoing.clone()), slots.clone());
+        async move { Ahead::shared().plan(&picked, PhotoQuality::Sd, &made_in, &slots).await }
+    });
+    while !Ahead::shared().planned(&picked) {
+        tokio::task::yield_now().await;
+    }
+    let file = crate::media::NewFile { copies: Some(&outgoing), ..crate::media::NewFile::at(&picked) };
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    let stages = std::sync::Mutex::new(Vec::new());
+    let sink = crate::media::Sink(|p: crate::media::Progress| lock(&stages).push(p.stage));
+    let pause = async {
+        while !preparing(&stages) {
+            tokio::task::yield_now().await;
+        }
+        assert!(owner.svc.media_pause(&row.id), "a run heard it");
+    };
+    let (sent, ()) = tokio::join!(owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &sink), pause);
+    assert!(sent.is_err_and(|e| e.to_string().contains(crate::media::UPLOAD_PAUSED)));
+    drop(taken);
+    let plan = plan.await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(!plan.as_is, "made all the same, for the next send");
+    assert_eq!(count(), 1);
+    owner.svc.media_retry(&row.id).await.unwrap_or_else(|e| panic!("resume: {e}"));
+    let (id, _) = owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+    assert_eq!(count(), 1, "the photo made ahead went, made once");
+    w.pump(&all).await;
+    let d = descriptor_of(&reader, &cid, &id).await;
+    assert_eq!((d.name.as_str(), d.size), ("photo.jpg", plan.expected));
+
+    // Cancelled.
+    let picked = dir.path().join("other.jpeg");
+    std::fs::write(&picked, &photo).unwrap_or_else(|e| panic!("{e}"));
+    let taken = slots.clone().acquire_many_owned(messenger_media::prepare::PHOTO_SLOTS as u32).await.unwrap_or_else(|e| panic!("{e}"));
+    let plan = tokio::spawn({
+        let (picked, made_in, slots) = (picked.clone(), MadeIn::Files(outgoing.clone()), slots.clone());
+        async move { Ahead::shared().plan(&picked, PhotoQuality::Sd, &made_in, &slots).await }
+    });
+    while !Ahead::shared().planned(&picked) {
+        tokio::task::yield_now().await;
+    }
+    let file = crate::media::NewFile { copies: Some(&outgoing), ..crate::media::NewFile::at(&picked) };
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    lock(&stages).clear();
+    let cancel = async {
+        while !preparing(&stages) {
+            tokio::task::yield_now().await;
+        }
+        owner.svc.media_cancel(&row.id).await.unwrap_or_else(|e| panic!("cancel: {e}"));
+    };
+    let (sent, ()) = tokio::join!(owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &sink), cancel);
+    assert!(sent.is_err(), "cancelled");
+    drop(taken);
+    assert_eq!(plan.await.unwrap_or_else(|e| panic!("{e}")), crate::media::PhotoPlan::unread(), "dropped before it was made");
+    assert!(!Ahead::shared().planned(&picked));
+    assert_eq!(count(), 1, "nothing made of it, nothing left");
+}
+
+/// A photo posted while it is still being made: its row is born as its
+/// source, and its upload takes the photo when it is made, in the
+/// preparing stage: one photo made. One planned in SD and posted as it is
+/// goes as its source, and what was made of it goes.
+#[tokio::test]
+async fn a_photo_posted_while_it_is_being_made_takes_it_when_made() {
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    let picked = dir.path().join("photo.jpeg");
+    let photo = camera_photo();
+    std::fs::write(&picked, &photo).unwrap_or_else(|e| panic!("{e}"));
+    use crate::media::PhotoQuality;
+
+    let slots = owner.svc.photo_slots.clone();
+    let taken = slots.clone().acquire_many_owned(messenger_media::prepare::PHOTO_SLOTS as u32).await.unwrap_or_else(|e| panic!("{e}"));
+    let plan = tokio::spawn({
+        let (picked, made_in, slots) = (picked.clone(), messenger_media::prepare::MadeIn::Files(outgoing.clone()), slots.clone());
+        async move { messenger_media::prepare::Ahead::shared().plan(&picked, PhotoQuality::Sd, &made_in, &slots).await }
+    });
+    while !messenger_media::prepare::Ahead::shared().planned(&picked) {
+        tokio::task::yield_now().await;
+    }
+    let file = crate::media::NewFile { copies: Some(&outgoing), ..crate::media::NewFile::at(&picked) };
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    assert_eq!((row.path.as_str(), row.total), (picked.to_string_lossy().as_ref(), photo.len() as i64), "posted at once, as its source");
+    let stages = std::sync::Mutex::new(Vec::new());
+    let sink = crate::media::Sink(|p: crate::media::Progress| lock(&stages).push(p.stage));
+    let let_go = async {
+        while !lock(&stages).contains(&messenger_media::TransferStage::Preparing) {
+            tokio::task::yield_now().await;
+        }
+        drop(taken);
+    };
+    let ((id, _), ()) = tokio::join!(async { owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &sink).await.unwrap_or_else(|e| panic!("send: {e}")) }, let_go);
+    let plan = plan.await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 1, "made once");
+    w.pump(&all).await;
+    let d = descriptor_of(&reader, &cid, &id).await;
+    assert_eq!((d.name.as_str(), d.size, d.dim), ("photo.jpg", plan.expected, Some((1280, 960))));
+
+    // Planned in SD, posted as it is.
+    let before = std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0);
+    assert!(!owner.svc.photo_plan(&picked, PhotoQuality::Sd, &outgoing).await.as_is);
+    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), before + 1);
+    let file = crate::media::NewFile { quality: PhotoQuality::Full, copies: Some(&outgoing), ..crate::media::NewFile::at(&picked) };
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), before, "the SD photo went");
+    let (id, _) = owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+    w.pump(&all).await;
+    let d = descriptor_of(&reader, &cid, &id).await;
+    assert_eq!((d.name.as_str(), d.size), ("photo.jpeg", photo.len() as u64));
+    assert!(picked.exists(), "the user's own file stays");
+}
+
 /// A transcoder of the tests: the order of things, not the codecs.
 #[derive(Default)]
 struct FakeVideo {
@@ -2606,6 +2804,8 @@ struct FakeVideo {
     fail: std::sync::atomic::AtomicBool,
     gate: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Semaphore>>>,
     probes: std::sync::atomic::AtomicUsize,
+    /// While set, a probe fails.
+    probe_fails: std::sync::atomic::AtomicBool,
     calls: std::sync::atomic::AtomicUsize,
     running: std::sync::atomic::AtomicUsize,
     cancelled: std::sync::atomic::AtomicUsize,
@@ -2617,6 +2817,9 @@ struct FakeVideo {
 impl messenger_media::video::VideoTranscoder for FakeVideo {
     async fn probe(&self, _src: &std::path::Path) -> Result<messenger_media::video::VideoInfo, String> {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        if self.probe_fails.load(Ordering::SeqCst) {
+            return Err("not a video the platform reads".into());
+        }
         Ok(self.info)
     }
 
@@ -2753,6 +2956,57 @@ async fn a_video_of_a_post_is_written_anew_at_its_level() {
     let page = history(&reader, &cid, 10, None).await;
     let again = page.items.iter().find(|i| i.id == id).unwrap_or_else(|| panic!("the post"));
     assert!(again.media_json.as_deref().is_some_and(|j| j.contains("clip.mp4")));
+}
+
+/// A video of a post sent as it is (Full) says its picture and its length
+/// as the platform reads them when the page gave no frame: never written
+/// anew, no preparing stage. A probe that fails changes nothing, and the
+/// file goes.
+#[tokio::test]
+async fn a_video_of_a_post_sent_as_it_is_says_its_picture_and_length() {
+    use crate::media::{NewFile, PhotoQuality, Sink};
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    let info = messenger_media::video::VideoInfo {
+        container: messenger_media::video::Container::Mov,
+        video: messenger_media::video::VideoCodec::Hevc,
+        width: 1920,
+        height: 1080,
+        rotation: 90,
+        video_bps: 20_000_000,
+        duration_ms: 42_000,
+        ..Default::default()
+    };
+    let fake = std::sync::Arc::new(FakeVideo { info, out_len: 2_000, ..FakeVideo::default() });
+    owner.svc.set_video_transcoder(Some(fake.clone()));
+    let mut sent = Vec::new();
+    for (name, fails) in [("IMG_0001.MOV", false), ("odd.mov", true)] {
+        fake.probe_fails.store(fails, Ordering::SeqCst);
+        let clip = dir.path().join(name);
+        std::fs::write(&clip, vec![1u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
+        let file = NewFile { quality: PhotoQuality::Full, copies: Some(&outgoing), ..NewFile::at(&clip) };
+        let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+        let told = std::sync::Mutex::new(Vec::new());
+        let (id, _) = owner
+            .svc
+            .media_send(&owner.keys, &row.id, Some(&outgoing), &Sink(|p: crate::media::Progress| lock(&told).push((p.stage, p.prepared))))
+            .await
+            .unwrap_or_else(|e| panic!("send: {e}"));
+        assert!(lock(&told).iter().all(|(s, p)| *s != messenger_media::TransferStage::Preparing && p.is_none()), "{:?}", lock(&told));
+        sent.push(id);
+    }
+    assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (2, 0), "read, never written anew");
+    w.pump(&all).await;
+    let read = descriptor_of(&reader, &cid, &sent[0]).await;
+    assert_eq!((read.name.as_str(), read.size, read.dim, read.duration_ms), ("IMG_0001.MOV", 50_000, Some((1080, 1920)), Some(42_000)), "upright, as the platform reads it");
+    let unread = descriptor_of(&reader, &cid, &sent[1]).await;
+    assert_eq!((unread.name.as_str(), unread.size, unread.dim, unread.duration_ms), ("odd.mov", 50_000, None, None));
 }
 
 /// A transcode of a post's video the system interrupted is written again
@@ -5547,4 +5801,52 @@ async fn a_typing_under_a_post_is_a_word_for_the_screen_alone() {
     assert!(out.events.iter().all(|e| e.name != crate::service::UI_EVENT_CHANNEL_TYPING), "my own says nothing");
     w.pump(&all).await;
     assert_eq!(history(&owner, &cid, 10, None).await.items.len(), 1, "no message of it");
+}
+
+/// A file of a post is saved where the user said only once it is on this
+/// device: before it is fetched the saving is refused with the messenger's
+/// `err.not_downloaded`; fetched, it is copied whole, a name given without
+/// an extension taking the one of the file. The one who sent it saves the
+/// file it went from, never fetched. A message of another channel is not
+/// found.
+#[tokio::test]
+async fn a_file_of_a_post_is_saved_only_once_it_is_here() {
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1, H2]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let file = dir.path().join("report.pdf");
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&file, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, crate::media::NewFile::at(&file)).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+    let id = owner.svc.media_send(&owner.keys, &row.id, None, &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}")).0;
+    w.pump(&all).await;
+    let cache = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let saved = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+
+    let here = reader.svc.media_file(&cid, &id, cache.path()).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(here, None, "not fetched yet");
+    let early = saved.path().join("early.pdf");
+    match reader.svc.media_save_as(&cid, &id, cache.path(), &early).await {
+        Err(messenger_core::MessengerError::Invalid(e)) => assert_eq!(e, "err.not_downloaded"),
+        other => panic!("refused as not here, got {other:?}"),
+    }
+    assert!(!early.exists(), "nothing written");
+
+    let got = reader.svc.media_fetch(&cid, &id, cache.path(), &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("fetch: {e}"));
+    assert_eq!(reader.svc.media_file(&cid, &id, cache.path()).await.unwrap_or_else(|e| panic!("{e}")), Some(got.clone()));
+    let bare = saved.path().join("keep");
+    reader.svc.media_save_as(&cid, &id, cache.path(), &bare).await.unwrap_or_else(|e| panic!("save: {e}"));
+    let named = messenger_media::download::with_source_extension(&bare, &got);
+    assert_eq!(std::fs::read(&named).unwrap_or_else(|e| panic!("{e}")), bytes, "the whole file, with its extension");
+
+    let mine = saved.path().join("mine.pdf");
+    owner.svc.media_save_as(&cid, &id, tempfile::tempdir().unwrap_or_else(|e| panic!("{e}")).path(), &mine).await.unwrap_or_else(|e| panic!("save mine: {e}"));
+    assert_eq!(std::fs::read(&mine).unwrap_or_else(|e| panic!("{e}")), bytes, "the file it went from");
+
+    let other = create(&w, &owner, JoinMode::Open, History::Open, &[H1, H2]).await;
+    assert!(owner.svc.media_file(&other, &id, cache.path()).await.is_err(), "a message of another channel");
 }

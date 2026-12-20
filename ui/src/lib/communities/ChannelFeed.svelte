@@ -14,7 +14,7 @@
 -->
 <script lang="ts">
   import { get } from 'svelte/store';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { countKey, locale, localeTag, t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
@@ -441,6 +441,8 @@
   function attach(paths: string[], opts?: AddOpts) {
     tray.add(paths, opts);
   }
+  // A page closed with files in its tray: they were not sent.
+  onDestroy(() => tray.clear());
 
   /**
    * What waits in the tray goes: one file as a post, several as one album,

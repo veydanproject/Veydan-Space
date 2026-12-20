@@ -5,8 +5,8 @@
 // A video of a post before it plays: its length, its box, a frame taken
 // once and kept.
 
-import { describe, expect, it, vi } from 'vitest';
-import { FrameCache, frameBox, videoLength } from './video';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FrameCache, frameBox, grabFrame, videoLength } from './video';
 
 describe('the length of a video', () => {
   it('reads as a clock', () => {
@@ -60,5 +60,30 @@ describe('the frames taken here', () => {
     for (const k of ['a', 'b', 'c']) await cache.take(k, async () => ({ src: k, durationMs: null }));
     expect(cache.peek('a')).toBeUndefined();
     expect(cache.peek('c')?.src).toBe('c');
+  });
+});
+
+describe('a frame taken here', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('is taken as a chat\'s sender takes its poster: loaded by hand, sought once a frame is there, at most 640 on its longer side', async () => {
+    const log: string[] = [];
+    let time = 0;
+    const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => 'data:image/jpeg;base64,/9j/AA' };
+    const video = {
+      duration: 30, videoWidth: 1920, videoHeight: 1080, seeking: false, muted: false, playsInline: false, preload: '', crossOrigin: '', src: '',
+      onerror: null as null | (() => void), onloadeddata: null as null | (() => void), onseeked: null as null | (() => void),
+      get currentTime() { return time; },
+      set currentTime(t: number) { log.push('seek'); time = t; video.seeking = true; },
+      removeAttribute: () => {}, load: () => log.push('load'),
+    };
+    vi.stubGlobal('document', { createElement: (tag: string) => (tag === 'video' ? video : canvas) });
+    const got = grabFrame('http://127.0.0.1/v.mp4');
+    expect(log).toEqual(['load']);
+    video.onloadeddata?.();
+    video.seeking = false;
+    video.onseeked?.();
+    expect(await got).toEqual({ src: 'data:image/jpeg;base64,/9j/AA', durationMs: 30_000 });
+    expect([canvas.width, canvas.height]).toEqual([640, 360]);
   });
 });

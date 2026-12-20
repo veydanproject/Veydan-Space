@@ -14,7 +14,7 @@
 -->
 <script lang="ts">
   import { get } from 'svelte/store';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
@@ -210,6 +210,8 @@
   function attach(paths: string[], opts?: AddOpts) {
     tray.add(paths, opts);
   }
+  // A page closed with files in its tray: they were not sent.
+  onDestroy(() => tray.clear());
 
   async function sendFiles(caption: string, fmt: TextFormat | null = null) {
     const id = cid;

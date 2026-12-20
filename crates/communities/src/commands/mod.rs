@@ -882,6 +882,7 @@ pub async fn channel_media_send(
             quality: communities_core::media::PhotoQuality::of_name(quality.as_deref()),
             poster,
             fmt: format(fmt.as_deref()),
+            copies: Some(&outgoing),
             ..NewFile::at(&path)
         };
         let placed = d.service.media_placeholder_file(&keys, &community_id, file).await;
@@ -1089,6 +1090,43 @@ pub async fn channel_media_play(community_id: String, message_id: String, app: t
     Ok(urls.url(&path, &mime).await.ok().flatten())
 }
 
+/// Saves the file of a post or a comment where the save dialog said, as
+/// the messenger's `messenger_media_save_as` saves a chat's: a
+/// `content://` document the system opened (Android), or a path the
+/// dialog let into the scope of fs (a computer; iOS's `file://` URL as a
+/// path, `veydan_shell::picked_path`); a name without an extension takes
+/// the file's. Any other place is refused, so the page cannot write where
+/// it likes. The file is the one fetched to this device (or mine it was
+/// sent from): `err.not_downloaded` while it is not here.
+#[tauri::command]
+pub async fn channel_media_save_as(community_id: String, message_id: String, dest: String, app: tauri::AppHandle, state: tauri::State<'_, CommunitiesState>) -> CmdResult<()> {
+    let _timed = crate::log::Timed::start("channel_media_save_as");
+    let dest = veydan_shell::picked_path(&dest).into_owned();
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        use tauri::Manager;
+        let d = state.driver()?;
+        let dir = d.files.join(MEDIA_DIR);
+        // Told here, as the messenger tells it: the code alone, for the page.
+        let src = d.service.media_file(&community_id, &message_id, &dir).await.map_err(map_err)?.ok_or_else(|| AppError::Other("err.not_downloaded".into()))?;
+        if dest.starts_with("content://") {
+            // Android: the destination is a document the system opens for us.
+            return tokio::task::spawn_blocking(move || -> CmdResult<()> {
+                let mut out = app.state::<Shell>().save_document(&dest)?;
+                std::io::copy(&mut std::fs::File::open(&src).map_err(AppError::io)?, &mut out).map_err(AppError::io)?;
+                Ok(())
+            })
+            .await
+            .map_err(AppError::io)?;
+        }
+        if !app.state::<Shell>().may_save_at(std::path::Path::new(&dest)) {
+            return Err(AppError::Other("the place to save was not picked".into()));
+        }
+        d.service.media_save_as(&community_id, &message_id, &dir, std::path::Path::new(&dest)).await.map_err(map_err)
+    })
+    .await
+}
+
 /// A file picked to be sent, made a file of the device first when a phone
 /// hands it over by its URI (the copy `channel_media_send` then takes as
 /// it is), with where the page reads a video to take a frame of it for
@@ -1282,6 +1320,73 @@ pub async fn channel_video_plan(
     let Some(picked) = picked else { return Ok(Estimate::unread(transcoder.is_some())) };
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move { Ok(video::estimate(transcoder.as_deref(), &picked, quality, ProbeCache::shared()).await) }).await
+}
+
+/// What a picked photo becomes at `quality` (`sd`, `hd`, `full`; `sd`
+/// when unknown) in a post or a comment, as the messenger's
+/// `messenger_photo_plan` answers it for a chat, with the same arguments
+/// and the same answer (`messenger_media::prepare::PhotoPlan`): the photo
+/// is made smaller now into the folder of copies, and the answer comes
+/// once it is made, with the exact size that goes; `channel_media_send`
+/// takes that file. Only a file `channel_media_send` would take as it is
+/// is read, as `channel_video_plan` checks it; any other path, and an
+/// empty one, is answered without touching it, its size 0. Never an
+/// error.
+#[tauri::command]
+pub async fn channel_photo_plan(
+    path: String,
+    quality: Option<String>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, CommunitiesState>,
+) -> CmdResult<messenger_media::prepare::PhotoPlan> {
+    use messenger_media::prepare::PhotoPlan;
+    use tauri::Manager;
+    let src = veydan_shell::picked_path(&path).into_owned();
+    let quality = communities_core::media::PhotoQuality::of_name(quality.as_deref());
+    let Ok(d) = state.driver() else { return Ok(PhotoPlan::unread()) };
+    let outgoing = d.files.join(OUTGOING_DIR);
+    let picked = if src.is_empty() {
+        None
+    } else {
+        own_copy(&outgoing, &src).or_else(|| {
+            let disk = !handed_over(&app, &src) && app.state::<Shell>().open_source(&src).is_ok();
+            Some(std::path::PathBuf::from(&src)).filter(|p| disk && p.is_file())
+        })
+    };
+    let Some(picked) = picked else { return Ok(PhotoPlan::unread()) };
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move { Ok(d.service.photo_plan(&picked, quality, &outgoing).await) }).await
+}
+
+/// The user no longer wants the picked photo at `path` in a post or a
+/// comment, as the messenger's `messenger_photo_forget`: what
+/// `channel_photo_plan` made of it, or is making, goes at every level
+/// (`ChannelService::photo_forget`). Only a file `channel_photo_plan`
+/// would read counts; any other path and an empty one do nothing. Never
+/// an error.
+#[tauri::command]
+pub async fn channel_photo_forget(path: String, app: tauri::AppHandle, state: tauri::State<'_, CommunitiesState>) -> CmdResult<()> {
+    use tauri::Manager;
+    let src = veydan_shell::picked_path(&path).into_owned();
+    let Ok(d) = state.driver() else { return Ok(()) };
+    let outgoing = d.files.join(OUTGOING_DIR);
+    // A copy of this module, or a file of the disk the user picked, named
+    // as the plan and the send name it.
+    let picked = if src.is_empty() {
+        None
+    } else {
+        own_copy(&outgoing, &src).or_else(|| {
+            let disk = !handed_over(&app, &src) && app.state::<Shell>().open_source(&src).is_ok();
+            Some(std::path::PathBuf::from(&src)).filter(|p| disk && p.is_file())
+        })
+    };
+    let Some(picked) = picked else { return Ok(()) };
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        d.service.photo_forget(&picked, &outgoing).await;
+        Ok(())
+    })
+    .await
 }
 
 /// `note` of a photo the phone could not bring to a common format, as a chat's.
@@ -1658,6 +1763,9 @@ mod command_futures {
         v.push(("channel_media_play", r4::<String, String, tauri::AppHandle, S, _>(channel_media_play)));
         v.push(("channel_media_import", r4::<String, Option<bool>, tauri::AppHandle, S, _>(channel_media_import)));
         v.push(("channel_video_plan", r4::<String, Option<String>, tauri::AppHandle, S, _>(channel_video_plan)));
+        v.push(("channel_photo_plan", r4::<String, Option<String>, tauri::AppHandle, S, _>(channel_photo_plan)));
+        v.push(("channel_photo_forget", r3::<String, tauri::AppHandle, S, _>(channel_photo_forget)));
+        v.push(("channel_media_save_as", r5::<String, String, String, tauri::AppHandle, S, _>(channel_media_save_as)));
         v.push(("channel_media_fetch_cancel", r2::<String, S, _>(channel_media_fetch_cancel)));
         v.push(("channel_uploads", r2::<String, S, _>(channel_uploads)));
         v.push(("channel_scopes", r2::<String, S, _>(levels::channel_scopes)));

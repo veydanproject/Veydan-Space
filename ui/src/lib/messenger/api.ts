@@ -3316,6 +3316,13 @@ export const messengerApi = {
      * whether this one goes as it is, about how large it comes out. Read through `videoPlans`, never thrown at a page.
      */
     videoPlan: (path: string, quality: PhotoQuality) => invoke<unknown>('messenger_video_plan', { path, quality }),
+    /**
+     * What a picked photo becomes at a level (`media/photoPlan.ts`): the runtime makes the smaller file
+     * and answers its exact size, or that this one goes as it is. Read through `photoPlans`, never thrown at a page.
+     */
+    photoPlan: (path: string, quality: PhotoQuality) => invoke<unknown>('messenger_photo_plan', { path, quality }),
+    /** A picked photo not wanted any more (taken out, left unsent): the runtime stops making it. Answers nothing, never fails. */
+    photoForget: (path: string) => invoke<void>('messenger_photo_forget', { path }),
     /** Starts the fetch and answers at once; the transfer is followed by its events (`MessengerDownloadStart`). */
     download: (messageId: string, manual: boolean) => invoke<MessengerDownloadStart>('messenger_media_download', { messageId, manual }),
     /** The file is on a server only its sender named (neither the project's nor mine): fetched only by hand. */

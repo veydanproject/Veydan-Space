@@ -17,8 +17,12 @@ export interface ViewerItem {
   kind: 'image' | 'video';
   src: string;
   name: string;
+  /** The file's size in bytes, as it was sent (a photo made smaller, a video written anew: that file's); shown beside its name. */
+  size?: number;
   /** What stands for a video until it plays (its preview, the phone's frame); none: no mark of the webview either. */
   poster?: string | null;
+  /** Writes its file to `dest` for «Save as»: a module whose files the messenger does not keep gives its own; none, the messenger's. */
+  save?: (dest: string) => Promise<unknown>;
 }
 
 class Viewer {

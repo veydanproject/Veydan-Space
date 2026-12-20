@@ -348,6 +348,13 @@ impl ProbeCache {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What `transcoder` reads of the file at `path`, read once while the
+    /// file stays as it is (the composer's question may have read it).
+    pub async fn read(&self, transcoder: &dyn VideoTranscoder, path: &Path) -> Result<VideoInfo, String> {
+        let meta = tokio::fs::metadata(path).await.map_err(|e| e.to_string())?;
+        self.probe(transcoder, path, (path.to_path_buf(), meta.len(), meta.modified().ok())).await
+    }
+
     async fn probe(&self, transcoder: &dyn VideoTranscoder, path: &Path, key: ProbeKey) -> Result<VideoInfo, String> {
         if let Some((_, info)) = self.kept().iter().find(|(k, _)| *k == key) {
             return Ok(*info);

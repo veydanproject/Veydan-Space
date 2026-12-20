@@ -9,14 +9,16 @@
   way to take it out; the words typed go as their caption. At the end of
   the row, while a photo waits, the level its photos go at («SD · HD ·
   Full», SD at every new sending), as a chat's tray has it; a video says
-  what it becomes at that level. Below it, what it tells of them (a photo
-  that goes as a file).
+  what it becomes at that level, a photo made smaller the exact size of
+  what is sent. Below it, what it tells of them (a photo that goes as a
+  file).
 -->
 <script lang="ts">
-  import { t } from '$lib/core/i18n';
+  import { t, locale, localeTag } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
-  import { PhotoQualityPicker } from '$lib/messenger/seams/shared';
+  import { bytes, PhotoQualityPicker } from '$lib/messenger/seams/shared';
   import PickedNotes from './PickedNotes.svelte';
+  import PickedPhotoSize from './PickedPhotoSize.svelte';
   import PickedVideoSize from './PickedVideoSize.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
 
@@ -27,10 +29,12 @@
 <div class="tray">
   {#each picked.files as p (p.key)}
     {@const preview = picked.previews[p.path]}
-    <div class="pick" class:picture={!!preview} title={p.name}>
+    {@const photo = picked.photoWords(p, (n) => bytes(n, localeTag($locale)))}
+    <div class="pick" class:picture={!!preview} title={photo ? `${p.name} · ${photo.line}` : p.name}>
       {#if preview}<img src={preview} alt={p.name} draggable="false" onerror={() => picked.failed(p.path)} />
       {:else}<Icon name={pickedIcon(p.name)} size={20} /><span class="pick-name">{p.name}</span>{/if}
       <PickedVideoSize {picked} file={p} />
+      <PickedPhotoSize {picked} file={p} />
       <button class="unpick" tabindex="-1" onpointerdown={(e) => e.preventDefault()} onmousedown={(e) => e.preventDefault()} onclick={() => picked.remove(p.key)}
         aria-label={$t('msg_attach_remove')} title={$t('msg_attach_remove')}><Icon name="x" size={12} /></button>
     </div>

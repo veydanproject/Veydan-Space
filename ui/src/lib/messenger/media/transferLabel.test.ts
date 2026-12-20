@@ -200,7 +200,8 @@ describe('a video being compressed', () => {
     state({ stage: 'preparing', done_bytes: 0, total_bytes: 212 * MB, rate_bps: 0, eta_secs: null, chunks_done: 0, chunks_total: 0, prepared, ...over });
 
   it('says how far it went, rounded down, and drives the ring with it', () => {
-    expect(transferLines(making(379), ru)).toEqual({ line1: 'Сжатие 37 %', line2: '212 МБ' });
+    // The size of the source is not what goes: it is not said beside the compression.
+    expect(transferLines(making(379), ru)).toEqual({ line1: 'Сжатие 37 %', line2: '' });
     expect(transferLines(making(379), words('en')).line1).toBe('Compressing 37%');
     expect(label.progressPercent(making(379))).toBe(37);
     expect(label.progressPercent(making(999))).toBe(99);
@@ -219,7 +220,12 @@ describe('a video being compressed', () => {
 
   it('says what a photo says before its first word, and after the stage the upload counts again', () => {
     expect(transferLines(making(null), ru).line1).toBe('Подготовка: сжатие фото');
-    expect(shortLine(making(null), 0, ru)).toBe('212 МБ');
+    // Under the ring: that it is made smaller, never the size of its source (a 16 MB photo left as 227 KB and said «16 МБ» meanwhile).
+    expect(shortLine(making(null), 0, ru)).toBe('Сжатие');
+    expect(shortLine(making(null, { status: 'queued' }), 16 * MB, ru)).toBe('Сжатие');
+    expect(shortLine(making(null), 0, words('en'))).toBe('Compressing');
+    // Before its turn, and once it is over, as any upload.
+    expect(shortLine(state({ status: 'queued', stage: 'queued', total_bytes: 16 * MB }), 0, ru)).toBe('16 МБ');
     expect(label.compressed(making(null))).toBeNull();
     expect(label.progressPercent(making(null))).toBe(0);
     const up = state({ prepared: 1000 });
@@ -230,6 +236,13 @@ describe('a video being compressed', () => {
   it('keeps the pause and the cancel of an upload', () => {
     expect(transferActions(making(379))).toEqual(['pause', 'cancel']);
     expect(transferLines(making(379, { status: 'paused' }), ru).line1).toBe('Пауза');
+    // Paused before a byte of it went (while it was compressed, the row says its source): no «0 Б из 57 МБ».
+    const held = state({ status: 'paused', stage: 'queued', done_bytes: 0, total_bytes: 57 * MB, chunks_done: 0, chunks_total: 0 });
+    expect(transferLines(held, ru)).toEqual({ line1: 'Пауза', line2: '' });
+    expect(oneLine(held, transferLines(held, ru), ru)).toBe('Пауза');
+    // One that went some of its way says how far, and a download says its own.
+    expect(transferLines({ ...held, done_bytes: 8 * MB }, ru).line2).toBe('8,0 МБ из 57 МБ');
+    expect(transferLines({ ...held, direction: 'down' }, ru).line2).toBe('0 Б из 57 МБ');
   });
 
   it('is told by a progress made without the field (an older core, a row read before a start)', () => {

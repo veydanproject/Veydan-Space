@@ -126,6 +126,8 @@ pub(crate) mod fake {
         /// While set, a transcode waits for a permit of it, or for its cancel.
         pub(crate) gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         pub(crate) probes: AtomicUsize,
+        /// While set, a probe fails.
+        pub(crate) probe_fails: std::sync::atomic::AtomicBool,
         pub(crate) calls: AtomicUsize,
         pub(crate) running: AtomicUsize,
         pub(crate) most_at_once: AtomicUsize,
@@ -157,6 +159,9 @@ pub(crate) mod fake {
     impl VideoTranscoder for FakeTranscoder {
         async fn probe(&self, _src: &Path) -> Result<VideoInfo, String> {
             self.probes.fetch_add(1, Ordering::SeqCst);
+            if self.probe_fails.load(Ordering::SeqCst) {
+                return Err("not a video the platform reads".into());
+            }
             Ok(*self.info.lock().unwrap())
         }
 

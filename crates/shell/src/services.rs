@@ -242,6 +242,29 @@ impl Shell {
         source::open(&self.app, src)
     }
 
+    /// The document the save dialog of Android opened for a file
+    /// (`content://`), to write into from the start, through the fs plugin.
+    /// Anything that is no such URI is refused: a path goes through
+    /// `may_save_at`.
+    pub fn save_document(&self, dest: &str) -> Result<std::fs::File, AppError> {
+        use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+        if !dest.starts_with("content://") {
+            return Err(AppError::Other("the place to save was not picked".into()));
+        }
+        let url = tauri::Url::parse(dest).map_err(AppError::other)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).truncate(true);
+        self.app.fs().open(FilePath::Url(url), opts).map_err(AppError::io)
+    }
+
+    /// Whether the save dialog let `path` into the scope of fs (a computer:
+    /// the dialog's `save` allows the file it returns): a page cannot name
+    /// another place to write.
+    pub fn may_save_at(&self, path: &std::path::Path) -> bool {
+        use tauri_plugin_fs::FsExt;
+        self.app.try_fs_scope().is_some_and(|s| s.is_allowed(path))
+    }
+
     /// A file the user gave by another way than the picker or a drop (files
     /// copied in a file manager): `open_source` reads it from now on. Only a
     /// path the user chose, never one a page names.

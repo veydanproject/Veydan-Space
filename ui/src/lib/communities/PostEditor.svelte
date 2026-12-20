@@ -21,12 +21,13 @@
 <script lang="ts">
   import { get } from 'svelte/store';
   import { tick, untrack } from 'svelte';
-  import { t } from '$lib/core/i18n';
+  import { t, locale, localeTag } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
-  import { AttachButton, PhotoQualityPicker, onKeyboard, onPhone, myKey, type MdBlock } from '$lib/messenger/seams/shared';
+  import { AttachButton, bytes, PhotoQualityPicker, onKeyboard, onPhone, myKey, type MdBlock } from '$lib/messenger/seams/shared';
   import FeedPost from './FeedPost.svelte';
   import PickedNotes from './PickedNotes.svelte';
+  import PickedPhotoSize from './PickedPhotoSize.svelte';
   import PickedVideoSize from './PickedVideoSize.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
   import { channelsApi, mediaOf, type ChannelDetail, type FeedItemView, type TextFormat } from './api';
@@ -303,10 +304,12 @@
     <div class="tray">
       {#each files as f (f.key)}
         {@const pic = picked.previews[f.path]}
-        <div class="thumb" class:picture={!!pic} title={f.name}>
+        {@const photo = picked.photoWords(f, (n) => bytes(n, localeTag($locale)))}
+        <div class="thumb" class:picture={!!pic} title={photo ? `${f.name} · ${photo.line}` : f.name}>
           {#if pic}<img src={pic} alt={f.name} draggable="false" onerror={() => picked?.failed(f.path)} />
           {:else}<Icon name={pickedIcon(f.name)} size={20} /><span class="t-name">{f.name}</span>{/if}
           <PickedVideoSize {picked} file={f} />
+          <PickedPhotoSize {picked} file={f} />
           <button class="unpick" onclick={() => picked?.remove(f.key)} aria-label={$t('chan_editor_remove')} title={$t('chan_editor_remove')}><Icon name="x" size={12} /></button>
         </div>
       {/each}

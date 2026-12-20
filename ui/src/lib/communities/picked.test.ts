@@ -7,7 +7,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ImportedFile } from './api';
+import type { PhotoPlan, PhotoQuality } from '$lib/messenger/seams/shared';
 import { isPhoneFile, kindUnknown, Picked, pickedIcon } from './picked.svelte';
+import { PhotoPlans } from '$lib/messenger/seams/shared';
 import editorSource from './PostEditor.svelte?raw';
 
 /** A preview that answers when told to. */
@@ -339,3 +341,182 @@ describe('a video of the tray and the level of its sending', () => {
     expect(line).toMatch(/msg_video_not_compressed/);
   });
 });
+
+describe('a photo of the tray and the level of its sending', () => {
+  const KB = 1024;
+  const MB = 1024 * KB;
+  const fmt = (n: number) => (n >= MB ? `${Math.round(n / MB)} MB` : `${Math.round(n / KB)} KB`);
+  /** The messenger's book of photos as the tray reads it: what each level makes of a 16 MB photo. */
+  function photos(answer: (path: string, quality: PhotoQuality) => PhotoPlan | null | undefined = (_p, quality) =>
+    ({ as_is: false, size: 16 * MB, expected: quality === 'hd' ? 900 * KB : 227 * KB, dim: [1280, 960] })) {
+    return { of: vi.fn(answer), forget: vi.fn<(path: string) => void>(), sent: vi.fn<(path: string) => void>() };
+  }
+  const tray = (book: ReturnType<typeof photos>, importOf?: () => Promise<ImportedFile>) =>
+    new Picked(async () => null, undefined, importOf, undefined, undefined, book);
+
+  it('asks a photo at the level chosen, again when it changes; never at Full, of one «Файл» gave, of a GIF or a video', () => {
+    const book = photos();
+    const picked = tray(book);
+    picked.add(['/a.jpg', '/b.gif', '/clip.mp4']);
+    picked.add(['/c.png'], { asFile: true });
+    expect(picked.photoWords(picked.files[0], fmt)).toEqual({ size: '16 MB', to: '227 KB', line: '16 MB → 227 KB', uncompressed: false, pending: false });
+    picked.quality = 'hd';
+    expect(picked.photoWords(picked.files[0], fmt)?.to).toBe('900 KB');
+    for (const f of picked.files.slice(1)) expect(picked.photoPlanOf(f), f.name).toBeNull();
+    picked.quality = 'full';
+    expect(picked.photoPlanOf(picked.files[0])).toBeNull();
+    expect(picked.photoWords(picked.files[0], fmt)).toBeNull();
+    expect(book.of.mock.calls).toEqual([['/a.jpg', 'sd'], ['/a.jpg', 'hd']]);
+  });
+
+  it('says the size alone of a photo that goes as it is, nothing while it is made or when its question failed', () => {
+    const asIs = tray(photos(() => ({ as_is: true, size: 40 * KB, expected: 40 * KB, dim: null })));
+    asIs.add(['/small.jpg']);
+    expect(asIs.photoWords(asIs.files[0], fmt)).toMatchObject({ size: '40 KB', to: '', line: '40 KB' });
+    const making = tray(photos(() => undefined));
+    making.add(['/a.jpg']);
+    expect(making.photoPlanOf(making.files[0])).toEqual({ plan: undefined });
+    expect(making.photoWords(making.files[0], fmt)).toBeNull();
+    const failed = tray(photos(() => null));
+    failed.add(['/a.jpg']);
+    expect(failed.photoWords(failed.files[0], fmt)).toBeNull();
+  });
+
+  it('a phone\'s photo is asked of its copy, never of what the picker handed over', () => {
+    const book = photos();
+    const picked = tray(book, () => new Promise<ImportedFile>(() => {}));
+    picked.add(['content://media/picker/0/image/12.jpg']);
+    expect(picked.photoPlanOf(picked.files[0])).toEqual({ plan: undefined });
+    expect(book.of).not.toHaveBeenCalled();
+  });
+
+  it('is asked of the channels\' own command', async () => {
+    const api = (await import('./api.ts?raw')).default;
+    expect(api).toMatch(/photoPlan: planAsker\(\(command, args\) => call<unknown>\(command, args\), 'channel_photo_plan'\)/);
+    const src = (await import('./picked.svelte.ts?raw')).default;
+    expect(src).toMatch(/export const channelPhotoPlans = new PhotoPlans\(\(path, quality\) => channelsApi\.photoPlan\(path, quality\), /);
+    expect(src).toMatch(/private photoPlans: PhotoPlansOf = channelPhotoPlans,/);
+    expect(src).not.toMatch(/messenger_photo_plan|\bphotoPlans\.of\(p/);
+  });
+
+  it('both trays show its badge beside a video\'s, and the tile\'s title says what is sent', async () => {
+    const trayRaw = (await import('./PickedTray.svelte?raw')).default;
+    expect(trayRaw).toMatch(/<PickedVideoSize \{picked\} file=\{p\} \/>\s*<PickedPhotoSize \{picked\} file=\{p\} \/>/);
+    expect(editorSource).toMatch(/<PickedVideoSize \{picked\} file=\{f\} \/>\s*<PickedPhotoSize \{picked\} file=\{f\} \/>/);
+    expect(trayRaw).toMatch(/title=\{photo \? `\$\{p\.name\} · \$\{photo\.line\}` : p\.name\}/);
+    expect(editorSource).toMatch(/title=\{photo \? `\$\{f\.name\} · \$\{photo\.line\}` : f\.name\}/);
+    const badge = (await import('./PickedPhotoSize.svelte?raw')).default;
+    expect(badge).toMatch(/picked\.photoWords\(file, \(n\) => bytes\(n, localeTag\(\$locale\)\)\)/);
+    expect(badge).toMatch(/<span>\{label\.size\}<\/span>\{#if label\.to\}<span>\{label\.to\}<\/span>\{\/if\}/);
+    // The same class as a video's badge: a tile with no picture puts its icon over it.
+    expect(badge).toMatch(/<span class="vsize">/);
+  });
+});
+
+describe('a photo let go of', () => {
+  const KB = 1024;
+  /** The messenger's real book of photos, over a runtime that answers at once and is told what is let go. */
+  function book() {
+    const ask = vi.fn(async (_path: string, quality: string) => ({ as_is: false, size: 4096 * KB, expected: quality === 'hd' ? 900 * KB : 227 * KB, dim: null }));
+    const forget = vi.fn(async (_path: string) => undefined);
+    return { ask, forget, plans: new PhotoPlans(ask, forget) };
+  }
+  const tray = (plans: PhotoPlans) => new Picked(async () => null, undefined, undefined, undefined, undefined, plans);
+  /** The answers already given have run their `then`s. */
+  const turns = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+
+  it('taken out: the runtime is told once, what was learnt goes, picked again it is asked again', async () => {
+    const { ask, forget, plans } = book();
+    const picked = tray(plans);
+    picked.add(['/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    await turns();
+    expect(picked.photoPlanOf(picked.files[0])?.plan?.expected).toBe(227 * KB);
+    picked.remove(picked.files[0].key);
+    expect(forget.mock.calls).toEqual([['/a.jpg']]);
+    picked.add(['/a.jpg']);
+    expect(picked.photoPlanOf(picked.files[0])).toEqual({ plan: undefined });
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('the same file picked twice: one tile taken out lets nothing go while the other holds it', async () => {
+    const { forget, plans } = book();
+    const picked = tray(plans);
+    picked.add(['/a.jpg', '/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    await turns();
+    picked.remove(picked.files[0].key);
+    expect(forget).not.toHaveBeenCalled();
+    expect(picked.photoPlanOf(picked.files[0])?.plan?.expected).toBe(227 * KB);
+    picked.remove(picked.files[0].key);
+    expect(forget.mock.calls).toEqual([['/a.jpg']]);
+  });
+
+  it('the tray emptied unsent (another channel, the page closed): each photo asked of is let go, nothing else', async () => {
+    const { forget, plans } = book();
+    const picked = tray(plans);
+    picked.add(['/a.jpg', '/b.png', '/c.gif', '/clip.mp4']);
+    picked.add(['/d.jpg'], { asFile: true });
+    for (const f of picked.files) picked.photoPlanOf(f);
+    picked.clear();
+    expect(forget.mock.calls).toEqual([['/a.jpg'], ['/b.png']]);
+  });
+
+  it('never asked (Full): nothing to tell', () => {
+    const { forget, plans } = book();
+    const picked = tray(plans);
+    picked.quality = 'full';
+    picked.add(['/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    picked.clear();
+    expect(forget).not.toHaveBeenCalled();
+  });
+
+  it('sent: nothing is told, what was learnt goes, and the same file picked again is asked again', async () => {
+    const { ask, forget, plans } = book();
+    const picked = tray(plans);
+    picked.add(['/a.jpg', '/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    await turns();
+    await picked.send(async () => undefined);
+    expect(forget).not.toHaveBeenCalled();
+    picked.add(['/a.jpg']);
+    expect(picked.photoPlanOf(picked.files[0])).toEqual({ plan: undefined });
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('a sending refused: the photo waits again with what was learnt of it, nothing told', async () => {
+    const { ask, forget, plans } = book();
+    const picked = tray(plans);
+    picked.add(['/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    await turns();
+    await expect(picked.send(async () => { throw new Error('err.offline'); })).rejects.toThrow('err.offline');
+    expect(picked.files.map((f) => f.path)).toEqual(['/a.jpg']);
+    expect(picked.photoPlanOf(picked.files[0])?.plan?.expected).toBe(227 * KB);
+    expect(forget).not.toHaveBeenCalled();
+    expect(ask).toHaveBeenCalledTimes(1);
+  });
+
+  it('a runtime that refuses the telling: nothing is thrown, nothing said', async () => {
+    const error = vi.spyOn(console, 'error');
+    const plans = new PhotoPlans(async () => ({ as_is: false, size: 4096 * KB, expected: 227 * KB, dim: null }), async () => { throw new Error('unknown command'); });
+    const picked = tray(plans);
+    picked.add(['/a.jpg']);
+    picked.photoPlanOf(picked.files[0]);
+    expect(() => picked.clear()).not.toThrow();
+    await turns();
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('is told through the channels\' own command, and the pages empty their tray when they close', async () => {
+    const api = (await import('./api.ts?raw')).default;
+    expect(api).toMatch(/photoForget: \(path: string\) => call<void>\('channel_photo_forget', \{ path \}\)/);
+    const src = (await import('./picked.svelte.ts?raw')).default;
+    expect(src).toMatch(/new PhotoPlans\(\(path, quality\) => channelsApi\.photoPlan\(path, quality\), \(path\) => channelsApi\.photoForget\(path\)\);/);
+    for (const page of [(await import('./ChannelFeed.svelte?raw')).default, (await import('./ThreadView.svelte?raw')).default]) {
+      expect(page).toMatch(/onDestroy\(\(\) => tray\.clear\(\)\);/);
+    }
+  });
+});
+

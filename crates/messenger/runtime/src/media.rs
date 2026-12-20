@@ -24,6 +24,7 @@ use messenger_dm::{DmService, MessageView};
 use messenger_ingress::Outbox;
 pub use messenger_media::descriptor::MAX_SEND_BYTES;
 use messenger_media::descriptor::valid_thumb;
+use messenger_media::download::{copy_to_new, save_copy};
 use messenger_media::service::{progress_of, short_reason, SMALL_BYTES};
 use messenger_media::{
     Cancelled, MediaDescriptor, MediaKind, MediaServerInput, MediaServerView, MediaService, Paused, Progress, ProgressSink, Publishing,
@@ -55,8 +56,8 @@ const OUTGOING_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3
 
 /// A photo made smaller, its size, the preview the message carries, the
 /// frame of a video: the same for chats, groups and channels.
-pub use messenger_media::prepare::{PhotoQuality, Poster, PHOTO_HD_MAX_BYTES, PHOTO_HD_QUALITY, PHOTO_HD_SIDE, PHOTO_MAX_BYTES, PHOTO_QUALITY, PHOTO_SIDE};
-use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
+pub use messenger_media::prepare::{PhotoPlan, PhotoQuality, Poster, PHOTO_HD_MAX_BYTES, PHOTO_HD_QUALITY, PHOTO_HD_SIDE, PHOTO_MAX_BYTES, PHOTO_QUALITY, PHOTO_SIDE};
+use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file, Ahead, MadeIn, Taken};
 use messenger_media::video::{self, TranscodeError, VideoInfo, VideoPlan};
 /// The platform's codecs a host gives (`MessengerRuntime::set_video_transcoder`).
 pub use messenger_media::video::VideoTranscoder;
@@ -378,6 +379,7 @@ impl UploadJob {
     async fn prepare(&self, transfer_id: &str, placeholder: &str, chat_id: &str, sink: &UiSink) -> Prepared {
         let Ok(Some(t)) = self.media.transfer(transfer_id).await else { return Prepared::GoOn };
         let Ok(Some(ph)) = self.dm.message(placeholder).await else { return Prepared::GoOn };
+        let forward = ph.fwd.is_some();
         let fields = ph.media.unwrap_or_else(|| serde_json::json!({}));
         let (fields, followed) = self.follow_the_row(&t, placeholder, chat_id, fields).await;
         let kind = fields.get("kind").and_then(|v| v.as_str());
@@ -386,7 +388,17 @@ impl UploadJob {
         // platform that writes one anew.
         let transcoder = if kind == Some(MediaKind::Video.as_str()) { self.videos.transcoder() } else { None };
         let full = PhotoQuality::of_fields(&fields) == PhotoQuality::Full;
-        if followed || !(photo || transcoder.is_some()) || full || t.attempts > 0 || t.done_bytes > 0 {
+        // A photo made smaller as it was picked, taken by its sending already.
+        let made = photo && t.local_path.as_deref().is_some_and(|p| Ahead::shared().made_here(Path::new(p)));
+        // A video picked that goes as it is still says its picture and its
+        // length, as the platform reads them, where the page gave none.
+        if let (true, false, false, Some(tr)) = (full, followed, forward, &transcoder) {
+            if t.attempts == 0 && t.done_bytes == 0 {
+                self.read_as_is(&t, placeholder, chat_id, fields, tr.as_ref()).await;
+            }
+            return Prepared::GoOn;
+        }
+        if followed || made || !(photo || transcoder.is_some()) || full || t.attempts > 0 || t.done_bytes > 0 {
             return Prepared::GoOn;
         }
         {
@@ -505,51 +517,80 @@ impl UploadJob {
     }
 
     /// See `prepare`: the photo of `t` made smaller, when that is worth it.
-    /// Only `PHOTO_SLOTS` photos at once: the others stay in the preparing
-    /// stage meanwhile. A copy the app made of the photo goes once the new
-    /// file takes its place.
+    /// The one made as it was picked (`Ahead`) is taken, waited for while
+    /// it is being made: never made twice. Otherwise only `PHOTO_SLOTS`
+    /// photos at once: the others stay in the preparing stage meanwhile. A
+    /// copy the app made of the photo goes once the new file takes its
+    /// place.
     async fn make_smaller(&self, t: &TransferView, placeholder: &str, chat_id: &str, fields: serde_json::Value) -> Prepared {
         let transfer_id = t.id.as_str();
         let source = PathBuf::from(t.local_path.clone().unwrap_or_default());
-        // Held until the new file is written.
-        let Ok(slot) = self.photo_slots.clone().acquire_owned().await else { return Prepared::GoOn };
-        // A pause or a cancel came while it waited; or the row names
-        // another file already, and that one goes.
-        match self.media.transfer(transfer_id).await {
-            Ok(Some(now)) if now.status == ST_QUEUED && now.local_path == t.local_path => {}
-            Ok(Some(now)) if now.status == ST_QUEUED => return Prepared::GoOn,
-            _ => return Prepared::Stopped,
-        }
-        let made = {
-            let source = source.clone();
-            let quality = PhotoQuality::of_fields(&fields);
-            tokio::task::spawn_blocking(move || smaller_photo(&source, quality)).await.ok().flatten()
+        let quality = PhotoQuality::of_fields(&fields);
+        let made_in = MadeIn::Folders(self.outgoing.clone());
+        // Before a slot is taken: the photo being made ahead waits for one.
+        let (path, dim, slot) = match Ahead::shared().take(&source, quality, &made_in).await {
+            Taken::AsIs => return Prepared::GoOn,
+            Taken::Made(made) => {
+                // A pause or a cancel came while it waited; or the row names
+                // another file already, and that one goes.
+                match self.media.transfer(transfer_id).await {
+                    Ok(Some(now)) if now.status == ST_QUEUED && now.local_path == t.local_path => {}
+                    Ok(Some(now)) if now.status == ST_QUEUED || now.status == ST_PAUSED => {
+                        let queued = now.status == ST_QUEUED;
+                        // Kept for its next run, should it be resumed.
+                        Ahead::shared().put_back(&source, quality, &made_in, made).await;
+                        return if queued { Prepared::GoOn } else { Prepared::Stopped };
+                    }
+                    // Cancelled meanwhile: nothing will send it.
+                    _ => {
+                        drop_own_copy(&self.outgoing, &made.file).await;
+                        return Prepared::Stopped;
+                    }
+                }
+                (made.file, made.dim, None)
+            }
+            Taken::Unknown => {
+                // Held until the new file is written.
+                let Ok(slot) = self.photo_slots.clone().acquire_owned().await else { return Prepared::GoOn };
+                // A pause or a cancel came while it waited; or the row names
+                // another file already, and that one goes.
+                match self.media.transfer(transfer_id).await {
+                    Ok(Some(now)) if now.status == ST_QUEUED && now.local_path == t.local_path => {}
+                    Ok(Some(now)) if now.status == ST_QUEUED => return Prepared::GoOn,
+                    _ => return Prepared::Stopped,
+                }
+                let made = {
+                    let source = source.clone();
+                    tokio::task::spawn_blocking(move || smaller_photo(&source, quality)).await.ok().flatten()
+                };
+                // A pause or a cancel came meanwhile.
+                match self.media.transfer(transfer_id).await {
+                    Ok(Some(now)) if now.status == ST_QUEUED => {}
+                    _ => return Prepared::Stopped,
+                }
+                let Some((jpeg, dim)) = made else { return Prepared::GoOn };
+                let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty());
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let dir = self.outgoing.join(format!("{stamp:x}"));
+                let path = dir.join(format!("{}.jpg", stem.as_deref().unwrap_or("photo")));
+                let written = async {
+                    tokio::fs::create_dir_all(&dir).await?;
+                    tokio::fs::write(&path, &jpeg).await
+                };
+                if written.await.is_err() {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                    return Prepared::GoOn;
+                }
+                (path, dim, Some(slot))
+            }
         };
-        // A pause or a cancel came meanwhile.
-        match self.media.transfer(transfer_id).await {
-            Ok(Some(now)) if now.status == ST_QUEUED => {}
-            _ => return Prepared::Stopped,
-        }
-        let Some((jpeg, dim)) = made else { return Prepared::GoOn };
-        let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty());
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = self.outgoing.join(format!("{stamp:x}"));
-        let path = dir.join(format!("{}.jpg", stem.as_deref().unwrap_or("photo")));
-        let written = async {
-            tokio::fs::create_dir_all(&dir).await?;
-            tokio::fs::write(&path, &jpeg).await
-        };
-        if written.await.is_err() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return Prepared::GoOn;
-        }
         drop(slot);
         // The row first: should the app end before the placeholder is
         // told, the next run tells it (`follow_the_row`).
         let view = match self.media.replace_file(transfer_id, &path).await {
             Ok(Some(v)) => v,
             other => {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
+                drop_own_copy(&self.outgoing, &path).await;
                 // Not queued any more: paused or cancelled meanwhile.
                 return if matches!(other, Ok(None)) { Prepared::Stopped } else { Prepared::GoOn };
             }
@@ -558,6 +599,23 @@ impl UploadJob {
         // Nothing refers to the full-size copy any more.
         drop_own_copy(&self.outgoing, &source).await;
         Prepared::GoOn
+    }
+
+    /// See `prepare`: a video that goes as it is (Full) read by the
+    /// platform's `transcoder` (its probe only: never written anew, no
+    /// preparing stage, no slot of the transcodes), once while the file
+    /// stays as it is (`ProbeCache`), when its placeholder lacks its
+    /// picture or its length: `fill_from_probe`. A probe that fails
+    /// changes nothing, and the file goes.
+    async fn read_as_is(&self, t: &TransferView, placeholder: &str, chat_id: &str, fields: serde_json::Value, transcoder: &dyn VideoTranscoder) {
+        let lacks = |name: &str| fields.get(name).is_none_or(|v| v.is_null());
+        if !lacks("dim") && !lacks("duration_ms") {
+            return;
+        }
+        let Some(source) = t.local_path.as_deref() else { return };
+        if let Ok(info) = video::ProbeCache::shared().read(transcoder, Path::new(source)).await {
+            self.fill_from_probe(placeholder, chat_id, fields, &info).await;
+        }
     }
 
     /// The placeholder's fields with the length of a video the platform
@@ -916,32 +974,6 @@ fn descriptor_in(m: &MessageView) -> Result<MediaDescriptor> {
     MediaDescriptor::from_fields(fields)
 }
 
-/// `dest` with the extension of `src` when it has none of its own.
-fn with_source_extension(dest: &Path, src: &Path) -> PathBuf {
-    match (dest.extension(), src.extension()) {
-        (None, Some(ext)) if dest.file_name().is_some() => {
-            let mut name = dest.as_os_str().to_owned();
-            name.push(".");
-            name.push(ext);
-            PathBuf::from(name)
-        }
-        _ => dest.to_path_buf(),
-    }
-}
-
-/// Copy `src` to `dest`, which must not exist yet (`AlreadyExists` then);
-/// a copy that fails half way is removed.
-fn copy_to_new(src: &Path, dest: &Path) -> std::io::Result<()> {
-    let mut from = std::fs::File::open(src)?;
-    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
-    let copied = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
-    if copied.is_err() {
-        drop(to);
-        let _ = std::fs::remove_file(dest);
-    }
-    copied
-}
-
 impl MessengerRuntime {
     pub fn media(&self) -> &MediaService {
         &self.media
@@ -1084,6 +1116,28 @@ impl MessengerRuntime {
         self.send_attachment(to, path, caption, caption_format, None, batch, quality, poster, None).await
     }
 
+    /// What a picked photo becomes at `quality` (messenger-media
+    /// `PhotoPlan`): made smaller now into `outgoing/`, as its upload would
+    /// make it (one at a time with the uploads, `PHOTO_SLOTS`), so the page
+    /// says the exact size that goes, and the sending takes that file
+    /// (`start_attachment`). Asked again, and asked while it is being made,
+    /// it is the same file. Never fails: what cannot be read goes as it is.
+    /// The caller checks the user picked `path`.
+    pub async fn photo_plan(&self, path: &Path, quality: PhotoQuality) -> PhotoPlan {
+        Ahead::shared().plan(path, quality, &MadeIn::Folders(self.outgoing()), &self.photo_slots).await
+    }
+
+    /// Everything `photo_plan` made, or is making, of `path` goes, at every
+    /// level, its files too: the user no longer wants that photo (a tile
+    /// removed from the tray, the tray emptied unsent, a photo replaced by
+    /// its edit). One waiting for its turn is never made, so it holds no
+    /// slot of a photo being sent. A sending of `path` in its preparing
+    /// stage then makes the photo itself. The caller checks the user
+    /// picked `path`.
+    pub async fn photo_forget(&self, path: &Path) {
+        Ahead::shared().forget(path, &MadeIn::Folders(self.outgoing())).await;
+    }
+
     /// Bytes the user pasted into a chat (a file the webview handed over,
     /// a screenshot) written to `outgoing/` as a file the composer picks:
     /// the host lets a file there through as picked. A picture is named by
@@ -1218,13 +1272,34 @@ impl MessengerRuntime {
         self.media.upload_backend_on(&keys, server.as_deref()).await?;
         let meta = tokio::fs::metadata(path).await.map_err(|_| MessengerError::Io("err.file_not_found".into()))?;
         sendable(&meta)?;
+        let source = path;
         let name = messenger_media::descriptor::safe_name(
             &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         );
+        // A photo picked was made smaller to its level as it was picked
+        // (`photo_plan`): when that file is made already, it is what goes,
+        // and the message is born with it (its name, type, size and
+        // picture); a photo still being made is taken while the upload
+        // prepares (`UploadJob::make_smaller`), and sending never waits.
+        // One sent as it is leaves what was made of it.
+        let picked_photo = meta_override.is_none() && fwd.is_none() && MediaKind::from_mime(messenger_media::descriptor::mime_for(&name)) == MediaKind::Image;
+        let made_in = MadeIn::Folders(self.outgoing());
+        let made = match quality {
+            _ if !picked_photo => None,
+            PhotoQuality::Full => {
+                Ahead::shared().forget(path, &made_in).await;
+                None
+            }
+            _ => Ahead::shared().take_ready(path, quality, &made_in).await,
+        };
+        let (path, name, size) = match &made {
+            Some(m) => (m.file.as_path(), messenger_media::descriptor::safe_name(&m.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), m.bytes),
+            None => (path, name, meta.len()),
+        };
         let mut fields = serde_json::json!({
             "name": name,
             "mime": messenger_media::descriptor::mime_for(&name),
-            "size": meta.len(),
+            "size": size,
             "kind": MediaKind::from_mime(messenger_media::descriptor::mime_for(&name)).as_str(),
             "local_path": path.to_string_lossy(),
         });
@@ -1249,7 +1324,11 @@ impl MessengerRuntime {
         // says so, for the upload to make it smaller to that level or not
         // at all (`PhotoQuality::FIELD`; SD, the default, says nothing).
         if fields["kind"] == MediaKind::Image.as_str() {
-            if let Some((w, h)) = picture_size(path).await {
+            let dim = match &made {
+                Some(m) => Some(m.dim),
+                None => picture_size(path).await,
+            };
+            if let Some((w, h)) = dim {
                 fields["dim"] = serde_json::json!([w, h]);
             }
             if quality != PhotoQuality::Sd {
@@ -1286,18 +1365,36 @@ impl MessengerRuntime {
                 fields["pos"] = p.into();
             }
         }
-        let placeholder = match (&group, &peer) {
-            (Some(g), _) => self.groups().media_placeholder(&keys, g, fields, caption, caption_format).await?,
-            (None, Some(peer)) => self.dm.media_placeholder(&keys, peer, fields, caption, caption_format).await?,
-            (None, None) => return Err(MessengerError::Invalid("no recipient".into())),
+        let placed = match (&group, &peer) {
+            (Some(g), _) => self.groups().media_placeholder(&keys, g, fields, caption, caption_format).await,
+            (None, Some(peer)) => self.dm.media_placeholder(&keys, peer, fields, caption, caption_format).await,
+            (None, None) => Err(MessengerError::Invalid("no recipient".into())),
         };
-        let transfer = match self.media.queue_upload(path, &placeholder.chat_id, &placeholder.id).await {
-            Ok(t) => t,
+        let queued = match placed {
+            Ok(placeholder) => match self.media.queue_upload(path, &placeholder.chat_id, &placeholder.id).await {
+                Ok(t) => Ok((placeholder, t)),
+                Err(e) => {
+                    let _ = self.dm.media_discard(&placeholder.id).await;
+                    Err(e)
+                }
+            },
+            Err(e) => Err(e),
+        };
+        let (placeholder, transfer) = match queued {
+            Ok(q) => q,
             Err(e) => {
-                let _ = self.dm.media_discard(&placeholder.id).await;
+                // Not sent: the photo made of the source goes; the source stays picked.
+                if made.is_some() {
+                    drop_own_copy(&self.outgoing(), path).await;
+                }
                 return Err(e);
             }
         };
+        // The upload names the photo made of it: nothing refers to the
+        // app's copy of the source any more.
+        if made.is_some() {
+            drop_own_copy(&self.outgoing(), source).await;
+        }
         let mut fields = placeholder.media.clone().unwrap_or_else(|| serde_json::json!({}));
         fields["transfer_id"] = serde_json::Value::String(transfer.id.clone());
         messenger_store::messages::set_media_json(&self.store, &placeholder.id, &fields.to_string()).await?;
@@ -1805,19 +1902,7 @@ impl MessengerRuntime {
             .media_local_path(message_id)
             .await?
             .ok_or_else(|| MessengerError::Invalid("err.not_downloaded".into()))?;
-        let target = with_source_extension(dest, &src);
-        if target != dest {
-            let (from, to) = (src.clone(), target);
-            let made = tokio::task::spawn_blocking(move || copy_to_new(&from, &to))
-                .await
-                .map_err(std::io::Error::other)?;
-            match made {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        tokio::fs::copy(&src, dest).await?;
+        save_copy(&src, dest).await?;
         Ok(())
     }
 
@@ -2536,9 +2621,9 @@ mod tests {
     #[test]
     fn a_name_without_extension_takes_the_one_of_the_source() {
         let src = Path::new("/c/abc/photo.jpg");
-        assert_eq!(with_source_extension(Path::new("/d/pic"), src), Path::new("/d/pic.jpg"));
-        assert_eq!(with_source_extension(Path::new("/d/pic.png"), src), Path::new("/d/pic.png"));
-        assert_eq!(with_source_extension(Path::new("/d/pic"), Path::new("/c/abc/noext")), Path::new("/d/pic"));
+        assert_eq!(messenger_media::download::with_source_extension(Path::new("/d/pic"), src), Path::new("/d/pic.jpg"));
+        assert_eq!(messenger_media::download::with_source_extension(Path::new("/d/pic.png"), src), Path::new("/d/pic.png"));
+        assert_eq!(messenger_media::download::with_source_extension(Path::new("/d/pic"), Path::new("/c/abc/noext")), Path::new("/d/pic"));
     }
 
     /// A photo is made smaller before its upload (the preparing stage) to
@@ -3686,6 +3771,228 @@ mod tests {
         rt.shutdown().await;
     }
 
+    /// A photo planned as it was picked and sent once it is made: the
+    /// message is born with the photo made (its name, type, size and
+    /// picture), never shows the size of the source nor a preparing stage,
+    /// and what goes is that very file, byte for byte; the app's copy of
+    /// the source goes at once.
+    #[tokio::test]
+    async fn a_photo_planned_ahead_is_sent_as_it_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        // The copy a phone's pick makes.
+        let copy = outgoing.join("1a").join("holiday.png");
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        picture(1600, 1200).save(&copy).unwrap();
+        let size = std::fs::metadata(&copy).unwrap().len();
+        let (jpeg, _) = smaller_photo(&copy, PhotoQuality::Sd).unwrap();
+
+        let plan = rt.photo_plan(&copy, PhotoQuality::Sd).await;
+        assert_eq!(plan, PhotoPlan { as_is: false, size, expected: jpeg.len() as u64, dim: Some((PHOTO_SIDE, 960)) });
+        assert_eq!(rt.photo_plan(&copy, PhotoQuality::Sd).await, plan, "asked again: the same file");
+        assert_eq!(rt.photo_plan(&copy, PhotoQuality::Full).await, PhotoPlan { as_is: true, size, expected: size, dim: Some((1600, 1200)) });
+
+        let mut events = rt.ui_events();
+        let ph = rt.dm_send_file(&peer, &copy, Some("sea"), None, PhotoQuality::Sd).await.unwrap();
+        let fields = ph.media.clone().unwrap();
+        assert_eq!((fields["name"].as_str(), fields["mime"].as_str()), (Some("holiday.jpg"), Some("image/jpeg")));
+        assert_eq!((fields["size"].as_u64(), fields["dim"].clone()), (Some(plan.expected), serde_json::json!([PHOTO_SIDE, 960])));
+        let local = PathBuf::from(fields["local_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&local).unwrap(), jpeg, "the photo made ahead");
+        assert!(!copy.exists() && !copy.parent().unwrap().exists(), "the copy of the source went");
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("holiday.jpg"), Some(plan.expected)));
+        assert_eq!(m["local_path"].as_str(), Some(local.to_string_lossy().as_ref()), "not made again");
+        assert_eq!(std::fs::read(&local).unwrap(), jpeg);
+        assert!(m["thumb"].as_str().is_some_and(valid_thumb));
+        let told = told_of(&mut events, &t);
+        assert!(told.iter().all(|p| p.stage != TransferStage::Preparing && p.total_bytes == plan.expected), "{told:?}");
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1, "made once");
+        rt.shutdown().await;
+    }
+
+    /// A photo sent while it is still being made goes at once as its
+    /// source, and its upload takes the photo when it is made, in the
+    /// preparing stage, through a pause and a resume: one photo made.
+    #[tokio::test]
+    async fn a_photo_sent_while_it_is_being_made_takes_it_when_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        let big = dir.path().join("album.png");
+        picture(1600, 1200).save(&big).unwrap();
+        let size = std::fs::metadata(&big).unwrap().len();
+
+        // Every slot is taken: the photo waits to be made.
+        let taken = rt.photo_slots.clone().acquire_many_owned(PHOTO_SLOTS as u32).await.unwrap();
+        let plan = tokio::spawn({
+            let (big, out, slots) = (big.clone(), MadeIn::Folders(outgoing.clone()), rt.photo_slots.clone());
+            async move { Ahead::shared().plan(&big, PhotoQuality::Sd, &out, &slots).await }
+        });
+        until(async || Ahead::shared().planned(&big)).await;
+        let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap();
+        let fields = ph.media.clone().unwrap();
+        assert_eq!((fields["name"].as_str(), fields["size"].as_u64()), (Some("album.png"), Some(size)), "sent at once, as its source");
+        let t = transfer_of(&ph);
+        until(async || rt.media.transfer(&t).await.unwrap().unwrap().stage == TransferStage::Preparing).await;
+        rt.media_pause(&t).await.unwrap();
+        assert_eq!(status_of(&rt, &t).await, "paused");
+        rt.media_resume(&t).await.unwrap();
+        until(async || status_of(&rt, &t).await == "queued").await;
+        drop(taken);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let plan = plan.await.unwrap();
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64(), m["dim"].clone()), (Some("album.jpg"), plan.expected.into(), serde_json::json!([PHOTO_SIDE, 960])));
+        let local = PathBuf::from(m["local_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&local).unwrap(), smaller_photo(&big, PhotoQuality::Sd).unwrap().0);
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1, "made once");
+        assert!(big.exists(), "the picked file stays");
+        rt.shutdown().await;
+    }
+
+    /// A photo planned in SD and sent in HD is made in HD, and the SD
+    /// photo goes; one planned in SD and sent as it is goes as its source,
+    /// and the SD photo goes too.
+    #[tokio::test]
+    async fn a_photo_sent_at_another_level_than_planned_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        let huge = dir.path().join("panorama.png");
+        picture(2800, 2100).save(&huge).unwrap();
+        let huge_len = std::fs::metadata(&huge).unwrap().len();
+
+        assert!(!rt.photo_plan(&huge, PhotoQuality::Sd).await.as_is);
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1);
+        let ph = rt.dm_send_file(&peer, &huge, None, None, PhotoQuality::Hd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["dim"].clone()), (Some("panorama.jpg"), serde_json::json!([PHOTO_HD_SIDE, 1920])));
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1, "only the HD photo, which went");
+        assert!(!Ahead::shared().planned(&huge));
+
+        assert!(!rt.photo_plan(&huge, PhotoQuality::Sd).await.as_is);
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 2);
+        let ph = rt.dm_send_file(&peer, &huge, None, None, PhotoQuality::Full).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("panorama.png"), Some(huge_len)));
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1, "the SD photo went");
+        assert!(!Ahead::shared().planned(&huge));
+        rt.shutdown().await;
+    }
+
+    /// A photo forgotten while its sending waits for it in the preparing
+    /// stage: the question about it is told nothing, and the sending makes
+    /// the photo itself, once.
+    #[tokio::test]
+    async fn a_photo_forgotten_while_its_sending_waits_is_made_by_the_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        let big = dir.path().join("album.png");
+        picture(1600, 1200).save(&big).unwrap();
+
+        let taken = rt.photo_slots.clone().acquire_many_owned(PHOTO_SLOTS as u32).await.unwrap();
+        let plan = tokio::spawn({
+            let (big, out, slots) = (big.clone(), MadeIn::Folders(outgoing.clone()), rt.photo_slots.clone());
+            async move { Ahead::shared().plan(&big, PhotoQuality::Sd, &out, &slots).await }
+        });
+        until(async || Ahead::shared().planned(&big)).await;
+        let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || rt.media.transfer(&t).await.unwrap().unwrap().stage == TransferStage::Preparing).await;
+        rt.photo_forget(&big).await;
+        assert_eq!(plan.await.unwrap(), PhotoPlan::unread(), "dropped: nothing to say");
+        drop(taken);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["dim"].clone()), (Some("album.jpg"), serde_json::json!([PHOTO_SIDE, 960])));
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 1, "made once, by the sending");
+        rt.shutdown().await;
+    }
+
+    /// An album of photos planned ahead and sent together: each message is
+    /// born with its own photo made, in the order picked, and nothing is
+    /// made twice.
+    #[tokio::test]
+    async fn an_album_planned_ahead_goes_as_it_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let outgoing = cfg.data_dir().join("outgoing");
+        let photos: Vec<PathBuf> = (0..3u32)
+            .map(|i| {
+                let p = dir.path().join(format!("trip{i}.png"));
+                picture(1600 + 200 * i, 1200).save(&p).unwrap();
+                p
+            })
+            .collect();
+        let mut plans = Vec::new();
+        for p in &photos {
+            plans.push(rt.photo_plan(p, PhotoQuality::Sd).await);
+        }
+        let mut sent_ids = Vec::new();
+        for (i, p) in photos.iter().enumerate() {
+            let ph = rt.dm_send_file_with(&peer, p, None, TextFormat::Plain, Some(("b1234567", Some(i as u32))), PhotoQuality::Sd, None).await.unwrap();
+            let f = ph.media.clone().unwrap();
+            assert_eq!((f["name"].as_str(), f["size"].as_u64(), f["dim"].clone()), (Some(format!("trip{i}.jpg").as_str()), Some(plans[i].expected), serde_json::json!(plans[i].dim)), "{i}");
+            assert_eq!(f["pos"].as_u64(), Some(i as u64));
+            sent_ids.push(transfer_of(&ph));
+        }
+        for (i, t) in sent_ids.iter().enumerate() {
+            until(async || status_of(&rt, t).await == "done").await;
+            let m = sent(&rt, t).await;
+            assert_eq!((m["batch"].as_str(), m["pos"].as_u64(), m["size"].as_u64()), (Some("b1234567"), Some(i as u64), Some(plans[i].expected)));
+        }
+        assert_eq!(std::fs::read_dir(&outgoing).unwrap().count(), 3, "one photo made each");
+        rt.shutdown().await;
+    }
+
+    /// A path nothing can be read of is planned as nothing read; a file
+    /// that is no picture goes as it is.
+    #[tokio::test]
+    async fn the_plan_of_what_is_no_photo_is_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        assert_eq!(rt.photo_plan(&dir.path().join("none.jpg"), PhotoQuality::Sd).await, PhotoPlan::unread());
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, b"hello").unwrap();
+        assert_eq!(rt.photo_plan(&notes, PhotoQuality::Hd).await, PhotoPlan { as_is: true, size: 5, expected: 5, dim: None });
+        rt.shutdown().await;
+    }
+
     use crate::video::fake::{Answer, FakeTranscoder};
     use messenger_media::video::{AudioCodec, AudioInfo, Container, VideoCodec};
     use std::sync::atomic::Ordering;
@@ -3853,13 +4160,14 @@ mod tests {
         assert_eq!((m["dim"].clone(), m["duration_ms"].as_u64()), (serde_json::json!([640, 360]), Some(30_000)), "read by the platform");
         assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
 
-        // Full: not read at all, however large.
+        // Full: never written anew, however large; read only for what the
+        // page did not say (`a_video_sent_as_it_is_says_its_picture_and_length`).
         *fake.info.lock().unwrap() = phone_video();
         let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Full).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         assert_eq!(sent(&rt, &t).await["size"].as_u64(), Some(50_000));
-        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (2, 0));
 
         // No transcoder: as it is.
         rt.set_video_transcoder(None);
@@ -3869,7 +4177,72 @@ mod tests {
         let m = sent(&rt, &t).await;
         assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("clip.mp4"), Some(50_000)));
         assert!(m.get("dim").is_none(), "nothing read: {m}");
-        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (1, 0));
+        assert_eq!((fake.probes.load(Ordering::SeqCst), fake.calls.load(Ordering::SeqCst)), (2, 0));
+        rt.shutdown().await;
+    }
+
+    /// A video sent as it is (Full) where the platform reads videos: the
+    /// message says its picture and its length as the platform reads them
+    /// when the page gave no frame, never written anew and with no
+    /// preparing stage; the size of a frame the page gave stays, the
+    /// platform's length goes over the page's (as for any video read); a
+    /// placeholder that says both is not read; a probe that fails changes
+    /// nothing, and the file goes.
+    #[tokio::test]
+    async fn a_video_sent_as_it_is_says_its_picture_and_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        let fake = FakeTranscoder::new(phone_video(), 2_000);
+        use_transcoder(&mut rt, &fake);
+        with_session(&rt).await;
+        let peer = Keys::generate().public_key().to_hex();
+        let probes = || fake.probes.load(Ordering::SeqCst);
+
+        // No frame from the page.
+        let clip = file_at(&dir.path().join("IMG_0001.MOV"), 50_000);
+        let mut events = rt.ui_events();
+        let ph = rt.dm_send_file(&peer, &clip, None, None, PhotoQuality::Full).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("IMG_0001.MOV"), Some(50_000)), "as it is");
+        assert_eq!((m["dim"].clone(), m["duration_ms"].as_u64()), (serde_json::json!([3840, 2160]), Some(60_000)), "read by the platform");
+        assert!(told_of(&mut events, &t).iter().all(|p| p.stage != TransferStage::Preparing && p.prepared.is_none()));
+        assert_eq!((probes(), fake.calls.load(Ordering::SeqCst)), (1, 0));
+
+        // A frame of its own size, no length: the size stays, the length is read.
+        let other = file_at(&dir.path().join("IMG_0002.MOV"), 50_000);
+        let poster = Poster { jpeg: String::new(), width: 1920, height: 1080, duration_ms: None };
+        let ph = rt.dm_send_file_with(&peer, &other, None, TextFormat::Plain, None, PhotoQuality::Full, Some(poster)).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["dim"].clone(), m["duration_ms"].as_u64()), (serde_json::json!([1920, 1080]), Some(60_000)));
+        assert_eq!(probes(), 2);
+
+        // Both said: not read.
+        let third = file_at(&dir.path().join("IMG_0003.MOV"), 50_000);
+        let poster = Poster { jpeg: String::new(), width: 1280, height: 720, duration_ms: Some(12_000) };
+        let ph = rt.dm_send_file_with(&peer, &third, None, TextFormat::Plain, None, PhotoQuality::Full, Some(poster)).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["dim"].clone(), m["duration_ms"].as_u64()), (serde_json::json!([1280, 720]), Some(12_000)));
+        assert_eq!(probes(), 2);
+
+        // The platform cannot read it: nothing said, the file goes.
+        fake.probe_fails.store(true, Ordering::SeqCst);
+        let odd = file_at(&dir.path().join("odd.mov"), 50_000);
+        let ph = rt.dm_send_file(&peer, &odd, None, None, PhotoQuality::Full).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!(m["size"].as_u64(), Some(50_000));
+        assert!(m.get("dim").is_none_or(|d| d.is_null()) && m.get("duration_ms").is_none_or(|d| d.is_null()), "{m}");
+        assert_eq!((probes(), fake.calls.load(Ordering::SeqCst)), (3, 0));
         rt.shutdown().await;
     }
 

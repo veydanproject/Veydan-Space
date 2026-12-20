@@ -153,7 +153,7 @@
 
   /** What the viewer shows of this message, once it is here. */
   const viewable = $derived(media && src && phase === 'here' && (media.kind === 'image' || media.kind === 'video')
-    ? { messageId: m.id, kind: media.kind, src, name: media.name, poster: media.kind === 'video' ? posterSrc : null } : null);
+    ? { messageId: m.id, kind: media.kind, src, name: media.name, size: media.size, poster: media.kind === 'video' ? posterSrc : null } : null);
   // The viewer pages to this part of the album while it is here.
   $effect(() => {
     const it = viewable;

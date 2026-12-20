@@ -183,7 +183,7 @@
     cannotPlay = false;
     await tick();
     // A cell of an album is too small to watch in: the viewer shows it.
-    if (tile && playSrc) viewer.open({ messageId: item.id, kind: 'video', src: playSrc, name: m.name });
+    if (tile && playSrc) viewer.open({ messageId: item.id, kind: 'video', src: playSrc, name: m.name, size: m.size, save: saver(item) });
     else playing = true;
   }
 
@@ -205,9 +205,14 @@
     }
   }
 
+  /** «Save as» of the viewer writes the post's file through the channels: the messenger knows nothing of it. */
+  function saver(it: FeedItemView) {
+    return (dest: string) => channelsApi.mediaSaveAs(it.community_id, it.id, dest);
+  }
+
   function open() {
     if (!m) return;
-    if (picture && src && !unshown) viewer.open({ messageId: item.id, kind: 'image', src, name: m.name });
+    if (picture && src && !unshown) viewer.open({ messageId: item.id, kind: 'image', src, name: m.name, size: m.size, save: saver(item) });
     else void fetchIt();
   }
 

@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD: lebih tajam, berkas lebih besar",
     "msg_photo_quality_full_hint": "Penuh: berkas apa adanya, tanpa kompresi",
     "msg_xfer_compressing": "Memampatkan {n}%",
+    "msg_xfer_compress": "Memampatkan",
     "msg_video_not_compressed": "tanpa pemampatan",
     "msg_video_not_compressed_hint": "Video belum dimampatkan di perangkat ini: dikirim apa adanya",
     "msg_status_uploading": "Mengunggah",

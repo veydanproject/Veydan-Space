@@ -36,7 +36,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 pub use clip::{picture_ext, png_of_rgba, MAX_CLIP_PIXELS};
-pub use decode::{decode, still_photo, upright_size, Decoded};
+pub use decode::{decode, decode_opaque, still_photo, upright_size, Decoded};
 pub use error::AvatarError;
 pub use square::{card_thumb, crop_center, crop_square, photo_jpeg, preview_jpeg, square_thumb, CropRect};
 

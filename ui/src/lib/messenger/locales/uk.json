@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD: чіткіше, файл більший",
     "msg_photo_quality_full_hint": "Повна: файл як є, без стиснення",
     "msg_xfer_compressing": "Стиснення {n}%",
+    "msg_xfer_compress": "Стиснення",
     "msg_video_not_compressed": "без стиснення",
     "msg_video_not_compressed_hint": "На цьому пристрої відео поки не стискається: його буде надіслано як є",
     "msg_status_uploading": "Вивантаження",

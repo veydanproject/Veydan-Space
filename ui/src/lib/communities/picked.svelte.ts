@@ -11,7 +11,7 @@
 // module's own copy as it is added (`channel_media_import`), as a chat's
 // is: a HEIC is a JPEG in the tray already, or a file the tray says so of.
 
-import { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, VideoPlans, videoPoster, type PhotoQuality, type VideoPlan } from '$lib/messenger/seams/shared';
+import { DEFAULT_PHOTO_QUALITY, levelOf, pathsToForget, photoAskedAt, photoLabel, PhotoPlans, qualityApplies, VideoPlans, videoPoster, type PhotoPlan, type PhotoQuality, type PlanLabel, type VideoPlan } from '$lib/messenger/seams/shared';
 import { channelsApi, type ChannelPoster, type ImportedFile, type TextFormat } from './api';
 
 export interface PickedFile {
@@ -65,6 +65,19 @@ export interface PlansOf {
 
 /** The channels' book of plans for the session: `channel_video_plan`. */
 export const channelPlans = new VideoPlans((path, quality) => channelsApi.videoPlan(path, quality));
+
+/** What the plan of a picked photo is asked of: the messenger's book of photos, asking this module's own command. */
+export interface PhotoPlansOf {
+  /** `undefined` while the smaller file is made, `null` when its question failed (asked again at a later need). */
+  of(path: string, quality: PhotoQuality): PhotoPlan | null | undefined;
+  /** Taken out unsent: what was learnt of it goes, the runtime stops making it. */
+  forget(path: string): void;
+  /** Sent: what was learnt of it goes (the runtime gave the file it made away); nothing is told. */
+  sent(path: string): void;
+}
+
+/** The channels' book of photos for the session: `channel_photo_plan`. */
+export const channelPhotoPlans = new PhotoPlans((path, quality) => channelsApi.photoPlan(path, quality), (path) => channelsApi.photoForget(path));
 
 /**
  * A file whose kind its name does not tell: what the photo picker of a
@@ -146,6 +159,7 @@ export class Picked {
     private importOf: ImportOf = (path, asFile) => channelsApi.mediaImport(path, asFile),
     private posterOf: PosterOf = videoPoster,
     private plans: PlansOf = channelPlans,
+    private photoPlans: PhotoPlansOf = channelPhotoPlans,
   ) {}
 
   add(paths: string[], opts: AddOpts = {}) {
@@ -188,6 +202,30 @@ export class Picked {
     return { plan: isPhoneFile(f.path) ? undefined : this.plans.of(f.path, quality, 0), quality };
   }
 
+  /**
+   * The plan of a photo of the tray at the level it goes at, made smaller as soon as it is picked: `null` for
+   * one that goes as it is (Full, «Файл», a GIF, a photo that goes as a file), `undefined` while it is made,
+   * and for a phone's file not yet copied (its plan is asked of the copy, under the copy's name).
+   */
+  photoPlanOf(f: PickedFile): { plan: PhotoPlan | null | undefined } | null {
+    if (this.holdsVideo(f)) return null;
+    const quality = photoAskedAt(f, this.quality);
+    if (!quality) return null;
+    return { plan: isPhoneFile(f.path) ? undefined : this.photoPlans.of(f.path, quality) };
+  }
+
+  /**
+   * The words of a photo of the tray once its plan is known (`fmt`: bytes as the page writes them): its size
+   * over the exact size of what is sent, or its size alone; `null` while it is made, when its question failed,
+   * and for one that is not asked (the tray knows no size of it).
+   */
+  photoWords(f: PickedFile, fmt: (bytes: number) => string): PlanLabel | null {
+    const plan = this.photoPlanOf(f)?.plan;
+    if (!plan) return null;
+    const label = photoLabel(plan, 0, fmt);
+    return label.size ? label : null;
+  }
+
   /** What the tray tells of its files: a photo that goes as a file, by its name. */
   get unsupported(): string[] {
     return this.files.flatMap((f) => (f.note === 'unsupported_format' ? [f.name] : []));
@@ -215,15 +253,25 @@ export class Picked {
   }
 
   remove(key: number) {
+    const gone = this.files.filter((f) => f.key === key);
     this.files = this.files.filter((f) => f.key !== key);
     if (!this.files.length) this.quality = DEFAULT_PHOTO_QUALITY;
+    this.letGo(gone);
     this.prune();
   }
 
+  /** The tray emptied unsent (another channel opened, the page closed). */
   clear() {
+    const gone = this.files;
     this.files = [];
     this.quality = DEFAULT_PHOTO_QUALITY;
+    this.letGo(gone);
     this.prune();
+  }
+
+  /** Photos that left the tray unsent: the runtime stops making those it was making ahead, but one another tile still holds. */
+  private letGo(gone: PickedFile[]) {
+    for (const path of pathsToForget(gone, this.files)) this.photoPlans.forget(path);
   }
 
   /** The picture of a path that the page could not draw: the icon instead. */
@@ -291,6 +339,8 @@ export class Picked {
           ? { path: f.path, poster: await this.posterOf(f.url).catch(() => null) }
           : isVideo(f.name) || kindUnknown(f.path, f.name) ? await this.videoOf(f.path, !!f.asFile).catch(() => null) : null;
         await (video ? go(video.path, { ...opts, poster: video.poster }) : go(f.path, opts));
+        // The runtime gave away the photo it made: the same file picked again is asked of, and made, again.
+        if (!video) this.photoPlans.sent(f.path);
       } catch (e) {
         this.files = [...files.slice(i), ...this.files];
         this.quality = level;

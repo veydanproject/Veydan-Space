@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD: 더 선명하게, 파일이 더 큼",
     "msg_photo_quality_full_hint": "원본: 파일 그대로, 압축 없음",
     "msg_xfer_compressing": "압축 중 {n}%",
+    "msg_xfer_compress": "압축 중",
     "msg_video_not_compressed": "압축 안 함",
     "msg_video_not_compressed_hint": "이 기기에서는 아직 동영상을 압축하지 않습니다: 그대로 전송됩니다",
     "msg_status_uploading": "업로드 중",

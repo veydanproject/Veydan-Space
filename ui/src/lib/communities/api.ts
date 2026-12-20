@@ -290,6 +290,8 @@ export const channelsApi = {
   mediaFetch: (communityId: string, messageId: string) => call<string>('channel_media_fetch', { communityId, messageId }),
   /** The fetched file as a `data:` URL to show inline; `null` for a type a page does not show. */
   mediaUrl: (communityId: string, messageId: string) => call<string | null>('channel_media_url', { communityId, messageId }),
+  /** The fetched file of a post written to `dest` («Save as» of the viewer); `err.not_downloaded` when it is not on this device. */
+  mediaSaveAs: (communityId: string, messageId: string, dest: string) => call<void>('channel_media_save_as', { communityId, messageId, dest }),
   /** The cover of a channel as a `data:` URL, read from the hosts of the channel; `null` without one. */
   cover: (communityId: string) => call<string | null>('channel_cover', { communityId }),
   /** A picked file as the tray shows it: a picture as a small square `data:` URL; `null` for anything else. */
@@ -312,6 +314,10 @@ export const channelsApi = {
    * same arguments and answer): this module checks its own picked paths. `''` asks of the device alone.
    */
   videoPlan: planAsker((command, args) => call<unknown>(command, args), 'channel_video_plan'),
+  /** What a photo of the tray becomes at a level, as `messenger_photo_plan` answers it for a chat: the smaller file is made, its exact size told. */
+  photoPlan: planAsker((command, args) => call<unknown>(command, args), 'channel_photo_plan'),
+  /** A photo of the tray not wanted any more (taken out, the tray emptied unsent): the runtime stops making it. */
+  photoForget: (path: string) => call<void>('channel_photo_forget', { path }),
   uploads: (communityId: string) => call<UploadView[]>('channel_uploads', { communityId }),
 
   moderation: {

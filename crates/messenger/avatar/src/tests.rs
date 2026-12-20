@@ -778,8 +778,11 @@ fn still_photos_are_told_from_moving_pictures_by_their_bytes() {
     assert!(still_photo(&jpeg_of(&img)));
     assert!(still_photo(&png_rgb(&img)));
     assert!(still_photo(&webp));
-    assert!(!still_photo(&webp_extended(0x10)), "an extended WebP with alpha keeps it");
+    // An alpha channel alone is no reason to keep a still picture as it
+    // is: its pixels tell (`decode_opaque`).
+    assert!(still_photo(&webp_extended(0x10)), "an extended WebP with alpha, still");
     assert!(still_photo(&webp_extended(0x00)), "an extended WebP, opaque and still");
+    assert!(!still_photo(&webp_extended(0x12)), "an animated WebP with alpha");
     assert!(!still_photo(&apng_of(&img)), "an animated PNG");
     assert!(!still_photo(&webp_extended(0x02)), "an animated WebP");
     assert!(!still_photo(&gif));
@@ -788,18 +791,112 @@ fn still_photos_are_told_from_moving_pictures_by_their_bytes() {
     assert!(!still_photo(&[]));
 }
 
-/// A picture that can be seen through is never made a JPEG: that would
-/// turn it white. Opaque, the same picture is a photo.
-#[test]
-fn a_picture_that_can_be_seen_through_is_no_photo_to_make_smaller() {
-    let clear = RgbaImage::from_fn(30, 20, |x, _| Rgba([200, 30, 30, if x < 15 { 0 } else { 255 }]));
+/// A lossless WebP of RGBA pixels: its header says it has alpha, whatever
+/// the pixels are.
+fn webp_rgba(img: &RgbaImage) -> Vec<u8> {
     let mut webp = Vec::new();
     WebPEncoder::new_lossless(&mut webp)
-        .write_image(clear.as_raw(), 30, 20, ExtendedColorType::Rgba8)
+        .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
         .unwrap();
-    assert!(!still_photo(&png_rgba(&clear)), "a PNG with alpha");
-    assert!(!still_photo(&webp), "a WebP with alpha");
-    assert!(still_photo(&png_rgb(&two_tone(30, 20))), "the same, opaque");
+    webp
+}
+
+/// A PNG of a palette (8 bits an index), with a `tRNS` chunk of the alpha
+/// of the first entries when given; its data stored, not compressed.
+fn png_palette(width: u32, height: u32, palette: &[[u8; 3]], trns: Option<&[u8]>, index: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        raw.extend((0..width).map(|x| index(x, y)));
+    }
+    assert!(raw.len() <= 0xFFFF, "one stored block");
+    // zlib: a header, one final stored block, the Adler-32 of the data.
+    let mut zlib = vec![0x78, 0x01, 0x01];
+    zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 3, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"PLTE", &palette.concat());
+    if let Some(alpha) = trns {
+        chunk(&mut png, b"tRNS", alpha);
+    }
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// The header of the picture says it has alpha.
+fn header_has_alpha(bytes: &[u8]) -> bool {
+    use image::ImageDecoder;
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().unwrap().into_decoder().unwrap().color_type().has_alpha()
+}
+
+/// A picture with a pixel that can be seen through is never made a JPEG:
+/// that would turn it white. One whose header says it has alpha but whose
+/// every pixel is opaque is a photo like any other, as is the same picture
+/// saved without alpha.
+#[test]
+fn a_picture_is_kept_see_through_only_when_a_pixel_of_it_is() {
+    let clear = RgbaImage::from_fn(30, 20, |x, _| Rgba([200, 30, 30, if x < 15 { 0 } else { 255 }]));
+    let opaque = RgbaImage::from_fn(30, 20, |x, _| Rgba([200, 30, if x < 15 { 30 } else { 90 }, 255]));
+    let mut one = opaque.clone();
+    one.put_pixel(29, 19, Rgba([200, 30, 90, 254]));
+    for (name, bytes) in [("png", png_rgba(&clear)), ("webp", webp_rgba(&clear))] {
+        assert!(header_has_alpha(&bytes), "{name}");
+        assert!(still_photo(&bytes), "{name}: still, its pixels tell");
+        assert!(decode_opaque(&bytes).unwrap().is_none(), "{name}: half of it clear");
+    }
+    for (name, bytes) in [("png", png_rgba(&opaque)), ("webp", webp_rgba(&opaque))] {
+        assert!(header_has_alpha(&bytes), "{name}");
+        let photo = decode_opaque(&bytes).unwrap().unwrap_or_else(|| panic!("{name}: every pixel opaque"));
+        assert_eq!((photo.width(), photo.height()), (30, 20));
+        assert_eq!(photo.rgb.get_pixel(20, 5).0, [200, 30, 90], "{name}: the pixels, not laid over white");
+    }
+    assert!(decode_opaque(&png_rgba(&one)).unwrap().is_none(), "a PNG with one pixel not quite opaque");
+    assert!(decode_opaque(&webp_rgba(&one)).unwrap().is_none(), "a WebP with one pixel not quite opaque");
+    assert!(decode_opaque(&png_rgb(&two_tone(30, 20))).unwrap().is_some(), "the same, without alpha");
+    assert!(decode_opaque(&jpeg_of(&two_tone(30, 20))).unwrap().is_some(), "a JPEG");
+    assert!(decode_opaque(b"not a picture at all").is_err());
+}
+
+/// A PNG of a palette with transparent entries is kept as it is only when
+/// a pixel uses one of them: a transparent color nobody uses is no reason.
+#[test]
+fn a_palette_png_is_kept_see_through_only_when_a_clear_entry_is_used() {
+    let palette = [[0, 0, 0], [200, 30, 30], [30, 30, 200]];
+    let trns: &[u8] = &[0];
+    let unused = png_palette(30, 20, &palette, Some(trns), |x, _| if x < 15 { 1 } else { 2 });
+    let used = png_palette(30, 20, &palette, Some(trns), |x, y| if (x, y) == (3, 4) { 0 } else { 1 });
+    let plain = png_palette(30, 20, &palette, None, |x, _| if x < 15 { 1 } else { 0 });
+    assert!(header_has_alpha(&unused) && header_has_alpha(&used));
+    assert!(!header_has_alpha(&plain));
+    for bytes in [&unused, &used, &plain] {
+        assert!(still_photo(bytes));
+    }
+    let photo = decode_opaque(&unused).unwrap().expect("the clear entry is in no pixel");
+    assert_eq!(photo.rgb.get_pixel(20, 5).0, [30, 30, 200]);
+    assert!(decode_opaque(&used).unwrap().is_none(), "one pixel of the clear entry");
+    assert!(decode_opaque(&plain).unwrap().is_some(), "no tRNS: black is a color");
+    // What every other caller decodes stays the same: clear over white.
+    assert_eq!(decode(&used).unwrap().rgb.get_pixel(3, 4).0, [255, 255, 255]);
 }
 
 #[test]

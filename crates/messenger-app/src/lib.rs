@@ -242,6 +242,8 @@ pub fn module() -> Module {
                 commands::messenger_dm_send_file,
                 commands::messenger_media_import,
                 commands::messenger_video_plan,
+                commands::messenger_photo_plan,
+                commands::messenger_photo_forget,
                 commands::gallery::messenger_gallery_access,
                 commands::gallery::messenger_gallery_request,
                 commands::gallery::messenger_gallery_recent,

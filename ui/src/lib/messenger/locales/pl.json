@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD: ostrzejsze, większy plik",
     "msg_photo_quality_full_hint": "Pełna: plik bez zmian, bez kompresji",
     "msg_xfer_compressing": "Kompresja {n}%",
+    "msg_xfer_compress": "Kompresja",
     "msg_video_not_compressed": "bez kompresji",
     "msg_video_not_compressed_hint": "Na tym urządzeniu filmy nie są jeszcze kompresowane: zostanie wysłany bez zmian",
     "msg_status_uploading": "Przesyłanie",

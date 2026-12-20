@@ -33,33 +33,39 @@ export function posterUrl(p: MessengerPoster): string {
  * A frame of the video the webview reads at `url` (the app's server on the
  * loopback, as `messenger_media_import` gave it), with how long the video
  * plays when the webview tells it; `null` when it cannot read or draw it in time.
+ *
+ * The element stays out of the page, and its loading is started by hand
+ * (`load()`) and waited for until a frame is there (`loadeddata`) before it
+ * is moved to the moment drawn: WebKit of iOS, given only `src`, reads the
+ * metadata and suspends, and a seek made then never ends (seen in WKWebView:
+ * «loadstart, suspend, loadedmetadata, seeking», then nothing). Started so,
+ * the same element in no page gives the frame there, and the other engines
+ * (Android's WebView, WebKitGTK, WebView2, macOS) take the same order; an
+ * element put into the page would add nothing that this does not, and could
+ * be seen or left behind. `side`: the longer side of the frame at most.
  */
-export function videoPoster(url: string, timeoutMs = 5000): Promise<MessengerPoster | null> {
+export function videoPoster(url: string, timeoutMs = 5000, side = SIDE): Promise<MessengerPoster | null> {
   return new Promise((resolve) => {
     const video = document.createElement('video');
     let done = false;
+    let sought = false;
     const finish = (p: MessengerPoster | null) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      video.onerror = video.onloadeddata = video.onseeked = null;
       video.removeAttribute('src');
       video.load();
       resolve(p);
     };
     const timer = setTimeout(() => finish(null), timeoutMs);
-    video.muted = true;
-    video.playsInline = true;
-    video.preload = 'auto';
-    // The file comes from another origin: drawn without this, the canvas could not be read.
-    video.crossOrigin = 'anonymous';
-    video.onerror = () => finish(null);
-    video.onloadedmetadata = () => { video.currentTime = frameTime(video.duration); };
-    video.onseeked = () => {
+    const draw = () => {
+      if (done) return;
       try {
         const w = video.videoWidth;
         const h = video.videoHeight;
         if (!w || !h) return finish(null);
-        const k = Math.min(1, SIDE / Math.max(w, h));
+        const k = Math.min(1, side / Math.max(w, h));
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(w * k));
         canvas.height = Math.max(1, Math.round(h * k));
@@ -72,6 +78,29 @@ export function videoPoster(url: string, timeoutMs = 5000): Promise<MessengerPos
         finish(null);
       }
     };
+    /** To the moment drawn, once a frame is there; already there (a seek to where it stands fires nothing in some engines): drawn at once. */
+    const seek = () => {
+      if (done || sought) return;
+      sought = true;
+      const at = frameTime(video.duration);
+      if (Math.abs(video.currentTime - at) < 0.001) return draw();
+      try {
+        video.currentTime = at;
+      } catch {
+        return draw();
+      }
+      // A seek the engine did not start (it stands there already): nothing will say it ended.
+      if (!video.seeking) draw();
+    };
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    // The file comes from another origin: drawn without this, the canvas could not be read.
+    video.crossOrigin = 'anonymous';
+    video.onerror = () => finish(null);
+    video.onloadeddata = seek;
+    video.onseeked = draw;
     video.src = url;
+    video.load();
   });
 }

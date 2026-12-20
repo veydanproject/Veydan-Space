@@ -10,13 +10,16 @@
 -->
 <script lang="ts">
   import { page } from '$app/state';
-  import { t } from '$lib/core/i18n';
+  import { locale, localeTag, t } from '$lib/core/i18n';
   import { saveAs as saveToPlace } from '$lib/core/ui/saveAs';
+  import { toast } from '$lib/core/ui/toast.svelte';
   import Icon from '$lib/core/Icon.svelte';
   import { portal } from '$lib/core/ui/portal';
-  import { isTauriHost, messengerApi } from '../api';
-  import { saveFilters } from '../shared/format';
+  import { isTauriHost } from '../api';
+  import { bytes, saveFilters } from '../shared/format';
   import { viewer, type ViewerItem } from './viewer.svelte';
+  import { saveViewed } from './saveViewed';
+  import { mediaErrorText } from './errors';
   import { anchored, FIT, percent, stepped, ZOOM_MAX, ZOOM_STEPS, type View } from '$lib/core/ui/zoom';
   import { NO_POSTER } from './blob-url';
   import { watchPicture } from './noPicture';
@@ -221,8 +224,9 @@
   async function saveAs() {
     const it = viewer.item;
     if (!it || !isTauriHost) return;
-    await saveToPlace({ defaultPath: it.name, filters: saveFilters(it.name, $t('msg_media_all_files')) },
-      (dest) => messengerApi.media.saveAs(it.messageId, dest)).catch(() => {});
+    // Written by whoever opened it (a channel's post by the channels); a failure is told.
+    await saveViewed(it, saveToPlace, { defaultPath: it.name, filters: saveFilters(it.name, $t('msg_media_all_files')) },
+      (e) => toast.error(mediaErrorText(e, (key) => $t(key)), { action: false }));
   }
 </script>
 
@@ -236,6 +240,8 @@
     <header role="toolbar" tabindex="-1"
       onclick={(e) => { e.stopPropagation(); if (!(e.target instanceof Element && e.target.closest('.zoom'))) levels = false; }}>
       <span class="name">{viewer.item.name}</span>
+      <!-- The size of the file that was sent: a photo made smaller says so here, its source's size is nowhere. -->
+      {#if viewer.item.size}<span class="count">{bytes(viewer.item.size, localeTag($locale))}</span>{/if}
       {#if many}<span class="count">{viewer.index + 1} / {viewer.items.length}</span>{/if}
       {#if isImage}
         <div class="zoom" class:zoomed>

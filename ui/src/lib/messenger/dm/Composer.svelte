@@ -10,6 +10,7 @@
   import { readingOf } from '../content/markdown';
   import { classifyPaste, takePictures } from '../media/clipboard';
   import { untrack, type Snippet } from 'svelte';
+  import { kept, pressed } from './sendWait';
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import ContextMenu, { type MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
@@ -638,6 +639,26 @@
     queueMicrotask(() => { el!.selectionStart = el!.selectionEnd = a + s.length; resize(); el!.focus(); });
   }
 
+  /**
+   * A send asked for while what is attached still loads (the file is being read, a video's frame is being taken):
+   * it goes as soon as that is over. A tap a moment after a pick did nothing and said nothing (seen on Android:
+   * a press within 0.3 s of «Добавить» was dropped).
+   */
+  let sendWaits = $state(false);
+  /** A send asked for by the user: at once when it can go, kept while the attached loads. */
+  function press() {
+    if (pressed(attached, disabled || tooLong) === 'wait') { sendWaits = true; return; }
+    void submit();
+  }
+  $effect(() => {
+    if (!sendWaits) return;
+    const now = kept(attached);
+    if (now === 'wait') return;
+    sendWaits = false;
+    // Only what was waited for goes: the tray emptied meanwhile (a tile taken out, another chat) sends nothing.
+    if (now === 'send') untrack(() => void submit());
+  });
+
   // The field is cleared at once and never loses focus, so the keyboard
   // stays open between messages. A failed send puts the text back.
   async function submit() {
@@ -688,7 +709,7 @@
     }
     const mark = touch ? null : markOfKey(e);
     if (mark && el && el.selectionStart !== el.selectionEnd) { e.preventDefault(); format(mark); }
-    else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); submit(); }
+    else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); press(); }
     else if (e.key === 'Escape' && (replyTo || editing)) { e.preventDefault(); oncancel(); }
     else if (e.key === "ArrowUp" && !text && !editing && oneditlast) { e.preventDefault(); oneditlast(); }
   }
@@ -796,8 +817,8 @@
       {/key}
     </button>
   {:else}
-    <button class="send" class:off={!canSend} aria-disabled={!canSend} tabindex={touch ? -1 : undefined}
-      onpointerdown={keepFocus} onmousedown={keepFocus} onclick={submit}
+    <button class="send" class:off={!canSend && !sendWaits} aria-disabled={!canSend} aria-busy={sendWaits} tabindex={touch ? -1 : undefined}
+      onpointerdown={keepFocus} onmousedown={keepFocus} onclick={press}
       title={touch ? undefined : editing ? $t('common_save') : $t('msg_composer_send')} aria-label={editing ? $t('common_save') : $t('msg_composer_send')}>
       <Icon name={editing ? 'check' : 'send'} size={18} />
     </button>

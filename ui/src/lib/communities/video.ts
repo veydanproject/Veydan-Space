@@ -8,6 +8,8 @@
 // without one (before senders took it) that is on this device already
 // gets a frame taken here once, kept while the app runs.
 
+import { posterUrl, videoPoster } from '$lib/messenger/seams/shared';
+
 /** `0:07`, `12:05`, `1:02:03`: the length of a video in its badge. */
 export function videoLength(ms: number): string {
   const all = Math.max(0, Math.round(ms / 1000));
@@ -71,46 +73,10 @@ const SIDE = 640;
 /**
  * A frame of the video at `url` (the messenger's server of files, or a
  * `blob:`) and its length; `null` when the webview cannot read or decode
- * it in time — a computer without the decoder of its codec, for one.
+ * it in time — a computer without the decoder of its codec, for one. Taken
+ * as a chat's sender takes its poster (the order WebKit of iOS needs).
  */
-export function grabFrame(url: string, timeoutMs = 6000): Promise<Frame | null> {
-  return new Promise((resolve) => {
-    const video = document.createElement('video');
-    let done = false;
-    const finish = (f: Frame | null) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      video.removeAttribute('src');
-      video.load();
-      resolve(f);
-    };
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    video.muted = true;
-    video.playsInline = true;
-    video.preload = 'auto';
-    // Read from another origin (the server on the loopback): the canvas stays readable.
-    video.crossOrigin = 'anonymous';
-    video.onerror = () => finish(null);
-    // A little after the start, past a black first frame, as a chat's sender takes it.
-    video.onloadedmetadata = () => { video.currentTime = Math.min(1, Math.max(0.1, (Number.isFinite(video.duration) ? video.duration : 0) / 10)); };
-    video.onseeked = () => {
-      try {
-        const w = video.videoWidth;
-        const h = video.videoHeight;
-        if (!w || !h) return finish(null);
-        const k = Math.min(1, SIDE / Math.max(w, h));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(w * k));
-        canvas.height = Math.max(1, Math.round(h * k));
-        canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const src = canvas.toDataURL('image/jpeg', 0.8);
-        const durationMs = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration * 1000) : null;
-        finish(src.startsWith('data:image/jpeg') ? { src, durationMs } : null);
-      } catch {
-        finish(null);
-      }
-    };
-    video.src = url;
-  });
+export async function grabFrame(url: string, timeoutMs = 6000): Promise<Frame | null> {
+  const p = await videoPoster(url, timeoutMs, SIDE);
+  return p ? { src: posterUrl(p), durationMs: p.duration_ms ?? null } : null;
 }

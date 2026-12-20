@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD : plus nette, fichier plus lourd",
     "msg_photo_quality_full_hint": "Complète : le fichier tel quel, sans compression",
     "msg_xfer_compressing": "Compression {n} %",
+    "msg_xfer_compress": "Compression",
     "msg_video_not_compressed": "non compressée",
     "msg_video_not_compressed_hint": "Les vidéos ne sont pas encore compressées sur cet appareil : elle sera envoyée telle quelle",
     "msg_status_uploading": "Envoi en cours",

@@ -42,7 +42,7 @@ use messenger_core::{MessengerError, PubKey, Result, TextFormat};
 use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE, RUN};
 use messenger_media::descriptor::{chunk_size_for, mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
 use messenger_media::download::{self, DownloadOutcome};
-use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
+use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file, Ahead, MadeIn, Taken};
 use messenger_media::video::{self, Cancel, TranscodeError, VideoInfo, VideoPlan};
 /// The platform's codecs a host gives (`CommunityService::set_video_transcoder`).
 pub use messenger_media::video::VideoTranscoder;
@@ -50,7 +50,7 @@ pub use messenger_media::video::VideoTranscoder;
 /// How long a transcode the system interrupted (an iPhone whose app left
 /// the screen) waits before it is tried once more.
 const INTERRUPTED_AGAIN: Duration = Duration::from_secs(2);
-pub use messenger_media::prepare::PhotoQuality;
+pub use messenger_media::prepare::{PhotoPlan, PhotoQuality};
 pub use messenger_media::prepare::Poster;
 use messenger_media::progress::{Live, ProgressMeter, TransferStage};
 use messenger_media::service::{retryable, short_reason};
@@ -221,12 +221,16 @@ pub struct NewFile<'a> {
     /// A voice message or a video circle recorded in the app: its kind,
     /// length and outline go with it (`media_placeholder_recording`).
     pub recorded: Option<Recorded>,
+    /// The folder of copies the file goes up from (`media_send`'s
+    /// `outgoing`): a photo made smaller there already for it
+    /// (`photo_plan`) goes in its place at once.
+    pub copies: Option<&'a Path>,
 }
 
 impl<'a> NewFile<'a> {
     /// The file at `path` alone, as it is picked.
     pub fn at(path: &'a Path) -> Self {
-        Self { path, name: None, caption: None, scope_id: None, post_id: None, parent: None, batch: None, quality: PhotoQuality::Sd, poster: None, fmt: TextFormat::Plain, recorded: None }
+        Self { path, name: None, caption: None, scope_id: None, post_id: None, parent: None, batch: None, quality: PhotoQuality::Sd, poster: None, fmt: TextFormat::Plain, recorded: None, copies: None }
     }
 }
 
@@ -486,7 +490,7 @@ impl ChannelService {
     /// level a photo goes at (`quality`): made smaller before it goes in
     /// SD or HD, as it is in Full (`media_send`).
     pub async fn media_placeholder_file(&self, keys: &Keys, community_id: &str, file: NewFile<'_>) -> Result<(UploadRow, Outcome)> {
-        let NewFile { path, name, caption, scope_id, post_id, parent, batch, quality, poster, fmt, recorded } = file;
+        let NewFile { path, name, caption, scope_id, post_id, parent, batch, quality, poster, fmt, recorded, copies } = file;
         if batch.is_some_and(|b| !valid_batch(b)) {
             return Err(invalid("not a batch of files"));
         }
@@ -510,6 +514,29 @@ impl ChannelService {
             return Err(invalid("not a file that can be sent"));
         }
         let name = safe_name(&name.map(str::to_string).unwrap_or_else(|| file_name(path)));
+        // A photo picked was made smaller to its level as it was picked
+        // (`photo_plan`): when that file is made already, it is what goes,
+        // and the row is born with it (its name, size and picture); one
+        // still being made is taken while the file is prepared (`smaller`),
+        // and sending never waits. One sent as it is leaves what was made.
+        let source = path;
+        let made = match copies.map(|dir| MadeIn::Files(dir.to_path_buf())) {
+            Some(made_in) if recorded.is_none() && MediaKind::from_mime(mime_for(&name)) == MediaKind::Image => match quality {
+                PhotoQuality::Full => {
+                    Ahead::shared().forget(path, &made_in).await;
+                    None
+                }
+                _ => Ahead::shared().take_ready(path, quality, &made_in).await.map(|m| (m, made_in)),
+            },
+            _ => None,
+        };
+        let (path, name, len) = match &made {
+            Some((m, _)) => {
+                let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                (m.file.as_path(), safe_name(&format!("{stem}.jpg")), m.bytes)
+            }
+            None => (path, name, meta.len()),
+        };
         let markdown = fmt == TextFormat::Markdown && caption.is_some_and(|c| !c.trim().is_empty());
         let mut carried = UploadMeta { name: Some(name.clone()), quality, md: markdown, ..UploadMeta::default() };
         if let Some(r) = recorded {
@@ -520,7 +547,12 @@ impl ChannelService {
         }
         match MediaKind::from_mime(mime_for(&name)) {
             // A picture keeps its place on the other side before it is there.
-            MediaKind::Image => carried.dim = picture_size(path).await,
+            MediaKind::Image => {
+                carried.dim = match &made {
+                    Some((m, _)) => Some(m.dim),
+                    None => picture_size(path).await,
+                }
+            }
             // A video shows the frame the page took, and keeps its place.
             MediaKind::Video => {
                 if let Some(p) = poster {
@@ -544,14 +576,28 @@ impl ChannelService {
             status: db::content::UPLOAD_UPLOADING.into(),
             error: None,
             done: 0,
-            total: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+            total: i64::try_from(len).unwrap_or(i64::MAX),
             created_at: self.now(),
             scope_id,
             batch: batch.map(str::to_string),
             state_json: "{}".into(),
             meta_json: carried.to_json(),
         };
-        db::content::put_upload(&self.env.db, &row).await?;
+        let put = db::content::put_upload(&self.env.db, &row).await;
+        if let Some((m, made_in)) = &made {
+            match &put {
+                // Not sent: the photo made of the source goes; the source stays.
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&m.file).await;
+                }
+                // The row names the photo made: a copy of the source goes.
+                Ok(()) if made_in.holds(source) => {
+                    let _ = tokio::fs::remove_file(source).await;
+                }
+                Ok(()) => {}
+            }
+        }
+        put?;
         let mut out = Outcome::default();
         Self::upload_event(&mut out, &row);
         Ok((row, out))
@@ -773,36 +819,91 @@ impl ChannelService {
     /// `dir` as `<n>-<name>.jpg`, the row and what it carries follow it,
     /// and a copy the app made of the first one (in `dir` too) goes. The
     /// page hears the preparing stage meanwhile; a few photos at once
-    /// (`PHOTO_SLOTS`). Whatever fails, the file goes as it is.
-    async fn smaller(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink) -> Result<UploadRow> {
+    /// (`PHOTO_SLOTS`). The photo made as it was picked (`photo_plan`) is
+    /// taken instead, waited for while it is being made: never made twice;
+    /// one the row names already is not made again. Whatever fails, the
+    /// file goes as it is.
+    async fn smaller(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink, control: &Control) -> Result<UploadRow> {
         let name = carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path)));
         if carried.quality == PhotoQuality::Full || row.done > 0 || parse_state(&row.state_json).is_some() || MediaKind::from_mime(mime_for(&name)) != MediaKind::Image {
+            return Ok(row);
+        }
+        let first = PathBuf::from(&row.path);
+        if Ahead::shared().made_here(&first) {
             return Ok(row);
         }
         let mut told = base_progress(&row.id, &row.community_id, "up", &name, 0, u64::try_from(row.total).unwrap_or(0));
         (told.status, told.stage) = ("running".into(), TransferStage::Preparing);
         sink.progress(told);
-        let Ok(_slot) = self.photo_slots.acquire().await else { return Ok(row) };
-        let first = PathBuf::from(&row.path);
-        let from = first.clone();
         let quality = carried.quality;
-        let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from, quality)).await.ok().flatten() else { return Ok(row) };
         let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let made = safe_name(&format!("{stem}.jpg"));
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = dir.join(format!("{nanos}-{made}"));
-        if tokio::fs::create_dir_all(dir).await.is_err() || tokio::fs::write(&path, &jpeg).await.is_err() {
-            return Ok(row);
-        }
+        let made_in = MadeIn::Files(dir.to_path_buf());
+        // Before a slot is taken: the photo being made ahead waits for one.
+        // A pause leaves it to the next send; a cancel drops it.
+        let taken = tokio::select! {
+            taken = Ahead::shared().take(&first, quality, &made_in) => taken,
+            word = control.stopped() => {
+                if word == CANCEL {
+                    Ahead::shared().forget(&first, &made_in).await;
+                }
+                return Ok(row);
+            }
+        };
+        let (path, len, dim) = match taken {
+            Taken::AsIs => return Ok(row),
+            Taken::Made(m) => {
+                // Paused or cancelled as it was handed over.
+                if control.get() != RUN || db::content::upload(&self.env.db, &row.id).await?.is_none() {
+                    if control.get() == PAUSE {
+                        Ahead::shared().put_back(&first, quality, &made_in, m).await;
+                    } else {
+                        made_in.remove(&m.file).await;
+                    }
+                    return Ok(row);
+                }
+                (m.file, m.bytes, m.dim)
+            }
+            Taken::Unknown => {
+                let Ok(_slot) = self.photo_slots.acquire().await else { return Ok(row) };
+                let from = first.clone();
+                let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from, quality)).await.ok().flatten() else { return Ok(row) };
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                let path = dir.join(format!("{nanos}-{made}"));
+                if tokio::fs::create_dir_all(dir).await.is_err() || tokio::fs::write(&path, &jpeg).await.is_err() {
+                    return Ok(row);
+                }
+                (path, jpeg.len() as u64, dim)
+            }
+        };
         (carried.name, carried.dim) = (Some(made), Some(dim));
         row.path = path.to_string_lossy().into_owned();
-        row.total = i64::try_from(jpeg.len()).unwrap_or(i64::MAX);
+        row.total = i64::try_from(len).unwrap_or(i64::MAX);
         row.meta_json = carried.to_json();
         db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
         if first.parent() == Some(dir) {
             let _ = tokio::fs::remove_file(&first).await;
         }
         Ok(row)
+    }
+
+    /// What a picked photo becomes at `quality` in a post or a comment
+    /// (messenger-media `PhotoPlan`), as a chat's: made smaller now into
+    /// the folder of copies `dir` as `<n>-<name>.jpg`, in this service's
+    /// photo slots, so the page says the exact size that goes and
+    /// `media_placeholder_file` takes that file (`NewFile::copies`). Never
+    /// fails. The caller checks the user picked `path`.
+    pub async fn photo_plan(&self, path: &Path, quality: PhotoQuality, dir: &Path) -> PhotoPlan {
+        Ahead::shared().plan(path, quality, &MadeIn::Files(dir.to_path_buf()), &self.photo_slots).await
+    }
+
+    /// Everything `photo_plan` made, or is making, of `path` in `dir`
+    /// goes, at every level, its files too: the user no longer wants that
+    /// photo. One waiting for its turn is never made, so it holds no slot
+    /// of a photo being sent; a send of `path` being prepared then makes
+    /// the photo itself. The caller checks the user picked `path`.
+    pub async fn photo_forget(&self, path: &Path, dir: &Path) {
+        Ahead::shared().forget(path, &MadeIn::Files(dir.to_path_buf())).await;
     }
 
     /// The platform's codecs that write a video anew at the level of its
@@ -832,10 +933,26 @@ impl ChannelService {
     async fn transcoded(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink, control: &Control) -> Result<UploadRow> {
         let name = carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path)));
         let video = MediaKind::from_mime(mime_for(&name)) == MediaKind::Video;
-        if !video || carried.quality == PhotoQuality::Full || row.done > 0 || parse_state(&row.state_json).is_some() {
+        if !video || row.done > 0 || parse_state(&row.state_json).is_some() {
             return Ok(row);
         }
         let Some(transcoder) = self.video_transcoder() else { return Ok(row) };
+        // As it is (Full): never written anew, and no preparing stage; read
+        // by the platform (its probe only, once while the file stays as it
+        // is) for the picture and the length the page did not say. A probe
+        // that fails changes nothing.
+        if carried.quality == PhotoQuality::Full {
+            if carried.dim.is_some() && carried.duration_ms.is_some() {
+                return Ok(row);
+            }
+            if let Ok(info) = video::ProbeCache::shared().read(transcoder.as_ref(), Path::new(&row.path)).await {
+                if Self::fill_from_probe(carried, &info) {
+                    row.meta_json = carried.to_json();
+                    db::content::set_upload_file(&self.env.db, &row.id, &row.path, row.total, &row.meta_json).await?;
+                }
+            }
+            return Ok(row);
+        }
         let source = PathBuf::from(&row.path);
         loop {
             let Ok(info) = transcoder.probe(&source).await else { return Ok(row) };
@@ -974,7 +1091,7 @@ impl ChannelService {
         let reg = self.register(upload_id).ok_or_else(|| invalid("the file is on its way already"))?;
         let row = match outgoing {
             Some(dir) if recorded.is_none() => {
-                let row = self.smaller(row, &mut carried, dir, sink).await?;
+                let row = self.smaller(row, &mut carried, dir, sink, &reg.control).await?;
                 self.transcoded(row, &mut carried, dir, sink, &reg.control).await?
             }
             _ => row,
@@ -1356,6 +1473,27 @@ impl ChannelService {
         }
         let legacy = local_copy(dir, d);
         tokio::fs::metadata(&legacy).await.is_ok_and(|m| m.is_file()).then_some(legacy)
+    }
+
+    /// The file of the post or comment `message_id` of `community_id` on
+    /// this device (fetched into `dir`, or a file of mine it was sent from):
+    /// `None` while it is not here.
+    pub async fn media_file(&self, community_id: &str, message_id: &str, dir: &Path) -> Result<Option<PathBuf>> {
+        let row = db::content::get(&self.env.db, message_id).await?.filter(|r| r.community_id == community_id).ok_or_else(|| invalid("unknown message"))?;
+        let json = row.media_json.ok_or_else(|| invalid("not a file"))?;
+        let d = MediaDescriptor::from_envelope(&messenger_core::Envelope::parse(&json)?)?;
+        Ok(self.local_file(message_id, dir, &d).await)
+    }
+
+    /// The file of `message_id` (`media_file`) saved at `dest`, as a chat's
+    /// (messenger-media `download::save_copy`: a name without an extension
+    /// takes the file's). One not on this device is refused with the
+    /// messenger's `err.not_downloaded`. The caller checks the user picked
+    /// `dest`.
+    pub async fn media_save_as(&self, community_id: &str, message_id: &str, dir: &Path, dest: &Path) -> Result<()> {
+        let src = self.media_file(community_id, message_id, dir).await?.ok_or_else(|| MessengerError::Invalid("err.not_downloaded".into()))?;
+        download::save_copy(&src, dest).await?;
+        Ok(())
     }
 
     /// The file of a message fetched into `dir`, with the type it plays

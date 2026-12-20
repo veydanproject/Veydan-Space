@@ -2161,6 +2161,62 @@ pub async fn messenger_video_plan(
     .await
 }
 
+/// What a picked photo becomes at `quality` (`sd`, `hd`, `full`; `sd`
+/// when unknown), for the page to say before it is sent
+/// (`messenger_runtime::PhotoPlan`, snake_case): whether it goes as it
+/// is, its size, the exact size that goes, and the picture that goes. The
+/// photo is made smaller now, at that level, into `outgoing/` (one at a
+/// time with the uploads), and the answer comes once it is made (a moment
+/// on a phone); `messenger_dm_send_file` at that level takes that very
+/// file. Asked again, or for another level and back, nothing is made
+/// twice. Never an error: whatever cannot be read goes as it is. Only a
+/// file the user picked is read, as `messenger_video_plan` checks it
+/// (`was_picked`); any other path, an empty one, and a locked messenger
+/// are answered without touching it, its size 0. A channel asks
+/// `channel_photo_plan`.
+#[tauri::command]
+pub async fn messenger_photo_plan(
+    path: String,
+    quality: Option<String>,
+    app: tauri::AppHandle,
+    messenger: tauri::State<'_, MessengerState>,
+) -> CmdResult<messenger_runtime::PhotoPlan> {
+    use messenger_runtime::PhotoPlan;
+    let path = std::path::PathBuf::from(veydan_shell::picked_path(&path).into_owned());
+    let quality = messenger_runtime::PhotoQuality::of_name(quality.as_deref());
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        let Ok(rt) = messenger.runtime_unlocked().await else { return Ok(PhotoPlan::unread()) };
+        if path.as_os_str().is_empty() || !was_picked(&app, &path, rt.config().data_dir()) {
+            return Ok(PhotoPlan::unread());
+        }
+        Ok(rt.photo_plan(&path, quality).await)
+    })
+    .await
+}
+
+/// The user no longer wants the picked photo at `path` (a tile removed
+/// from the tray, the tray emptied unsent, a photo replaced by its edit):
+/// what `messenger_photo_plan` made of it, or is making, goes at every
+/// level, so it holds no slot of a photo being sent
+/// (`MessengerRuntime::photo_forget`). Never called for a file just sent;
+/// one in the preparing stage would make its photo itself. Only a file
+/// the user picked counts (`was_picked`); any other path, an empty one,
+/// and a locked messenger do nothing. Never an error.
+#[tauri::command]
+pub async fn messenger_photo_forget(path: String, app: tauri::AppHandle, messenger: tauri::State<'_, MessengerState>) -> CmdResult<()> {
+    let path = std::path::PathBuf::from(veydan_shell::picked_path(&path).into_owned());
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        let Ok(rt) = messenger.runtime_unlocked().await else { return Ok(()) };
+        if !path.as_os_str().is_empty() && was_picked(&app, &path, rt.config().data_dir()) {
+            rt.photo_forget(&path).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The transcoder of videos the app keeps
 /// (`messenger_media::video::PlatformTranscoder`); none on a computer.
 pub(crate) fn platform_transcoder(app: &tauri::AppHandle) -> Option<Arc<dyn messenger_media::video::VideoTranscoder>> {

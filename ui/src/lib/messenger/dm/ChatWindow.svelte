@@ -4,7 +4,7 @@
 
 <script lang="ts">
   import { toast } from '$lib/core/ui/toast.svelte';
-  import { onMount, tick, untrack, type Snippet } from 'svelte';
+  import { onDestroy, onMount, tick, untrack, type Snippet } from 'svelte';
   import { t, locale, localeTag, countKey } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import ContextMenu, { type MenuEntry } from '$lib/core/ui/ContextMenu.svelte';
@@ -27,6 +27,8 @@
   import { QualityChoice } from '../media/qualityChoice.svelte';
   import { planLabel } from '../media/videoPlan';
   import { videoPlans } from '../media/videoPlans.svelte';
+  import { pathsToForget, photoAskedAt, photoLabel } from '../media/photoPlan';
+  import { photoPlans } from '../media/photoPlans.svelte';
   import MediaViewer from '../media/MediaViewer.svelte';
   import { viewer, type ViewerItem } from '../media/viewer.svelte';
   import { editable, editPicture, messageSource, replaceByKey } from '../media/edit';
@@ -208,7 +210,7 @@
   // Leaving a chat drops reply/edit state, and a picture it had open.
   let lastChat = '';
   $effect(() => {
-    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; picked = []; quality.reset(); earlierEmpty = 0; earlierFailed = false; earlierErrorText = ''; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
+    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; untrack(() => letGo(picked, [])); picked = []; quality.reset(); earlierEmpty = 0; earlierFailed = false; earlierErrorText = ''; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
   });
 
   // What another app shared into this chat (share/shareStore): its files are
@@ -1097,9 +1099,10 @@
    * A video carries a frame of it (`poster`): the tray shows it, and so does the other side before the file is there.
    * `asFile`: the sheet's «Файл» gave it, and it goes as it is whatever level the others go at.
    */
-  let picked = $state<{ key: number; file: MessengerPicked | null; poster?: MessengerPoster | null; asFile?: boolean }[]>([]);
+  /** `framing`: a video whose frame the webview is still taking; it waits for it, as a file still loading does (sent before it, it went with no preview: the other side saw an empty block). */
+  let picked = $state<{ key: number; file: MessengerPicked | null; poster?: MessengerPoster | null; asFile?: boolean; framing?: boolean }[]>([]);
   let pickSeq = 0;
-  const attached = $derived(picked.length === 0 ? null : picked.some((p) => !p.file) ? 'loading' : 'ready');
+  const attached = $derived(picked.length === 0 ? null : picked.some((p) => !p.file || p.framing) ? 'loading' : 'ready');
   /** The level the photos of this sending go at (the owner's per-send choice, 2026-12-19): SD at every new sending. */
   const quality = new QualityChoice();
   /**
@@ -1117,6 +1120,30 @@
     const label = planLabel(videoPlans.of(p.file.path, level, p.file.size), level, p.file.size, (n) => bytes(n, localeTag($locale)));
     return { ...label, note: label.uncompressed ? $t('msg_video_not_compressed') : '' };
   }
+
+  /**
+   * What a picked photo becomes at the level it goes at: made smaller as soon as it is picked, its size and the
+   * exact size of what is sent, the place of that line kept while it is made. `null` for one that goes as it is
+   * (Full, «Файл», a GIF, one the runtime leaves): the tile says its size alone.
+   */
+  function photoLine(p: { file: MessengerPicked | null; asFile?: boolean }) {
+    if (p.file?.kind !== 'image') return null;
+    const level = photoAskedAt({ name: p.file.name, note: p.file.note, asFile: p.asFile }, quality.value);
+    if (!level) return null;
+    const label = photoLabel(photoPlans.of(p.file.path, level), p.file.size, (n) => bytes(n, localeTag($locale)));
+    return label.to || label.pending ? { ...label, note: '' } : null;
+  }
+
+  /**
+   * Picked files that left the tray unsent (taken out, replaced by their drawn version, the tray left with the chat):
+   * the runtime stops making the photos among them it was making ahead, but one another tile still holds.
+   */
+  function letGo(gone: typeof picked, kept: typeof picked = picked) {
+    const files = (list: typeof picked) => list.flatMap((x) => (x.file ? [{ ...x.file, asFile: x.asFile }] : []));
+    for (const path of pathsToForget(files(gone), files(kept))) photoPlans.forget(path);
+  }
+  // A window closed with files in its tray: they were not sent.
+  onDestroy(() => letGo(picked, []));
 
   /** The name of a picked path, for a note before the file is read: `content://…/IMG_1.jpg` too. */
   function pathName(path: string): string {
@@ -1226,12 +1253,18 @@
         const file = await load(p);
         // The runtime refuses a file over the limit; one that told no size then is caught here.
         if (file.size > MAX_SEND_BYTES) throw new Error(`err.file_too_large: ${file.name}`);
-        picked = picked.map((x) => (x.key === key ? { ...x, file } : x));
+        // A video the webview reads waits for its frame: the sending is held until it is there or the webview gives none.
+        const frameUrl = file.kind === 'video' ? file.url : null;
+        picked = picked.map((x) => (x.key === key ? { ...x, file, ...(frameUrl ? { framing: true } : {}) } : x));
         // A photo the phone could not bring to a common format goes as a file; the user is told.
         if (file.note === 'unsupported_format') asFiles.push(`${file.name}: ${$t('msg_attach_as_file')}`);
-        if (file.kind === 'video' && file.url) {
-          const poster = await videoPoster(file.url);
-          if (poster) picked = picked.map((x) => (x.key === key ? { ...x, file: { ...file, preview: posterUrl(poster) }, poster } : x));
+        if (frameUrl) {
+          const poster = await videoPoster(frameUrl);
+          picked = picked.map((x) => {
+            if (x.key !== key) return x;
+            const { framing: _framing, ...rest } = x;
+            return poster ? { ...rest, file: { ...file, preview: posterUrl(poster) }, poster } : rest;
+          });
         }
       } catch (e) {
         picked = picked.filter((x) => x.key !== key);
@@ -1270,7 +1303,10 @@
       const next = await messengerApi.media.importBytes(out.blob, out.name);
       if (next.size > MAX_SEND_BYTES) throw new Error(`err.file_too_large: ${next.name}`);
       // Removed meanwhile: the result goes nowhere.
+      const before = picked.filter((x) => x.key === key);
       picked = replaceByKey(picked, key, { file: next });
+      // The drawn file stands in the place of the old one: the old is not sent.
+      if (before.length) letGo(before);
       error = '';
     } catch (e) {
       error = mediaErrorCode(e) === 'err.file_too_large' ? $t('msg_xfer_too_big', { name: tooLargeName(e) ?? out.name }) : explain(e);
@@ -1278,7 +1314,9 @@
   }
 
   function unpick(key: number) {
+    const gone = picked.filter((x) => x.key === key);
     picked = picked.filter((x) => x.key !== key);
+    letGo(gone);
     if (!picked.length) quality.reset();
   }
 
@@ -1301,6 +1339,8 @@
         try {
           // A file of «Файл» goes as it is; any other at the level of this sending.
           await chatStore.sendFile(f.path, !reply && i === files.length - 1 ? text : undefined, batch ? { id: batch, pos: i } : undefined, levelOf(f, level), f.poster, fmt);
+          // The runtime gave away the photo it made: the same file picked again is asked of, and made, again.
+          photoPlans.sent(f.path);
         } catch (e) {
           // What did not leave waits again, a file of «Файл» still marked so.
           picked = files.slice(i).map(({ poster, asFile, ...file }) => ({ key: ++pickSeq, file, poster, ...(asFile ? { asFile } : {}) }));
@@ -1535,7 +1575,7 @@
   <div class="tray-row">
   <div class="tray">
     {#each picked as p (p.key)}
-      {@const vid = videoLine(p)}
+      {@const vid = videoLine(p) ?? photoLine(p)}
       <div class="pick" class:picture={!!p.file?.preview}
         title={p.file ? [p.file.name, vid?.line || bytes(p.file.size, localeTag($locale)), vid?.note ? $t('msg_video_not_compressed_hint') : ''].filter(Boolean).join(' · ') : undefined}>
         {#if p.file?.preview && !p.file.note && editable(p.file.name, p.file.mime)}
@@ -1544,8 +1584,8 @@
         {:else if p.file}<Icon name={p.file.kind === "video" ? "video" : p.file.kind === "image" ? "image" : "file"} size={20} /><span class="pick-name">{p.file.name}</span>
         {:else}<Icon name="loader" size={18} />{/if}
         {#if vid}
-          <!-- A video: its size and what it becomes at the level chosen, or that it goes as it is here; one line more, in the same badge. -->
-          <span class="pick-size video"><span>{vid.size}</span>{#if vid.to}<span>{vid.to}</span>{:else if vid.note}<span class="pick-note">{vid.note}</span>{:else if vid.pending}<span aria-hidden="true">&nbsp;</span>{/if}</span>
+          <!-- A video or a photo made smaller: its size and what it becomes at the level chosen (a photo's exact), or that a video goes as it is here; one line more, in the same badge. -->
+          <span class="pick-size plan"><span>{vid.size}</span>{#if vid.to}<span>{vid.to}</span>{:else if vid.note}<span class="pick-note">{vid.note}</span>{:else if vid.pending}<span aria-hidden="true">&nbsp;</span>{/if}</span>
         {:else if p.file}<span class="pick-size">{bytes(p.file.size, localeTag($locale))}</span>{/if}
         <button class="unpick" tabindex="-1" onpointerdown={(e) => e.preventDefault()} onmousedown={(e) => e.preventDefault()} onclick={() => unpick(p.key)}
           aria-label={$t("msg_attach_remove")} title={$t("msg_attach_remove")}><Icon name="x" size={12} /></button>
@@ -1854,13 +1894,13 @@
     background: rgba(0, 0, 0, 0.55); color: #fff; pointer-events: none;
   }
   .pick:not(.picture) .pick-name { margin-bottom: 12px; }
-  /* A video's badge: the size and what it becomes on one line each, the quiet word a step back. */
-  .pick-size.video { display: flex; flex-direction: column; border-radius: var(--radius-xs); }
-  .pick-size.video > span { overflow: hidden; text-overflow: ellipsis; }
+  /* The badge of a video or of a photo made smaller: the size and what it becomes on one line each, the quiet word a step back. */
+  .pick-size.plan { display: flex; flex-direction: column; border-radius: var(--radius-xs); }
+  .pick-size.plan > span { overflow: hidden; text-overflow: ellipsis; }
   .pick-note { opacity: 0.8; }
-  /* A video with no frame: its icon over the two lines; the name stays in the title. */
-  .pick:not(.picture):has(.pick-size.video) { justify-content: flex-start; padding-top: 10px; }
-  .pick:not(.picture):has(.pick-size.video) .pick-name { display: none; }
+  /* A file with no picture: its icon over the two lines; the name stays in the title. */
+  .pick:not(.picture):has(.pick-size.plan) { justify-content: flex-start; padding-top: 10px; }
+  .pick:not(.picture):has(.pick-size.plan) .pick-name { display: none; }
   .error-line { white-space: pre-line; }
   .unpick {
     position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%; cursor: pointer;

@@ -659,6 +659,52 @@ async fn fetch_worker(
     }
 }
 
+/// `dest` with the extension of `src` when it has none of its own.
+pub fn with_source_extension(dest: &std::path::Path, src: &std::path::Path) -> std::path::PathBuf {
+    match (dest.extension(), src.extension()) {
+        (None, Some(ext)) if dest.file_name().is_some() => {
+            let mut name = dest.as_os_str().to_owned();
+            name.push(".");
+            name.push(ext);
+            std::path::PathBuf::from(name)
+        }
+        _ => dest.to_path_buf(),
+    }
+}
+
+/// Copy `src` to `dest`, which must not exist yet (`AlreadyExists` then);
+/// a copy that fails half way is removed.
+pub fn copy_to_new(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(src)?;
+    let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let copied = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+    if copied.is_err() {
+        drop(to);
+        let _ = std::fs::remove_file(dest);
+    }
+    copied
+}
+
+/// A file of this device saved where the save dialog said, the same for a
+/// chat and a channel: a name the dialog gave without an extension takes
+/// the one of `src`, unless a file of that name is there already (the
+/// dialog asked only about `dest`), and then `dest` itself, as chosen, is
+/// written.
+pub async fn save_copy(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let target = with_source_extension(dest, src);
+    if target != dest {
+        let (from, to) = (src.to_path_buf(), target);
+        let made = tokio::task::spawn_blocking(move || copy_to_new(&from, &to)).await.map_err(std::io::Error::other)?;
+        match made {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tokio::fs::copy(src, dest).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -91,33 +91,30 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, AvatarError> {
     Ok(Decoded { rgb })
 }
 
+/// Decodes a photo I picked myself to be written again as a JPEG, as
+/// `decode` does: `None` when a pixel of it can be seen through, which a
+/// JPEG would turn white, so the picture keeps its transparency. What the
+/// header says (an alpha channel, a transparent color in a PNG) is not
+/// enough: a picture with an alpha channel whose every pixel is opaque, as
+/// many editors and screenshots save them, is a photo like any other. The
+/// pixels are looked at while they are made RGB, so it decodes once.
+pub fn decode_opaque(bytes: &[u8]) -> Result<Option<Decoded>, AvatarError> {
+    let (rgb, orientation, seen_through) = decode_within(bytes, OWN, true)?;
+    debug_assert_eq!(orientation, Orientation::NoTransforms);
+    Ok((!seen_through).then_some(Decoded { rgb }))
+}
+
 /// Is this a still JPEG, PNG or WebP, a photo worth making smaller? Told
 /// by the bytes, never by a name. A GIF, and a PNG or WebP that moves,
-/// keeps its frames; a PNG or WebP that can be seen through keeps its
-/// transparency (a JPEG would turn it white); other formats are left as
-/// they are.
+/// keeps its frames; other formats are left as they are. Whether a PNG or
+/// WebP can be seen through is told by its pixels (`decode_opaque`).
 pub fn still_photo(bytes: &[u8]) -> bool {
     match image::guess_format(bytes) {
         Ok(ImageFormat::Jpeg) => true,
-        Ok(ImageFormat::Png) => !png_moves(bytes) && !see_through(bytes),
-        Ok(ImageFormat::WebP) => !webp_moves(bytes) && !webp_see_through(bytes) && !see_through(bytes),
+        Ok(ImageFormat::Png) => !png_moves(bytes),
+        Ok(ImageFormat::WebP) => !webp_moves(bytes),
         _ => false,
     }
-}
-
-/// The header says the picture has an alpha channel (or, in a PNG, a
-/// transparent color). Not when it cannot be read.
-fn see_through(bytes: &[u8]) -> bool {
-    ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_decoder().ok())
-        .is_some_and(|d| d.color_type().has_alpha())
-}
-
-/// A WebP whose extended header (`VP8X`) says it has an alpha channel.
-fn webp_see_through(bytes: &[u8]) -> bool {
-    bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 0x10 != 0)
 }
 
 /// An animated PNG: an `acTL` chunk before the first `IDAT`.
@@ -168,6 +165,16 @@ pub(crate) fn decode_limited(
     budget: Budget,
     upright: bool,
 ) -> Result<(RgbImage, Orientation), AvatarError> {
+    decode_within(bytes, budget, upright).map(|(rgb, orientation, _)| (rgb, orientation))
+}
+
+/// `decode_limited`, and whether a pixel of the picture could be seen
+/// through before it was laid over white.
+fn decode_within(
+    bytes: &[u8],
+    budget: Budget,
+    upright: bool,
+) -> Result<(RgbImage, Orientation, bool), AvatarError> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(AvatarError::TooLarge);
     }
@@ -217,11 +224,11 @@ pub(crate) fn decode_limited(
     decoder.set_limits(limits)?;
 
     let image = DynamicImage::from_decoder(decoder)?;
-    let rgb = flatten(image);
+    let (rgb, seen_through) = flatten(image);
     if !upright {
-        return Ok((rgb, orientation));
+        return Ok((rgb, orientation, seen_through));
     }
-    Ok((orient(rgb, orientation), Orientation::NoTransforms))
+    Ok((orient(rgb, orientation), Orientation::NoTransforms, seen_through))
 }
 
 /// Whether the orientation swaps the sides, which copies the picture.
@@ -263,18 +270,21 @@ pub(crate) fn orient(rgb: RgbImage, orientation: Orientation) -> RgbImage {
     image.into_rgb8()
 }
 
-/// RGB of the picture, with any transparency laid over white. RGBA is
-/// turned into RGB in its own buffer, so no second copy is made.
-fn flatten(image: DynamicImage) -> RgbImage {
+/// RGB of the picture, with any transparency laid over white, and whether
+/// a pixel was not quite opaque (its alpha under 255 once in 8 bits). RGBA
+/// is turned into RGB in its own buffer, so no second copy is made.
+fn flatten(image: DynamicImage) -> (RgbImage, bool) {
     if !image.color().has_alpha() {
-        return image.into_rgb8();
+        return (image.into_rgb8(), false);
     }
     let rgba = image.into_rgba8();
     let (width, height) = rgba.dimensions();
     let mut buf = rgba.into_raw();
     let count = buf.len() / 4;
+    let mut seen_through = false;
     for i in 0..count {
         let alpha = u32::from(buf[i * 4 + 3]);
+        seen_through |= alpha != 255;
         for c in 0..3 {
             let value = u32::from(buf[i * 4 + c]) * alpha + 255 * (255 - alpha);
             // Byte 3i+c lies before every byte still to be read (4i+c+1 on).
@@ -283,5 +293,5 @@ fn flatten(image: DynamicImage) -> RgbImage {
     }
     buf.truncate(count * 3);
     buf.shrink_to_fit();
-    RgbImage::from_raw(width, height, buf).expect("three bytes for every pixel")
+    (RgbImage::from_raw(width, height, buf).expect("three bytes for every pixel"), seen_through)
 }

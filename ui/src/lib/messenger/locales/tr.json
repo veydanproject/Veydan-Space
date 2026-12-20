@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD: daha net, daha büyük dosya",
     "msg_photo_quality_full_hint": "Tam: dosya olduğu gibi, sıkıştırmasız",
     "msg_xfer_compressing": "Sıkıştırılıyor %{n}",
+    "msg_xfer_compress": "Sıkıştırılıyor",
     "msg_video_not_compressed": "sıkıştırılmadan",
     "msg_video_not_compressed_hint": "Bu cihazda videolar henüz sıkıştırılmıyor: olduğu gibi gönderilecek",
     "msg_status_uploading": "Karşıya yükleniyor",

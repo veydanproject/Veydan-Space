@@ -91,6 +91,9 @@ channel_transfer communities all
 channel_transfer_answer communities all
 channel_uploads communities all
 channel_video_plan communities all
+channel_photo_plan communities all
+channel_photo_forget communities all
+channel_media_save_as communities all
 channels_list communities all
 clipboard_file_paths notes desktop
 chrome_bars shell all
@@ -415,6 +418,8 @@ messenger_status messenger all
 messenger_ui_prefs_get messenger all
 messenger_ui_prefs_set messenger all
 messenger_video_plan messenger all
+messenger_photo_plan messenger all
+messenger_photo_forget messenger all
 messenger_drafts_get messenger all
 messenger_draft_set messenger all
 modules_choose shell all

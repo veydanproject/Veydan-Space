@@ -83,7 +83,9 @@ export function transferLines(p: TransferState, w: Words): TransferLines {
       if (p.stage !== 'preparing') return { line1: t('msg_xfer_queued'), line2: size };
       break;
     case 'paused':
-      return { line1: parts ? counted('msg_xfer_paused') : t('msg_xfer_paused_short'), line2: amount };
+      // Nothing of it went yet: «0 Б из 57 МБ» would say the size of the source, which a video or a photo made
+      // smaller never sends (seen on a video paused while it was compressed).
+      return { line1: parts ? counted('msg_xfer_paused') : t('msg_xfer_paused_short'), line2: p.direction === 'up' && p.done_bytes === 0 ? '' : amount };
     case 'waiting_retry': {
       const left = secondsLeft(p.retry_at_ms, w.now);
       const time = duration(left, 'second', lang);
@@ -110,7 +112,8 @@ export function transferLines(p: TransferState, w: Words): TransferLines {
       return { line1: t('msg_xfer_queued'), line2: size };
     case 'preparing': {
       const n = compressed(p);
-      return { line1: n === null ? t('msg_xfer_preparing') : t('msg_xfer_compressing', { n: String(n) }), line2: size };
+      // A video being compressed: the size of its source is not the size that goes.
+      return n === null ? { line1: t('msg_xfer_preparing'), line2: size } : { line1: t('msg_xfer_compressing', { n: String(n) }), line2: '' };
     }
     case 'checking':
       return {
@@ -149,7 +152,7 @@ export function remoteLines(size: number, chunks: number | undefined, w: Words):
   return { line1: w.t(countKey('msg_xfer_parts', chunks, w.locale) as TransferKey, { size: s, n: String(chunks) }), line2: '' };
 }
 
-/** The few characters under the ring of a picture: how far, or how long until the next attempt. */
+/** The few characters under the ring of a picture: how far, that it is made smaller, or how long until the next attempt. */
 export function shortLine(p: TransferState | null, size: number, w: Words): string {
   const lang = localeTag(w.locale);
   if (!p) return bytes(size, lang);
@@ -161,6 +164,8 @@ export function shortLine(p: TransferState | null, size: number, w: Words): stri
   if (p.status === 'running' || p.status === 'queued') {
     const n = compressed(p);
     if (n !== null) return w.t('msg_xfer_compressing', { n: String(n) });
+    // A photo being made smaller: the size of its source is not what is sent (seen as «16 МБ» over a photo that left as 227 КБ).
+    if (p.stage === 'preparing') return w.t('msg_xfer_compress');
   }
   if (p.status === 'queued' || p.stage === 'queued' || p.stage === 'preparing') return bytes(p.total_bytes || size, lang);
   return `${percent(p.done_bytes, p.total_bytes)}%`;

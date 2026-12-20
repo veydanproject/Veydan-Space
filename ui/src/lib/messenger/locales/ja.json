@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD：より鮮明、ファイルは大きめ",
     "msg_photo_quality_full_hint": "オリジナル：ファイルをそのまま、圧縮なし",
     "msg_xfer_compressing": "圧縮中 {n}%",
+    "msg_xfer_compress": "圧縮中",
     "msg_video_not_compressed": "圧縮なし",
     "msg_video_not_compressed_hint": "この端末ではまだ動画を圧縮できません：そのまま送信されます",
     "msg_status_uploading": "アップロード中",

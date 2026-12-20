@@ -756,6 +756,7 @@
     "msg_photo_quality_hd_hint": "HD：更清晰，文件更大",
     "msg_photo_quality_full_hint": "原图：按原样发送文件，不压缩",
     "msg_xfer_compressing": "压缩中 {n}%",
+    "msg_xfer_compress": "压缩中",
     "msg_video_not_compressed": "未压缩",
     "msg_video_not_compressed_hint": "此设备暂不压缩视频：将按原样发送",
     "msg_status_uploading": "正在上传",
