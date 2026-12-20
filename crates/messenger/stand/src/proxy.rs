@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -82,6 +82,7 @@ struct Counters {
     frames_to_client: AtomicU64,
     reqs: AtomicU64,
     events_to_client: AtomicU64,
+    event_bytes_to_client: AtomicU64,
     dropped: AtomicU64,
     muted: AtomicU64,
     injected: AtomicU64,
@@ -95,6 +96,8 @@ pub struct CounterSnapshot {
     pub frames_to_client: u64,
     pub reqs: u64,
     pub events_to_client: u64,
+    /// The bytes of the text of those EVENT frames.
+    pub event_bytes_to_client: u64,
     pub dropped: u64,
     pub muted: u64,
     pub injected: u64,
@@ -111,6 +114,8 @@ struct Conn {
     id: u64,
     to_client: mpsc::UnboundedSender<(Instant, Message)>,
     to_relay: mpsc::UnboundedSender<Message>,
+    /// Drops both TCP connections of it, with no close frame either way.
+    cut: Arc<Notify>,
 }
 
 struct Shared {
@@ -274,6 +279,19 @@ impl Proxy {
         conns.len()
     }
 
+    /// Drops the TCP connections of every open connection, towards the
+    /// device and towards the relay, with no close frame either way: a link
+    /// that dropped, as the device sees it (an error or the end of its
+    /// stream, not the relay's word). The device may connect again at once;
+    /// the proxy takes it.
+    pub fn cut_all(&self) -> usize {
+        let conns = std::mem::take(&mut *self.shared.conns.lock().unwrap());
+        for c in &conns {
+            c.cut.notify_one();
+        }
+        conns.len()
+    }
+
     fn each_conn(&self, mut send: impl FnMut(&Conn) -> bool) -> usize {
         let conns = self.shared.conns.lock().unwrap();
         let mut n = 0;
@@ -310,6 +328,7 @@ impl Proxy {
             frames_to_client: get(&c.frames_to_client),
             reqs: get(&c.reqs),
             events_to_client: get(&c.events_to_client),
+            event_bytes_to_client: get(&c.event_bytes_to_client),
             dropped: get(&c.dropped),
             muted: get(&c.muted),
             injected: get(&c.injected),
@@ -435,10 +454,12 @@ async fn serve(shared: Arc<Shared>, tcp: TcpStream) {
     shared.counters.connections.fetch_add(1, Ordering::Relaxed);
     let (to_client, mut to_client_rx) = mpsc::unbounded_channel::<(Instant, Message)>();
     let (to_relay, mut to_relay_rx) = mpsc::unbounded_channel::<Message>();
+    let cut = Arc::new(Notify::new());
     shared.conns.lock().unwrap().push(Conn {
         id,
         to_client: to_client.clone(),
         to_relay: to_relay.clone(),
+        cut: cut.clone(),
     });
 
     let from_client = {
@@ -492,6 +513,10 @@ async fn serve(shared: Arc<Shared>, tcp: TcpStream) {
                             .counters
                             .events_to_client
                             .fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .counters
+                            .event_bytes_to_client
+                            .fetch_add(text.len() as u64, Ordering::Relaxed);
                     }
                 }
                 shared
@@ -526,16 +551,23 @@ async fn serve(shared: Arc<Shared>, tcp: TcpStream) {
         }
         let _ = u_tx.close().await;
     };
-    tokio::join!(
-        async {
-            from_client.await;
-        },
-        async {
-            from_relay.await;
-        },
-        write_client,
-        write_relay
-    );
+    // A cut drops the four loops and with them both sockets: the TCP
+    // connections end with no close frame.
+    tokio::select! {
+        _ = async {
+            tokio::join!(
+                async {
+                    from_client.await;
+                },
+                async {
+                    from_relay.await;
+                },
+                write_client,
+                write_relay
+            )
+        } => {}
+        _ = cut.notified() => {}
+    }
     shared.forget(id);
 }
 
@@ -629,5 +661,35 @@ mod tests {
         assert_eq!(proxy.close_all(1013), 1);
         assert_eq!(next_text(&mut ws, 2000).await.unwrap(), "close 1013");
         assert_eq!(proxy.counters().connections, 1);
+    }
+
+    /// A cut drops the connection with no close frame: the device reads an
+    /// error or the end of its stream.
+    #[tokio::test]
+    async fn a_cut_drops_the_connection_without_a_close_frame() {
+        let relay = StandRelay::start().await;
+        let proxy = Proxy::start(relay.url()).await.unwrap();
+        let mut ws = client(&proxy).await;
+        ws.send(Message::text(r#"["REQ","s1",{"kinds":[1]}]"#))
+            .await
+            .unwrap();
+        assert!(next_text(&mut ws, 2000)
+            .await
+            .unwrap()
+            .starts_with("[\"EOSE\""));
+        assert_eq!(proxy.cut_all(), 1);
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Close(f))) => return Some(format!("a close frame {f:?}")),
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) | None => return None,
+                }
+            }
+        })
+        .await
+        .expect("the end is seen");
+        assert_eq!(end, None);
+        assert_eq!(proxy.open_connections(), 0);
     }
 }

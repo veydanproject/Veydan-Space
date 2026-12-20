@@ -551,7 +551,7 @@ async fn a_put_off_admission_waits_for_an_answer_about_the_key_of_the_invited() 
     // The beat of the host carries the catch-up of the groups that the
     // link coming back calls for (`net_beat`).
     until!("carol is let in", {
-        alice.net_beat(Duration::from_millis(100)).await;
+        alice.net_beat(Duration::from_millis(100), Duration::ZERO).await;
         members().await.contains(&carol_pk.as_hex().to_string())
     });
     assert_eq!(alice.group_get(&g).await.unwrap().key.unwrap().id, key, "no new key in mixed envelopes");

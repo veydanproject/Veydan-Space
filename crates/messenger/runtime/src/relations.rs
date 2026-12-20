@@ -187,6 +187,7 @@ pub(crate) async fn open_inbox(
     started_at: Timestamp,
     ui: broadcast::Sender<UiEvent>,
     archive: Arc<crate::archive::ArchiveBridge>,
+    whole: Arc<crate::session::WholeCatchUps>,
 ) {
     // Before the list is read: a server it brings is told while the start
     // is still under way, and must not be missed.
@@ -211,6 +212,8 @@ pub(crate) async fn open_inbox(
     // under the id it always had, each private server under its own, with a
     // catch-up and a cursor of its own (internal/messenger-wire.md,
     // «Серверы»). With no private server, the home set's alone, as before.
+    // Each asks for nothing stored (`filters::dm_inbox`, `limit: 0`): the
+    // catch-up below, sent after it, brings what the relays hold.
     let since = Timestamp(started_at.secs() - filters::DM_LIVE_MARGIN_SECS);
     let home = Outbound::Subscribe { id: SubId(filters::SUB_DM_LIVE.into()), filter: filters::dm_inbox(&me, since), scope: Scope::Own };
     if let Err(e) = pool.send(home).await {
@@ -222,7 +225,7 @@ pub(crate) async fn open_inbox(
     // The home set first: a private server that is down holds back only
     // the ones after it.
     for server in servers {
-        history_catch_up(store.clone(), pool.clone(), me.clone(), started_at, ui.clone(), server, archive.clone()).await;
+        history_catch_up(store.clone(), pool.clone(), me.clone(), started_at, ui.clone(), server, archive.clone(), whole.clone()).await;
     }
     // After the history, which may bring welcomes of my own: each group I
     // am in gets one welcome to myself that my list can name, once. One
@@ -250,7 +253,7 @@ pub(crate) async fn open_inbox(
             Err(broadcast::error::RecvError::Closed) => return,
         }
         for server in listening.follow(&store, &relays, &pool, &ui).await {
-            history_catch_up(store.clone(), pool.clone(), me.clone(), started_at, ui.clone(), Some(server), archive.clone()).await;
+            history_catch_up(store.clone(), pool.clone(), me.clone(), started_at, ui.clone(), Some(server), archive.clone(), whole.clone()).await;
         }
     }
 }

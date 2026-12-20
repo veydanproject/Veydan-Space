@@ -27,6 +27,26 @@ pub async fn insert_if_new(store: &Store, raw: &RawEvent) -> Result<bool> {
     Ok(res.rows_affected() == 1)
 }
 
+/// How many ids [`held_of`] names in one statement.
+pub const HELD_CHUNK: usize = 500;
+
+/// Which of `ids` (hex) are kept: one statement per [`HELD_CHUNK`] of
+/// them, not one per id (the wait of «load earlier» for the ingress to
+/// keep a page, `messenger_runtime` `dm_history::settle`).
+pub async fn held_of(store: &Store, ids: &[&str]) -> Result<Vec<String>> {
+    let mut held = Vec::new();
+    for chunk in ids.chunks(HELD_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT event_id FROM msg_events_raw WHERE event_id IN ({marks})");
+        let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        held.extend(q.fetch_all(store.pool()).await.map_err(storage)?);
+    }
+    Ok(held)
+}
+
 pub async fn contains(store: &Store, id: &EventId) -> Result<bool> {
     let n = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM msg_events_raw WHERE event_id = ?")
         .bind(id.as_hex())
@@ -262,6 +282,24 @@ mod tests {
         let found = raw_in_window(&s, 1059, 100, 200, 10).await.unwrap();
         assert_eq!(found.iter().map(|(id, _)| &id[..1]).collect::<Vec<_>>(), vec!["2", "1"], "newest first, both bounds in");
         assert_eq!(raw_in_window(&s, 1059, 0, 1_000, 1).await.unwrap().len(), 1, "the limit holds");
+    }
+
+    /// Which of many ids are kept, across chunks; one unknown is not named.
+    #[tokio::test]
+    async fn held_of_names_the_kept_across_chunks() {
+        let s = Store::open_in_memory().await.unwrap();
+        let ids: Vec<String> = (0..HELD_CHUNK * 2 + 7).map(|n| format!("{n:064x}")).collect();
+        for (n, id) in ids.iter().enumerate().filter(|(n, _)| n % 3 == 0) {
+            let mut r = raw("1", 1059, n as i64);
+            r.id = EventId::parse(id).unwrap();
+            insert_if_new(&s, &r).await.unwrap();
+        }
+        let asked: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut held = held_of(&s, &asked).await.unwrap();
+        held.sort();
+        let want: Vec<String> = ids.iter().enumerate().filter(|(n, _)| n % 3 == 0).map(|(_, id)| id.clone()).collect();
+        assert_eq!(held, want);
+        assert!(held_of(&s, &[]).await.unwrap().is_empty());
     }
 
     /// The walk of the archive's backfill: pages by rowid, the oldest

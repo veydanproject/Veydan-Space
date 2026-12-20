@@ -31,7 +31,7 @@ use messenger_core::{
     Transport,
 };
 use nostr_sdk::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -510,6 +510,7 @@ struct Member {
     address: nostr_sdk::prelude::RelayUrl,
     relay: Relay,
     write: bool,
+    read: bool,
 }
 
 impl Member {
@@ -532,7 +533,9 @@ pub struct RelayPool {
     /// Held here alone: the forwarder holds it weakly, so that the pool
     /// dropped drops the client, which closes its connections.
     client: Arc<Client>,
-    silent: AtomicBool,
+    /// Shared with the watch of the sockets (`ws::Sockets::watch`), which
+    /// does nothing while it is on.
+    silent: Arc<AtomicBool>,
     tx: mpsc::Sender<RawEvent>,
     rx: Mutex<Option<mpsc::Receiver<RawEvent>>>,
     /// Configured relays, each with its server; nostr-sdk keeps the live
@@ -551,6 +554,11 @@ pub struct RelayPool {
     resync: Arc<Resync>,
     /// Told of every change of the state of a relay (`until_connected_in`).
     monitor: nostr_sdk::monitor::Monitor,
+    /// The watch of the sockets' life (`ws::Sockets::watch`): one per pool,
+    /// ended with it or by `shutdown`.
+    watch: AbortOnDrop<()>,
+    /// How long a publish waits for its relays (`send_each`).
+    patience: Patience,
 }
 
 /// Which relays of a scope a question goes to
@@ -606,6 +614,11 @@ impl RelayPool {
     /// `signer` enables NIP-42 authentication and is required for relays
     /// that demand it. Without a signer the pool is read-only for such relays.
     pub fn new(signer: Option<Keys>) -> Self {
+        Self::watched_by(signer, crate::ws::LIVENESS)
+    }
+
+    /// `new`, with the sockets watched by `liveness` (the tests' own).
+    fn watched_by(signer: Option<Keys>, liveness: crate::ws::Liveness) -> Self {
         crate::ensure_crypto_provider();
         // Every relay is connected by the transport that asks which way the
         // relay is reached: directly, or through a bridge.
@@ -621,9 +634,10 @@ impl RelayPool {
         });
         let (tx, rx) = mpsc::channel(1024);
         let configured: Arc<Mutex<Vec<RelayConfig>>> = Arc::default();
-        // A relay of the pool connected again (not a peer's inbox relay,
-        // held for one message): a catch-up brings what it said meanwhile
-        // (audit §4.4), the live subscriptions are only sent again.
+        // A relay of the pool connected again, or for the first time after
+        // another (not a peer's inbox relay, held for one message): a
+        // catch-up brings what it said meanwhile or holds alone (audit
+        // §4.4), the live subscriptions are only sent again.
         // The attempts of the relays of the pool are spaced out within an
         // outage; a peer's inbox relay is tried once, with its own patience.
         let of_pool = Arc::downgrade(&configured);
@@ -637,12 +651,23 @@ impl RelayPool {
             let Some(configured) = of_pool.upgrade() else { return };
             let ours = configured.lock().unwrap().iter().any(|c| crate::ws::base_of(c.url.as_str()) == relay);
             if ours {
-                wants.want("a relay connected again");
+                wants.want("a relay connected again, or after the first");
             }
         }));
+        // A connection that stalls with its socket still up is closed in
+        // about half a minute, not after two pings of nostr-sdk (55 s each).
+        let silent = Arc::new(AtomicBool::new(false));
+        let watch = AbortOnDrop(tokio::spawn(crate::ws::Sockets::watch(
+            Arc::downgrade(&sockets),
+            {
+                let silent = silent.clone();
+                move || silent.load(Ordering::Relaxed)
+            },
+            liveness,
+        )));
         let pool = Self {
             client,
-            silent: AtomicBool::new(false),
+            silent,
             tx,
             rx: Mutex::new(Some(rx)),
             configured,
@@ -652,6 +677,8 @@ impl RelayPool {
             live,
             resync,
             monitor,
+            watch,
+            patience: PUBLISH_PATIENCE,
         };
         pool.spawn_forwarder();
         pool
@@ -712,6 +739,7 @@ impl RelayPool {
         let configured = self.configured.clone();
         let access = self.access.clone();
         let (lane, live, client) = (self.lane.clone(), self.live.clone(), Arc::downgrade(&self.client));
+        let resync = self.resync.clone();
         tokio::spawn(async move {
             let mut told = AccessTold::default();
             while let Some(n) = stream.next().await {
@@ -719,7 +747,7 @@ impl RelayPool {
                     ClientNotification::Message { relay_url, message } => {
                         match &*message {
                             RelayMessage::Closed { subscription_id, message } => {
-                                closed_live(&live, &client, &relay_url, subscription_id, message);
+                                closed_live(&live, &client, &resync, &relay_url, subscription_id, message);
                             }
                             RelayMessage::EndOfStoredEvents(id) => live.answered(relay_url.as_str(), id.as_str()),
                             _ => {}
@@ -798,13 +826,13 @@ impl RelayPool {
     /// A relay the pool holds for a moment only (a peer's inbox relay,
     /// `publish_to_inbox`) belongs to no scope.
     async fn members(&self, scope: &Scope) -> Vec<Member> {
-        let wanted: HashMap<String, bool> = match (scope, channel_routes()) {
+        let wanted: HashMap<String, (bool, bool)> = match (scope, channel_routes()) {
             (Scope::Channel { id }, Some(routes)) => {
                 let of_channel: HashSet<String> = (routes.relays)(id).iter().map(|u| u.as_str().to_string()).collect();
                 self.configured()
                     .into_iter()
                     .filter(|c| of_channel.contains(c.url.as_str()))
-                    .map(|c| (c.url.as_str().to_string(), c.write))
+                    .map(|c| (c.url.as_str().to_string(), (c.write, c.read)))
                     .collect()
             }
             _ => {
@@ -812,7 +840,7 @@ impl RelayPool {
                 self.configured()
                     .into_iter()
                     .filter(|c| c.server_id.as_deref() == server)
-                    .map(|c| (c.url.as_str().to_string(), c.write))
+                    .map(|c| (c.url.as_str().to_string(), (c.write, c.read)))
                     .collect()
             }
         };
@@ -821,10 +849,17 @@ impl RelayPool {
             .await
             .into_iter()
             .filter_map(|(address, relay)| {
-                let write = *wanted.get(to_core_url(&address).as_str())?;
-                Some(Member { address, relay, write })
+                let (write, read) = *wanted.get(to_core_url(&address).as_str())?;
+                Some(Member { address, relay, write, read })
             })
             .collect()
+    }
+
+    /// The relays of `scope` that may be read, connected or not, as an
+    /// [`Ack`] of a catch-up names them: a catch-up all of them answered
+    /// left nothing of the scope unasked.
+    pub async fn readable_in(&self, scope: &Scope) -> Vec<RelayUrl> {
+        self.members(scope).await.iter().filter(|m| m.read).map(|m| to_core_url(&m.address)).collect()
     }
 
     /// Where what a request of `scope` brings goes: the channels' own
@@ -887,6 +922,9 @@ impl RelayPool {
     /// the rule of the bridges says now. Unlike `disconnect` and `connect`
     /// one after the other, this does not race the connection task of
     /// `nostr-sdk`, which a terminate it has not yet seen leaves stuck.
+    /// At once, unless the attempts went at once less than
+    /// `ws::QUICK_GAP` ago (a network that flaps): then each relay waits
+    /// its turn of the outage.
     pub fn reopen(&self) {
         self.sockets.close_all();
     }
@@ -925,6 +963,7 @@ impl RelayPool {
     }
 
     pub async fn shutdown(&self) {
+        self.watch.0.abort();
         self.client.shutdown().await;
     }
 
@@ -950,9 +989,37 @@ impl RelayPool {
 }
 
 
-/// How long a relay may take to answer the first Negentropy message
-/// before we fall back to a plain REQ.
+/// How long a relay not yet known to speak Negentropy may take to answer
+/// the first Negentropy message before we fall back to a plain REQ.
 const NEGENTROPY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// The same for a relay known to speak it (`NEGENTROPY_SPOKEN`): a slow
+/// link is waited for, as no plain REQ stands in for it. Past vrelay's own
+/// wait: a sync that finds no turn of its store within `read_wait_ms`
+/// (20 s) is given up there with a `NEG-ERR`, which asks for the plain REQ
+/// (`Synced::Refused`); cut before that, the run would count as cut and
+/// the relay as not answered, the REQ never sent.
+const NEGENTROPY_KNOWN_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The relays, by their base url (no key), on which a Negentropy run of
+/// this process went through: they speak NIP-77, and a run of theirs that
+/// fails was cut by the link or by time, not refused. One for the process,
+/// as [`CHANNEL_ROUTES`] is: a relay does not stop speaking it because the
+/// host made the pool anew. A relay that says it does not speak it (a
+/// NOTICE nostr-sdk reads so, a message it cannot read) is taken off.
+static NEGENTROPY_SPOKEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn negentropy_spoken(relay: &str) -> bool {
+    NEGENTROPY_SPOKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(relay)
+}
+
+fn mark_negentropy(relay: &str, spoken: bool) {
+    let mut set = NEGENTROPY_SPOKEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if spoken {
+        set.insert(relay.to_string());
+    } else {
+        set.remove(relay);
+    }
+}
 /// How long a plain-REQ history fetch may take per call.
 const HISTORY_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to wait for a peer's inbox relay that is not in the pool.
@@ -960,17 +1027,68 @@ const EPHEMERAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 /// At most this many foreign inbox relays are tried per message.
 const MAX_EPHEMERAL_RELAYS: usize = 3;
 
+/// How long a publish still waits for the other relays once one took the
+/// event ([`RelayPool::send_each`]): a healthy second relay gets into the
+/// ack, a stalled one no longer holds the sender for its whole timeout.
+const PUBLISH_GRACE: Duration = Duration::from_millis(1500);
+
+/// How long a publish waits for each relay: nostr-sdk's own patience of a
+/// `send_event` (the relay's `OK`; a login the relay asks for with
+/// `auth-required:`, after which the event goes once more), and the grace
+/// after the first acceptance. The tests set their own.
+#[derive(Clone, Copy, Debug)]
+struct Patience {
+    ok: Duration,
+    auth: Duration,
+    grace: Duration,
+}
+
+const PUBLISH_PATIENCE: Patience = Patience { ok: Duration::from_secs(10), auth: Duration::from_secs(10), grace: PUBLISH_GRACE };
+
+/// When a publish to several relays returns ([`RelayPool::send_each`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// When every relay answered, or `grace` after the first that took it.
+    Quorum,
+    /// When every relay answered or ran out of time.
+    All,
+}
+
+/// The send of each relay of a publish, by its address, with the task
+/// that runs it: still running when the relay had not answered.
+type Sends = Vec<(nostr_sdk::prelude::RelayUrl, tokio::task::JoinHandle<()>)>;
+
 impl RelayPool {
     /// History catch-up. Per connected relay of `scope`: Negentropy against
-    /// `local`; when the relay does not speak NIP-77 (or the attempt
-    /// fails), a plain REQ with the same filter. Everything found is pushed
-    /// onto the event stream with `EventSource::Sync`, waiting for the
-    /// ingress as long as it takes. Returns the relays that answered:
-    /// Negentropy carried through and every event it named was handed over,
-    /// or the REQ answered as `ask` judges it (events, EOSE or a clean
-    /// CLOSED; not a timeout, not a link dropped under it). An empty list is
-    /// no catch-up: the caller must not count it as done.
-    async fn reconcile(&self, scope: &Scope, filter: Filter, local: Vec<messenger_core::SyncItem>) -> Result<Vec<RelayUrl>> {
+    /// `local`; when the relay does not speak NIP-77, or refuses this run
+    /// (`NEG-ERR`: vrelay asks for a REQ so when a sync is too big or waited
+    /// too long), a plain REQ with the same filter. A relay known to speak
+    /// it (`NEGENTROPY_SPOKEN`) whose run was cut by time or by the link
+    /// gets no REQ in its stead: on a slow link that REQ is the whole
+    /// window again, up to the relay's limit of an answer, the very load
+    /// that made the run fail; the relay counts as not answered. A relay
+    /// not known so is probed for `NEGENTROPY_PROBE_TIMEOUT`, then asked by
+    /// the REQ, as before. Everything found is pushed onto the event stream
+    /// with `EventSource::Sync`, waiting for the ingress as long as it takes.
+    ///
+    /// Returns the relays that answered — Negentropy carried through and
+    /// every event it named was handed over, or the REQ answered as `ask`
+    /// judges it (events, EOSE or a clean CLOSED; not a timeout, not a link
+    /// dropped under it) — and, with the reason, the connected relays that
+    /// were asked and did not (a run cut, events named and not had, a REQ
+    /// with no answer). A relay of the scope that was not connected was not
+    /// asked and is in neither list. An empty first list is no catch-up:
+    /// the caller must not count it as done. A non-empty second one is a
+    /// catch-up that may lack what only those relays hold: the DM catch-up
+    /// and the history of the groups ask again after a pause, a bounded
+    /// number of times, before they move their cursor
+    /// (`session::catch_up_once`, `GroupsDriver::history_run` in the
+    /// runtime).
+    ///
+    /// A channel's scope with its routes is fetched by the REQ while the
+    /// channels give no set of their own (`local` empty), and reconciled
+    /// against the set they give, its events to their sink.
+    async fn reconcile(&self, scope: &Scope, filter: Filter, local: Vec<messenger_core::SyncItem>) -> Result<(Vec<RelayUrl>, Vec<(RelayUrl, String)>)> {
         let items: Vec<(nostr_sdk::prelude::EventId, nostr_sdk::prelude::Timestamp)> = local
             .iter()
             .filter_map(|i| {
@@ -981,34 +1099,55 @@ impl RelayPool {
             })
             .collect();
         let known: HashSet<String> = local.iter().map(|i| i.id.as_hex().to_string()).collect();
-        let opts = SyncOptions::default()
-            .direction(SyncDirection::Down)
-            .initial_timeout(NEGENTROPY_PROBE_TIMEOUT);
         let mut answered = Vec::new();
+        let mut unanswered = Vec::new();
         let mut any_relay = false;
         let sink = self.sink_of(scope);
-        // A channel's events are fetched rather than reconciled: the
-        // channels keep no set of their own to reconcile against here.
-        let routed = matches!(scope, Scope::Channel { .. }) && channel_routes().is_some();
+        // A channel's events are fetched rather than reconciled while the
+        // channels give no set of their own to reconcile against.
+        let fetched = matches!(scope, Scope::Channel { .. }) && channel_routes().is_some() && local.is_empty();
         for Member { address: url, relay, .. } in self.members(scope).await {
             if relay.status() != nostr_sdk::relay::RelayStatus::Connected {
                 continue;
             }
             any_relay = true;
-            let source = EventSource::Sync { url: to_core_url(&url) };
-            let synced = if routed {
-                Synced::NoNegentropy
+            let base = to_core_url(&url);
+            let source = EventSource::Sync { url: base.clone() };
+            let spoken = negentropy_spoken(base.as_str());
+            let opts = SyncOptions::default().direction(SyncDirection::Down).initial_timeout(if spoken {
+                NEGENTROPY_KNOWN_TIMEOUT
             } else {
-                sync_down(&relay, &filter, items.clone(), opts.clone(), &known, &source, &sink).await
+                NEGENTROPY_PROBE_TIMEOUT
+            });
+            let synced = if fetched {
+                Synced::Refused
+            } else {
+                sync_down(&relay, &filter, items.clone(), opts, &known, &source, &sink).await
             };
+            match &synced {
+                Synced::Done | Synced::Short => mark_negentropy(base.as_str(), true),
+                Synced::Unspoken => mark_negentropy(base.as_str(), false),
+                Synced::Refused | Synced::Cut => {}
+            }
             let events = match synced {
                 Synced::Done => {
-                    answered.push(to_core_url(&url));
+                    answered.push(base);
                     continue;
                 }
-                Synced::Short => continue,
-                Synced::NoNegentropy => {
-                    let Some(events) = ask(&relay, filter.clone(), HISTORY_FETCH_TIMEOUT).await else { continue };
+                Synced::Short => {
+                    unanswered.push((base, "events it named were not had".to_string()));
+                    continue;
+                }
+                Synced::Cut if spoken => {
+                    eprintln!("messenger relays: the catch-up with {} was cut (time or link); tried again later, no plain REQ", base.as_str());
+                    unanswered.push((base, "the reconciliation was cut".to_string()));
+                    continue;
+                }
+                Synced::Cut | Synced::Refused | Synced::Unspoken => {
+                    let Some(events) = ask(&relay, filter.clone(), HISTORY_FETCH_TIMEOUT).await else {
+                        unanswered.push((base, "no answer to the request".to_string()));
+                        continue;
+                    };
                     events
                 }
             };
@@ -1025,18 +1164,18 @@ impl RelayPool {
         if !any_relay {
             return Err(none_connected(scope));
         }
-        Ok(answered)
+        Ok((answered, unanswered))
     }
 
-    /// Connect urls of the relays of `scope` that are connected and accept
-    /// writes.
-    async fn connected_write_targets(&self, scope: &Scope) -> Result<Vec<String>> {
-        let targets: Vec<String> = self
+    /// The relays of `scope` that are connected and accept writes, by
+    /// their address.
+    async fn connected_write_targets(&self, scope: &Scope) -> Result<Vec<(nostr_sdk::prelude::RelayUrl, Relay)>> {
+        let targets: Vec<_> = self
             .members(scope)
             .await
             .into_iter()
             .filter(|m| m.connected() && m.write)
-            .map(|m| m.address.to_string())
+            .map(|m| (m.address, m.relay))
             .collect();
         if targets.is_empty() {
             return Err(none_connected(scope));
@@ -1044,59 +1183,173 @@ impl RelayPool {
         Ok(targets)
     }
 
+    /// `ev` to each of `targets` on its own, all at once, each as nostr-sdk's
+    /// `Client::send_event` sends it (the relay's `OK` waited for
+    /// `patience.ok`; on `auth-required:` the login waited for
+    /// `patience.auth` and the event sent once more), not into the client's
+    /// store (see `publish`).
+    ///
+    /// Returns when every relay answered (or ran out of its time), or, by
+    /// `Wait::Quorum`, `patience.grace` after the first relay took it: a
+    /// relay that took it is in `accepted_by`, one that refused it or ran
+    /// out of time in `rejected_by`, one that had not answered by then in
+    /// neither (the event is on its way to it; whether it took it is not
+    /// known). So an event no relay took is never reported taken: without
+    /// an acceptance the publish waits for every answer, as it did before.
+    ///
+    /// The send of a relay that had not answered goes on, on a task of its
+    /// own, to its end (its `OK`, its login and second try, its time): what
+    /// the relay says then is seen by the forwarder as any `OK` is (the
+    /// access of a private server), and nothing waits for it. The pool's
+    /// list of relays is not locked here: each send holds its relay's
+    /// handle, not the lock nostr-sdk's own `send_event` holds for its
+    /// whole wait, which kept every `add_relay` and, behind it, every read
+    /// of the list (`members`, `status`, a subscribe) waiting.
+    async fn send_each(&self, targets: Vec<(nostr_sdk::prelude::RelayUrl, Relay)>, ev: &Event, wait: Wait) -> (Ack, Sends) {
+        let patience = self.patience;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut sends: Sends = Vec::with_capacity(targets.len());
+        let mut seen: HashSet<nostr_sdk::prelude::RelayUrl> = HashSet::new();
+        for (address, relay) in targets {
+            if !seen.insert(address.clone()) {
+                continue;
+            }
+            let (tx, ev, of) = (tx.clone(), ev.clone(), address.clone());
+            let send = tokio::spawn(async move {
+                let res = relay.send_event(&ev).ok_timeout(patience.ok).authentication_timeout(patience.auth).await;
+                let _ = tx.send((of, res.map(|_| ()).map_err(|e| e.to_string())));
+            });
+            sends.push((address, send));
+        }
+        drop(tx);
+        let (mut accepted_by, mut rejected_by) = (Vec::new(), Vec::new());
+        let mut until: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match until {
+                Some(at) => match tokio::time::timeout_at(at, rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                },
+                None => rx.recv().await,
+            };
+            // Every send ended.
+            let Some((address, res)) = next else { break };
+            match res {
+                Ok(()) => {
+                    accepted_by.push(to_core_url(&address));
+                    if wait == Wait::Quorum && until.is_none() {
+                        until = Some(tokio::time::Instant::now() + patience.grace);
+                    }
+                }
+                Err(why) => rejected_by.push((to_core_url(&address), why)),
+            }
+        }
+        (Ack { accepted_by, rejected_by }, sends)
+    }
+
     /// Deliver to a peer: their inbox relays when we know them (relays of
     /// ours are used directly, foreign ones through a short-lived
-    /// connection), otherwise every write relay of the home set.
+    /// connection), otherwise every write relay of the home set. It returns
+    /// as `send_each` by `Wait::Quorum` does.
+    ///
+    /// The foreign relays are added to the pool one by one (the pool's lock
+    /// for a moment each, no network under it) and connected all at once,
+    /// each on its own handle, so the pool's list is not locked while they
+    /// connect. One that does not connect leaves the pool at once; one that
+    /// does, when its send ended, which may be after this returned.
     async fn publish_to_inbox(&self, ev: &Event, hints: &[RelayUrl]) -> Result<Ack> {
-        // Pool relays by their core url: how to address them, and whether
-        // they are connected right now.
-        let pool: std::collections::HashMap<String, (String, bool)> = self
+        // Pool relays by their core url: how to address them.
+        let pool: HashMap<String, (nostr_sdk::prelude::RelayUrl, Relay)> = self
             .client
             .relays()
             .await
-            .iter()
-            .map(|(url, relay)| {
-                let connected = relay.status() == nostr_sdk::relay::RelayStatus::Connected;
-                (to_core_url(url).as_str().to_string(), (url.to_string(), connected))
-            })
+            .into_iter()
+            .map(|(url, relay)| (to_core_url(&url).as_str().to_string(), (url, relay)))
             .collect();
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets: Vec<(nostr_sdk::prelude::RelayUrl, Relay)> = Vec::new();
         let mut ephemeral: Vec<String> = Vec::new();
         for h in hints {
             match pool.get(h.as_str()) {
                 // Relays that are not connected right now are left out:
                 // waiting for them would hold the message back for their
                 // whole timeout. The outbox retries when nothing accepted.
-                Some((address, true)) => targets.push(address.clone()),
+                Some((address, relay)) if relay.status() == nostr_sdk::relay::RelayStatus::Connected => {
+                    targets.push((address.clone(), relay.clone()))
+                }
                 Some(_) => {}
-                None if ephemeral.len() < MAX_EPHEMERAL_RELAYS => ephemeral.push(h.as_str().to_string()),
+                None if ephemeral.len() < MAX_EPHEMERAL_RELAYS && !ephemeral.iter().any(|e| e == h.as_str()) => {
+                    ephemeral.push(h.as_str().to_string())
+                }
                 None => {}
             }
         }
+        let mut added: Vec<Relay> = Vec::new();
         for url in &ephemeral {
-            if self.client.add_relay(url.as_str()).await.is_ok()
-                && self.client.try_connect_relay(url.as_str(), EPHEMERAL_CONNECT_TIMEOUT).await.is_ok()
-            {
-                targets.push(url.clone());
+            if self.client.add_relay(url.as_str()).await.is_ok() {
+                if let Ok(Some(relay)) = self.client.relay(url.as_str()).await {
+                    added.push(relay);
+                }
             }
+        }
+        let connected = futures_util::future::join_all(
+            added.iter().map(|relay| async move { relay.try_connect().timeout(EPHEMERAL_CONNECT_TIMEOUT).await.is_ok() }),
+        )
+        .await;
+        let mut sending: Vec<String> = Vec::new();
+        for (relay, ok) in added.into_iter().zip(connected) {
+            let base = to_core_url(relay.url()).as_str().to_string();
+            if ok {
+                sending.push(base);
+                targets.push((relay.url().clone(), relay));
+            } else {
+                let _ = self.client.remove_relay(relay.url()).await;
+            }
+        }
+        // Added, not found again (removed meanwhile by a publish of the
+        // same relay): taken away too, as before.
+        for url in ephemeral.iter().filter(|u| !sending.contains(u)) {
+            let _ = self.client.remove_relay(url.as_str()).await;
         }
         if targets.is_empty() {
             targets = self.connected_write_targets(&Scope::Own).await.unwrap_or_default();
         }
         if targets.is_empty() {
-            for url in &ephemeral {
-                let _ = self.client.remove_relay(url.as_str()).await;
-            }
             return Err(MessengerError::Transport("no relay connected".into()));
         }
-        // Not into the client's store either (see `send`): a wrap to me (a
-        // note to self) must come back to ingress.
-        let res = self.client.send_event(ev).to(targets).save_into_database(false).await;
-        for url in &ephemeral {
-            let _ = self.client.remove_relay(url.as_str()).await;
+        let (ack, sends) = self.send_each(targets, ev, Wait::Quorum).await;
+        if sending.is_empty() {
+            return Ok(ack);
         }
-        let res = res.map_err(|e| MessengerError::Transport(e.to_string()))?;
-        Ok(ack_from(&res))
+        // A foreign relay leaves the pool when its send ended: at once when
+        // it answered, else on a task when it does.
+        let answered = |base: &str| {
+            ack.accepted_by.iter().any(|u| u.as_str() == base) || ack.rejected_by.iter().any(|(u, _)| u.as_str() == base)
+        };
+        let mut waiting = Vec::new();
+        for (address, send) in sends {
+            let base = to_core_url(&address).as_str().to_string();
+            if !sending.contains(&base) {
+                continue;
+            }
+            if answered(&base) {
+                let _ = send.await;
+                let _ = self.client.remove_relay(&address).await;
+            } else {
+                waiting.push((address, send));
+            }
+        }
+        if !waiting.is_empty() {
+            let client = Arc::downgrade(&self.client);
+            tokio::spawn(async move {
+                for (address, send) in waiting {
+                    let _ = send.await;
+                    if let Some(client) = client.upgrade() {
+                        let _ = client.remove_relay(&address).await;
+                    }
+                }
+            });
+        }
+        Ok(ack)
     }
 }
 
@@ -1328,27 +1581,25 @@ impl RelayPool {
     /// and whose address is among `only` (as `fetch_answered_by` names
     /// them): a record that must not reach a relay whose answer is not
     /// known. An error when none of them is connected.
+    ///
+    /// Every relay's answer is waited for (`Wait::All`): the caller keeps
+    /// count of each relay that took the record or refused it, and nobody
+    /// waits on it for a message to leave. The pool's list is not locked
+    /// meanwhile (`send_each`).
     pub async fn publish_only(&self, scope: &Scope, event: &messenger_core::outbound::WireEvent, only: &[String]) -> Result<Ack> {
         self.guard_send()?;
         let ev = Self::parse_event(&event.json)?;
-        let targets: Vec<String> = self
+        let targets: Vec<_> = self
             .members(scope)
             .await
             .into_iter()
             .filter(|m| m.write && m.connected() && only.contains(&crate::ws::base_of(m.address.as_str())))
-            .map(|m| m.address.to_string())
+            .map(|m| (m.address, m.relay))
             .collect();
         if targets.is_empty() {
             return Err(none_connected(scope));
         }
-        let res = self
-            .client
-            .send_event(&ev)
-            .to(targets)
-            .save_into_database(false)
-            .await
-            .map_err(|e| MessengerError::Transport(e.to_string()))?;
-        Ok(ack_from(&res))
+        Ok(self.send_each(targets, &ev, Wait::All).await.0)
     }
 }
 
@@ -1424,9 +1675,33 @@ enum Synced {
     /// Reconciled, but events it named could not be had: no answer, and no
     /// plain REQ in its stead, which a relay cuts at its limit.
     Short,
-    /// No Negentropy (not spoken, timed out, failed on the way): a plain
-    /// REQ in its stead.
-    NoNegentropy,
+    /// The relay says it does not speak NIP-77 (a NOTICE nostr-sdk reads
+    /// so), or speaks it in a way nostr-sdk cannot read: a plain REQ in its
+    /// stead, and it is no longer known to speak it.
+    Unspoken,
+    /// The relay refused this run (`NEG-ERR`, or a CLOSED of the run): a
+    /// plain REQ in its stead, as vrelay asks of a sync too big for it.
+    Refused,
+    /// No answer in time, or the link dropped under the run: a plain REQ
+    /// only to a relay not known to speak NIP-77 (the probe).
+    Cut,
+}
+
+/// How a Negentropy run that failed failed, by the kind of nostr-sdk's
+/// error (`relay/api/sync.rs`): `negentropy_not_supported` is
+/// `Unsupported`; a NEG-ERR is `Rejected` (`relay_msg`); a message of an
+/// old or other protocol (`UnsupportedProtocolVersion`,
+/// `unknown_negentropy_error`, hex or frames it cannot read) is
+/// `Protocol`; the wait for the first answer or between two (`timeout`),
+/// a link that dropped (`not_connected`, a `State`), a lagging reader
+/// (`Other`) are the link's.
+fn failed_run(kind: nostr_sdk::error::ErrorKind) -> Synced {
+    use nostr_sdk::error::ErrorKind as K;
+    match kind {
+        K::Unsupported | K::Protocol => Synced::Unspoken,
+        K::Rejected => Synced::Refused,
+        _ => Synced::Cut,
+    }
 }
 
 /// How many ids one REQ asks for, when the events Negentropy named are
@@ -1494,10 +1769,19 @@ async fn sync_down(
     };
     let summary = match summary {
         Ok(Ok(summary)) => summary,
-        _ => return Synced::NoNegentropy,
+        Ok(Err(e)) => return failed_run(e.kind()),
+        // The task of the run ended without an answer (aborted, panicked).
+        Err(_) => return Synced::Cut,
     };
+    // What the relay holds that this device does not, by the run's own
+    // word (`remote`), and what the run saw come (`received`): a run may
+    // end before all it named came. nostr-sdk asks its batches under one
+    // id, and a relay that answers a CLOSE with `CLOSED` (nostr-sdk's own
+    // local relay; vrelay and strfry do not) ends the run at its second
+    // batch: the rest is waited for a moment, then asked by its ids.
+    let need: HashSet<nostr_sdk::prelude::EventId> = summary.remote.iter().chain(summary.received.iter()).copied().collect();
     let missing = |handed: &HashSet<nostr_sdk::prelude::EventId>| {
-        summary.received.iter().filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex())).count()
+        need.iter().filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex())).count()
     };
     while missing(&handed) > 0 {
         match tokio::time::timeout(SYNC_TAIL, found.recv()).await {
@@ -1505,12 +1789,8 @@ async fn sync_down(
             _ => break,
         }
     }
-    let rest: Vec<nostr_sdk::prelude::EventId> = summary
-        .received
-        .iter()
-        .filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex()))
-        .copied()
-        .collect();
+    let rest: Vec<nostr_sdk::prelude::EventId> =
+        need.iter().filter(|id| !handed.contains(*id) && !known.contains(&id.to_hex())).copied().collect();
     if !rest.is_empty() {
         eprintln!("messenger relays: {} events of a catch-up were not read as they came; fetched by their ids", rest.len());
     }
@@ -1605,9 +1885,16 @@ async fn ask_at_most(relay: &Relay, filter: Filter, patience: Duration, limit: u
 /// that relay again after the wait, with the filter the subscription holds
 /// then; not when it was replaced or let go meanwhile, nor once the pool is
 /// gone. Every closure of one of ours is logged.
+///
+/// Once asked again, a catch-up is called for (`Resync`): what the relay
+/// took while the subscription was closed came on no subscription, and a
+/// live request asks for nothing stored (the inbox's `limit: 0`), so only
+/// a catch-up brings it. Not for a subscription of the channels, whose
+/// catch-ups are their module's.
 fn closed_live(
     live: &Arc<Live>,
     client: &Weak<Client>,
+    resync: &Arc<Resync>,
     relay_url: &nostr::types::url::RelayUrl,
     id: &SubscriptionId,
     why: &str,
@@ -1625,6 +1912,7 @@ fn closed_live(
     };
     eprintln!("messenger relays: {} closed «{id}» ({why}); asked again in {} s", relay.as_str(), wait.as_secs());
     let (live, client, relay_url, id) = (live.clone(), client.clone(), relay_url.clone(), id.clone());
+    let resync = (!id.as_str().starts_with(CHANNEL_SUB_PREFIX)).then(|| resync.clone());
     tokio::spawn(async move {
         let mut wait = wait;
         let mut tries = before;
@@ -1643,7 +1931,12 @@ fn closed_live(
                 relay.subscribe(vec![filter]).with_id(id.clone()).await.map(|_| ())
             };
             match sent {
-                Ok(()) => return,
+                Ok(()) => {
+                    if let Some(resync) = resync {
+                        resync.want("a live subscription a relay closed was asked again");
+                    }
+                    return;
+                }
                 // Not connected: asked again later, and the connection made
                 // anew sends what nostr-sdk holds.
                 Err(_) => {
@@ -1751,9 +2044,10 @@ impl Transport for RelayPool {
             Outbound::Sync { scope, filter, local } => {
                 let f = Self::parse_filter(&filter)?;
                 // Who answered: the caller tells a relay with nothing from
-                // a link that died under a «connected» status.
-                let answered = self.reconcile(&scope, f, local).await?;
-                Ok(Ack { accepted_by: answered, rejected_by: vec![] })
+                // a link that died under a «connected» status; and who was
+                // asked and did not: a catch-up that may lack what they hold.
+                let (answered, unanswered) = self.reconcile(&scope, f, local).await?;
+                Ok(Ack { accepted_by: answered, rejected_by: unanswered })
             }
         }
     }
@@ -1774,21 +2068,29 @@ impl Transport for RelayPool {
 }
 
 impl RelayPool {
-    /// To the connected write relays of `scope`, and to no other.
+    /// To the connected write relays of `scope`, and to no other. Returns
+    /// as `send_each` by `Wait::Quorum` does: when every relay answered,
+    /// or `PUBLISH_GRACE` after the first one took it.
     async fn publish(&self, scope: &Scope, event: &messenger_core::outbound::WireEvent) -> Result<Ack> {
         let ev = Self::parse_event(&event.json)?;
         let targets = self.connected_write_targets(scope).await?;
-        // Not into the client's store: an event found there is not told
-        // again, so our own copy coming back on our subscription would never
-        // reach ingress and be fetched again by every new session.
-        let res = self
-            .client
-            .send_event(&ev)
-            .to(targets)
-            .save_into_database(false)
-            .await
-            .map_err(|e| MessengerError::Transport(e.to_string()))?;
-        Ok(ack_from(&res))
+        // Not into the client's store (`send_each` never puts it there): an
+        // event found there is not told again, so our own copy coming back
+        // on our subscription would never reach ingress and be fetched
+        // again by every new session.
+        Ok(self.send_each(targets, &ev, Wait::Quorum).await.0)
+    }
+
+    /// `event` to the connected write relays of `scope`, every answer
+    /// waited for (`Wait::All`): for a caller that must know of each relay
+    /// whether it took the event and sends it again to those that did not
+    /// (a record that has to be on every relay), not for a message that
+    /// someone waits to see leave.
+    pub async fn publish_all(&self, scope: &Scope, event: &messenger_core::outbound::WireEvent) -> Result<Ack> {
+        self.guard_send()?;
+        let ev = Self::parse_event(&event.json)?;
+        let targets = self.connected_write_targets(scope).await?;
+        Ok(self.send_each(targets, &ev, Wait::All).await.0)
     }
 }
 
@@ -2138,13 +2440,19 @@ mod tests {
         }
     }
 
+    /// The routes of the channels are the process's: a test that puts them
+    /// in place holds this while they are, so that no two tests of the
+    /// channels run at once.
+    static ROUTES_OF_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A channel's scope is the relays its routes name, of whichever
     /// server, and what its subscriptions and its catch-up bring goes to
     /// the routes' stream, not to the ingress's; without routes it is the
-    /// home set again. The routes are the process's: no other test names
-    /// a channel.
+    /// home set again. The routes are the process's: the tests of the
+    /// channels take turns (`ROUTES_OF_TESTS`).
     #[tokio::test]
     async fn a_channel_reaches_the_relays_of_its_routes_and_is_heard_on_their_stream() {
+        let _routes = ROUTES_OF_TESTS.lock().await;
         let (_a, home_url) = local_relay().await;
         // The channel's relay takes the backlog below from one connection
         // in a second or two, past the sixty notes a minute a local relay
@@ -2422,7 +2730,7 @@ mod tests {
     /// A relay that takes the REQ and then does as `answer` says: `eose`
     /// says it has nothing, `flood` sends 5 notes and EOSE, `drop` closes
     /// the link without a word, `mute` keeps it open and says nothing. Negentropy it refuses, so a catch-up
-    /// falls back to the REQ.
+    /// falls back to the REQ. `refuse` answers every EVENT with `OK false`.
     async fn scripted_relay(answer: &'static str) -> RelayUrl {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -2445,6 +2753,7 @@ mod tests {
                                 notes.chain([serde_json::json!(["EOSE", sub])]).collect()
                             }
                             ("REQ", "drop") => return,
+                            ("EVENT", "refuse") => vec![serde_json::json!(["OK", sub["id"], false, "blocked: not here"])],
                             _ => continue,
                         };
                         for reply in replies {
@@ -2479,6 +2788,9 @@ mod tests {
                 assert!(wait_connected(&pool, RETRY_INTERVAL.as_secs() + 3).await, "{answer}: never connected again");
                 let ack = pool.send(Outbound::Sync { scope: Scope::Own, filter: filter.clone(), local: vec![] }).await.unwrap();
                 assert_eq!(ack.accepted_by.is_empty(), !answered, "{answer}: catch-up {ack:?}");
+                // Asked and not answered: named, for the caller to ask again.
+                let named: Vec<&RelayUrl> = ack.rejected_by.iter().map(|(r, _)| r).collect();
+                assert_eq!(named, if answered { vec![] } else { vec![&url] }, "{answer}: catch-up {ack:?}");
             }
             pool.shutdown().await;
         }
@@ -2553,6 +2865,59 @@ mod tests {
             }
             assert!(wait_connected(&pool, RETRY_INTERVAL.as_secs() + 3).await);
         }
+        pool.shutdown().await;
+    }
+
+    /// The watch of the sockets as the tests run it: a second's tick and patience.
+    const QUICK_WATCH: crate::ws::Liveness = crate::ws::Liveness { tick: Duration::from_secs(1), patience: Duration::from_secs(1) };
+
+    /// Until `what` holds, or `WAIT`, polling.
+    async fn until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+        let until = std::time::Instant::now() + WAIT;
+        while !cond().await {
+            assert!(std::time::Instant::now() < until, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A link that stalls with its connection up (no FIN, no RST, nothing
+    /// passes either way) is closed by the watch of the pool, not after the
+    /// pings of nostr-sdk (55 s, twice, past `WAIT`), and connected again.
+    #[tokio::test]
+    async fn a_connection_that_stalls_is_closed_by_the_watch_and_made_anew() {
+        let (_relay, relay_url) = local_relay().await;
+        let (url, swallow, accepted) = black_hole(&relay_url).await;
+        let pool = RelayPool::watched_by(None, QUICK_WATCH);
+        pool.set_relays(vec![home(&url)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        let made = accepted.load(Ordering::SeqCst);
+        swallow.store(true, Ordering::SeqCst);
+        until("the stalled connection is closed", async || pool.sockets.watched().1 == 1).await;
+        // Its next attempt waits nostr-sdk's 3 s at least: the way carries
+        // again before it.
+        swallow.store(false, Ordering::SeqCst);
+        until("connected anew", async || {
+            accepted.load(Ordering::SeqCst) > made && pool.status().await.relays[0].state == RelayState::Connected
+        })
+        .await;
+        assert_eq!(pool.sockets.watched().1, 1, "the new connection is left alone");
+        pool.shutdown().await;
+    }
+
+    /// A connection that is idle and answers the pings is left alone over
+    /// many looks: a ping each, nothing closed, nothing made anew.
+    #[tokio::test]
+    async fn an_idle_connection_that_answers_is_left_alone() {
+        let (_relay, relay_url) = local_relay().await;
+        let (url, _, accepted) = black_hole(&relay_url).await;
+        let pool = RelayPool::watched_by(None, QUICK_WATCH);
+        pool.set_relays(vec![home(&url)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        let made = accepted.load(Ordering::SeqCst);
+        until("four looks pinged the idle connection", async || pool.sockets.watched().0 >= 4).await;
+        assert_eq!(pool.sockets.watched().1, 0, "nothing closed");
+        assert_eq!(accepted.load(Ordering::SeqCst), made, "nothing made anew");
+        assert_eq!(pool.status().await.relays[0].state, RelayState::Connected);
         pool.shutdown().await;
     }
 
@@ -2794,6 +3159,47 @@ mod tests {
         pool.shutdown().await;
     }
 
+    /// A relay that ends the run of a reconciliation early — nostr-sdk's
+    /// local relay as it is, which answers the CLOSE of a batch with
+    /// `CLOSED` and so ends the run at its second batch — still gives all
+    /// it holds: what the run named and did not bring is asked by its ids.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_that_ends_before_all_came_is_made_whole_by_ids() {
+        const N: usize = 350;
+        let relay = messenger_testkit::local_relay_with(|| {
+            LocalRelay::builder()
+                .rate_limit(nostr_sdk::local_relay::RateLimit { max_reqs: 500, notes_per_minute: 100_000 })
+                .messages_per_minute(100_000)
+        })
+        .await;
+        let url = RelayUrl::parse(relay.url().await.as_str_without_trailing_slash()).unwrap();
+        let alice = Keys::generate();
+        store_notes(&url, &alice, N).await;
+
+        let pool = RelayPool::new(None);
+        let mut inbox = pool.events();
+        pool.set_relays(vec![home(&url)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        let reader = tokio::spawn(async move {
+            let mut synced = HashSet::new();
+            while let Some(raw) = inbox.recv().await {
+                if matches!(raw.source, EventSource::Sync { .. }) {
+                    synced.insert(raw.id.as_hex().to_string());
+                    if synced.len() == N {
+                        break;
+                    }
+                }
+            }
+            synced.len()
+        });
+        let filter = CoreFilter(serde_json::json!({ "kinds": [1], "authors": [alice.public_key().to_hex()] }));
+        let ack = pool.send(Outbound::Sync { scope: Scope::Own, filter, local: vec![] }).await.unwrap();
+        assert_eq!(ack.accepted_by, vec![url.clone()], "the relay answered");
+        let got = tokio::time::timeout(WAIT * 2, reader).await.expect("every event reaches the stream").unwrap();
+        assert_eq!(got, N);
+        pool.shutdown().await;
+    }
+
     /// A relay that refuses the first REQ of `dm-live` with `error:`, as
     /// vrelay does when its store fails a read, and takes the next.
     #[derive(Debug, Default)]
@@ -2935,8 +3341,8 @@ mod tests {
         assert_eq!(on_closed("invalid: bad filter", 0), OnClosed::GiveUp);
     }
 
-    /// A relay of the pool that connects again calls for a catch-up; its
-    /// first connection does not, the session's own catch-up is there.
+    /// A relay of the pool that connects again calls for a catch-up; the
+    /// first connection of all does not, the session's own catch-up is there.
     #[tokio::test]
     async fn a_relay_that_connects_again_calls_for_a_catch_up() {
         let (_relay, relay_url) = local_relay().await;
@@ -2950,6 +3356,23 @@ mod tests {
         pool.reopen();
         tokio::time::timeout(WAIT, wanted.changed()).await.expect("a catch-up is called for").unwrap();
         assert!(accepted.load(Ordering::SeqCst) > before);
+        pool.shutdown().await;
+    }
+
+    /// The first connection of a relay that comes up after another calls
+    /// for a catch-up: the one of the start may have gone without it, and
+    /// its live subscriptions bring nothing it holds.
+    #[tokio::test]
+    async fn a_relay_that_comes_up_after_the_first_calls_for_a_catch_up() {
+        let (_a, a_url) = local_relay().await;
+        let (_b, b_url) = local_relay().await;
+        let pool = RelayPool::new(None);
+        let mut wanted = pool.resync_wanted();
+        pool.set_relays(vec![home(&a_url)]).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        assert!(!wanted.has_changed().unwrap(), "the first connection of all");
+        pool.set_relays(vec![home(&a_url), home(&b_url)]).await.unwrap();
+        tokio::time::timeout(WAIT, wanted.changed()).await.expect("a catch-up is called for").unwrap();
         pool.shutdown().await;
     }
 
@@ -2984,5 +3407,356 @@ mod tests {
             left += 1;
         }
         assert_eq!(left, LANE_MAX_EVENTS);
+    }
+
+    /// How `neg_way` treats a NEG-OPEN of the client.
+    const NEG_PASS: u8 = 0;
+    /// Swallowed: the relay never hears of the run, the client waits.
+    const NEG_MUTE: u8 = 1;
+    /// Answered by a NOTICE nostr-sdk reads as «no NIP-77 here», as an
+    /// old relay says it.
+    const NEG_UNKNOWN: u8 = 2;
+
+    /// A way to the relay at `to` that writes down every frame the client
+    /// sends, and treats its NEG-OPEN as `mode` says (`NEG_PASS`,
+    /// `NEG_MUTE`, `NEG_UNKNOWN`) while everything else passes.
+    async fn neg_way(to: &RelayUrl) -> (RelayUrl, Arc<std::sync::atomic::AtomicU8>, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = to.as_str().to_string();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(NEG_PASS));
+        let sent: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let (mode_of, sent_of) = (mode.clone(), sent.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (target, mode, sent) = (target.clone(), mode_of.clone(), sent_of.clone());
+                tokio::spawn(async move {
+                    let Ok(client) = tokio_tungstenite::accept_async(tcp).await else { return };
+                    let host = target.trim_start_matches("ws://").to_string();
+                    let Ok(up) = tokio::net::TcpStream::connect(&host).await else { return };
+                    let Ok((relay, _)) = tokio_tungstenite::client_async(target.as_str(), up).await else { return };
+                    let (mut client_tx, mut client_rx) = client.split();
+                    let (mut relay_tx, mut relay_rx) = relay.split();
+                    let (to_client, mut for_client) = mpsc::unbounded_channel::<WsMessage>();
+                    let said = to_client.clone();
+                    let up = async move {
+                        while let Some(Ok(frame)) = client_rx.next().await {
+                            if let WsMessage::Text(text) = &frame {
+                                let msg: serde_json::Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                                sent.lock().unwrap().push(msg.clone());
+                                if msg[0] == "NEG-OPEN" {
+                                    match mode.load(Ordering::SeqCst) {
+                                        NEG_MUTE => continue,
+                                        NEG_UNKNOWN => {
+                                            let notice = serde_json::json!(["NOTICE", "ERROR: bad msg: unknown cmd"]).to_string();
+                                            let _ = said.send(WsMessage::Text(notice.into()));
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if relay_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let down = async move {
+                        while let Some(Ok(frame)) = relay_rx.next().await {
+                            if to_client.send(frame).is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let write = async move {
+                        while let Some(frame) = for_client.recv().await {
+                            if client_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! { _ = up => {}, _ = down => {}, _ = write => {} }
+                });
+            }
+        });
+        (RelayUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(), mode, sent)
+    }
+
+    /// The frames the client sent since the last look, taken.
+    fn frames(sent: &Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *sent.lock().unwrap())
+    }
+
+    /// Whether `frames` hold a plain REQ: one not of ids, which a
+    /// reconciliation sends for what it named.
+    fn plain_req(frames: &[serde_json::Value]) -> bool {
+        frames.iter().any(|f| f[0] == "REQ" && f.as_array().is_some_and(|a| a[2..].iter().all(|filter| filter.get("ids").is_none())))
+    }
+
+    /// A relay known to speak Negentropy whose run was cut gets no plain
+    /// REQ in its stead (on a slow link that REQ is the whole window again)
+    /// and counts as not answered; one not known so still does, after its
+    /// probe; one that says it does not speak it is known so no longer and
+    /// is asked by the REQ. Each run fails for real, on the wire: its
+    /// NEG-OPEN never reaches the relay, or is answered by a NOTICE.
+    #[tokio::test]
+    async fn a_relay_known_to_speak_negentropy_is_not_asked_by_a_req_when_its_run_fails() {
+        let (_relay, relay_url) = local_relay().await;
+        let alice = Keys::generate();
+        let writer = connected_pool(Some(alice.clone()), vec![home(&relay_url)]).await;
+        assert!(writer.send(Outbound::PublishOwn { event: signed_note(&alice, "stored") }).await.unwrap().is_delivered());
+        writer.shutdown().await;
+        let (way, mode, sent) = neg_way(&relay_url).await;
+        let pool = connected_pool(None, vec![home(&way)]).await;
+        let filter = || CoreFilter(serde_json::json!({ "kinds": [1], "authors": [alice.public_key().to_hex()] }));
+        let catch_up = || pool.send(Outbound::Sync { scope: Scope::Own, filter: filter(), local: vec![] });
+        assert!(!negentropy_spoken(way.as_str()), "a relay of this test alone");
+
+        // Not known: the probe runs out, and the REQ answers.
+        mode.store(NEG_MUTE, Ordering::SeqCst);
+        let ack = catch_up().await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()], "answered by the REQ");
+        let sent_now = frames(&sent);
+        assert!(sent_now.iter().any(|f| f[0] == "NEG-OPEN") && plain_req(&sent_now), "{sent_now:?}");
+        assert!(!negentropy_spoken(way.as_str()), "nothing told that it speaks it");
+
+        // A run that goes through: known from now on.
+        mode.store(NEG_PASS, Ordering::SeqCst);
+        let ack = catch_up().await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()]);
+        assert!(!plain_req(&frames(&sent)), "reconciled");
+        assert!(negentropy_spoken(way.as_str()));
+
+        // Known, and the run cut: no REQ, no answer; still known.
+        mode.store(NEG_MUTE, Ordering::SeqCst);
+        let ack = catch_up().await.unwrap();
+        assert!(ack.accepted_by.is_empty(), "a cut run is no catch-up: {ack:?}");
+        assert_eq!(ack.rejected_by.iter().map(|(r, _)| r).collect::<Vec<_>>(), vec![&way], "asked and not answered: {ack:?}");
+        let sent_now = frames(&sent);
+        assert!(sent_now.iter().any(|f| f[0] == "NEG-OPEN"), "{sent_now:?}");
+        assert!(!plain_req(&sent_now), "no plain REQ to a relay known to speak it: {sent_now:?}");
+        assert!(negentropy_spoken(way.as_str()));
+
+        // Known, and it says it does not speak it: the REQ, and known no
+        // longer.
+        mode.store(NEG_UNKNOWN, Ordering::SeqCst);
+        let ack = catch_up().await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()], "answered by the REQ");
+        assert!(plain_req(&frames(&sent)));
+        assert!(!negentropy_spoken(way.as_str()));
+        pool.shutdown().await;
+    }
+
+    /// The kinds of nostr-sdk's errors of a run: what says the relay does
+    /// not speak NIP-77, what refuses the run, what is the link's.
+    #[test]
+    fn a_failed_run_is_read_by_the_kind_of_its_error() {
+        use nostr_sdk::error::ErrorKind as K;
+        assert_eq!(failed_run(K::Unsupported), Synced::Unspoken);
+        assert_eq!(failed_run(K::Protocol), Synced::Unspoken);
+        assert_eq!(failed_run(K::Rejected), Synced::Refused);
+        for kind in [K::Timeout, K::State, K::Other, K::Transport, K::IO] {
+            assert_eq!(failed_run(kind), Synced::Cut, "{kind:?}");
+        }
+    }
+
+    /// A routed channel's scope with a set of its own is reconciled against
+    /// it: only the event missing from the set is asked of the relay (by
+    /// its id, no plain REQ), comes over the wire and reaches the channels'
+    /// stream; without a set it is fetched by the REQ, as before.
+    #[tokio::test]
+    async fn a_routed_channel_with_a_set_of_its_own_is_reconciled() {
+        let _routes = ROUTES_OF_TESTS.lock().await;
+        let (_relay, relay_url) = local_relay().await;
+        let alice = Keys::generate();
+        let writer = connected_pool(Some(alice.clone()), vec![home(&relay_url)]).await;
+        let notes: Vec<WireEvent> = (0..3).map(|i| signed_note(&alice, &format!("post {i}"))).collect();
+        for note in &notes {
+            assert!(writer.send(Outbound::PublishOwn { event: note.clone() }).await.unwrap().is_delivered());
+        }
+        writer.shutdown().await;
+        let (way, _, sent) = neg_way(&relay_url).await;
+        let cid = "e".repeat(64);
+        let (tx, mut channels) = mpsc::unbounded_channel();
+        let (of_cid, url) = (cid.clone(), way.clone());
+        route_channels(Some(ChannelRoutes { relays: Arc::new(move |id: &str| if id == of_cid { vec![url.clone()] } else { Vec::new() }), events: tx }));
+        let pool = connected_pool(None, vec![of_server(&way, "b")]).await;
+        let mut ingress = pool.events();
+        let channel = Scope::Channel { id: cid };
+        let filter = || CoreFilter(serde_json::json!({ "kinds": [1], "authors": [alice.public_key().to_hex()] }));
+        let held: Vec<messenger_core::SyncItem> = notes[..2]
+            .iter()
+            .map(|n| messenger_core::SyncItem { id: n.id.clone(), created_at: Timestamp(n.json["created_at"].as_i64().unwrap()) })
+            .collect();
+        frames(&sent);
+        let ack = pool.send(Outbound::Sync { scope: channel.clone(), filter: filter(), local: held }).await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()]);
+        let sent_now = frames(&sent);
+        assert!(sent_now.iter().any(|f| f[0] == "NEG-OPEN") && !plain_req(&sent_now), "reconciled: {sent_now:?}");
+        let asked: Vec<&serde_json::Value> = sent_now.iter().filter(|f| f[0] == "REQ").collect();
+        assert!(asked.iter().all(|f| f[2]["ids"] == serde_json::json!([notes[2].id.as_hex()])), "only the missing one asked: {asked:?}");
+        // Handed over before the call returned: read now, without a wait.
+        let mut got = Vec::new();
+        while let Ok(raw) = channels.try_recv() {
+            got.push((raw.id.as_hex().to_string(), raw.source));
+        }
+        assert_eq!(got, vec![(notes[2].id.as_hex().to_string(), EventSource::Sync { url: way.clone() })]);
+        // What came over the wire, the ingress's stream shows too: every
+        // event a relay sends passes `Admit`, a catch-up's as well (its
+        // subscription is not one of `channel:…`). Only the missing one.
+        let mut wire = Vec::new();
+        while let Ok(raw) = ingress.try_recv() {
+            wire.push(raw.id.as_hex().to_string());
+        }
+        assert_eq!(wire, vec![notes[2].id.as_hex().to_string()], "only the missing one came over the wire");
+
+        // No set of its own: the REQ, and every event.
+        let ack = pool.send(Outbound::Sync { scope: channel, filter: filter(), local: vec![] }).await.unwrap();
+        assert_eq!(ack.accepted_by, vec![way.clone()]);
+        assert!(plain_req(&frames(&sent)), "fetched");
+        let mut all = 0;
+        while channels.try_recv().is_ok() {
+            all += 1;
+        }
+        assert_eq!(all, 3);
+        route_channels(None);
+        pool.shutdown().await;
+    }
+
+    /// A pool on `relays`, connected to all of them, that waits `ok` for
+    /// each relay's `OK` and `grace` after the first acceptance.
+    async fn patient_pool(keys: Option<Keys>, relays: Vec<RelayConfig>, ok: Duration, grace: Duration) -> RelayPool {
+        let mut pool = RelayPool::new(keys);
+        pool.patience = Patience { ok, auth: ok, grace };
+        pool.set_relays(relays).await.unwrap();
+        assert!(wait_connected(&pool, WAIT.as_secs()).await);
+        pool
+    }
+
+    /// A publish returns once a relay took the event and the grace passed,
+    /// not when the slowest relay has spoken: one relay healthy and one
+    /// stalled (its connection up, nothing passing), the publish is back
+    /// long before the stalled one's time, the healthy one alone took it
+    /// and holds it, and the stalled one is in neither list. Both healthy,
+    /// both took it. Both stalled, nothing is taken: the publish waits for
+    /// each one's time and names both.
+    #[tokio::test]
+    async fn a_publish_does_not_wait_for_the_slowest_relay() {
+        let (_a, healthy) = local_relay().await;
+        let (_b, behind) = local_relay().await;
+        let (stalled, swallow, _) = black_hole(&behind).await;
+        let alice = Keys::generate();
+        // The stalled relay's time: past what the test waits for the
+        // publish, which comes back after the grace.
+        let pool = patient_pool(Some(alice.clone()), vec![home(&healthy), home(&stalled)], WAIT * 2, Duration::from_millis(300)).await;
+
+        // Both healthy: both are in the ack.
+        let ack = pool.send(Outbound::PublishOwn { event: signed_note(&alice, "both") }).await.unwrap();
+        let mut took: Vec<&str> = ack.accepted_by.iter().map(RelayUrl::as_str).collect();
+        took.sort();
+        let mut both = vec![healthy.as_str(), stalled.as_str()];
+        both.sort();
+        assert_eq!((took, ack.rejected_by.len()), (both, 0), "{ack:?}");
+
+        swallow.store(true, Ordering::SeqCst);
+        let ack = tokio::time::timeout(WAIT, pool.send(Outbound::PublishOwn { event: signed_note(&alice, "one") }))
+            .await
+            .expect("back after the grace, not after the stalled relay's time")
+            .unwrap();
+        assert_eq!(ack.accepted_by, vec![healthy.clone()], "{ack:?}");
+        assert!(ack.rejected_by.is_empty(), "a relay that has not answered is no refusal: {ack:?}");
+        assert!(notes_on(&healthy, &alice).await.contains(&"one".to_string()));
+        pool.shutdown().await;
+
+        // Both stalled: nothing taken, after each one's time, both named.
+        let (first, swallow_first, _) = black_hole(&healthy).await;
+        let (second, swallow_second, _) = black_hole(&behind).await;
+        let ok = Duration::from_secs(1);
+        let pool = patient_pool(Some(alice.clone()), vec![home(&first), home(&second)], ok, Duration::from_millis(300)).await;
+        swallow_first.store(true, Ordering::SeqCst);
+        swallow_second.store(true, Ordering::SeqCst);
+        let ack = pool.send(Outbound::PublishOwn { event: signed_note(&alice, "none") }).await.unwrap();
+        assert!(!ack.is_delivered(), "{ack:?}");
+        assert_eq!(ack.rejected_by.len(), 2, "both ran out of time: {ack:?}");
+        pool.shutdown().await;
+    }
+
+    /// A relay that refuses the event before the publish returns is in
+    /// `rejected_by`, the one that took it in `accepted_by`; one that
+    /// refuses alone is no delivery.
+    #[tokio::test]
+    async fn a_refusal_that_came_in_time_is_in_the_ack() {
+        let (_a, healthy) = local_relay().await;
+        let refusing = scripted_relay("refuse").await;
+        let alice = Keys::generate();
+        let pool = patient_pool(Some(alice.clone()), vec![home(&healthy), home(&refusing)], WAIT, Duration::from_millis(300)).await;
+        let ack = pool.send(Outbound::PublishOwn { event: signed_note(&alice, "one") }).await.unwrap();
+        assert_eq!(ack.accepted_by, vec![healthy.clone()], "{ack:?}");
+        assert_eq!(ack.rejected_by.len(), 1, "{ack:?}");
+        assert_eq!(ack.rejected_by[0].0, refusing);
+        assert!(ack.rejected_by[0].1.contains("blocked: not here"), "{ack:?}");
+        pool.shutdown().await;
+
+        let pool = patient_pool(Some(alice.clone()), vec![home(&refusing)], WAIT, Duration::from_millis(300)).await;
+        let ack = pool.send(Outbound::PublishOwn { event: signed_note(&alice, "two") }).await.unwrap();
+        assert!(!ack.is_delivered(), "{ack:?}");
+        assert_eq!(ack.rejected_by.len(), 1, "{ack:?}");
+        pool.shutdown().await;
+    }
+
+    /// While a publish waits for a stalled relay, the list of the pool is
+    /// not locked: with a change of the set queued behind it (`set_relays`
+    /// takes the list for writing), the status and a subscribe still
+    /// answer. nostr-sdk's own `send_event` held the list for its whole
+    /// wait, and the queued writer held every reader after it.
+    #[tokio::test]
+    async fn a_publish_that_waits_locks_nothing() {
+        use futures_util::FutureExt;
+        let (_b, behind) = local_relay().await;
+        let (stalled, swallow, _) = black_hole(&behind).await;
+        let alice = Keys::generate();
+        let pool = patient_pool(Some(alice.clone()), vec![home(&stalled)], WAIT * 2, WAIT).await;
+        swallow.store(true, Ordering::SeqCst);
+
+        let publish = pool.send(Outbound::PublishOwn { event: signed_note(&alice, "waits") });
+        tokio::pin!(publish);
+        assert!(publish.as_mut().now_or_never().is_none(), "the publish waits for the stalled relay");
+        // A writer of the list, queued (or done) behind the publish.
+        let change = pool.set_relays(vec![home(&stalled)]);
+        tokio::pin!(change);
+        let _ = change.as_mut().now_or_never();
+
+        let status = tokio::time::timeout(WAIT, pool.status()).await.expect("the status answers while the publish waits");
+        assert_eq!(status.relays.len(), 1);
+        let filter = CoreFilter(serde_json::json!({ "kinds": [1] }));
+        tokio::time::timeout(WAIT, pool.send(Outbound::Subscribe { id: SubId("x".into()), filter, scope: Scope::Own }))
+            .await
+            .expect("a subscribe answers while the publish waits")
+            .unwrap();
+        assert!(publish.as_mut().now_or_never().is_none(), "and the publish still waits");
+        pool.shutdown().await;
+    }
+
+    /// A foreign inbox relay of the peer takes the message over a
+    /// connection of its own, and leaves the pool when its send ended.
+    #[tokio::test]
+    async fn a_foreign_inbox_relay_takes_it_and_leaves() {
+        let (_a, own) = local_relay().await;
+        let (_f, foreign) = local_relay().await;
+        let alice = Keys::generate();
+        let pool = patient_pool(Some(alice.clone()), vec![home(&own)], WAIT, Duration::from_millis(300)).await;
+        let note = signed_note(&alice, "to the peer");
+        let peer = PubKey::parse(&Keys::generate().public_key().to_hex()).unwrap();
+        let ack = pool
+            .send(Outbound::PublishToInbox { recipient: peer, event: note, hint_relays: vec![foreign.clone()] })
+            .await
+            .unwrap();
+        assert_eq!(ack.accepted_by, vec![foreign.clone()], "{ack:?}");
+        assert!(notes_on(&foreign, &alice).await.contains(&"to the peer".to_string()));
+        let left: Vec<String> = pool.status().await.relays.iter().map(|r| r.url.as_str().to_string()).collect();
+        assert_eq!(left, vec![own.as_str().to_string()], "the foreign relay left the pool");
+        pool.shutdown().await;
     }
 }

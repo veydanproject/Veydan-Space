@@ -96,9 +96,10 @@
   const usable = (a: TransferAction) => !acting && (fetches(a) ? !busy : !!p?.transfer_id);
 
   /**
-   * A fetch lasts as long as its file: nothing waits for it, so the pause
-   * and the cancel of the transfer stay usable meanwhile. Its events tell
-   * how it goes; a refusal is shown here.
+   * A fetch is not waited for, so the pause and the cancel of the transfer
+   * stay usable meanwhile (the download's call answers once the transfer
+   * started, `fetch.ts`). Its events tell how it goes, its failure too; a
+   * refusal of the call is shown here.
    */
   function background(call: Promise<unknown>) {
     call.catch((e) => (error = mediaErrorText(e, (key) => $t(key))));

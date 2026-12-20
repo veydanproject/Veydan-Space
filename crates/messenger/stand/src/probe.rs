@@ -26,6 +26,10 @@ pub trait Probe: Send + Sync {
     fn about(&self) -> &str {
         ""
     }
+    /// The longest it may run before it is failed.
+    fn time_limit(&self) -> Duration {
+        crate::PROBE_TIMEOUT
+    }
     async fn run(&self, stand: &mut Stand, log: &mut Log) -> Outcome;
 }
 

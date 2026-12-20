@@ -17,6 +17,6 @@ export function providePreviewAttach(): () => void {
     label: 'msg_attach_media',
     badge: 'new',
     produces: 'files',
-    run: async () => ({ type: 'files', paths: ['/home/dev/Documents/preview-item.txt'], original: false }),
+    run: async () => ({ type: 'files', paths: ['/home/dev/Documents/preview-item.txt'], quality: 'sd' }),
   });
 }

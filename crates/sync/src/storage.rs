@@ -14,10 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// The whole-request limit of the short requests (list, HEAD): they carry no
-/// payload, so a host that takes longer is stuck. A blob is bounded by the
-/// idle time of the connection instead (`read_timeout` of the client), or a
-/// large file on a slow link would be cut at the same 90 seconds every time.
+/// The whole-request limit of the short requests (list, HEAD) of
+/// [`http_client`]: they carry no payload, so a host that takes longer is
+/// stuck. A blob it fetches is bounded by the pause between two reads of the
+/// answer instead (`read_timeout`), so a download on a slow link is not cut
+/// while it moves. An upload is not: reqwest counts `read_timeout` from the
+/// send to the head of the answer as one deadline, never put back while the
+/// body goes out, so a blob it sends (S3, WebDAV, the direct way to Veydan
+/// Cloud) is cut 90 s after the send however steadily it moves.
+///
+/// The app reaches Veydan Cloud by the messenger's way instead
+/// ([`crate::storage_cloud::VaultTransport`], `VAULT_LIMITS` of
+/// `cloud_seams` in the app): connect in 15 s, then cut when nothing moved
+/// either way for 90 s, a body watched piece by piece as it goes
+/// (`messenger_http::idle`).
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// HTTP client for S3 / WebDAV: fail instead of hanging forever.

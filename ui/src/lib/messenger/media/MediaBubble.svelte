@@ -13,10 +13,11 @@
   import { saveAs as saveToPlace } from '$lib/core/ui/saveAs';
   import { mediaTitle } from '../push/wording';
   import Icon from '$lib/core/Icon.svelte';
-  import { isTauriHost, mediaErrorCode, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
+  import { isTauriHost, mediaOf, messengerApi, type MessengerMessage, type MessengerTransferProgress, type TransferStatus as Status } from '../api';
   import { bytes, fileIcon, saveFilters } from '../shared/format';
   import { mediaErrorText } from './errors';
   import { bubblePhase } from './phase';
+  import { fetching, handOutcome, startFetch } from './fetch';
   import { transferStore } from './transferStore.svelte';
   import TransferStatus from './TransferStatus.svelte';
   import FileLine from './FileLine.svelte';
@@ -46,7 +47,12 @@
   const live = $derived(transferStore.get(m.id));
   let src = $state<string | null>(null);
   let local = $state<string | null>(null);
-  let busy = $state(false);
+  /** A call to fetch the file has not answered yet. It answers at once; the transfer it starts is followed by its row. */
+  let asking = $state(false);
+  /** A fetch is asked for or under way: a second one is not started, and the mark of a gone file waits. */
+  const busy = $derived(asking || fetching(live));
+  /** A fetch asked for by hand that started: the last event of its row when it was asked, until it ends. */
+  let byHand = $state<{ since: MessengerTransferProgress | null } | null>(null);
   let error = $state('');
   let previewFailed = $state(false);
   /** The file is on a server only its sender named: it waits for the user's word, and says why. */
@@ -212,17 +218,24 @@
 
   async function download(manual: boolean) {
     if (busy) return;
-    busy = true; error = '';
-    try {
-      const p = await messengerApi.media.download(m.id, manual);
-      if (p) { local = p; await loadPreview(); }
-      else if (!manual) foreign = await messengerApi.media.foreignServer(m.id).catch(() => false);
-    } catch (e) {
-      // A file that is still gone is no failure to show: the mark stays calm.
-      if (manual && mediaErrorCode(e) !== 'err.gone') error = explain(e);
-    }
-    finally { busy = false; }
+    asking = true; error = '';
+    const since = live;
+    const next = await startFetch(() => messengerApi.media.download(m.id, manual), manual).finally(() => { asking = false; });
+    if (next.kind === 'here') { local = next.path; await loadPreview(); }
+    else if (next.kind === 'started') { if (manual) byHand = { since }; }
+    else if (next.kind === 'not_started') { if (!manual) foreign = await messengerApi.media.foreignServer(m.id).catch(() => false); }
+    else if (next.kind === 'refused') error = explain(next.error);
   }
+
+  // A fetch asked for by hand that failed says why, as its call did when it
+  // lasted the whole transfer: from its row, once the row tells its end.
+  $effect(() => {
+    if (!byHand) return;
+    const outcome = handOutcome(byHand.since, live);
+    if (outcome === null) return;
+    byHand = null;
+    if (outcome) error = explain(outcome);
+  });
 
   async function act(fn: () => Promise<unknown>) {
     error = '';

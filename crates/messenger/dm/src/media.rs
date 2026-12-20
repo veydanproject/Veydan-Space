@@ -18,9 +18,10 @@ use nostr::key::Keys;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fields of an attachment that only this device writes into its row: where
-/// the file is here, its upload, whether it goes as it is, that no server
-/// holds it any more. A peer's envelope never sets them.
-pub const LOCAL_FIELDS: [&str; 4] = ["local_path", "transfer_id", "original", FIELD_GONE];
+/// the file is here, its upload, the level a photo goes at (`quality`; an
+/// older app's `original`), that no server holds it any more. A peer's
+/// envelope never sets them.
+pub const LOCAL_FIELDS: [&str; 5] = ["local_path", "transfer_id", "quality", "original", FIELD_GONE];
 
 /// The mark of a received file no server holds any more (its download
 /// ended `err.gone`): `true` while it is so. The bubble says the file is

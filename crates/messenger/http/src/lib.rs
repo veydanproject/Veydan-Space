@@ -38,7 +38,11 @@
 //!
 //! How a request proves who is asking (NIP-98), for every server that asks
 //! it (a push server, the access API of a private server): [`nip98`].
+//!
+//! A request cut when it stops moving rather than when it is slow (the
+//! objects of the vault): [`idle`].
 
+pub mod idle;
 pub mod kept;
 pub mod nip98;
 pub mod target;

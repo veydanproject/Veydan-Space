@@ -53,6 +53,9 @@ pub mod servers;
 pub mod settings;
 pub mod shared;
 
+#[cfg(test)]
+mod pool_tests;
+
 /// Unix seconds now; the store stamps rows itself.
 pub(crate) fn now() -> i64 {
     use messenger_core::Clock;

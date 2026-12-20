@@ -268,16 +268,20 @@ impl Transport for FakePool {
                 lock(&self.subs).remove(&id.0);
                 Ok(Ack { accepted_by: vec![], rejected_by: vec![] })
             }
-            Outbound::Sync { scope, filter, .. } => {
+            Outbound::Sync { scope, filter, local } => {
                 lock(&self.syncs).push(filter.0.clone());
                 let _slow = self.slow.read().await;
                 let relays = self.members(&scope);
                 if relays.is_empty() {
                     return Err(Self::none());
                 }
+                // What the request names as held never comes back, as the
+                // pool drops it in both of its ways (Negentropy, a REQ).
+                let held: HashSet<&str> = local.iter().map(|i| i.id.as_hex()).collect();
                 let found: Vec<serde_json::Value> = lock(&self.network.events)
                     .iter()
                     .filter(|(e, on)| !on.is_disjoint(&relays) && served_to(e, &self.me) && matches(&filter.0, e))
+                    .filter(|(e, _)| !e["id"].as_str().is_some_and(|id| held.contains(id)))
                     .map(|(e, _)| e.clone())
                     .collect();
                 for e in found {
@@ -1341,8 +1345,9 @@ async fn a_relay_that_comes_back_is_listened_to_again() {
 /// while the relays hold every request, and every event of the owner's
 /// loop — the pages of wraps, the echoes of my own issues and of the copy
 /// of my keys, the operations — is taken without waiting for a relay or a
-/// host, at a cost of under 300 ms of the processor, and the page before
-/// a full one is still asked for.
+/// host, at a cost of under 300 ms of the processor. The round after the
+/// making names the wraps it holds:
+/// none of the messenger's comes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_channel_made_now_holds_no_event_of_its_owner_over_slow_relays_and_hosts() {
     let network = Arc::new(Network::default());
@@ -1355,8 +1360,10 @@ async fn a_channel_made_now_holds_no_event_of_its_owner_over_slow_relays_and_hos
     let now = i64::try_from(now_secs()).unwrap();
     let both: HashSet<String> = HashSet::from([RELAY.to_string(), RELAY2.to_string()]);
     let page = communities_core::transport::CATCH_UP_LIMIT;
+    let mut receipts: HashSet<String> = HashSet::new();
     for i in 0..page + 40 {
         let w = communities_core::notes::wrap_note(&friend, &me, None, &format!("{{\"t\":\"receipt\",\"n\":{i}}}"), now - i * 60).unwrap();
+        receipts.insert(w.json["id"].as_str().unwrap_or_default().to_string());
         network.publish(w.json, both.clone());
     }
     let a = App::start(&network, owner.clone(), Db::open(&dir.join("owner.db")).await.unwrap(), Arc::new(super::tests::MemSecrets::default()), hosts.clone(), vec![NO_RETRY]).await;
@@ -1405,10 +1412,19 @@ async fn a_channel_made_now_holds_no_event_of_its_owner_over_slow_relays_and_hos
     within("the section made", a.service.scope_add(&owner, &cid, "Section", communities_core::SchemeId::SdV1, communities_core::History::Open)).await.unwrap();
     drop(relays_held);
 
-    // The round after the making pages the notes to me on the channel's
-    // relays (a set not paged in this run), and the page before the full
-    // one is asked for.
-    let next_page = || lock(&a.pool.syncs)[syncs_before..].iter().any(|f| f.get("until").is_some() && f["#p"].as_array().is_some_and(|p| p.iter().any(|k| k.as_str() == Some(me.as_hex()))));
+    // The round after the making asks for the notes to me on the channel's
+    // relays (a set not asked in this run) naming the wraps this run holds
+    // of them: a window whose
+    // `limit` is what it names and `NOTES_WINDOW_NEW` more, and none of the
+    // messenger's wraps comes again. It paged them anew before, a page and
+    // the page before it.
+    let paged_before = lock(&a.pool.paged_ids).len();
+    let next_page = || {
+        lock(&a.pool.syncs)[syncs_before..].iter().any(|f| {
+            f["#p"].as_array().is_some_and(|p| p.iter().any(|k| k.as_str() == Some(me.as_hex())))
+                && f["limit"].as_u64().is_some_and(|l| l > u64::try_from(page).unwrap_or(0))
+        })
+    };
     let pages = wait_until(Duration::from_secs(40), || async { next_page() }).await;
     // My own issue and the copy of my keys, out by the outbox and heard
     // back live on the subscriptions of the notes to me.
@@ -1437,7 +1453,10 @@ async fn a_channel_made_now_holds_no_event_of_its_owner_over_slow_relays_and_hos
     assert!(asked.is_empty(), "the loop asked the relays or the hosts itself: {asked:?}");
     let costly: Vec<&(u64, Duration)> = took.iter().filter(|(_, d)| *d >= Duration::from_millis(300)).collect();
     assert!(costly.is_empty(), "events took the processor long (kind, how long): {costly:?} of {}", took.len());
-    assert!(pages, "the page before a full page of the notes to me was never asked for: {:?}", &lock(&a.pool.syncs)[syncs_before..]);
+    assert!(pages, "the notes to me were never asked for naming what is held: {:?}", &lock(&a.pool.syncs)[syncs_before..]);
+    // None of the messenger's wraps of the start comes again.
+    let again = lock(&a.pool.paged_ids)[paged_before..].iter().filter(|id| receipts.contains(*id)).count();
+    assert_eq!(again, 0, "the messenger's wraps paged again after the making");
     assert!(echoed, "my own issue and keys were not heard back live: {}; the log: {:?}", mine(), lock(&a.lines));
     a.stop();
     let _ = std::fs::remove_dir_all(&dir);

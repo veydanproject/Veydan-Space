@@ -69,7 +69,7 @@ pub const KIND_GROUP_MESSAGE: u16 = 9;
 /// The fields of an attachment only the sender's device writes
 /// (`messenger_dm::media::LOCAL_FIELDS`); a receiver drops them, and so
 /// does the copy of the descriptor a report shows.
-const LOCAL_MEDIA_FIELDS: [&str; 3] = ["local_path", "transfer_id", "original"];
+const LOCAL_MEDIA_FIELDS: [&str; 4] = ["local_path", "transfer_id", "quality", "original"];
 
 /// What a server learns from a report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

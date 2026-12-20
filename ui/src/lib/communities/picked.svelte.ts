@@ -11,7 +11,7 @@
 // module's own copy as it is added (`channel_media_import`), as a chat's
 // is: a HEIC is a JPEG in the tray already, or a file the tray says so of.
 
-import { videoPoster } from '$lib/messenger/seams/shared';
+import { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, videoPoster, type PhotoQuality } from '$lib/messenger/seams/shared';
 import { channelsApi, type ChannelPoster, type ImportedFile, type TextFormat } from './api';
 
 export interface PickedFile {
@@ -19,9 +19,10 @@ export interface PickedFile {
   /** A path of the disk, or what the picker of a phone gives (`content://`). */
   path: string;
   name: string;
-  /** Picked in the sheet with «без сжатия»: a photo goes as it is. */
-  original?: boolean;
-  /** Picked by «Файл»: it goes as it is (a HEIC is not made a JPEG). */
+  /**
+   * Picked by «Файл»: it goes as it is (a HEIC is not made a JPEG, a photo
+   * not made smaller), whatever level the photos of the sending go at.
+   */
   asFile?: boolean;
   /** `unsupported_format`: a phone's photo its decoder could not read; it goes as a file. */
   note?: 'unsupported_format';
@@ -29,9 +30,9 @@ export interface PickedFile {
   url?: string;
 }
 
-/** How the files of the sheet of the paperclip go (its «без сжатия», its item «Файл»). */
+/** How the files of the sheet of the paperclip go (the level chosen in its gallery, its item «Файл»). */
 export interface AddOpts {
-  original?: boolean;
+  quality?: PhotoQuality;
   asFile?: boolean;
 }
 
@@ -101,14 +102,19 @@ export interface SendOpts {
   batch?: string;
   /** A video: the frame its readers see before they fetch it. */
   poster?: ChannelPoster | null;
-  /** A photo goes as it is, not made smaller. */
-  original?: boolean;
+  /** The level a photo goes at; left out, `sd`. */
+  quality?: PhotoQuality;
   /** It goes as it is, as a file (a HEIC is not made a JPEG). */
   asFile?: boolean;
 }
 
 export class Picked {
   files = $state<PickedFile[]>([]);
+  /**
+   * The level the photos of this sending go at, as a chat's tray keeps it (the owner, 2026-12-19):
+   * SD at every new sending, back to SD when the tray is emptied or its files went.
+   */
+  quality = $state<PhotoQuality>(DEFAULT_PHOTO_QUALITY);
   /**
    * The picture of a path, once asked: a URL, `null` when it has none
    * (not a picture, one that could not be read or drawn); absent while
@@ -129,13 +135,20 @@ export class Picked {
   ) {}
 
   add(paths: string[], opts: AddOpts = {}) {
-    const how = { ...(opts.original ? { original: true } : {}), ...(opts.asFile ? { asFile: true } : {}) };
+    // «Файл» of the sheet marks its own files to go as they are; the level of the others stays as it was.
+    if (!opts.asFile && opts.quality && opts.quality !== DEFAULT_PHOTO_QUALITY) this.quality = opts.quality;
+    const how = opts.asFile ? { asFile: true } : {};
     const added = paths.map((path) => ({ key: ++this.seq, path, name: pathName(path), ...how }));
     this.files = [...this.files, ...added];
     for (const f of added) {
       if (isPhoneFile(f.path)) this.copy(f);
       else this.ask(f.path);
     }
+  }
+
+  /** A photo the level applies to waits in the tray (not one «Файл» gave, which goes as it is): the choice of the level is shown. */
+  get pictures(): boolean {
+    return this.files.some((f) => !f.asFile && qualityApplies(f.name));
   }
 
   /** What the tray tells of its files: a photo that goes as a file, by its name. */
@@ -166,11 +179,13 @@ export class Picked {
 
   remove(key: number) {
     this.files = this.files.filter((f) => f.key !== key);
+    if (!this.files.length) this.quality = DEFAULT_PHOTO_QUALITY;
     this.prune();
   }
 
   clear() {
     this.files = [];
+    this.quality = DEFAULT_PHOTO_QUALITY;
     this.prune();
   }
 
@@ -220,14 +235,18 @@ export class Picked {
     // A phone's file goes as its copy: one still being made is waited for.
     while (this.copying.size) await Promise.all(this.copying.values());
     const files = this.files;
+    const level = this.quality;
     this.files = [];
+    this.quality = DEFAULT_PHOTO_QUALITY;
     const batch = files.length > 1 ? newBatch() : undefined;
     for (const [i, f] of files.entries()) {
       try {
         const last = i === files.length - 1 && !!caption;
+        // A file «Файл» gave goes as it is; any other at the level of the sending.
+        const quality = levelOf(f, level);
         const opts: SendOpts = {
           caption: last ? caption : undefined, fmt: last && fmt ? fmt : undefined, batch,
-          ...(f.original ? { original: true } : {}), ...(f.asFile ? { asFile: true } : {}),
+          ...(quality !== DEFAULT_PHOTO_QUALITY ? { quality } : {}), ...(f.asFile ? { asFile: true } : {}),
         };
         // A video goes with a frame of it, as in a chat; without one when it cannot be taken. A phone's
         // file of no known kind goes as the copy the import makes (a video among them with its frame).
@@ -237,6 +256,7 @@ export class Picked {
         await (video ? go(video.path, { ...opts, poster: video.poster }) : go(f.path, opts));
       } catch (e) {
         this.files = [...files.slice(i), ...this.files];
+        this.quality = level;
         throw e;
       }
     }

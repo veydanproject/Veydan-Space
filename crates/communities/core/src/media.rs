@@ -43,6 +43,7 @@ use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE}
 use messenger_media::descriptor::{chunk_size_for, mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
 use messenger_media::download::{self, DownloadOutcome};
 use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
+pub use messenger_media::prepare::PhotoQuality;
 pub use messenger_media::prepare::Poster;
 use messenger_media::progress::{Live, ProgressMeter, TransferStage};
 use messenger_media::service::{retryable, short_reason};
@@ -202,8 +203,9 @@ pub struct NewFile<'a> {
     pub parent: Option<&'a str>,
     /// The files sent by one action (an album).
     pub batch: Option<&'a str>,
-    /// A photo goes as it is, not made smaller.
-    pub original: bool,
+    /// The level a photo goes at: made smaller in SD (the default) or HD,
+    /// or as it is (Full).
+    pub quality: PhotoQuality,
     /// The frame of a video the page took.
     pub poster: Option<Poster>,
     /// How the caption is written (Markdown or plain), as a chat's is:
@@ -217,7 +219,7 @@ pub struct NewFile<'a> {
 impl<'a> NewFile<'a> {
     /// The file at `path` alone, as it is picked.
     pub fn at(path: &'a Path) -> Self {
-        Self { path, name: None, caption: None, scope_id: None, post_id: None, parent: None, batch: None, original: false, poster: None, fmt: TextFormat::Plain, recorded: None }
+        Self { path, name: None, caption: None, scope_id: None, post_id: None, parent: None, batch: None, quality: PhotoQuality::Sd, poster: None, fmt: TextFormat::Plain, recorded: None }
     }
 }
 
@@ -290,8 +292,12 @@ pub struct UploadMeta {
     /// The name it goes under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// A photo goes as it is.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// The level a photo goes at; written only when it is not SD.
+    #[serde(skip_serializing_if = "is_sd")]
+    pub quality: PhotoQuality,
+    /// A photo goes as it is: what an app before the levels wrote, read
+    /// as `quality` Full (`parse`), never written.
+    #[serde(skip_serializing)]
     pub original: bool,
     /// How large a picture or a video is shown.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -313,6 +319,10 @@ pub struct UploadMeta {
     pub waveform: Option<Vec<u8>>,
 }
 
+fn is_sd(q: &PhotoQuality) -> bool {
+    *q == PhotoQuality::Sd
+}
+
 impl UploadMeta {
     /// The kind a recording goes as (`voice`, `circle`); `None` for a file
     /// picked, which goes as the kind of its type.
@@ -321,7 +331,13 @@ impl UploadMeta {
     }
 
     fn parse(json: &str) -> Self {
-        serde_json::from_str(json).unwrap_or_default()
+        let mut meta: Self = serde_json::from_str(json).unwrap_or_default();
+        // An upload an app before the levels left: `original: true` is Full,
+        // and goes on so when the row is written again.
+        if std::mem::take(&mut meta.original) && meta.quality == PhotoQuality::Sd {
+            meta.quality = PhotoQuality::Full;
+        }
+        meta
     }
 
     fn to_json(&self) -> String {
@@ -453,11 +469,11 @@ impl ChannelService {
 
     /// `media_placeholder_in` of a file with what it carries, as a chat's
     /// does: the name it goes under, how large a picture is shown, the
-    /// frame of a video the page took (its preview and size), and whether
-    /// a photo goes as it is (`original`) or is made smaller before it
-    /// goes (`media_send`).
+    /// frame of a video the page took (its preview and size), and the
+    /// level a photo goes at (`quality`): made smaller before it goes in
+    /// SD or HD, as it is in Full (`media_send`).
     pub async fn media_placeholder_file(&self, keys: &Keys, community_id: &str, file: NewFile<'_>) -> Result<(UploadRow, Outcome)> {
-        let NewFile { path, name, caption, scope_id, post_id, parent, batch, original, poster, fmt, recorded } = file;
+        let NewFile { path, name, caption, scope_id, post_id, parent, batch, quality, poster, fmt, recorded } = file;
         if batch.is_some_and(|b| !valid_batch(b)) {
             return Err(invalid("not a batch of files"));
         }
@@ -482,7 +498,7 @@ impl ChannelService {
         }
         let name = safe_name(&name.map(str::to_string).unwrap_or_else(|| file_name(path)));
         let markdown = fmt == TextFormat::Markdown && caption.is_some_and(|c| !c.trim().is_empty());
-        let mut carried = UploadMeta { name: Some(name.clone()), original, md: markdown, ..UploadMeta::default() };
+        let mut carried = UploadMeta { name: Some(name.clone()), quality, md: markdown, ..UploadMeta::default() };
         if let Some(r) = recorded {
             // As a chat's recording: its kind, its length, an outline of 64 values at most.
             carried.kind = Some(r.kind.as_str().to_string());
@@ -735,15 +751,15 @@ impl ChannelService {
         None
     }
 
-    /// A photo made smaller before its first chunk
-    /// (`prepare::smaller_photo`), unless it goes as it is: written into
+    /// A photo made smaller before its first chunk to its level
+    /// (`prepare::smaller_photo`), unless it goes as it is (Full): written into
     /// `dir` as `<n>-<name>.jpg`, the row and what it carries follow it,
     /// and a copy the app made of the first one (in `dir` too) goes. The
     /// page hears the preparing stage meanwhile; a few photos at once
     /// (`PHOTO_SLOTS`). Whatever fails, the file goes as it is.
     async fn smaller(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink) -> Result<UploadRow> {
         let name = carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path)));
-        if carried.original || row.done > 0 || parse_state(&row.state_json).is_some() || MediaKind::from_mime(mime_for(&name)) != MediaKind::Image {
+        if carried.quality == PhotoQuality::Full || row.done > 0 || parse_state(&row.state_json).is_some() || MediaKind::from_mime(mime_for(&name)) != MediaKind::Image {
             return Ok(row);
         }
         let mut told = base_progress(&row.id, &row.community_id, "up", &name, 0, u64::try_from(row.total).unwrap_or(0));
@@ -752,7 +768,8 @@ impl ChannelService {
         let Ok(_slot) = self.photo_slots.acquire().await else { return Ok(row) };
         let first = PathBuf::from(&row.path);
         let from = first.clone();
-        let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from)).await.ok().flatten() else { return Ok(row) };
+        let quality = carried.quality;
+        let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from, quality)).await.ok().flatten() else { return Ok(row) };
         let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let made = safe_name(&format!("{stem}.jpg"));
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -777,7 +794,7 @@ impl ChannelService {
     /// automatic attempts of the messenger; once enough hosts hold every
     /// chunk, the message goes out and the placeholder goes. Before its
     /// first chunk a photo is made smaller into `outgoing` unless it goes
-    /// as it is (`NewFile::original`), as a chat's is; a picture's preview
+    /// as it is (`NewFile::quality` Full), as a chat's is; a picture's preview
     /// is made while it goes. `sink` hears the progress as a chat's
     /// transfer tells it.
     pub async fn media_send(&self, keys: &Keys, upload_id: &str, outgoing: Option<&Path>, sink: &dyn ProgressSink) -> Result<(String, Outcome)> {
@@ -1636,5 +1653,28 @@ mod reuse_tests {
         owner.svc.set_media_retention_days(Some(3));
         send().await;
         assert!(puts() > again, "3 days: uploaded again");
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    /// The level of a photo is kept with its upload row: SD writes
+    /// nothing, HD and Full their name; a row an app before the levels
+    /// wrote with `original: true` is Full, and stays Full when the row is
+    /// written again.
+    #[test]
+    fn the_level_of_an_upload_is_kept_and_an_older_rows_original_is_full() {
+        for q in [PhotoQuality::Sd, PhotoQuality::Hd, PhotoQuality::Full] {
+            let json = UploadMeta { quality: q, ..UploadMeta::default() }.to_json();
+            assert_eq!(json.contains("quality"), q != PhotoQuality::Sd, "{json}");
+            assert!(!json.contains("original"), "{json}");
+            assert_eq!(UploadMeta::parse(&json).quality, q);
+        }
+        let old = UploadMeta::parse(r#"{"name":"a.jpg","original":true}"#);
+        assert_eq!(old.quality, PhotoQuality::Full);
+        assert_eq!(UploadMeta::parse(&old.to_json()).quality, PhotoQuality::Full, "written again");
+        assert_eq!(UploadMeta::parse(r#"{"name":"a.jpg"}"#).quality, PhotoQuality::Sd);
     }
 }

@@ -24,7 +24,7 @@
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
   import Notice from '$lib/core/ui/Notice.svelte';
-  import { AttachButton, onKeyboard, onPhone, myKey, type MdBlock } from '$lib/messenger/seams/shared';
+  import { AttachButton, PhotoQualityPicker, onKeyboard, onPhone, myKey, type MdBlock } from '$lib/messenger/seams/shared';
   import FeedPost from './FeedPost.svelte';
   import PickedNotes from './PickedNotes.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
@@ -297,6 +297,8 @@
     {/if}
   {:else if picked && (files.length || (canAttach && !(narrow && touch)))}
     <div class="lbl">{fileCount ? $t('chan_editor_attachments', { n: String(fileCount) }) : $t('chan_editor_attachments_none')}</div>
+    <!-- At the end of the files, while a photo waits, the level its photos go at: the tray's own, as the tray shows it. -->
+    <div class="tray-row">
     <div class="tray">
       {#each files as f (f.key)}
         {@const pic = picked.previews[f.path]}
@@ -312,6 +314,8 @@
           <span class="add-label" aria-hidden="true"><Icon name="plus" size={18} />{$t('common_add')}</span>
         </div>
       {/if}
+    </div>
+    {#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => picked && (picked.quality = q)} keepFocus />{/if}
     </div>
     <PickedNotes {picked} />
     {#if files.length}<p class="hint">{$t('chan_editor_media_hint')}</p>{/if}
@@ -473,7 +477,8 @@
   .n-bar { padding: 0 var(--sp-3) var(--sp-3); flex-shrink: 0; }
 
   /* The files. */
-  .tray { display: flex; gap: 10px; flex-wrap: wrap; }
+  .tray-row { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+  .tray { flex: 1; min-width: 0; display: flex; gap: 10px; flex-wrap: wrap; }
   .thumb {
     position: relative; width: 84px; height: 84px; flex-shrink: 0; border-radius: var(--radius-md); overflow: hidden;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 4px;

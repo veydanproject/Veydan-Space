@@ -308,7 +308,7 @@ async fn a_file_waits_for_the_word_of_the_relays() {
     let mut ui = s.rt.ui_events();
     let rows = messenger_store::messages::count_all(s.rt.store()).await.unwrap();
 
-    let refused = s.rt.dm_send_file(peer.as_hex(), &file, None, None, false).await;
+    let refused = s.rt.dm_send_file(peer.as_hex(), &file, None, None, crate::PhotoQuality::Sd).await;
     assert!(refused_for_the_peer(&refused), "{refused:?}");
     assert!(s.rt.media.active_transfers().await.unwrap().is_empty(), "no upload was started");
     assert!(backend.is_empty(), "nothing reached the server");
@@ -317,7 +317,7 @@ async fn a_file_waits_for_the_word_of_the_relays() {
 
     s.mute.store(false, SeqCst);
     assert_eq!(peer_word_told(&mut ui).await, serde_json::json!({ "peer": peer.as_hex(), "key": true }));
-    let placeholder = s.rt.dm_send_file(peer.as_hex(), &file, None, None, false).await.unwrap();
+    let placeholder = s.rt.dm_send_file(peer.as_hex(), &file, None, None, crate::PhotoQuality::Sd).await.unwrap();
     let transfer = placeholder.media.as_ref().and_then(|f| f["transfer_id"].as_str()).unwrap().to_string();
     until("the upload is done", || async { s.rt.media.transfer(&transfer).await.unwrap().unwrap().status == "done" }).await;
     assert!(!backend.is_empty(), "the file is on the server");

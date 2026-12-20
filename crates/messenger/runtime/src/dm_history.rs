@@ -125,25 +125,31 @@ async fn note_reach(store: &Store, server: Option<&str>, whom: &str, floor: i64,
 }
 
 /// Waits until the ingress has kept the wraps `ids` (it keeps a wrap once
-/// it is applied), or until none more come in a while.
-async fn settle(store: &Store, ids: &[String]) {
-    let mut left: HashSet<&str> = ids.iter().map(String::as_str).collect();
+/// it is applied), or until none more come in a while. Each look asks the
+/// store which of those still missing are kept by one statement per
+/// `events_raw::HELD_CHUNK` of them (it asked one per id: a page of 500
+/// from four relays was 2 000 statements every `SETTLE_POLL`, while the
+/// ingress wrote the very page), and the looks are `SETTLE_POLL` apart.
+/// Nothing tells when the ingress keeps a wrap (the page's events name
+/// messages, not wraps, and a receipt or a duplicate makes none), so it
+/// looks.
+async fn settle(store: &Store, ids: &[String]) -> Settled {
+    let mut left: HashSet<&str> = ids.iter().map(String::as_str).filter(|id| EventId::parse(id).is_some()).collect();
     let deadline = tokio::time::Instant::now() + SETTLE_MAX;
     let mut still = 0;
+    let (mut looks, mut statements) = (0, 0);
     while !left.is_empty() && still < SETTLE_STILL && tokio::time::Instant::now() < deadline {
         let before = left.len();
-        let mut kept = Vec::new();
-        for id in &left {
-            let Some(event_id) = EventId::parse(id) else {
-                kept.push(*id);
-                continue;
-            };
-            if events_raw::contains(store, &event_id).await.unwrap_or(false) {
-                kept.push(*id);
+        let missing: Vec<&str> = left.iter().copied().collect();
+        looks += 1;
+        statements += missing.len().div_ceil(events_raw::HELD_CHUNK);
+        match events_raw::held_of(store, &missing).await {
+            Ok(held) => {
+                for id in &held {
+                    left.remove(id.as_str());
+                }
             }
-        }
-        for id in kept {
-            left.remove(id);
+            Err(e) => eprintln!("messenger dm history: what the ingress kept was not read: {e}"),
         }
         if left.is_empty() {
             break;
@@ -151,6 +157,17 @@ async fn settle(store: &Store, ids: &[String]) {
         still = if left.len() < before { 0 } else { still + 1 };
         tokio::time::sleep(SETTLE_POLL).await;
     }
+    Settled { looks, statements, left: left.len() }
+}
+
+/// What a [`settle`] did: how many looks, how many statements they made,
+/// how many wraps were still not kept when it ended. For the tests.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct Settled {
+    looks: usize,
+    statements: usize,
+    left: usize,
 }
 
 impl MessengerRuntime {

@@ -17,6 +17,7 @@ import type { ChatSearchResult, SearchCursor, SearchPage } from './generated/sea
 export type { BotCard } from './generated/bot';
 import type { BotCard } from './generated/bot';
 import type { MdBlock } from './generated/markdown';
+import type { PhotoQuality } from './media/photoQuality';
 import type { NoticeBody } from './push/wording';
 export type { BridgeView, NetCheck, NetDiagnosis, NetMode, NetStatus, Verdict } from './generated/net';
 import type { NetCheck, NetDiagnosis, NetMode, NetStatus } from './generated/net';
@@ -589,6 +590,16 @@ export type MessengerTransfer = TransferView;
 
 /** Payload of the `transfer.progress` runtime event. */
 export type MessengerTransferProgress = Progress;
+
+/**
+ * What `media.download` answers, at once: `path` when the file is on this device, `started` when a
+ * transfer of it runs or waits for its turn (followed by its `transfer.progress` events, its failure
+ * too), neither when the automatic path decided not to fetch it.
+ */
+export interface MessengerDownloadStart {
+  path: string | null;
+  started: boolean;
+}
 
 /** The largest file that is sent; the runtime refuses more with `err.file_too_large`. */
 export const MAX_SEND_BYTES = 1024 ** 3;
@@ -1591,8 +1602,8 @@ function mockResume(t: MessengerTransfer) {
   mockRun(t.id);
 }
 
-/** One manual try of a file gone from the server: it ends `gone` again and the call is refused with `err.gone`. */
-async function mockTryGone(m: MessengerMessage, md: MessengerMedia): Promise<never> {
+/** One manual try of a file gone from the server: its transfer ends `gone` again, as the app's row does. */
+async function mockTryGone(m: MessengerMessage, md: MessengerMedia): Promise<void> {
   const id = `demo-gone-${m.id}`;
   const base: MessengerTransfer = {
     id, direction: 'down', message_id: m.id, chat_id: m.chat_id, file_name: md.name, mime: md.mime, size: md.size, status: 'running',
@@ -1602,7 +1613,6 @@ async function mockTryGone(m: MessengerMessage, md: MessengerMedia): Promise<nev
   mockTransferPut(base);
   await new Promise((r) => setTimeout(r, 1200));
   mockTransferPut({ ...base, status: 'gone', failure_reason: 'err.gone' });
-  throw new Error('err.gone');
 }
 
 /** A file picked in the preview: what its name says it is. */
@@ -1957,7 +1967,7 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     mockChats = mockChats.map((x) => (x.id === c.id ? { ...x, last_message_at: now, last_preview: `📎 ${name}`, last_body: { t: "media", kind, name, caption: (a?.caption as string) || undefined } } : x));
     // The upload plays: a picture is compressed first unless it goes as it is.
     const chunk = kind === 'image' ? 512 * 1024 : MOCK_CHUNK;
-    if (kind === 'image' && !a?.original) mockCompress.add(transferId);
+    if (kind === 'image' && a?.quality !== 'full') mockCompress.add(transferId);
     const t: MessengerTransfer = {
       id: transferId, direction: 'up', message_id: id, chat_id: c.id, file_name: name, mime, size, status: 'queued', done_bytes: 0, attempts: 0,
       failure_reason: null, local_path: String(a?.path), stage: 'queued', chunks_done: 0, chunks_total: Math.ceil(size / chunk), chunk_size: chunk,
@@ -1993,17 +2003,20 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     return m;
   },
   // Fetched only when asked: the demo's other files stay where they are.
-  messenger_media_download: (a) => {
-    if (!a?.manual) return null;
+  // Answered at once, as the app does: the transfer is followed by its events.
+  messenger_media_download: (a): MessengerDownloadStart => {
+    const none = { path: null, started: false };
+    const started = { path: null, started: true };
+    if (!a?.manual) return none;
     const m = mockFind(String(a?.messageId));
     const md = m && mediaOf(m);
-    if (!m || !md) return null;
+    if (!m || !md) return none;
     // A gone file is tried once: the demo's server does not have it any more.
-    if (md.gone) return mockTryGone(m, md);
+    if (md.gone) { void mockTryGone(m, md); return started; }
     const known = [...mockTransfers.values()].reverse().find((t) => t.message_id === m.id && t.direction === 'down');
-    if (known && known.status !== 'done' && known.status !== 'cancelled') {
+    if (known && known.status !== 'done' && known.status !== 'cancelled' && known.status !== 'gone') {
       if (known.status === 'failed' || known.status === 'paused') mockResume(known);
-      return null;
+      return started;
     }
     const t: MessengerTransfer = {
       id: `demo-fetch-${Date.now().toString(16)}`, direction: 'down', message_id: m.id, chat_id: m.chat_id, file_name: md.name, mime: md.mime,
@@ -2012,7 +2025,7 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     };
     mockTransferPut(t);
     mockRun(t.id);
-    return null;
+    return started;
   },
   // The demo's files are on its own servers.
   messenger_media_foreign_server: () => false,
@@ -3281,12 +3294,13 @@ export const messengerApi = {
       invoke<MessengerPicked>('messenger_media_import_bytes', { name: name ?? null, dataBase64: await blobToBase64(blob) }),
     /** What a computer's clipboard holds when the webview handed over nothing: picked paths (copied files, or its picture as a PNG). */
     pasteClipboard: () => invoke<string[]>('messenger_clipboard_paste'),
-    /** `batch`: the same for files picked together, and the place of this one among them (from 0). `original`: a picture goes as it is, not compressed. */
+    /** `batch`: the same for files picked together, and the place of this one among them (from 0). `quality`: the level a photo goes at (`sd`, `hd`, `full` as it is). */
     /** `poster`: a frame of a video, the other side's preview before it fetches the file. */
     /** `captionFmt`: `md` when the caption is written in Markdown. */
-    sendFile: (to: string, path: string, caption?: string, batch?: MessengerBatch, original = false, poster: MessengerPoster | null = null, captionFmt: TextFormat | null = null) =>
-      invoke<MessengerMessage>('messenger_dm_send_file', { to, path, caption: caption?.trim() || null, captionFmt: caption?.trim() ? captionFmt : null, batch: batch?.id ?? null, pos: batch?.pos ?? null, original, poster }),
-    download: (messageId: string, manual: boolean) => invoke<string | null>('messenger_media_download', { messageId, manual }),
+    sendFile: (to: string, path: string, caption?: string, batch?: MessengerBatch, quality: PhotoQuality = 'sd', poster: MessengerPoster | null = null, captionFmt: TextFormat | null = null) =>
+      invoke<MessengerMessage>('messenger_dm_send_file', { to, path, caption: caption?.trim() || null, captionFmt: caption?.trim() ? captionFmt : null, batch: batch?.id ?? null, pos: batch?.pos ?? null, quality, poster }),
+    /** Starts the fetch and answers at once; the transfer is followed by its events (`MessengerDownloadStart`). */
+    download: (messageId: string, manual: boolean) => invoke<MessengerDownloadStart>('messenger_media_download', { messageId, manual }),
     /** The file is on a server only its sender named (neither the project's nor mine): fetched only by hand. */
     foreignServer: (messageId: string) => invoke<boolean>('messenger_media_foreign_server', { messageId }),
     transfer: (messageId: string) => invoke<MessengerTransfer | null>('messenger_media_transfer', { messageId }),

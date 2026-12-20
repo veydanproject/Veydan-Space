@@ -372,7 +372,7 @@ impl MessengerRuntime {
             dim: d.dim,
         };
         let batch = d.batch.as_deref().map(|b| (b, d.pos));
-        let (placeholder, transfer_id, run) = match self.start_attachment(to, &copy, d.caption.as_deref(), format, Some(meta), batch, true, None, fwd).await {
+        let (placeholder, transfer_id, run) = match self.start_attachment(to, &copy, d.caption.as_deref(), format, Some(meta), batch, crate::PhotoQuality::Full, None, fwd).await {
             Ok(started) => started,
             Err(e) => {
                 self.drop_own_copy(&copy).await;

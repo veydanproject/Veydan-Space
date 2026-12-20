@@ -943,12 +943,22 @@ impl Listener {
             Err(e) => return Some(format!("the channels were not read: {e}")),
         };
         let (mut total, mut lost, mut first) = (0usize, 0usize, None::<String>);
-        for out in requests {
-            total += 1;
-            if let Err(e) = self.net.send(out).await {
-                lost += 1;
-                first.get_or_insert_with(|| e.to_string());
+        {
+            // A window of the notes found cut by what a request brought is
+            // asked again once the last returned, off this task: the asks
+            // wait for the loop to read what came (`send_asks`).
+            let _sending = self.service.notes_sending();
+            for out in requests {
+                total += 1;
+                if let Err(e) = self.net.send(out).await {
+                    lost += 1;
+                    first.get_or_insert_with(|| e.to_string());
+                }
             }
+        }
+        if self.service.note_cuts_pending() {
+            let service = self.service.clone();
+            tokio::spawn(async move { service.send_asks(Vec::new()).await });
         }
         if first.is_some() {
             self.service.forget_caught();
@@ -1501,13 +1511,15 @@ impl Driver {
 
     /// What the events wanted of the relays (`ChannelService::take_asks`:
     /// the page before a full page of a catch-up, the heads of the journal
-    /// a snapshot names), sent by a task of its own under a key of its own
+    /// a snapshot names, the span of a window of the notes found cut), sent by a task of its own under a key of its own
     /// in `Uploads`: the pool awaits a `Sync` to its end, up to 20 s a
     /// relay, and the loop waited for each (живой запуск 2026-10-23: «an
     /// event of kind 1059 held the loop 56 s» after every channel made).
     pub(crate) fn spawn_asks(&self) {
         let asks = self.service.take_asks();
-        if asks.is_empty() {
+        // The span of a window of the notes found cut goes too: `send_asks`
+        // asks it once the loop read what came before it.
+        if asks.is_empty() && !self.service.note_cuts_pending() {
             return;
         }
         static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

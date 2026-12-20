@@ -12,7 +12,7 @@ import { clipboardHasPicture, clipboardPicture } from '../media/clipboard';
 import GalleryPanel from './GalleryPanel.svelte';
 import { mediaLibrary } from './library';
 
-const files = (paths: string[]): AttachResult | null => (paths.length ? { type: 'files', paths, original: false } : null);
+const files = (paths: string[]): AttachResult | null => (paths.length ? { type: 'files', paths, quality: 'sd' } : null);
 
 /** Gives the messenger's items; returns the way to take them back. */
 export function provideMessengerAttach(): () => void {
@@ -26,7 +26,7 @@ export function provideMessengerAttach(): () => void {
       // A file goes as it is: a HEIC stays a HEIC (a photo of the gallery is made a JPEG).
       run: async () => {
         const paths = await mediaLibrary().pickSystem({ multiple: true, kind: 'any' });
-        return paths.length ? { type: 'files', paths, original: false, asFile: true } : null;
+        return paths.length ? { type: 'files', paths, quality: 'sd', asFile: true } : null;
       },
     }),
     provideAttachAction({

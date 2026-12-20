@@ -793,12 +793,13 @@ pub async fn channel_read(community_id: String, at: Option<i64>, state: tauri::S
 // ─── Files ──────────────────────────────────────────────────────────────────
 
 /// How a picked file goes, as the page says it (`channel_media_send`
-/// `options`), as a chat's file does: a photo as it is (`original`) or
-/// made smaller, a video with the frame the page took (`poster`).
+/// `options`), as a chat's file does: the level a photo goes at
+/// (`quality`: `sd` when left out or unknown, `hd`, `full` as it is), a
+/// video with the frame the page took (`poster`).
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct FileOptions {
-    pub original: bool,
+    pub quality: Option<String>,
     /// The item «Файл» of the sheet: the file goes as it is (a phone's HEIC is not made a JPEG).
     pub as_file: bool,
     pub poster: Option<communities_core::media::Poster>,
@@ -837,7 +838,7 @@ pub async fn channel_media_send(
         // goes as it is; a file of the disk too; one a phone hands over by its
         // URI is copied first, as the upload reads it again on a retry. A copy
         // goes under the name the user picked, not its own.
-        let FileOptions { original, as_file, poster } = options.unwrap_or_default();
+        let FileOptions { quality, as_file, poster } = options.unwrap_or_default();
         let (path, name) = match own_copy(&outgoing, &src) {
             Some(copy) => {
                 let name = crate::views::upload_name(&copy.to_string_lossy());
@@ -878,7 +879,7 @@ pub async fn channel_media_send(
             post_id: post_id.as_deref(),
             parent: parent.as_deref(),
             batch: batch.as_deref(),
-            original,
+            quality: communities_core::media::PhotoQuality::of_name(quality.as_deref()),
             poster,
             fmt: format(fmt.as_deref()),
             ..NewFile::at(&path)

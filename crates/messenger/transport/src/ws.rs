@@ -24,10 +24,14 @@
 //! the transport of `nostr-sdk`.
 //!
 //! Every connection, either way, is kept on a list ([`Sockets`]): after the
-//! device slept, a socket may look open and carry nothing, and only a ping
-//! tells. One that stays silent is closed, and `nostr-sdk` connects anew.
+//! device slept, or on a link that stalls with the connection still up, a
+//! socket may look open and carry nothing, and only a ping tells. One that
+//! stays silent is closed, and `nostr-sdk` connects anew: at a wake
+//! ([`Sockets::probe`]), and at any time by the watch of the pool
+//! ([`Sockets::watch`]), well before the pings of `nostr-sdk` (55 s, twice).
 //!
-//! The address is not logged anywhere here: it may carry the relay's key.
+//! The address is not logged anywhere here with its query: it may carry the
+//! relay's key. Its base (`base_of`) is, as the pool logs it.
 
 use std::fmt;
 use std::future::{poll_fn, Future};
@@ -149,8 +153,8 @@ impl WebSocketTransport for BridgedTransport {
             let halves = tokio::time::timeout(CONNECT_PATIENCE, made)
                 .await
                 .map_err(|_| Error::transport("the relay was not reached in time"))??;
-            self.sockets.opened(&relay);
-            Ok(self.sockets.keep(relay, halves))
+            let ending = self.sockets.opened(&relay);
+            Ok(self.sockets.keep(relay, ending, halves))
         })
     }
 }
@@ -179,7 +183,14 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(3);
 /// own included, each with a jitter of a fifth (at least a second): a relay
 /// deployed anew, or one that closes with 1013, is not met by every client
 /// in step every three seconds, each with all its REQs and its sign-in
-/// (audit §4.5).
+/// (audit §4.5). They are climbed after an attempt that did not connect,
+/// after a connection the relay closed with a close frame (any code: the
+/// relay's will) and after one that lived under [`LIVED_SOME`] (a link that
+/// cannot hold a connection at all). After a connection that lived
+/// `LIVED_SOME` and ended with no close frame from the relay (the link
+/// dropped a connection that worked), the next attempt waits no longer than
+/// the step [`LINK_DROP_STEP`]: a network that drops every half a minute is
+/// not left offline a minute after each drop.
 const OUTAGE_STEPS: [Duration; 5] = [
     Duration::from_secs(3),
     Duration::from_secs(6),
@@ -192,19 +203,102 @@ const OUTAGE_STEPS: [Duration; 5] = [
 /// a connection must cover, with `CONNECT_PATIENCE`.
 pub const MAX_HOLD: Duration = Duration::from_secs(60 + 12);
 
-/// A connection that lived this long ended an outage: the next one starts
-/// again from the first step.
+/// A connection that lived this long ended an outage, however it ended:
+/// the next attempt starts again from the first step.
 const LIVED_LONG: Duration = Duration::from_secs(60);
+
+/// A connection that lived this long and ended with no close frame from
+/// the relay (an error, the end of the stream, the watch closing it as
+/// silent: [`Sockets::watch`]) worked, and the link dropped it: the next
+/// attempt waits no longer than the step [`LINK_DROP_STEP`]. One that lived
+/// less climbs the steps: a link that connects and fails at once.
+const LIVED_SOME: Duration = Duration::from_secs(15);
+
+/// The step of an outage (counted from 1, of [`OUTAGE_STEPS`]) the attempt
+/// after a connection the link dropped waits at most: 12 s.
+const LINK_DROP_STEP: u32 = 3;
+
+/// The attempts of every relay are let go at once (a change of the
+/// network, a wake) at most once in this long: a link that flaps every few
+/// seconds closes the connections each time, and their next attempts keep
+/// their place in the steps of the outage instead of all going again, each
+/// with its REQs, its sign-in and a catch-up (the owner, 2026-12-19: on a
+/// bad link the app «жёстко тупит»).
+pub const QUICK_GAP: Duration = Duration::from_secs(30);
+
+/// How the watch of the sockets' life looks ([`Sockets::watch`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Liveness {
+    /// A socket that heard nothing this long is sent a ping; and the watch
+    /// looks at least this often.
+    pub tick: Duration,
+    /// How long it then has to give a sign of life before it is closed.
+    pub patience: Duration,
+}
+
+/// What a pool watches by: a socket that stalled is closed within about
+/// half a minute, an idle one costs a ping each 20 s.
+pub const LIVENESS: Liveness = Liveness { tick: Duration::from_secs(20), patience: Duration::from_secs(10) };
+
+/// Milliseconds since the first call in this process: when a socket last
+/// gave a sign of life, kept in an atomic.
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// The attempts of one relay in its current outage.
 struct Outage {
-    /// Attempts since the last connection that lived long, or since the
-    /// connections were made anew on purpose.
+    /// The step of the next attempt but one: attempts since the last
+    /// connection that lived long, or since the connections were made anew
+    /// on purpose, held at `LINK_DROP_STEP - 1` by a connection the link
+    /// dropped.
     tries: u32,
-    /// When the last connection was made, while no attempt followed it.
-    opened_at: Option<std::time::Instant>,
+    /// The last connection made, while no attempt followed it.
+    last: Option<Last>,
     /// The `quick` generation it last saw.
     quick: u64,
+}
+
+/// A connection made, as its outage weighs it.
+struct Last {
+    at: std::time::Instant,
+    ending: Arc<Ending>,
+}
+
+impl Last {
+    /// How long it lived: to its end, or to now while it has not ended.
+    fn lived(&self) -> Duration {
+        let end = self.ending.at.get().copied().unwrap_or_else(std::time::Instant::now);
+        end.saturating_duration_since(self.at)
+    }
+}
+
+/// How a connection ended, as its socket saw it.
+#[derive(Default)]
+struct Ending {
+    /// The first of: the relay's close frame read, an error or the end of
+    /// its stream, the watch or a wake closing it, the socket let go.
+    at: std::sync::OnceLock<std::time::Instant>,
+    /// A close frame came from the relay before any went from here: the
+    /// relay ended it (any code), not the link.
+    by_relay: AtomicBool,
+    /// A close frame went from here (nostr-sdk closing it): one read after
+    /// it is the relay's answer, not its will.
+    closed_here: AtomicBool,
+}
+
+impl Ending {
+    fn ended(&self) {
+        let _ = self.at.set(std::time::Instant::now());
+    }
+
+    fn closed_by_relay(&self) {
+        if !self.closed_here.load(Ordering::SeqCst) && self.at.get().is_none() {
+            self.by_relay.store(true, Ordering::SeqCst);
+        }
+        self.ended();
+    }
 }
 
 /// How long the attempt `tries` of an outage waits past nostr-sdk's own
@@ -232,8 +326,8 @@ fn jitter() -> f64 {
 #[derive(Default)]
 pub struct Sockets {
     open: Mutex<Vec<Weak<Socket>>>,
-    /// Every relay a connection was made to, so that the next one to it is
-    /// told as a connection made again (`on_reconnect`).
+    /// Every relay a connection was made to: which connections call for a
+    /// catch-up (`on_reconnect`).
     ever: Mutex<std::collections::HashSet<String>>,
     reconnected: Mutex<Option<Reconnected>>,
     /// The relays whose attempts are spaced out (`on_reconnect`'s pool),
@@ -244,17 +338,34 @@ pub struct Sockets {
     /// change of the way): the next attempt of every relay goes at once.
     quick: AtomicU64,
     quick_now: Notify,
+    /// When the attempts were last let go at once (`go_quick_if_due`).
+    quick_at: Mutex<Option<std::time::Instant>>,
+    /// Pings the watch sent, and the sockets it closed (`watch`).
+    watch_pings: AtomicU64,
+    watch_closed: AtomicU64,
 }
 
 struct Socket {
     /// The relay it goes to, without its query (the app key) or a
-    /// trailing slash: what `close_of` is asked by. Never logged.
+    /// trailing slash: what `close_of` is asked by. Logged only so.
     relay: String,
     sink: Mutex<WebSocketSink>,
     /// Messages received, of any kind: a sign of life.
     heard: AtomicU64,
+    /// When it last heard anything, or was made (`now_ms`).
+    sign_at: AtomicU64,
     closed: AtomicBool,
     close: Notify,
+    /// How it ended, shared with the outage of its relay.
+    ending: Arc<Ending>,
+}
+
+/// A socket let go ended then at the latest: nostr-sdk may drop its
+/// halves without reading the stream to its end (its sender failed).
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.ending.ended();
+    }
 }
 
 impl Socket {
@@ -276,6 +387,24 @@ impl Socket {
         .await?;
         poll_fn(|cx| self.sink.lock().expect("socket sink").as_mut().poll_flush(cx)).await
     }
+
+    /// Whether it gives a sign of life within `patience` of a ping: a pong,
+    /// or anything else it hears meanwhile. A ping that cannot even be sent
+    /// in that time (the way is full) is none.
+    async fn answers(&self, patience: Duration) -> bool {
+        let before = self.heard.load(Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + patience;
+        let pinged = tokio::time::timeout_at(deadline, self.ping()).await;
+        if matches!(pinged, Ok(Ok(()))) {
+            while tokio::time::Instant::now() < deadline {
+                if self.heard.load(Ordering::SeqCst) != before {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        self.heard.load(Ordering::SeqCst) != before
+    }
 }
 
 impl Sockets {
@@ -286,9 +415,13 @@ impl Sockets {
     }
 
     /// `hook` is told the relay (`wss://host[:port][/path]`, as `base_of`
-    /// writes it) of every connection made to a relay that had one before:
-    /// what the relay said while the link was down, and the stored answers
-    /// of the subscriptions sent again, are a catch-up's to bring.
+    /// writes it) of every connection made to a relay that had one before,
+    /// and of the first connection of a relay when another relay was
+    /// connected to before it: what the relay said while the link was
+    /// down, or holds that a catch-up gone without it did not ask for, is a
+    /// catch-up's to bring (a live subscription asks for nothing stored).
+    /// Only the first connection of all is not told: the session's own
+    /// catch-up follows it.
     pub fn on_reconnect(&self, hook: Reconnected) {
         *self.reconnected.lock().expect("sockets hook") = Some(hook);
     }
@@ -302,8 +435,13 @@ impl Sockets {
 
     /// How long the next attempt of `relay` waits past nostr-sdk's own
     /// interval: nothing for the first connection, after a connection that
-    /// lived long, or after the connections were made anew on purpose;
-    /// else the next step of its outage.
+    /// lived [`LIVED_LONG`], or after the connections were made anew on
+    /// purpose; after a connection that lived [`LIVED_SOME`] and ended with
+    /// no close frame from the relay, the next step of its outage but no
+    /// later than [`LINK_DROP_STEP`]; else the next step of its outage
+    /// (an attempt that did not connect, a connection the relay closed, or
+    /// one that lived less). The attempts that follow without connecting
+    /// climb on from the step they reached.
     fn hold_of(&self, relay: &str) -> Duration {
         let governs = self.governs.lock().expect("sockets governs").clone();
         if !governs.is_some_and(|g| g(relay)) {
@@ -312,15 +450,20 @@ impl Sockets {
         let quick = self.quick.load(Ordering::SeqCst);
         let mut outages = self.outages.lock().expect("sockets outages");
         let Some(o) = outages.get_mut(relay) else {
-            outages.insert(relay.to_string(), Outage { tries: 0, opened_at: None, quick });
+            outages.insert(relay.to_string(), Outage { tries: 0, last: None, quick });
             return Duration::ZERO;
         };
         if o.quick != quick {
-            *o = Outage { tries: 0, opened_at: None, quick };
+            *o = Outage { tries: 0, last: None, quick };
             return Duration::ZERO;
         }
-        if o.opened_at.take().is_some_and(|at| at.elapsed() >= LIVED_LONG) {
-            o.tries = 0;
+        if let Some(last) = o.last.take() {
+            let lived = last.lived();
+            if lived >= LIVED_LONG {
+                o.tries = 0;
+            } else if lived >= LIVED_SOME && !last.ending.by_relay.load(Ordering::SeqCst) {
+                o.tries = o.tries.min(LINK_DROP_STEP - 1);
+            }
         }
         o.tries = o.tries.saturating_add(1);
         hold_for(o.tries, jitter())
@@ -346,11 +489,14 @@ impl Sockets {
         }
     }
 
-    /// A connection to `relay` was made.
-    fn opened(&self, relay: &str) {
+    /// A connection to `relay` was made: what its socket records of its
+    /// end, which the outage of the relay weighs at the next attempt.
+    fn opened(&self, relay: &str) -> Arc<Ending> {
+        let ending = Arc::new(Ending::default());
         if let Some(o) = self.outages.lock().expect("sockets outages").get_mut(relay) {
-            o.opened_at = Some(std::time::Instant::now());
+            o.last = Some(Last { at: std::time::Instant::now(), ending: ending.clone() });
         }
+        ending
     }
 
     /// The connections are made anew on purpose: no attempt waits.
@@ -359,11 +505,43 @@ impl Sockets {
         self.quick_now.notify_waiters();
     }
 
+    /// `go_quick`, unless the attempts were let go at once less than
+    /// [`QUICK_GAP`] before `now`: then they keep their place in the steps
+    /// of the outage, and an attempt that waits its turn waits on. Whether
+    /// they were let go.
+    fn go_quick_if_due(&self, now: std::time::Instant) -> bool {
+        {
+            let mut at = self.quick_at.lock().expect("sockets quick_at");
+            if at.is_some_and(|at| now.saturating_duration_since(at) < QUICK_GAP) {
+                return false;
+            }
+            *at = Some(now);
+        }
+        self.go_quick();
+        true
+    }
+
     /// Puts a new connection on the list and gives back its halves, which
-    /// end when the connection is closed from here.
-    fn keep(&self, relay: String, (sink, stream): (WebSocketSink, WebSocketStream)) -> (WebSocketSink, WebSocketStream) {
-        let again = !self.ever.lock().expect("sockets seen").insert(relay.clone());
-        if again {
+    /// end when the connection is closed from here. Its end is recorded in
+    /// `ending`: a close frame read from the relay, an error or the end of
+    /// the stream, a close from here, or the socket let go.
+    fn keep(
+        &self,
+        relay: String,
+        ending: Arc<Ending>,
+        (sink, stream): (WebSocketSink, WebSocketStream),
+    ) -> (WebSocketSink, WebSocketStream) {
+        // The very first connection of all is the session's own catch-up's;
+        // every other one calls for a catch-up: a connection made again,
+        // and the first one of a relay that came up after another (the
+        // catch-up of the start may have gone without it, and its live
+        // subscriptions bring nothing it holds).
+        let owed = {
+            let mut ever = self.ever.lock().expect("sockets seen");
+            let first_of_all = ever.is_empty();
+            !ever.insert(relay.clone()) || !first_of_all
+        };
+        if owed {
             let hook = self.reconnected.lock().expect("sockets hook").clone();
             if let Some(hook) = hook {
                 hook(&relay);
@@ -373,8 +551,10 @@ impl Sockets {
             relay,
             sink: Mutex::new(sink),
             heard: AtomicU64::new(0),
+            sign_at: AtomicU64::new(now_ms()),
             closed: AtomicBool::new(false),
             close: Notify::new(),
+            ending,
         });
         {
             let mut open = self.open.lock().expect("sockets");
@@ -387,10 +567,22 @@ impl Sockets {
             loop {
                 tokio::select! {
                     biased;
-                    _ = socket.close.notified() => return Some((Err(Socket::gone()), None)),
+                    _ = socket.close.notified() => {
+                        socket.ending.ended();
+                        return Some((Err(Socket::gone()), None));
+                    }
                     item = stream.next() => {
-                        let item = item?;
+                        let Some(item) = item else {
+                            socket.ending.ended();
+                            return None;
+                        };
+                        match &item {
+                            Ok(Message::Close(_)) => socket.ending.closed_by_relay(),
+                            Err(_) => socket.ending.ended(),
+                            Ok(_) => {}
+                        }
                         socket.heard.fetch_add(1, Ordering::SeqCst);
+                        socket.sign_at.store(now_ms(), Ordering::SeqCst);
                         if matches!(&item, Ok(Message::Pong(payload)) if payload.as_slice() == PROBE) {
                             continue;
                         }
@@ -409,19 +601,12 @@ impl Sockets {
     /// Asks every open connection for a sign of life and closes the ones
     /// that give none within `patience`. Returns how many were closed.
     pub async fn probe(&self, patience: Duration) -> usize {
-        // A wake: a relay that waits its turn in an outage is tried at once.
-        self.go_quick();
+        // A wake: a relay that waits its turn in an outage is tried at once,
+        // unless the attempts went at once a moment ago (`QUICK_GAP`).
+        self.go_quick_if_due(std::time::Instant::now());
         let checks = self.live().into_iter().map(|socket| async move {
-            let before = socket.heard.load(Ordering::SeqCst);
-            let deadline = tokio::time::Instant::now() + patience;
-            let pinged = tokio::time::timeout_at(deadline, socket.ping()).await;
-            if matches!(pinged, Ok(Ok(()))) {
-                while tokio::time::Instant::now() < deadline {
-                    if socket.heard.load(Ordering::SeqCst) != before {
-                        return false;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+            if socket.answers(patience).await {
+                return false;
             }
             socket.shut();
             true
@@ -429,10 +614,78 @@ impl Sockets {
         futures_util::future::join_all(checks).await.into_iter().filter(|closed| *closed).count()
     }
 
+    /// Watches the life of the open sockets of the relays it governs
+    /// (`space_out`; a peer's inbox relay, held for one message, is not
+    /// watched) for as long as `sockets` is there: one that heard nothing
+    /// for `liveness.tick` is sent a ping, and one that gives no sign within
+    /// `liveness.patience` is closed — without letting the attempts go at
+    /// once: the next one waits its turn of the outage. A stalled
+    /// connection (no FIN, no RST, nothing passes) so lives about
+    /// `tick + patience`, not the 55–110 s of the pings of `nostr-sdk`, and
+    /// meanwhile every publish waited for its answer and every catch-up its
+    /// whole time.
+    ///
+    /// A socket that hears anything costs nothing; an idle one a ping per
+    /// tick. The watch wakes when the first socket may have been silent a
+    /// tick, at most once a quarter of a tick, and does nothing while
+    /// `paused` (the pool's silent mode) or with no socket open. The pool
+    /// runs one and ends it with itself.
+    pub async fn watch(sockets: Weak<Sockets>, paused: impl Fn() -> bool, liveness: Liveness) {
+        let mut wait = liveness.tick;
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(sockets) = sockets.upgrade() else { return };
+            wait = if paused() { liveness.tick } else { sockets.look(liveness).await };
+        }
+    }
+
+    /// One look of `watch`; how long until the next.
+    async fn look(&self, liveness: Liveness) -> Duration {
+        let governs = self.governs.lock().expect("sockets governs").clone();
+        let Some(governs) = governs else { return liveness.tick };
+        let tick = liveness.tick.as_millis() as u64;
+        let now = now_ms();
+        let mut next = liveness.tick;
+        let mut silent = Vec::new();
+        for socket in self.live() {
+            if socket.closed.load(Ordering::SeqCst) || !governs(&socket.relay) {
+                continue;
+            }
+            let quiet = now.saturating_sub(socket.sign_at.load(Ordering::SeqCst));
+            if quiet >= tick {
+                silent.push(socket);
+            } else {
+                next = next.min(Duration::from_millis(tick - quiet));
+            }
+        }
+        let checks = silent.into_iter().map(|socket| async move {
+            self.watch_pings.fetch_add(1, Ordering::SeqCst);
+            if socket.answers(liveness.patience).await {
+                return;
+            }
+            socket.shut();
+            self.watch_closed.fetch_add(1, Ordering::SeqCst);
+            eprintln!(
+                "messenger relays: {} heard nothing for {} s and gave no sign to a ping: closed, connected again in its turn",
+                socket.relay,
+                (liveness.tick + liveness.patience).as_secs()
+            );
+        });
+        futures_util::future::join_all(checks).await;
+        next.max(liveness.tick / 4)
+    }
+
+    /// The pings the watch sent and the sockets it closed.
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> (u64, u64) {
+        (self.watch_pings.load(Ordering::SeqCst), self.watch_closed.load(Ordering::SeqCst))
+    }
+
     /// Closes every open connection: they are made anew, each the way the
-    /// rule says now.
+    /// rule says now; at once, unless the attempts went at once a moment
+    /// ago (`QUICK_GAP`): then each waits its turn of the outage.
     pub fn close_all(&self) {
-        self.go_quick();
+        self.go_quick_if_due(std::time::Instant::now());
         for socket in self.live() {
             socket.shut();
         }
@@ -511,6 +764,9 @@ impl Sink<Message> for Shared {
     fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
         if self.0.closed.load(Ordering::SeqCst) {
             return Err(Socket::gone());
+        }
+        if matches!(item, Message::Close(_)) {
+            self.0.ending.closed_here.store(true, Ordering::SeqCst);
         }
         self.0.sink.lock().expect("socket sink").as_mut().start_send(item)
     }
@@ -650,8 +906,28 @@ mod tests {
         let sockets = Arc::new(Sockets::default());
         let sink: WebSocketSink = Box::pin(futures_util::sink::drain().sink_map_err(|e: std::convert::Infallible| match e {}));
         let stream: WebSocketStream = Box::pin(futures_util::stream::iter(messages.into_iter().map(Ok)));
-        let (_, stream) = sockets.keep("wss://relay.example".into(), (sink, stream));
+        let (_, stream) = sockets.keep("wss://relay.example".into(), Arc::default(), (sink, stream));
         (sockets, stream)
+    }
+
+    /// The last connection of `relay` lived `lived` and has ended, closed
+    /// by the relay with a frame or not.
+    fn ended(sockets: &Sockets, relay: &str, lived: Duration, by_relay: bool) {
+        let ending = sockets.opened(relay);
+        ending.by_relay.store(by_relay, Ordering::SeqCst);
+        ending.ended();
+        let mut outages = sockets.outages.lock().unwrap();
+        let last = outages.get_mut(relay).unwrap().last.as_mut().unwrap();
+        last.at = *ending.at.get().unwrap() - lived;
+    }
+
+    fn tries(sockets: &Sockets, relay: &str) -> u32 {
+        sockets.outages.lock().unwrap()[relay].tries
+    }
+
+    /// The longest hold of the step `step` (counted from 1), its jitter included.
+    fn longest_of(step: u32) -> Duration {
+        hold_for(step, 1.0)
     }
 
     /// `["EVENT","s",{"content":"xxx…"}]` of `size` bytes.
@@ -800,9 +1076,200 @@ mod tests {
         assert!(sockets.hold_of(relay) >= Duration::from_secs(6), "the third");
         sockets.go_quick();
         assert_eq!(sockets.hold_of(relay), Duration::ZERO, "made anew on purpose");
-        sockets.outages.lock().unwrap().get_mut(relay).unwrap().opened_at =
-            Some(std::time::Instant::now() - LIVED_LONG - Duration::from_secs(1));
+        ended(&sockets, relay, LIVED_LONG + Duration::from_secs(1), false);
         assert!(sockets.hold_of(relay) <= Duration::from_secs(1), "after a connection that lived long");
         assert_eq!(sockets.hold_of("ws://other.example"), Duration::ZERO, "another relay is not governed");
+    }
+
+    /// A connection that lived `LIVED_SOME` and ended with no close frame
+    /// from the relay (the link dropped it) is followed by an attempt held
+    /// no longer than the third step, however far the outage had climbed
+    /// and however often it comes again; attempts that then do not connect
+    /// climb on from there.
+    #[test]
+    fn a_connection_the_link_dropped_is_followed_by_the_third_step_at_the_most() {
+        let sockets = Sockets::default();
+        let relay = "ws://r.example";
+        sockets.space_out(Arc::new(|_: &str| true));
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "the first connection");
+        for i in 0..6 {
+            ended(&sockets, relay, LIVED_SOME + Duration::from_secs(1), false);
+            let hold = sockets.hold_of(relay);
+            assert!(hold <= longest_of(LINK_DROP_STEP), "drop {i}: {hold:?}");
+            assert_eq!(tries(&sockets, relay), (i + 1).min(LINK_DROP_STEP), "drop {i}");
+        }
+        // Nothing connects now: the steps go on from the third.
+        assert!(sockets.hold_of(relay) >= hold_for(4, -1.0), "the fourth step");
+        assert!(sockets.hold_of(relay) >= hold_for(5, -1.0), "the fifth step");
+        assert!(sockets.hold_of(relay) >= hold_for(5, -1.0), "and on");
+        // A connection that worked, dropped by the link, holds the next
+        // attempt to the third step again.
+        ended(&sockets, relay, Duration::from_secs(40), false);
+        assert!(sockets.hold_of(relay) <= longest_of(LINK_DROP_STEP));
+        assert_eq!(tries(&sockets, relay), LINK_DROP_STEP);
+        // And one that lived long starts the steps again.
+        ended(&sockets, relay, LIVED_LONG, false);
+        assert!(sockets.hold_of(relay) <= Duration::from_secs(1));
+        assert_eq!(tries(&sockets, relay), 1);
+    }
+
+    /// The relay's will, a link that cannot hold a connection, and a relay
+    /// that cannot be reached climb the steps to the last one: a connection
+    /// the relay closed with a frame (any code), one that lived under
+    /// `LIVED_SOME` with no frame, attempts that never connect.
+    #[test]
+    fn the_relay_closing_a_short_connection_and_no_connection_climb_to_the_last_step() {
+        let cases: [(&str, Option<(Duration, bool)>); 4] = [
+            ("closed by the relay after 40 s", Some((Duration::from_secs(40), true))),
+            ("closed by the relay at once", Some((Duration::ZERO, true))),
+            ("dropped under LIVED_SOME", Some((LIVED_SOME - Duration::from_secs(1), false))),
+            ("never connected", None),
+        ];
+        for (case, end) in cases {
+            let sockets = Sockets::default();
+            let relay = "ws://r.example";
+            sockets.space_out(Arc::new(|_: &str| true));
+            assert_eq!(sockets.hold_of(relay), Duration::ZERO, "{case}: the first connection");
+            for i in 1..=OUTAGE_STEPS.len() as u32 + 1 {
+                if let Some((lived, by_relay)) = end {
+                    ended(&sockets, relay, lived, by_relay);
+                }
+                let hold = sockets.hold_of(relay);
+                assert_eq!(tries(&sockets, relay), i, "{case}: attempt {i}");
+                assert!(hold >= hold_for(i, -1.0), "{case}: attempt {i}: {hold:?}");
+            }
+            assert!(sockets.hold_of(relay) >= hold_for(OUTAGE_STEPS.len() as u32, -1.0), "{case}: the last step");
+            // A connection that lived long ends the outage, however it ended.
+            ended(&sockets, relay, LIVED_LONG, end.is_some_and(|(_, by_relay)| by_relay));
+            assert!(sockets.hold_of(relay) <= Duration::from_secs(1), "{case}: after a connection that lived long");
+        }
+    }
+
+    /// Through a real socket: a server that drops the TCP connection with
+    /// no close frame is the link (the next attempt held to the third step
+    /// once the connection worked `LIVED_SOME`); one that sends a close
+    /// frame first is the relay (the steps go on). The connection is not
+    /// kept open for `LIVED_SOME`: its start is moved back once it ended.
+    #[tokio::test]
+    async fn the_end_of_a_real_socket_tells_the_link_from_the_relay() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame as WsCloseFrame;
+        for (case, with_frame) in [("a dead socket", false), ("a close frame", true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (cut_tx, cut_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                cut_rx.await.unwrap();
+                if with_frame {
+                    let frame = WsCloseFrame { code: CloseCode::Again, reason: "later".into() };
+                    ws.send(WsMessage::Close(Some(frame))).await.unwrap();
+                }
+                // Dropped: the TCP connection ends, with or without the frame.
+            });
+            let transport = BridgedTransport::new(Net::new());
+            let sockets = transport.sockets();
+            sockets.space_out(Arc::new(|_: &str| true));
+            let url = Url::parse(&format!("ws://127.0.0.1:{port}")).unwrap();
+            let relay = base_of(url.as_str());
+            let (_sink, mut stream) = transport.connect(&url, None).await.expect("connected");
+            // The outage had climbed to its fourth step before this connection.
+            sockets.outages.lock().unwrap().get_mut(&relay).unwrap().tries = 4;
+            cut_tx.send(()).unwrap();
+            let last = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut last = None;
+                while let Some(item) = stream.next().await {
+                    let close = matches!(item, Ok(Message::Close(_)));
+                    let failed = item.is_err();
+                    last = Some(item);
+                    if close || failed {
+                        break;
+                    }
+                }
+                last
+            })
+            .await
+            .expect("the end of the connection is seen");
+            server.await.unwrap();
+            assert_eq!(matches!(last, Some(Ok(Message::Close(_)))), with_frame, "{case}: {last:?}");
+            {
+                let mut outages = sockets.outages.lock().unwrap();
+                let last = outages.get_mut(&relay).unwrap().last.as_mut().unwrap();
+                assert!(last.ending.at.get().is_some(), "{case}: its end is recorded");
+                assert_eq!(last.ending.by_relay.load(Ordering::SeqCst), with_frame, "{case}");
+                last.at -= LIVED_SOME + Duration::from_secs(1);
+            }
+            let hold = sockets.hold_of(&relay);
+            if with_frame {
+                assert_eq!(tries(&sockets, &relay), 5, "{case}: the steps go on");
+                assert!(hold >= hold_for(5, -1.0), "{case}: {hold:?}");
+            } else {
+                assert_eq!(tries(&sockets, &relay), LINK_DROP_STEP, "{case}: held to the third step");
+                assert!(hold <= longest_of(LINK_DROP_STEP), "{case}: {hold:?}");
+            }
+        }
+    }
+
+    /// Changes of the network at 0, 5, 10 and 15 s (`close_all`, a wake's
+    /// `probe`): the first lets the attempts go at once; the next ones,
+    /// within `QUICK_GAP`, leave each relay's attempt its place in the
+    /// steps of the outage, more each time; one past the gap lets them go
+    /// at once again. Each change follows a connection made after the one
+    /// before (`opened`), which lived seconds.
+    #[test]
+    fn the_attempts_go_at_once_at_most_once_in_a_gap() {
+        let sockets = Sockets::default();
+        let relay = "ws://r.example";
+        sockets.space_out(Arc::new(|r: &str| r == "ws://r.example"));
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "the first connection");
+        sockets.opened(relay);
+        let t0 = std::time::Instant::now();
+        assert!(sockets.go_quick_if_due(t0), "the first change");
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "goes at once");
+        sockets.opened(relay);
+        assert!(!sockets.go_quick_if_due(t0 + Duration::from_secs(5)), "the second, 5 s later");
+        assert!(sockets.hold_of(relay) <= Duration::from_secs(1), "the first step: 3 ±1 s with nostr-sdk's own");
+        sockets.opened(relay);
+        assert!(!sockets.go_quick_if_due(t0 + Duration::from_secs(10)));
+        let second = sockets.hold_of(relay);
+        assert!(second >= Duration::from_millis(1800) && second <= Duration::from_millis(4200), "the second step: {second:?}");
+        sockets.opened(relay);
+        assert!(!sockets.go_quick_if_due(t0 + Duration::from_secs(15)));
+        assert!(sockets.hold_of(relay) >= Duration::from_millis(6600), "the third step");
+        sockets.opened(relay);
+        assert!(sockets.go_quick_if_due(t0 + QUICK_GAP), "past the gap");
+        assert_eq!(sockets.hold_of(relay), Duration::ZERO, "at once again");
+        assert!(!sockets.go_quick_if_due(t0 + QUICK_GAP + Duration::from_secs(1)), "the gap counts from the last that went");
+    }
+
+    /// An attempt that waits its turn is let go by a change that lets the
+    /// attempts go at once, and not by one within the gap.
+    #[tokio::test]
+    async fn a_waiting_attempt_is_let_go_only_by_a_quick_that_is_due() {
+        let sockets = Arc::new(Sockets::default());
+        let relay = "ws://r.example";
+        sockets.space_out(Arc::new(|r: &str| r == "ws://r.example"));
+        sockets.hold_of(relay);
+        sockets.opened(relay);
+        let t0 = std::time::Instant::now();
+        assert!(sockets.go_quick_if_due(t0));
+        sockets.hold_of(relay);
+        for _ in 0..4 {
+            sockets.opened(relay);
+            sockets.hold_of(relay);
+        }
+        sockets.opened(relay);
+        // The fifth step of the outage: 57 ±12 s past nostr-sdk's own.
+        let waiting = tokio::spawn({
+            let sockets = sockets.clone();
+            async move { sockets.wait_turn(relay).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!sockets.go_quick_if_due(t0 + Duration::from_secs(5)));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a change within the gap lets it wait on");
+        assert!(sockets.go_quick_if_due(t0 + QUICK_GAP));
+        tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("let go at once").unwrap();
     }
 }

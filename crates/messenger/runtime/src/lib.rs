@@ -92,7 +92,7 @@ pub use messenger_dm::{
     UI_EVENT_CONTACT_PRIVATE_UPDATED, UI_EVENT_EMOJI_UPDATED, UI_EVENT_OWN_PRIVATE_UPDATED, UI_EVENT_UI_PREFS_UPDATED,
 };
 pub use forward::{ForwardResult, ForwardSkip, MAX_FORWARD_MESSAGES, MAX_FORWARD_TARGETS};
-pub use media::{passive, PickedView, Poster, Recording};
+pub use media::{passive, PhotoQuality, PickedView, Poster, Recording};
 pub use avatars::{AvatarPreview, UI_EVENT_AVATAR_READY};
 pub use cards::{ContactPrivateView, OwnPrivateView};
 pub use messenger_avatar::CropRect;

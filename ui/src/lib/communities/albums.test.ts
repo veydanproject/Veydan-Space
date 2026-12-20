@@ -9,6 +9,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FeedItemView } from './api';
 import { MAX_ALBUM, albumParts, feedUnits } from './albums';
 import { Picked, newBatch, pathName } from './picked.svelte';
+import apiSource from './api.ts?raw';
+import traySource from './PickedTray.svelte?raw';
 
 const T = 1_800_000_000;
 let n = 0;
@@ -150,5 +152,62 @@ describe('the files picked', () => {
     let i = 0;
     await expect(picked.send(async () => { if (++i === 2) throw new Error('no host'); }, 'x')).rejects.toThrow('no host');
     expect(picked.files.map((f) => f.path)).toEqual(['/b.jpg', '/c.jpg']);
+  });
+});
+
+describe('the level of the photos of a channel\'s tray', () => {
+  const levels = (go: ReturnType<typeof vi.fn>) => go.mock.calls.map((c) => (c as unknown as [string, { quality?: string }])[1].quality);
+
+  it('is SD at first, and goes as nothing (the command\'s SD)', async () => {
+    const picked = new Picked();
+    picked.add(['/a.jpg']);
+    expect(picked.quality).toBe('sd');
+    const go = vi.fn(async () => {});
+    await picked.send(go);
+    expect(levels(go)).toEqual([undefined]);
+  });
+
+  it('goes with every file of the sending and is SD again after it', async () => {
+    const picked = new Picked();
+    picked.add(['/a.jpg', '/b.png']);
+    picked.quality = 'hd';
+    const go = vi.fn(async () => {});
+    await picked.send(go, 'two');
+    expect(levels(go)).toEqual(['hd', 'hd']);
+    expect(picked.quality).toBe('sd');
+  });
+
+  it('is the one the gallery of the sheet chose; a later pick in SD leaves it', () => {
+    const picked = new Picked();
+    picked.add(['/a.jpg'], { quality: 'full' });
+    picked.add(['/b.jpg']);
+    expect(picked.quality).toBe('full');
+  });
+
+  it('waits again with the files refused, and is SD once the tray is emptied', async () => {
+    const picked = new Picked();
+    picked.add(['/a.jpg', '/b.jpg']);
+    picked.quality = 'full';
+    let i = 0;
+    await expect(picked.send(async () => { if (++i === 2) throw new Error('no host'); })).rejects.toThrow('no host');
+    expect(picked.quality).toBe('full');
+    picked.remove(picked.files[0].key);
+    expect(picked.quality).toBe('sd');
+    picked.add(['/c.jpg'], { quality: 'hd' });
+    picked.clear();
+    expect(picked.quality).toBe('sd');
+  });
+
+  it('is offered while a photo waits', () => {
+    const picked = new Picked();
+    picked.add(['/a.pdf', '/b.mp4', '/c.gif']);
+    expect(picked.pictures).toBe(false);
+    picked.add(['/d.jpg']);
+    expect(picked.pictures).toBe(true);
+  });
+
+  it('reaches the command as `options.quality`, and the tray shows the control', () => {
+    expect(apiSource).toMatch(/options: \{ quality: opts\.quality \?\? 'sd', as_file:/);
+    expect(traySource).toMatch(/\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => \(picked\.quality = q\)\} keepFocus \/>\{\/if\}/);
   });
 });

@@ -81,7 +81,7 @@ describe('the messenger\'s own items', () => {
     const stop = providePreviewAttach();
     expect(ids()).toEqual(['preview']);
     const result = await attachActions.all[0].run?.(ctx());
-    expect(result).toMatchObject({ type: 'files', original: false });
+    expect(result).toMatchObject({ type: 'files', quality: 'sd' });
     stop();
   });
 });
@@ -329,7 +329,7 @@ describe('who may hand a result to the composer', () => {
 });
 
 describe('who may hand a result to the composer, through the registry', () => {
-  const files = { type: 'files' as const, paths: ['/a.jpg'], original: false };
+  const files = { type: 'files' as const, paths: ['/a.jpg'], quality: 'sd' as const };
   const mk = (id: string, run?: AttachAction['run']): AttachAction => ({ id, order: 1, icon: 'x', label: 'msg_attach_title', produces: 'files', run });
   // As the sheet does: the gate asks the registry, the registration is the one the sheet was shown.
   const sheet = (tab: string) => { const g = new ResultGate((r) => attachActions.alive(r)); g.open('c1'); g.show(tab); return g; };

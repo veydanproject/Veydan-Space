@@ -28,7 +28,7 @@ import type {
   ImportedFile,
 } from './generated/channels';
 import type { InviteStatusView, KeeperStatus, LogEntry, LogPage, ModAction, ModSettings, QueueItem, QueuePage, ReadersPage, TicketsView } from './generated/moderation';
-import type { MdBlock } from '$lib/messenger/seams/shared';
+import type { MdBlock, PhotoQuality } from '$lib/messenger/seams/shared';
 import type { FeedItemViewLv, LevelInput, LevelRequestView, LevelView, NewScopeInput, ScopeSetInput, ScopeView, StaffViewLv } from './levels/types';
 
 export type * from './generated/channels';
@@ -257,18 +257,18 @@ export const channelsApi = {
   /** `scopeId`: the section of a new post with a file; a comment's is its post's. */
   /** `batch`: the files picked together (an album), the same for each; `caption`: with the last of them; `fmt`: `md` when the caption is Markdown. */
   /**
-   * `original`: a photo goes as it is, not made smaller; `asFile`: as it is, a phone's HEIC is not made a
+   * `quality`: the level a photo goes at (`sd` when left out, `hd`, `full` as it is); `asFile`: as it is, a phone's HEIC is not made a
    * JPEG (the item «Файл»); `poster`: the frame of a video the page took,
    * the readers' preview before they fetch it (as a chat's file).
    */
   mediaSend: (
     communityId: string,
     src: string,
-    opts: { postId?: string; parent?: string | null; caption?: string; fmt?: TextFormat | null; scopeId?: string | null; batch?: string; original?: boolean; asFile?: boolean; poster?: ChannelPoster | null } = {},
+    opts: { postId?: string; parent?: string | null; caption?: string; fmt?: TextFormat | null; scopeId?: string | null; batch?: string; quality?: PhotoQuality; asFile?: boolean; poster?: ChannelPoster | null } = {},
   ) =>
     call<UploadView>('channel_media_send', {
       communityId, src, postId: opts.postId ?? null, parent: opts.parent ?? null, caption: opts.caption || null, fmt: opts.caption ? (opts.fmt ?? null) : null, scopeId: opts.scopeId ?? null,
-      batch: opts.batch ?? null, options: { original: opts.original ?? false, as_file: opts.asFile ?? false, poster: opts.poster ?? null },
+      batch: opts.batch ?? null, options: { quality: opts.quality ?? 'sd', as_file: opts.asFile ?? false, poster: opts.poster ?? null },
     }),
   /**
    * A voice message or a circle recorded in the composer, as a post (`scopeId`: its section) or a comment

@@ -8,6 +8,7 @@
 import type { MessengerMessage } from '../api';
 import { dayKey } from '../shared/time';
 import { isCallLine } from '../calls/words';
+import { viewKey } from '../chats/sending';
 import type { AlbumVariant, TimelineItem } from './types';
 
 /** A pause longer than this starts a new run. */
@@ -139,7 +140,8 @@ export function buildTimeline(messages: MessengerMessage[], opts: TimelineOption
     const run = { first, last, showAuthor: others && first, showAvatar: others && last, indent: others };
     // The id stays with the file that came first: a later one placed before it does not draw the album anew.
     if (u.kind === 'album') out.push({ type: 'album', id: `album:${head.id}`, variant: u.variant, messages: picked(u.messages), ...run });
-    else out.push({ type: 'bubble', id: head.id, message: head, ...run });
+    // A stored text that took the place of the bubble shown while it was sent keeps that bubble's key (chats/sending.ts).
+    else out.push({ type: 'bubble', id: viewKey(head.id), message: head, ...run });
   });
   return out;
 }

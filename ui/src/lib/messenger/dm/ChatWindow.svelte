@@ -14,7 +14,7 @@
   import AlbumBubble from './AlbumBubble.svelte';
   import QuickReactions from './QuickReactions.svelte';
   import { reactionTarget, reactionAllowed } from './quick-reactions';
-  import { canEdit, editTarget } from './editable';
+  import { canEdit, editTarget, lastEditable as lastOfMine } from './editable';
   import Timeline from '../content/Timeline.svelte';
   import type { TimelineItem } from '../content/types';
   import { tint } from '../shared/tint';
@@ -22,6 +22,9 @@
   import RelationBanner from './RelationBanner.svelte';
   import MediaBubble from '../media/MediaBubble.svelte';
   import AttachButton, { type AttachOptions } from '../media/AttachButton.svelte';
+  import PhotoQualityPicker from '../media/PhotoQualityPicker.svelte';
+  import { levelOf, qualityApplies } from '../media/photoQuality';
+  import { QualityChoice } from '../media/qualityChoice.svelte';
   import MediaViewer from '../media/MediaViewer.svelte';
   import { viewer, type ViewerItem } from '../media/viewer.svelte';
   import { editable, editPicture, messageSource, replaceByKey } from '../media/edit';
@@ -59,6 +62,7 @@
   import SelectTextDialog from '../content/SelectTextDialog.svelte';
   import { hasText } from './selectable';
   import { buildTimeline } from '../content/timeline';
+  import { isSending } from '../chats/sending';
   import { holdBack } from '$lib/core/ui/sheetBack';
   import ArchiveEarlier from '../archive/ArchiveEarlier.svelte';
   import { askRounds, GROUP_EMPTY_END, relaysUnreached, windowsEmpty } from './askServer';
@@ -202,7 +206,7 @@
   // Leaving a chat drops reply/edit state, and a picture it had open.
   let lastChat = '';
   $effect(() => {
-    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; picked = []; original = false; earlierEmpty = 0; earlierFailed = false; earlierErrorText = ''; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
+    if (chat.id !== lastChat) { lastChat = chat.id; replyTo = null; editing = null; error = ''; atBottom = true; picked = []; quality.reset(); earlierEmpty = 0; earlierFailed = false; earlierErrorText = ''; historyEnd = false; historyAsked = false; anchor = null; viewer.close(); stopChoosing(); forward.open = false; untrack(() => closeSearch(false)); }
   });
 
   // What another app shared into this chat (share/shareStore): its files are
@@ -1080,7 +1084,7 @@
   }
 
   /** My last message that ↑ in an empty field edits. */
-  const lastEditable = () => [...chatStore.messages].reverse().find((m) => canEdit(m, chat.can_send) && (m.content_type === 'text' || !!m.text));
+  const lastEditable = () => lastOfMine(chatStore.messages, chat.can_send);
   function editLast() {
     const mine = lastEditable();
     if (mine) { replyTo = null; editing = mine; }
@@ -1089,12 +1093,15 @@
   /**
    * Picked files wait above the field until they are sent; `file` is `null` while it is read in.
    * A video carries a frame of it (`poster`): the tray shows it, and so does the other side before the file is there.
+   * `asFile`: the sheet's «Файл» gave it, and it goes as it is whatever level the others go at.
    */
-  let picked = $state<{ key: number; file: MessengerPicked | null; poster?: MessengerPoster | null }[]>([]);
+  let picked = $state<{ key: number; file: MessengerPicked | null; poster?: MessengerPoster | null; asFile?: boolean }[]>([]);
   let pickSeq = 0;
   const attached = $derived(picked.length === 0 ? null : picked.some((p) => !p.file) ? 'loading' : 'ready');
-  /** Pictures of this sending go as they are, not compressed (the owner's per-send switch). */
-  let original = $state(false);
+  /** The level the photos of this sending go at (the owner's per-send choice, 2026-12-19): SD at every new sending. */
+  const quality = new QualityChoice();
+  /** The choice is shown while a photo it applies to is picked (one «Файл» gave goes as it is). */
+  const pictures = $derived(picked.some((p) => !p.asFile && p.file?.kind === 'image' && qualityApplies(p.file.name)));
 
   /** The name of a picked path, for a note before the file is read: `content://…/IMG_1.jpg` too. */
   function pathName(path: string): string {
@@ -1104,11 +1111,12 @@
 
   /**
    * Picked paths: the picker, a drop, the clipboard of a computer, a phone's `content://`.
-   * From the sheet: `original` turns «без сжатия» on for this sending, `asFile` sends them as they are.
+   * From the sheet: `quality` is the level chosen in its gallery, for this sending; `asFile` marks the files
+   * of its «Файл», which go as they are (a photo among them is not made smaller) and leave the level of the others.
    */
   function attach(paths: string[], opts: AttachOptions = {}) {
-    if (opts.original && canAttachNow) original = true;
-    return attachEach(paths, pathName, (p) => messengerApi.media.importPicked(p, !!opts.asFile));
+    if (canAttachNow && !opts.asFile) quality.fromSheet(opts.quality);
+    return attachEach(paths, pathName, (p) => messengerApi.media.importPicked(p, !!opts.asFile), !!opts.asFile);
   }
 
   /** Files the webview handed over on a paste, as bytes; one too large for that goes by its path when the computer's clipboard names it. */
@@ -1189,7 +1197,8 @@
   /** Attachments may be added now: as the attach button (no session, a mode without files, an edit). */
   const canAttachNow = $derived(sessionActive && canAttach && !editing);
 
-  async function attachEach<T>(items: T[], nameOf: (item: T) => string, load: (item: T) => Promise<MessengerPicked>) {
+  /** `asFile`: the files go as they are (the sheet's «Файл»); the mark stays with each of them in the tray. */
+  async function attachEach<T>(items: T[], nameOf: (item: T) => string, load: (item: T) => Promise<MessengerPicked>, asFile = false) {
     if (!canAttachNow) return;
     error = "";
     const refused: string[] = [];
@@ -1197,17 +1206,17 @@
     const asFiles: string[] = [];
     for (const p of items) {
       const key = ++pickSeq;
-      picked = [...picked, { key, file: null }];
+      picked = [...picked, { key, file: null, ...(asFile ? { asFile } : {}) }];
       try {
         const file = await load(p);
         // The runtime refuses a file over the limit; one that told no size then is caught here.
         if (file.size > MAX_SEND_BYTES) throw new Error(`err.file_too_large: ${file.name}`);
-        picked = picked.map((x) => (x.key === key ? { key, file } : x));
+        picked = picked.map((x) => (x.key === key ? { ...x, file } : x));
         // A photo the phone could not bring to a common format goes as a file; the user is told.
         if (file.note === 'unsupported_format') asFiles.push(`${file.name}: ${$t('msg_attach_as_file')}`);
         if (file.kind === 'video' && file.url) {
           const poster = await videoPoster(file.url);
-          if (poster) picked = picked.map((x) => (x.key === key ? { key, file: { ...file, preview: posterUrl(poster) }, poster } : x));
+          if (poster) picked = picked.map((x) => (x.key === key ? { ...x, file: { ...file, preview: posterUrl(poster) }, poster } : x));
         }
       } catch (e) {
         picked = picked.filter((x) => x.key !== key);
@@ -1216,6 +1225,8 @@
         else other.push(explain(e));
       }
     }
+    // Nothing could be picked: the level the sheet chose goes with nothing.
+    if (!picked.length) quality.reset();
     error = [...refused, ...asFiles, ...other].join('\n');
   }
 
@@ -1253,7 +1264,7 @@
 
   function unpick(key: number) {
     picked = picked.filter((x) => x.key !== key);
-    if (!picked.length) original = false;
+    if (!picked.length) quality.reset();
   }
 
   /**
@@ -1262,10 +1273,9 @@
    * With a reply the text goes on its own after the files, as the reply.
    */
   async function sendPicked(text: string, fmt: TextFormat | null) {
-    const files = picked.flatMap((x) => (x.file ? [{ ...x.file, poster: x.poster ?? null }] : []));
-    const asIs = original;
+    const files = picked.flatMap((x) => (x.file ? [{ ...x.file, poster: x.poster ?? null, asFile: !!x.asFile }] : []));
+    const level = quality.take();
     picked = [];
-    original = false;
     atBottom = true;
     const quoted = replyTo;
     const reply = quoted?.id;
@@ -1274,11 +1284,12 @@
     await replyKeeping(quoted, () => replyTo, () => editing, (m) => (replyTo = m), async () => {
       for (const [i, f] of files.entries()) {
         try {
-          await chatStore.sendFile(f.path, !reply && i === files.length - 1 ? text : undefined, batch ? { id: batch, pos: i } : undefined, asIs, f.poster, fmt);
+          // A file of «Файл» goes as it is; any other at the level of this sending.
+          await chatStore.sendFile(f.path, !reply && i === files.length - 1 ? text : undefined, batch ? { id: batch, pos: i } : undefined, levelOf(f, level), f.poster, fmt);
         } catch (e) {
-          // What did not leave waits again.
-          picked = files.slice(i).map(({ poster, ...file }) => ({ key: ++pickSeq, file, poster }));
-          original = asIs;
+          // What did not leave waits again, a file of «Файл» still marked so.
+          picked = files.slice(i).map(({ poster, asFile, ...file }) => ({ key: ++pickSeq, file, poster, ...(asFile ? { asFile } : {}) }));
+          quality.restore(level);
           throw e;
         }
       }
@@ -1392,6 +1403,14 @@
       return list;
     }
     if (!m.deleted) {
+      // A text on its way has no id the runtime knows yet: its words are copied, nothing else, until it is stored.
+      if (isSending(m)) {
+        if (hasText(m)) {
+          list.push({ label: $t('common_copy'), icon: 'copy', onselect: () => copyText(m) });
+          list.push({ label: $t('msg_select_text'), icon: 'cursor-text', onselect: () => openSelect(m) });
+        }
+        return list;
+      }
       if (canReply(m)) list.push({ label: $t('msg_message_reply'), icon: 'reply', onselect: () => answer(m) });
       // An album goes, and is ticked, whole.
       const fit = fitOf(m, menu.album);
@@ -1513,6 +1532,7 @@
       </div>
     {/each}
   </div>
+  {#if pictures}<PhotoQualityPicker value={quality.value} onpick={(q) => (quality.value = q)} keepFocus />{/if}
   </div>
 {/snippet}
 
@@ -1796,7 +1816,7 @@
     .to-bottom { right: calc((100% - min(calc(744px - 2 * var(--col-gutter, var(--sp-3))), calc(100% - 2 * var(--col-gutter, var(--sp-3))))) / 2); }
   }
   /* Picked files above the field: pictures as they look, the rest by name. */
-  .tray-row { display: flex; align-items: center; min-width: 0; padding: var(--sp-2); border-radius: var(--radius-card); background: var(--pane-strong); border: 1px solid var(--pane-strong-border); }
+  .tray-row { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; padding: var(--sp-2); border-radius: var(--radius-card); background: var(--pane-strong); border: 1px solid var(--pane-strong-border); }
   .tray { flex: 1; min-width: 0; display: flex; gap: var(--sp-2); overflow-x: auto; padding: 2px 0; }
   .pick {
     position: relative; flex-shrink: 0; width: 72px; height: 72px; border-radius: var(--radius-md); overflow: hidden;

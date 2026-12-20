@@ -9,9 +9,12 @@
 
 import { t, type TranslationKey } from '$lib/core/i18n';
 import { messengerApi, type MessengerUiEvent } from '../api';
+import { coalesce } from '../shared/coalesce';
 import { presenceLabel } from './labels';
 
 const TICK_MS = 10_000;
+/** Events that change who can be seen fold into one read of the list. */
+const LOAD_DELAY_MS = 200;
 
 interface Seen {
   seen_at: number;
@@ -29,6 +32,11 @@ class PresenceStore {
   private timer: ReturnType<typeof setInterval> | null = null;
   /** The presence switch (`setSharing`); on until the settings say otherwise. */
   private sharing = true;
+  /** One read of the list at a time after events, one more after it (shared/coalesce). */
+  private reload = coalesce(() => this.load(), { delay: LOAD_DELAY_MS });
+  /** The reads are numbered: an older answer never lays over a newer one, nor over the switch turned off. */
+  private seq = 0;
+  private taken = 0;
 
   constructor() {
     // The labels follow a change of language at once, not at the next tick.
@@ -51,15 +59,23 @@ class PresenceStore {
       this.map = {};
       return;
     }
+    const seq = ++this.seq;
+    let map: Record<string, Seen> = {};
     try {
       const list = await messengerApi.presence.list();
-      const map: Record<string, Seen> = {};
       for (const p of Array.isArray(list) ? list : []) map[p.peer] = { seen_at: p.seen_at, online_until: p.online_until };
-      this.map = map;
-      this.now = nowSecs();
     } catch {
-      this.map = {};
+      map = {};
     }
+    if (seq <= this.taken) return;
+    this.taken = seq;
+    this.map = map;
+    this.now = nowSecs();
+  }
+
+  /** The list read again after an event, a burst of them once. */
+  private scheduleLoad() {
+    this.reload.schedule();
   }
 
   /**
@@ -70,7 +86,12 @@ class PresenceStore {
     if (on === this.sharing) return;
     this.sharing = on;
     if (on) this.load().catch(() => {});
-    else this.map = {};
+    else {
+      // A read under way is of the switch on: it is not taken.
+      this.reload.cancel();
+      this.taken = this.seq;
+      this.map = {};
+    }
   }
 
   /** Runtime event → state. Called by the module store. */
@@ -83,7 +104,7 @@ class PresenceStore {
         // Somebody not on the list (a contact just removed, blocked, or not
         // yet approved here): the runtime's list says whether to show them.
         if (!(p.peer in this.map)) {
-          this.load().catch(() => {});
+          this.scheduleLoad();
           return;
         }
         this.map = { ...this.map, [p.peer]: { seen_at: p.seen_at, online_until: p.online_until } };
@@ -95,7 +116,7 @@ class PresenceStore {
       case 'presence.keys_changed':
       case 'presence.epoch_changed':
       case 'dm.relationship':
-        this.load().catch(() => {});
+        this.scheduleLoad();
         return;
     }
   }
@@ -116,6 +137,8 @@ class PresenceStore {
 
   reset() {
     this.stop();
+    this.reload.cancel();
+    this.taken = this.seq;
     this.map = {};
     this.sharing = true;
   }

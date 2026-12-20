@@ -179,20 +179,66 @@ impl Outbox {
     /// Items go out concurrently (a message, its self-copy and a control
     /// signal do not wait for each other), a few at a time.
     pub async fn pump(&self, transport: &dyn Transport) -> Result<PumpReport> {
-        let now = self.clock.now().secs();
-        let due = repo::due(&self.store, now, STALE_PUBLISHING_SECS).await?;
+        self.pump_each(transport, |_| async {}).await
+    }
+
+    /// [`Self::pump`], with `after` called after each batch with what that
+    /// batch came to, before the next batch goes: what a batch sent is
+    /// shown as sent while the rest of the pass is still on its way.
+    ///
+    /// The rows due are read again before each batch, and the batch is the
+    /// first [`PUMP_CONCURRENCY`] of them not tried in this pass: rows never
+    /// tried (fresh, or retried by the user) first, then those tried
+    /// before, each in the order of [`repo::due`] (oldest first, what was
+    /// queued together in its order). So a row queued while a pass runs leaves in the batch
+    /// right after the one under way, behind only the rows never tried
+    /// that were queued before it, not behind the retries of the pass. A
+    /// row is tried once in a pass. The pass ends when no row it has not
+    /// tried is due.
+    pub async fn pump_each<F, Fut>(&self, transport: &dyn Transport, mut after: F) -> Result<PumpReport>
+    where
+        F: FnMut(PumpReport) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let mut report = PumpReport::default();
-        for batch in due.chunks(PUMP_CONCURRENCY) {
+        let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            let now = self.clock.now().secs();
+            let mut due = repo::due(&self.store, now, STALE_PUBLISHING_SECS).await?;
+            // Stable: each kind keeps the order of the queue.
+            due.sort_by_key(|row| row.attempts > 0);
+            let batch: Vec<repo::OutboxRow> = due
+                .into_iter()
+                .filter(|row| !tried.contains(&row.local_id))
+                .take(PUMP_CONCURRENCY)
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            tried.extend(batch.iter().map(|row| row.local_id.clone()));
             let results = futures_util::future::join_all(batch.iter().map(|row| self.pump_one(transport, row, now))).await;
+            let mut of_batch = PumpReport::default();
             for r in results {
                 match r? {
-                    Some(true) => report.published += 1,
-                    Some(false) => report.abandoned += 1,
-                    None => report.failed += 1,
+                    Some(true) => of_batch.published += 1,
+                    Some(false) => of_batch.abandoned += 1,
+                    None => of_batch.failed += 1,
                 }
             }
+            report.published += of_batch.published;
+            report.abandoned += of_batch.abandoned;
+            report.failed += of_batch.failed;
+            after(of_batch).await;
         }
         Ok(report)
+    }
+
+    /// The link came back: every row whose last try reached no relay that
+    /// refused it (no relay connected, none answered in time) is due now
+    /// rather than after its backoff; one a relay refused keeps its
+    /// backoff ([`repo::due_now_unrefused`]). How many.
+    pub async fn link_back(&self) -> Result<u64> {
+        repo::due_now_unrefused(&self.store, self.clock.now().secs()).await
     }
 
     /// `Some(true)` published, `Some(false)` given up, `None` failed and
@@ -286,7 +332,7 @@ fn verdict(ack: &Ack) -> Outcome {
         return Outcome::Settled;
     }
     match ack.rejected_by.iter().find(|(_, why)| is_refusal(why)) {
-        Some((url, why)) => Outcome::Refused(format!("rejected by {}: {why}", url.as_str())),
+        Some((url, why)) => Outcome::Refused(format!("{}{}: {why}", repo::REFUSED_PREFIX, url.as_str())),
         None => Outcome::Unreached(format!("no relay accepted ({} failed)", ack.rejected_by.len())),
     }
 }
@@ -819,5 +865,113 @@ mod tests {
         outbox.enqueue(Outbound::Unsubscribe { id: messenger_core::SubId("s".into()) }).await.unwrap();
         let t = Scripted::new(vec![Ok(Ack { accepted_by: vec![], rejected_by: vec![] })]);
         assert_eq!(outbox.pump(&t).await.unwrap().published, 1);
+    }
+
+    /// What a test waits for at most: far beyond what the thing takes.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A relay that answers when the test lets it: each send is told as
+    /// it starts (the id of its event) and waits for a permit.
+    struct Gated {
+        started: mpsc::UnboundedSender<String>,
+        sent: Mutex<Vec<String>>,
+        open: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl Transport for Gated {
+        async fn send(&self, out: Outbound) -> Result<Ack> {
+            let Outbound::PublishOwn { event } = out else { panic!("{out:?}") };
+            let id = event.id.as_hex().to_string();
+            self.sent.lock().unwrap().push(id.clone());
+            let _ = self.started.send(id);
+            self.open.acquire().await.unwrap().forget();
+            accepted()
+        }
+        fn events(&self) -> mpsc::Receiver<RawEvent> {
+            mpsc::channel(1).1
+        }
+        async fn status(&self) -> RelayStatusSnapshot {
+            RelayStatusSnapshot::default()
+        }
+    }
+
+    fn note(n: u64) -> Outbound {
+        Outbound::PublishOwn { event: WireEvent { id: EventId::parse(&format!("{n:064x}")).unwrap(), json: serde_json::json!({}) } }
+    }
+
+    /// A pass on a slow relay: what a batch sent is told after that batch,
+    /// before the next batch goes, and a row queued while the first batch
+    /// waits leaves in the second, ahead of the retries the pass had not
+    /// reached yet; every row leaves once.
+    #[tokio::test]
+    async fn a_pass_tells_each_batch_and_takes_a_fresh_row_next() {
+        let (_clock, s) = setup();
+        let (store, outbox) = s.await;
+        // Twenty rows that failed while the link was down, due again.
+        for n in 1..=20 {
+            let id = outbox.enqueue_message(note(n)).await.unwrap();
+            repo::mark_publishing(&store, &id).await.unwrap();
+            repo::mark_failed(&store, &id, "transport error: no relay connected", 1_000, false).await.unwrap();
+        }
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let gate = Arc::new(Gated { started, sent: Mutex::new(vec![]), open: tokio::sync::Semaphore::new(0) });
+        let told: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+        let pass = tokio::spawn({
+            let (outbox, gate, told) = (outbox.clone(), gate.clone(), told.clone());
+            async move {
+                outbox
+                    .pump_each(&*gate, |batch| {
+                        told.lock().unwrap().push((batch.published, gate.sent.lock().unwrap().len()));
+                        async {}
+                    })
+                    .await
+                    .unwrap()
+            }
+        });
+        // The first batch is on its way and held.
+        for _ in 0..PUMP_CONCURRENCY {
+            tokio::time::timeout(WAIT, starts.recv()).await.expect("a send of the first batch").unwrap();
+        }
+        assert!(told.lock().unwrap().is_empty(), "nothing told while the batch waits");
+        let fresh = outbox.enqueue_message(note(99)).await.unwrap();
+        gate.open.add_permits(PUMP_CONCURRENCY);
+        // The second batch starts: the first was told before it.
+        let first_of_second = tokio::time::timeout(WAIT, starts.recv()).await.expect("a send of the second batch").unwrap();
+        assert_eq!(*told.lock().unwrap(), vec![(PUMP_CONCURRENCY, PUMP_CONCURRENCY)], "told after the first batch, before the second");
+        assert_eq!(first_of_second, format!("{:064x}", 99), "the fresh row first");
+        gate.open.add_permits(100);
+        let report = tokio::time::timeout(WAIT, pass).await.expect("the pass ends").unwrap();
+        assert_eq!(report.published, 21);
+        let sent = gate.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 21, "each once: {sent:?}");
+        assert_eq!(told.lock().unwrap().iter().map(|(n, _)| n).sum::<usize>(), 21);
+        assert_eq!(told.lock().unwrap().len(), 3, "a call per batch");
+        assert_eq!(row(&store, &fresh).await.state, "published");
+    }
+
+    /// The link came back: a row that failed for want of a link is due at
+    /// once, whatever its backoff; one a relay refused keeps it.
+    #[tokio::test]
+    async fn the_link_back_sends_what_failed_for_want_of_a_link() {
+        let (_clock, s) = setup();
+        let (store, outbox) = s.await;
+        let offline_id = outbox.enqueue_message(note(1)).await.unwrap();
+        let t = Scripted::new(vec![offline()]);
+        assert_eq!(outbox.pump(&t).await.unwrap().failed, 1);
+        let refused_id = outbox.enqueue_message(note(2)).await.unwrap();
+        let t = Scripted::new(vec![answered("blocked: no")]);
+        assert_eq!(outbox.pump(&t).await.unwrap().failed, 1);
+        for id in [&offline_id, &refused_id] {
+            let r = row(&store, id).await;
+            assert_eq!(r.state, "failed");
+            assert!(r.next_retry_at > 1_000, "waits its backoff: {r:?}");
+        }
+        let t = Scripted::new(vec![accepted()]);
+        assert_eq!(outbox.pump(&t).await.unwrap(), PumpReport::default(), "nothing is due yet");
+        assert_eq!(outbox.link_back().await.unwrap(), 1);
+        assert_eq!(outbox.pump(&t).await.unwrap().published, 1);
+        assert_eq!(row(&store, &offline_id).await.state, "published");
+        assert_eq!(row(&store, &refused_id).await.state, "failed", "a refusal waits its backoff");
     }
 }

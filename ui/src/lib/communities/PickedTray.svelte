@@ -6,18 +6,22 @@
   The files picked for a post or a comment, above the composer (the
   composer's `attachments`), as a chat's tray: a picture as a small
   square of itself, any other file with its icon and name, each with a
-  way to take it out; the words typed go as their caption. Below it, what
+  way to take it out; the words typed go as their caption. At the end of
+  the row, while a photo waits, the level its photos go at («SD · HD ·
+  Full», SD at every new sending), as a chat's tray has it. Below it, what
   it tells of them (a photo that goes as a file).
 -->
 <script lang="ts">
   import { t } from '$lib/core/i18n';
   import Icon from '$lib/core/Icon.svelte';
+  import { PhotoQualityPicker } from '$lib/messenger/seams/shared';
   import PickedNotes from './PickedNotes.svelte';
   import { pickedIcon, type Picked } from './picked.svelte';
 
   let { picked }: { picked: Picked } = $props();
 </script>
 
+<div class="tray-row">
 <div class="tray">
   {#each picked.files as p (p.key)}
     {@const preview = picked.previews[p.path]}
@@ -29,11 +33,14 @@
     </div>
   {/each}
 </div>
+{#if picked.pictures}<PhotoQualityPicker value={picked.quality} onpick={(q) => (picked.quality = q)} keepFocus />{/if}
+</div>
 <PickedNotes {picked} />
 
 <style>
   /* As ChatWindow's tray: small cards that scroll sideways, pictures as they look. */
-  .tray { display: flex; gap: var(--sp-2); overflow-x: auto; padding: 2px 0; }
+  .tray-row { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+  .tray { flex: 1; min-width: 0; display: flex; gap: var(--sp-2); overflow-x: auto; padding: 2px 0; }
   .pick {
     position: relative; flex-shrink: 0; width: 64px; height: 64px; border-radius: var(--radius-md); overflow: hidden;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 4px;

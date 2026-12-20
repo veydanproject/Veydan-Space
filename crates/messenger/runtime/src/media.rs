@@ -7,9 +7,9 @@
 //! in background tasks; progress reaches the host as `transfer.progress`
 //! events.
 //!
-//! A photo is made smaller before its upload unless the user asks for the
-//! original (`PHOTO_SIDE`, `PHOTO_QUALITY`): the transfer is in the
-//! preparing stage meanwhile. Transfers the closing of the app interrupted
+//! A photo is made smaller before its upload to the level the user chose
+//! (`PhotoQuality`: SD by default, HD, or Full, the file as it is): the
+//! transfer is in the preparing stage meanwhile. Transfers the closing of the app interrupted
 //! start again by themselves once a session runs, and a transfer waiting
 //! for its next attempt makes it at once when the relays come back; one
 //! whose attempts ran out while the connection was lost starts again then.
@@ -53,7 +53,7 @@ const OUTGOING_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3
 
 /// A photo made smaller, its size, the preview the message carries, the
 /// frame of a video: the same for chats, groups and channels.
-pub use messenger_media::prepare::{Poster, PHOTO_MAX_BYTES, PHOTO_QUALITY, PHOTO_SIDE};
+pub use messenger_media::prepare::{PhotoQuality, Poster, PHOTO_HD_MAX_BYTES, PHOTO_HD_QUALITY, PHOTO_HD_SIDE, PHOTO_MAX_BYTES, PHOTO_QUALITY, PHOTO_SIDE};
 use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file};
 
 /// What a transfer is in while it is not over.
@@ -211,6 +211,61 @@ async fn inside(dir: &Path, path: &Path) -> bool {
     }
 }
 
+/// What `MessengerRuntime::media_download_start` answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadStart {
+    /// The file is on this device: where.
+    Here(PathBuf),
+    /// The automatic path decided not to fetch it (see `media_download`).
+    NotStarted,
+    /// A transfer of it runs, or waits for its turn: its row tells the rest.
+    Started,
+}
+
+/// What a download comes to before anything is asked of a server.
+enum Decided {
+    Here(PathBuf),
+    NotStarted,
+    /// Its chat and what to fetch.
+    Fetch(String, Box<MediaDescriptor>),
+}
+
+/// The downloads `media_download_start` let go whose task has not ended,
+/// by media folder and message: one more start of the same message
+/// meanwhile is told it is started, and makes no second row (the row of
+/// the first may not be there yet). A set of the process, not of a
+/// runtime: two runtimes of one folder are one set.
+static STARTING: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// One entry of `STARTING`, held by the task of its download: it goes when
+/// the task ends, however it ends.
+struct Starting((PathBuf, String));
+
+impl Starting {
+    /// `None` when a task of the message is in the set already. The entry
+    /// is made only for the one that took the place, and after the set is
+    /// let go: one made and dropped for a second start would take the set
+    /// again while it is held (its `Drop`), and would take the first's
+    /// place out of it.
+    fn take(cache_dir: &Path, message_id: &str) -> Option<Starting> {
+        let key = (cache_dir.to_path_buf(), message_id.to_string());
+        let fresh = STARTING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        fresh.then(|| Starting(key))
+    }
+
+    #[cfg(test)]
+    fn held(cache_dir: &Path, message_id: &str) -> bool {
+        STARTING.lock().unwrap_or_else(|e| e.into_inner()).contains(&(cache_dir.to_path_buf(), message_id.to_string()))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 /// Everything a download task needs, detached from the runtime's lifetime.
 #[derive(Clone)]
 struct FetchJob {
@@ -286,8 +341,10 @@ impl UploadJob {
         let _ = self.ui.send(updated_event(chat_id, message_id));
     }
 
-    /// Before its first run a photo is made smaller (`smaller_photo`),
-    /// unless the user asked for the original: the transfer is in the
+    /// Before its first run a photo is made smaller (`smaller_photo`) to
+    /// the level its placeholder keeps (`PhotoQuality::of_fields`; an
+    /// older app's `original: true` is `full`), unless that is Full: the
+    /// transfer is in the
     /// preparing stage meanwhile, and the transfer and the placeholder
     /// follow the new file. One resumed before it ran goes back to the
     /// queue first, so that a pause or a cancel meanwhile is heard. Only
@@ -300,8 +357,8 @@ impl UploadJob {
         let fields = ph.media.unwrap_or_else(|| serde_json::json!({}));
         let fields = self.follow_the_row(&t, placeholder, chat_id, fields).await;
         let photo = fields.get("kind").and_then(|v| v.as_str()) == Some(MediaKind::Image.as_str());
-        let original = fields.get("original").and_then(|v| v.as_bool()) == Some(true);
-        if !photo || original || t.attempts > 0 || t.done_bytes > 0 {
+        let full = PhotoQuality::of_fields(&fields) == PhotoQuality::Full;
+        if !photo || full || t.attempts > 0 || t.done_bytes > 0 {
             return Prepared::GoOn;
         }
         {
@@ -413,7 +470,8 @@ impl UploadJob {
         }
         let made = {
             let source = source.clone();
-            tokio::task::spawn_blocking(move || smaller_photo(&source)).await.ok().flatten()
+            let quality = PhotoQuality::of_fields(&fields);
+            tokio::task::spawn_blocking(move || smaller_photo(&source, quality)).await.ok().flatten()
         };
         // A pause or a cancel came meanwhile.
         match self.media.transfer(transfer_id).await {
@@ -776,16 +834,17 @@ impl MessengerRuntime {
 
     /// Attach a file to the chat with `to` (a person, or `group:<id>`).
     /// Returns the placeholder message at once; the upload continues in
-    /// the background. A photo is made smaller first unless `original`.
+    /// the background. A photo is made smaller first to `quality`
+    /// (`PhotoQuality`; Full: as it is).
     pub async fn dm_send_file(
         &self,
         to: &str,
         path: &Path,
         caption: Option<&str>,
         batch: Option<&str>,
-        original: bool,
+        quality: PhotoQuality,
     ) -> Result<MessageView> {
-        self.dm_send_file_with(to, path, caption, TextFormat::Plain, batch.map(|b| (b, None)), original, None).await
+        self.dm_send_file_with(to, path, caption, TextFormat::Plain, batch.map(|b| (b, None)), quality, None).await
     }
 
     /// `dm_send_file` with a frame the UI took from a video (`Poster`):
@@ -800,13 +859,13 @@ impl MessengerRuntime {
         caption: Option<&str>,
         caption_format: TextFormat,
         batch: Option<(&str, Option<u32>)>,
-        original: bool,
+        quality: PhotoQuality,
         poster: Option<Poster>,
     ) -> Result<MessageView> {
         if batch.is_some_and(|(b, _)| !messenger_media::descriptor::valid_batch(b)) {
             return Err(MessengerError::Invalid("err.bad_batch".into()));
         }
-        self.send_attachment(to, path, caption, caption_format, None, batch, original, poster, None).await
+        self.send_attachment(to, path, caption, caption_format, None, batch, quality, poster, None).await
     }
 
     /// Bytes the user pasted into a chat (a file the webview handed over,
@@ -885,7 +944,7 @@ impl MessengerRuntime {
         tokio::fs::write(&path, &rec.bytes).await?;
         let waveform = rec.waveform.map(|w| w.into_iter().take(messenger_media::descriptor::MAX_WAVEFORM).collect::<Vec<u8>>());
         let meta = AttachmentMeta { kind: rec.kind, mime, duration_ms: rec.duration_ms, waveform, thumb: None, dim: None };
-        let result = self.send_attachment(to, &path, caption, TextFormat::Plain, Some(meta), None, false, None, None).await;
+        let result = self.send_attachment(to, &path, caption, TextFormat::Plain, Some(meta), None, PhotoQuality::Sd, None, None).await;
         if result.is_err() {
             let _ = tokio::fs::remove_dir_all(&dir).await;
         }
@@ -901,12 +960,12 @@ impl MessengerRuntime {
         caption_format: TextFormat,
         meta_override: Option<AttachmentMeta>,
         batch: Option<(&str, Option<u32>)>,
-        original: bool,
+        quality: PhotoQuality,
         poster: Option<Poster>,
         // A forward: the envelope made once the file is up says so.
         fwd: Option<&messenger_core::Forwarded>,
     ) -> Result<MessageView> {
-        let (placeholder, _, _) = self.start_attachment(to, path, caption, caption_format, meta_override, batch, original, poster, fwd).await?;
+        let (placeholder, _, _) = self.start_attachment(to, path, caption, caption_format, meta_override, batch, quality, poster, fwd).await?;
         Ok(placeholder)
     }
 
@@ -921,7 +980,7 @@ impl MessengerRuntime {
         caption_format: TextFormat,
         meta_override: Option<AttachmentMeta>,
         batch: Option<(&str, Option<u32>)>,
-        original: bool,
+        quality: PhotoQuality,
         poster: Option<Poster>,
         fwd: Option<&messenger_core::Forwarded>,
     ) -> Result<(MessageView, String, tokio::task::JoinHandle<()>)> {
@@ -970,14 +1029,15 @@ impl MessengerRuntime {
             }
         }
         // A picture says how large it is shown, so the other side keeps
-        // its place before the file is there; one sent as it is says so,
-        // for the upload not to make it smaller.
+        // its place before the file is there; one sent in HD or as it is
+        // says so, for the upload to make it smaller to that level or not
+        // at all (`PhotoQuality::FIELD`; SD, the default, says nothing).
         if fields["kind"] == MediaKind::Image.as_str() {
             if let Some((w, h)) = picture_size(path).await {
                 fields["dim"] = serde_json::json!([w, h]);
             }
-            if original {
-                fields["original"] = true.into();
+            if quality != PhotoQuality::Sd {
+                fields[PhotoQuality::FIELD] = quality.as_str().into();
             }
         }
         // A video shows the frame the UI took, and keeps its place.
@@ -1123,36 +1183,108 @@ impl MessengerRuntime {
     /// (`known_servers`), and answers `None` when it decides not to start.
     /// It never asks again for a file the servers no longer hold (the mark
     /// `FIELD_GONE` of the message); the user's own download does.
+    ///
+    /// The whole transfer is awaited: for those that need the file itself
+    /// (a bot, the CLI, the bridge). The page starts it with
+    /// `media_download_start` and follows its row.
     pub async fn media_download(&self, message_id: &str, manual: bool) -> Result<Option<PathBuf>> {
+        match self.download_decided(message_id, manual).await? {
+            Decided::Here(p) => Ok(Some(p)),
+            Decided::NotStarted => Ok(None),
+            Decided::Fetch(chat_id, d) => self.fetch_job().run(message_id.to_string(), chat_id, *d, manual).await,
+        }
+    }
+
+    /// `media_download` for the page: it answers as soon as it is known
+    /// what happens, and the transfer runs on in the background, told by
+    /// the `transfer.progress` events of its row (a file gone, by the mark
+    /// of its message). Only what is decided here, with what this device
+    /// holds and no request to a server, is answered as an error: an
+    /// unknown message, a descriptor that does not hold. A download of the
+    /// message under way already (here, or started by this call before) is
+    /// `Started` with no second one.
+    pub async fn media_download_start(&self, message_id: &str, manual: bool) -> Result<DownloadStart> {
+        Ok(self.start_download(message_id, manual).await?.0)
+    }
+
+    /// `media_download_start`, with the task of the transfer it started.
+    async fn start_download(&self, message_id: &str, manual: bool) -> Result<(DownloadStart, Option<tokio::task::JoinHandle<()>>)> {
+        let decided = self.download_decided(message_id, manual).await?;
+        if let Decided::Here(p) = decided {
+            return Ok((DownloadStart::Here(p), None));
+        }
+        // One under way, whoever started it: the page follows its row (the
+        // automatic path would not start it, being under way).
+        if let Some(t) = self.media.transfer_for_message(message_id, DIR_DOWN).await? {
+            if [ST_QUEUED, ST_RUNNING, ST_WAITING_RETRY].contains(&t.status.as_str()) && self.media.run_alive(&t.id) {
+                return Ok((DownloadStart::Started, None));
+            }
+        }
+        let (chat_id, d) = match decided {
+            Decided::Here(_) | Decided::NotStarted => return Ok((DownloadStart::NotStarted, None)),
+            Decided::Fetch(chat_id, d) => (chat_id, d),
+        };
+        // Refused here, not in the task, where nobody would hear it.
+        d.validate()?;
+        // Until its run is registered, the task is known only here: a
+        // second start meanwhile (a double tap) makes no second row.
+        let Some(held) = Starting::take(self.media.cache_dir(), message_id) else {
+            return Ok((DownloadStart::Started, None));
+        };
+        let job = self.fetch_job();
+        let id = message_id.to_string();
+        let run = tokio::spawn(async move {
+            let _held = held;
+            job.run(id, chat_id, *d, manual).await
+        });
+        let id = message_id.to_string();
+        let task = tokio::spawn(async move {
+            match run.await {
+                Ok(Ok(_)) => {}
+                // Its row and its events told the page already; a failure
+                // before the row was made is told here only.
+                Ok(Err(e)) => eprintln!("messenger media: the download of {id} ended: {e}"),
+                Err(e) if e.is_panic() => eprintln!("messenger media: the download of {id} panicked"),
+                Err(e) => eprintln!("messenger media: the download of {id} was stopped: {e}"),
+            }
+        });
+        Ok((DownloadStart::Started, Some(task)))
+    }
+
+    /// What a download of `message_id` comes to, decided with what this
+    /// device holds: the automatic path's limits (size, earlier failures
+    /// and cancel, the servers it may ask, a blocked peer, a moderator, a
+    /// file gone) and the file here already.
+    async fn download_decided(&self, message_id: &str, manual: bool) -> Result<Decided> {
         let m = self.dm.message(message_id).await?.ok_or_else(|| MessengerError::Invalid("unknown message".into()))?;
         if let Some(p) = self.local_path_of(&m).await? {
             self.found_here(&m).await?;
-            return Ok(Some(p));
+            return Ok(Decided::Here(p));
         }
         if !manual && m.media.as_ref().is_some_and(messenger_dm::media::is_gone) {
-            return Ok(None);
+            return Ok(Decided::NotStarted);
         }
         let d = descriptor_in(&m)?;
         if !manual {
             if d.size > AUTO_DOWNLOAD_BYTES || !self.media.may_auto_download(message_id).await? {
-                return Ok(None);
+                return Ok(Decided::NotStarted);
             }
             if !self.known_servers(&d).await? {
-                return Ok(None);
+                return Ok(Decided::NotStarted);
             }
             // Nothing is fetched on behalf of someone I block.
             if let Some(peer) = messenger_dm::DmPeer::of_chat(&m.chat_id) {
                 if self.dm.is_blocked(&peer).await? {
-                    return Ok(None);
+                    return Ok(Decided::NotStarted);
                 }
             }
             // Nor for what waits for a moderator: nothing of it is read
             // until one lets it through (a moderator fetches it by hand).
             if m.review == "pending" {
-                return Ok(None);
+                return Ok(Decided::NotStarted);
             }
         }
-        self.fetch_job().run(message_id.to_string(), m.chat_id, d, manual).await
+        Ok(Decided::Fetch(m.chat_id, Box::new(d)))
     }
 
     /// The transfer of a message (upload for ours, download for theirs).
@@ -1922,7 +2054,7 @@ mod tests {
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, vec![7u8; 4096]).unwrap();
 
-        let refused = rt.dm_send_file(&peer, &file, None, None, false).await;
+        let refused = rt.dm_send_file(&peer, &file, None, None, PhotoQuality::Sd).await;
         assert!(matches!(&refused, Err(MessengerError::Invalid(code)) if code == messenger_dm::PEER_KEY_UNKNOWN), "{refused:?}");
         assert!(rt.media.active_transfers().await.unwrap().is_empty(), "no upload was started");
         assert!(backend.is_empty(), "nothing reached the server");
@@ -1931,7 +2063,7 @@ mod tests {
         // The relays said that the peer has no record: the file goes.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         messenger_store::settings::set(rt.store(), &format!("{}{peer}", crate::pqkeys::KEY_NONE), &now.to_string()).await.unwrap();
-        let ph = rt.dm_send_file(&peer, &file, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &file, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         assert!(!backend.is_empty());
@@ -1957,7 +2089,7 @@ mod tests {
             .unwrap();
         let poster = Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080 };
 
-        let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, false, Some(poster)).await.unwrap();
+        let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(poster)).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
@@ -1968,7 +2100,7 @@ mod tests {
         assert_eq!(messenger_avatar::upright_size(&thumb), Some((160, 90)));
 
         let bad = Poster { jpeg: B64.encode(b"<svg onload=alert(1)>"), width: 0, height: 5 };
-        let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, false, Some(bad)).await.unwrap();
+        let ph = rt.dm_send_file_with(&peer, &video, None, TextFormat::Plain, None, PhotoQuality::Sd, Some(bad)).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
@@ -1990,13 +2122,13 @@ mod tests {
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, vec![7u8; 4096]).unwrap();
 
-        let ph = rt.dm_send_file_with(&peer, &file, None, TextFormat::Plain, Some(("b1234567", Some(2))), false, None).await.unwrap();
+        let ph = rt.dm_send_file_with(&peer, &file, None, TextFormat::Plain, Some(("b1234567", Some(2))), PhotoQuality::Sd, None).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
         assert_eq!((m["batch"].as_str(), m["pos"].as_u64()), (Some("b1234567"), Some(2)), "{m}");
 
-        let ph = rt.dm_send_file(&peer, &file, None, Some("b1234567"), false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &file, None, Some("b1234567"), PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         assert!(sent(&rt, &t).await.get("pos").is_none(), "no place said, none sent");
@@ -2041,7 +2173,7 @@ mod tests {
         let film = dir.path().join("film.mp4");
         std::fs::write(&film, (0..300_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
 
-        let ph = rt.dm_send_file(&peer, &film, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &film, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let first = sent(&rt, &t).await;
@@ -2050,7 +2182,7 @@ mod tests {
 
         let again = dir.path().join("again.mp4");
         std::fs::copy(&film, &again).unwrap();
-        let ph = rt.dm_send_file(&peer, &again, Some("once more"), None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &again, Some("once more"), None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let second = sent(&rt, &t).await;
@@ -2114,7 +2246,7 @@ mod tests {
         let mine = dir.path().join("mine.bin");
         std::fs::write(&mine, &bytes).unwrap();
         let peer = Keys::generate().public_key().to_hex();
-        let ph = rt.dm_send_file(&peer, &mine, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &mine, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let out = sent(&rt, &t).await;
@@ -2145,7 +2277,7 @@ mod tests {
 
         let file = dir.path().join("notes.txt");
         tokio::fs::write(&file, b"hello").await.unwrap();
-        let ph = rt.dm_send_file(&peer, &file, None, None, true).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &file, None, None, PhotoQuality::Full).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let id = rt.media.transfer(&t).await.unwrap().unwrap().message_id.unwrap();
@@ -2177,13 +2309,14 @@ mod tests {
         assert_eq!(with_source_extension(Path::new("/d/pic"), Path::new("/c/abc/noext")), Path::new("/d/pic"));
     }
 
-    /// A photo is made smaller before its upload (the preparing stage) and
-    /// goes as a JPEG of at most 1280 on its longer side, its size on the
-    /// wire; with the original asked for it goes as it is. A file over
+    /// A photo is made smaller before its upload (the preparing stage) to
+    /// the level asked for: in SD (the default) a JPEG of at most 1280 on
+    /// its longer side, in HD of at most 2560 (one within HD's bounds goes
+    /// as it is), in Full as it is; its size on the wire. A file over
     /// 1 GiB is refused at the pick and at the send, before anything
     /// shows.
     #[tokio::test]
-    async fn a_photo_goes_smaller_unless_the_original_is_asked_for() {
+    async fn a_photo_goes_at_the_level_asked_for() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = MessengerConfig::new(dir.path().join("messenger"));
         let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
@@ -2196,7 +2329,9 @@ mod tests {
         picture(1600, 1200).save(&big).unwrap();
         let big_len = std::fs::metadata(&big).unwrap().len();
         let mut events = rt.ui_events();
-        let ph = rt.dm_send_file(&peer, &big, Some("sea"), None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &big, Some("sea"), None, PhotoQuality::Sd).await.unwrap();
+        let fields = ph.media.clone().unwrap();
+        assert!(fields.get("quality").is_none() && fields.get("original").is_none(), "SD says nothing: {fields}");
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
@@ -2226,18 +2361,42 @@ mod tests {
         assert_eq!(told.last().unwrap().status, "done");
         assert_eq!(told.last().unwrap().file_name, "holiday.jpg");
 
-        // The original, as it is.
-        let ph = rt.dm_send_file(&peer, &big, None, None, true).await.unwrap();
+        // HD: within its side and file, as it is.
+        assert!(big_len <= PHOTO_HD_MAX_BYTES, "the fixture is within HD: {big_len}");
+        let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Hd).await.unwrap();
+        assert_eq!(ph.media.as_ref().unwrap()["quality"], "hd", "the level is kept with the upload");
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
         assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("holiday.png"), Some(big_len)));
         assert_eq!(m["dim"], serde_json::json!([1600, 1200]));
+        assert!(m.get("quality").is_none(), "the level is not on the message: {m}");
+
+        // HD of a photo over its side: a JPEG of 2560.
+        let huge_photo = dir.path().join("panorama.png");
+        picture(2800, 2100).save(&huge_photo).unwrap();
+        let huge_len = std::fs::metadata(&huge_photo).unwrap().len();
+        let ph = rt.dm_send_file(&peer, &huge_photo, None, None, PhotoQuality::Hd).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["mime"].as_str()), (Some("panorama.jpg"), Some("image/jpeg")));
+        assert_eq!(m["dim"], serde_json::json!([PHOTO_HD_SIDE, 1920]));
+        assert!(m["size"].as_u64().unwrap() < huge_len);
+
+        // Full: the file as it is, however large.
+        let ph = rt.dm_send_file(&peer, &huge_photo, None, None, PhotoQuality::Full).await.unwrap();
+        assert_eq!(ph.media.as_ref().unwrap()["quality"], "full");
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let m = sent(&rt, &t).await;
+        assert_eq!((m["name"].as_str(), m["size"].as_u64()), (Some("panorama.png"), Some(huge_len)));
+        assert_eq!(m["dim"], serde_json::json!([2800, 2100]));
 
         // A small photo needs nothing: it goes as it is, its size told.
         let small = dir.path().join("icon.jpg");
         picture(64, 48).save(&small).unwrap();
-        let ph = rt.dm_send_file(&peer, &small, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &small, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let m = sent(&rt, &t).await;
@@ -2250,8 +2409,49 @@ mod tests {
         too_large(rt.picked(&huge).await.unwrap_err());
         let chat = format!("dm:{peer}");
         let before = rt.dm.messages(&chat, None, 100).await.unwrap().len();
-        too_large(rt.dm_send_file(&peer, &huge, None, None, false).await.unwrap_err());
+        too_large(rt.dm_send_file(&peer, &huge, None, None, PhotoQuality::Sd).await.unwrap_err());
         assert_eq!(rt.dm.messages(&chat, None, 100).await.unwrap().len(), before, "no placeholder came and went");
+        rt.shutdown().await;
+    }
+
+    /// The upload of a photo an app before the levels wrote and the closing
+    /// of the app interrupted goes on after the update at the level it was
+    /// sent with: `original: true` as it is (Full), nothing in SD.
+    #[tokio::test]
+    async fn an_upload_of_an_older_app_goes_on_at_its_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        use_memory(&mut rt, &backend);
+        // The identity is here, the session not yet (as before an unlock).
+        crate::testing::log_in(&rt).await;
+        let keys = rt.identity().load_keys().await.unwrap();
+        let peer = PubKey::parse(&Keys::generate().public_key().to_hex()).unwrap();
+        let big = dir.path().join("holiday.png");
+        picture(1600, 1200).save(&big).unwrap();
+        let big_len = std::fs::metadata(&big).unwrap().len();
+
+        // The fields as the older app wrote them, the row as its end left it.
+        let mut up = Vec::new();
+        for original in [Some(true), None] {
+            let mut fields = serde_json::json!({ "name": "holiday.png", "mime": "image/png", "size": big_len, "kind": "image", "dim": [1600, 1200] });
+            if let Some(o) = original {
+                fields["original"] = o.into();
+            }
+            let ph = rt.dm.media_placeholder(&keys, &peer, fields, None, messenger_core::TextFormat::Plain).await.unwrap();
+            let t = rt.media.queue_upload(&big, &ph.chat_id, &ph.id).await.unwrap();
+            transfers::set_status(&rt.store, &t.id, transfers::ST_PAUSED, Some(transfers::REASON_INTERRUPTED)).await.unwrap();
+            up.push(t.id);
+        }
+
+        assert!(rt.refresh_signer().await.unwrap(), "the session starts");
+        until(async || status_of(&rt, &up[0]).await == "done").await;
+        until(async || status_of(&rt, &up[1]).await == "done").await;
+        let full = sent(&rt, &up[0]).await;
+        assert_eq!((full["name"].as_str(), full["size"].as_u64()), (Some("holiday.png"), Some(big_len)), "original: true goes as it is");
+        let sd = sent(&rt, &up[1]).await;
+        assert_eq!((sd["name"].as_str(), sd["dim"].clone()), (Some("holiday.jpg"), serde_json::json!([PHOTO_SIDE, 960])), "nothing: SD");
         rt.shutdown().await;
     }
 
@@ -2272,7 +2472,7 @@ mod tests {
 
         // Every slot is taken, as by the other photos of an album.
         let taken = rt.photo_slots.clone().acquire_many_owned(PHOTO_SLOTS as u32).await.unwrap();
-        let ph = rt.dm_send_file(&peer, &big, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let waiting = rt.media.transfer(&t).await.unwrap().unwrap();
@@ -2304,7 +2504,7 @@ mod tests {
         let copy = outgoing.join("1a2b").join("IMG_1.png");
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         picture(1600, 1200).save(&copy).unwrap();
-        let ph = rt.dm_send_file(&peer, &copy, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &copy, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "done").await;
         let local = PathBuf::from(sent(&rt, &t).await["local_path"].as_str().unwrap().to_string());
@@ -2577,7 +2777,7 @@ mod tests {
         // The storage answers nothing but "try again" until the network is back.
         *backend.flaky_puts.lock().unwrap() = u32::MAX;
 
-        let ph = rt.dm_send_file(&Keys::generate().public_key().to_hex(), &path, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&Keys::generate().public_key().to_hex(), &path, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || status_of(&rt, &t).await == "waiting_retry").await;
         let waits = rt.media.transfer(&t).await.unwrap().unwrap().retry_at_ms.unwrap();
@@ -2923,6 +3123,218 @@ mod tests {
         rt.shutdown().await;
     }
 
+    /// `MemFetch` that answers only once `open` says so, every request
+    /// counted; `wrong` hands out bytes that are not the chunk asked for.
+    struct Held {
+        backend: MemoryBackend,
+        open: tokio::sync::watch::Receiver<bool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        wrong: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl messenger_media::download::BlobFetcher for Held {
+        async fn fetch(&self, url: &str, max: u64) -> Result<Option<Vec<u8>>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.open.clone().wait_for(|open| *open).await;
+            match MemFetch(self.backend.clone()).fetch(url, max).await? {
+                Some(mut bytes) if self.wrong => {
+                    bytes[0] ^= 0xff;
+                    Ok(Some(bytes))
+                }
+                other => Ok(other),
+            }
+        }
+    }
+
+    /// Its files go to `backend` and come from there once the sender says
+    /// so (`true`); every request counted.
+    fn use_held(
+        rt: &mut MessengerRuntime,
+        backend: &MemoryBackend,
+        open: bool,
+        wrong: bool,
+    ) -> (tokio::sync::watch::Sender<bool>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (tx, rx) = tokio::sync::watch::channel(open);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let held = Held { backend: backend.clone(), open: rx, calls: calls.clone(), wrong };
+        rt.dm().set_gate(false);
+        rt.media = rt.media.clone().with_backend(Arc::new(backend.clone()), Arc::new(held));
+        (tx, calls)
+    }
+
+    /// The task of a download `start_download` let go ends (thirty seconds
+    /// at most, far beyond what a busy runner needs).
+    async fn ended(task: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("the task ended").expect("no panic");
+    }
+
+    /// A second start of a message whose task holds its entry gets none,
+    /// and leaves the first's where it is; the entry goes with its holder.
+    #[test]
+    fn a_second_start_of_a_message_takes_no_entry_and_leaves_the_first() {
+        let dir = Path::new("/nowhere/a-second-start");
+        let first = Starting::take(dir, "m").expect("the first takes it");
+        assert!(Starting::take(dir, "m").is_none(), "the second gets none");
+        assert!(Starting::held(dir, "m"), "the first's entry stays");
+        assert!(Starting::take(dir, "other").is_some(), "another message is its own");
+        drop(first);
+        assert!(!Starting::held(dir, "m"));
+    }
+
+    /// What a start answered, when it let no task go.
+    fn no_task((start, task): (DownloadStart, Option<tokio::task::JoinHandle<()>>)) -> DownloadStart {
+        assert!(task.is_none(), "no second transfer");
+        start
+    }
+
+    /// On a slow link the page is answered while the file is still on its way, and follows it
+    /// by its row. A second start meanwhile, even at the same moment,
+    /// makes no second transfer; the file arrives after the answer, the
+    /// row says done, and the next start finds it here.
+    #[tokio::test]
+    async fn the_page_is_answered_before_the_file_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        let (open, calls) = use_held(&mut rt, &backend, false, false);
+        crate::testing::log_in(&rt).await;
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        received_file(&rt, dir.path(), "in-1", &chat, "held.bin", &[7u8; 2_000]).await;
+        let mut events = rt.ui.subscribe();
+
+        // Two at the same moment (a double tap): one task, one row.
+        let (a, b) = tokio::join!(rt.start_download("in-1", false), rt.start_download("in-1", true));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((&a.0, &b.0), (&DownloadStart::Started, &DownloadStart::Started));
+        let mut tasks: Vec<_> = [a.1, b.1].into_iter().flatten().collect();
+        assert_eq!(tasks.len(), 1, "one transfer");
+        let task = tasks.pop().unwrap();
+
+        // Answered, and the server has not handed anything out yet.
+        until(async || calls.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+        let t = rt.media.transfer_for_message("in-1", DIR_DOWN).await.unwrap().expect("its row");
+        until(async || status_of(&rt, &t.id).await == "running").await;
+        assert!(rt.media_local_path("in-1").await.unwrap().is_none(), "not here yet");
+        // Once its run is registered, a start sees it.
+        assert_eq!(no_task(rt.start_download("in-1", true).await.unwrap()), DownloadStart::Started);
+        assert_eq!(no_task(rt.start_download("in-1", false).await.unwrap()), DownloadStart::Started);
+        let rows = rt.media_transfers().await.unwrap().into_iter().filter(|x| x.message_id.as_deref() == Some("in-1")).count();
+        assert_eq!(rows, 1);
+
+        open.send(true).unwrap();
+        ended(task).await;
+        assert_eq!(status_of(&rt, &t.id).await, "done");
+        let here = rt.media_local_path("in-1").await.unwrap().expect("the file came");
+        assert_eq!(tokio::fs::read(&here).await.unwrap(), vec![7u8; 2_000]);
+        assert!(progress_told(&mut events).contains(&(t.id.clone(), "done".to_string())), "the page hears the end");
+        assert!(!Starting::held(rt.media.cache_dir(), "in-1"));
+        assert_eq!(no_task(rt.start_download("in-1", false).await.unwrap()), DownloadStart::Here(here));
+        rt.shutdown().await;
+    }
+
+    /// A manual start whose transfer fails is answered `Started`; the
+    /// failure reaches the page by the row (failed, with its reason) and
+    /// its event. A file the servers lost marks its message, as the waiting
+    /// call did. What is decided on this device alone (an unknown message,
+    /// a descriptor that does not hold) is refused by the call itself,
+    /// and starts nothing.
+    #[tokio::test]
+    async fn a_failure_of_a_started_download_is_told_by_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let mut rt = runtime(&cfg, &Arc::new(MemorySecretStore::unlocked())).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        let (_open, _calls) = use_held(&mut rt, &backend, true, true);
+        crate::testing::log_in(&rt).await;
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        let d = received_file(&rt, dir.path(), "in-1", &chat, "bad.bin", &[8u8; 2_000]).await;
+        let mut events = rt.ui.subscribe();
+
+        let (start, task) = rt.start_download("in-1", true).await.unwrap();
+        assert_eq!(start, DownloadStart::Started);
+        ended(task.expect("a task")).await;
+        let t = rt.media.transfer_for_message("in-1", DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.failure_reason.as_deref()), ("failed", Some("err.chunk_hash_mismatch")));
+        assert!(progress_told(&mut events).contains(&(t.id.clone(), "failed".to_string())), "the page hears it");
+
+        // Lost by the servers: the message is marked, the bubble told.
+        received_file(&rt, dir.path(), "in-2", &chat, "lost.bin", &[9u8; 2_000]).await;
+        backend.blobs.lock().unwrap().clear();
+        let (start, task) = rt.start_download("in-2", true).await.unwrap();
+        assert_eq!(start, DownloadStart::Started);
+        ended(task.expect("a task")).await;
+        let fields = rt.dm.message("in-2").await.unwrap().unwrap().media.unwrap();
+        assert!(messenger_dm::media::is_gone(&fields), "{fields}");
+        assert!(told_updated(&mut events, "in-2"));
+        let t = rt.media.transfer_for_message("in-2", DIR_DOWN).await.unwrap().unwrap();
+        assert_eq!(t.status, "gone");
+
+        // Refused at once, nothing started.
+        assert!(rt.start_download("nope", true).await.is_err());
+        let mut broken = serde_json::to_value(&d).unwrap();
+        broken["chunks"] = serde_json::json!([]);
+        let m = NewMessage {
+            id: "in-3".into(),
+            chat_id: chat.clone(),
+            wire_id: None,
+            direction: messages::DIR_IN.into(),
+            status: messages::STATUS_RECEIVED.into(),
+            content_type: messages::CT_MEDIA.into(),
+            text: None,
+            envelope_json: "{}".into(),
+            sender_pubkey: "b".repeat(64),
+            reply_to_id: None,
+            target_id: None,
+            created_at: 3,
+            is_hidden: false,
+            outbox_local_id: None,
+            media_json: Some(broken.to_string()),
+        };
+        messages::insert(&rt.store, &m).await.unwrap();
+        assert!(rt.start_download("in-3", true).await.is_err());
+        assert!(rt.media.transfer_for_message("in-3", DIR_DOWN).await.unwrap().is_none());
+        rt.shutdown().await;
+    }
+
+    /// The end of the runtime (a lock, a switch of the account, the app
+    /// closed: `MessengerState::stop`) ends a download the page started
+    /// while its server still holds the file back: its task returns, and
+    /// the row is left paused by the end, as a restart leaves it, for the
+    /// next session to take up.
+    #[tokio::test]
+    async fn the_end_of_the_runtime_ends_a_download_the_page_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MessengerConfig::new(dir.path().join("messenger"));
+        let secrets = Arc::new(MemorySecretStore::unlocked());
+        let mut rt = runtime(&cfg, &secrets).await;
+        let backend = MemoryBackend::new("https://mem.example/a");
+        let (_open, calls) = use_held(&mut rt, &backend, false, false);
+        crate::testing::log_in(&rt).await;
+        let chat = messenger_store::chats::ensure_dm(&rt.store, &"b".repeat(64), None).await.unwrap().id;
+        received_file(&rt, dir.path(), "in-1", &chat, "held.bin", &[7u8; 2_000]).await;
+
+        let (start, task) = rt.start_download("in-1", true).await.unwrap();
+        assert_eq!(start, DownloadStart::Started);
+        until(async || calls.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
+        let t = rt.media.transfer_for_message("in-1", DIR_DOWN).await.unwrap().unwrap();
+        until(async || status_of(&rt, &t.id).await == "running").await;
+
+        let cache = rt.media.cache_dir().to_path_buf();
+        rt.shutdown().await;
+        ended(task.expect("a task")).await;
+        assert!(!Starting::held(&cache, "in-1"));
+        drop(rt);
+
+        // Started again without taking it up (that would go to the network):
+        // the row as the end left it, or as the start finds one left under way.
+        let next = runtime(&cfg.clone().without_resume(), &secrets).await;
+        let row = next.media.transfer(&t.id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.failure_reason.as_deref()), ("paused", Some(REASON_INTERRUPTED)));
+        next.shutdown().await;
+    }
+
     /// "Retry all" in the panel of one chat starts the downloads of that
     /// chat only; without a chat, those of every chat.
     #[tokio::test]
@@ -2984,7 +3396,7 @@ mod tests {
         picture(1600, 1200).save(&big).unwrap();
 
         let taken = rt.photo_slots.clone().acquire_many_owned(PHOTO_SLOTS as u32).await.unwrap();
-        let ph = rt.dm_send_file(&peer, &big, None, None, false).await.unwrap();
+        let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap();
         let t = transfer_of(&ph);
         until(async || rt.media.transfer(&t).await.unwrap().unwrap().stage == TransferStage::Preparing).await;
         for _ in 0..2 {

@@ -413,8 +413,11 @@ pub async fn run_cycle(app: &AppHandle, source: &str) -> CmdResult<Ran> {
     let _ = app.emit(EVENT_STATUS, ());
 
     emit_progress(app, "collect", 0, 0, 0, "");
+    sync.pace.started(source);
     let result = cycle(Host::App(app), &core, &sync).await;
-    let now = Utc::now().to_rfc3339();
+    let ended = Utc::now();
+    sync.pace.ended(ended, result.is_ok());
+    let now = ended.to_rfc3339();
     match &result {
         Ok(warnings) => {
             keep(db, "sync_last_run", &now).await?;
@@ -1696,9 +1699,10 @@ pub async fn prepare(core: &Core, sync: &SyncManager) -> CmdResult<()> {
 }
 
 /// Whether the scheduler runs a cycle on this tick: sync on, a vault
-/// joined, and the interval since the last start over — measured from the
-/// start so a failed cycle does not retry every tick — or a cycle held
-/// while the cycles waited.
+/// joined, and either a cycle held while the cycles waited, or the pause
+/// over ([`due_by`]). The scheduler alone asks: a cycle of an edit, of the
+/// person ("sync now", a screen opened) or of the app moving goes by
+/// `run_cycle` at once.
 async fn due(db: &sqlx::SqlitePool, sync: &SyncManager) -> bool {
     if settings::get(db, "sync_enabled").await.as_deref() != Some("1")
         || load_binding(db).await.is_none()
@@ -1713,13 +1717,98 @@ async fn due(db: &sqlx::SqlitePool, sync: &SyncManager) -> bool {
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(config::DEFAULT_INTERVAL_SEC as i64)
         * 1000;
-    match settings::get(db, "sync_last_started").await {
-        None => true,
-        Some(last) => chrono::DateTime::parse_from_rfc3339(&last)
-            .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_milliseconds() >= interval_ms)
-            .unwrap_or(true),
+    let started = settings::get(db, "sync_last_started")
+        .await
+        .and_then(|last| chrono::DateTime::parse_from_rfc3339(&last).ok())
+        .map(|t| t.with_timezone(&Utc));
+    due_by(Utc::now(), interval_ms, started, sync.pace.last())
+}
+
+/// The pause of the scheduler, with the times given: the interval since
+/// the last start — measured from the start so a failed cycle does not
+/// retry every tick — and since the last end, so that a cycle longer than
+/// the interval (a slow link) is followed by a pause in which the link is
+/// left to the rest of the app, not by the next cycle on the next tick.
+/// After failures in a row the pause from the end grows ([`pause_after`]).
+/// No start or no end known (the first cycle of a run of the app): that
+/// side does not hold it.
+pub(crate) fn due_by(
+    now: chrono::DateTime<Utc>,
+    interval_ms: i64,
+    started: Option<chrono::DateTime<Utc>>,
+    ended: Option<Ended>,
+) -> bool {
+    let since = |t: chrono::DateTime<Utc>| (now - t).num_milliseconds();
+    started.is_none_or(|t| since(t) >= interval_ms)
+        && ended.is_none_or(|e| since(e.at) >= pause_after(interval_ms, e.failed))
+}
+
+/// The longest the pause after failures grows to: the interval × this.
+pub(crate) const MAX_BACKOFF: i64 = 8;
+
+/// The longest pause failures stretch an interval to, in milliseconds: ten
+/// minutes. Nothing tells the scheduler that the link is back, so the pause
+/// it stands in is how long the changes of the other devices wait after an
+/// outage: an interval of an hour stretched eightfold would be eight hours.
+/// An interval longer than this is not stretched at all.
+pub(crate) const MAX_STRETCHED_MS: i64 = 10 * 60 * 1000;
+
+/// The pause after the end of a cycle: the interval, and after `failed`
+/// failures in a row the interval × 1, 2, 4, then [`MAX_BACKOFF`], the
+/// stretched one never over [`MAX_STRETCHED_MS`] and never under the interval.
+pub(crate) fn pause_after(interval_ms: i64, failed: u32) -> i64 {
+    let factor = (1i64 << failed.saturating_sub(1).min(3)).min(MAX_BACKOFF);
+    interval_ms.saturating_mul(factor).min(MAX_STRETCHED_MS.max(interval_ms))
+}
+
+/// How the last cycle of this run of the app ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub at: chrono::DateTime<Utc>,
+    /// Failures in a row up to it, it included; 0 when it went through.
+    pub failed: u32,
+}
+
+/// What the scheduler keeps of the ends of the cycles, in memory: a new run
+/// of the app starts with none, and its first cycle goes by the start alone.
+#[derive(Debug, Default)]
+pub(crate) struct Pace(std::sync::Mutex<Option<Ended>>);
+
+impl Pace {
+    fn guard(&self) -> std::sync::MutexGuard<'_, Option<Ended>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A cycle started by `source`: one the scheduler did not start (an
+    /// edit, the person, the app moving, another module) has something new
+    /// to carry, and the failures before it no longer stretch the pause.
+    pub(crate) fn started(&self, source: &str) {
+        if source != SCHEDULER {
+            if let Some(ended) = self.guard().as_mut() {
+                ended.failed = 0;
+            }
+        }
+    }
+
+    /// A cycle ended at `at`, gone through or not.
+    pub(crate) fn ended(&self, at: chrono::DateTime<Utc>, ok: bool) {
+        let mut last = self.guard();
+        let failed = match (ok, *last) {
+            (true, _) => 0,
+            (false, Some(before)) => before.failed.saturating_add(1),
+            (false, None) => 1,
+        };
+        *last = Some(Ended { at, failed });
+    }
+
+    /// How the last cycle ended.
+    pub(crate) fn last(&self) -> Option<Ended> {
+        *self.guard()
     }
 }
+
+/// The source of the cycles of the scheduler.
+const SCHEDULER: &str = "scheduler";
 
 /// Background ticker. Does nothing while sync is disabled or no vault is joined.
 fn start_sync_scheduler(app: AppHandle) {
@@ -1766,7 +1855,7 @@ fn start_sync_scheduler(app: AppHandle) {
             }
             // One that waits for the messenger is held: the first cycle of a
             // start goes the tick it is up, not an interval after a failure.
-            if let Err(e) = run_cycle(&app, "scheduler").await {
+            if let Err(e) = run_cycle(&app, SCHEDULER).await {
                 eprintln!("sync: {e}");
             }
         }
@@ -1966,6 +2055,119 @@ mod tests {
         settings::set(&db, "sync_backend", "folder").await.unwrap();
         assert!(matches!(begin(&db, &sync).await.unwrap(), Begin::Go { .. }));
         unregister_sync_cloud_credentials();
+        db.close().await;
+    }
+
+    const MINUTE: i64 = 60_000;
+
+    /// A moment `ms` after a fixed one.
+    fn at(ms: i64) -> chrono::DateTime<Utc> {
+        chrono::DateTime::<Utc>::from_timestamp_millis(1_800_000_000_000 + ms).unwrap()
+    }
+
+    /// A cycle that took three intervals (a slow link) is followed by a
+    /// whole interval in which the scheduler starts none; a short one, by
+    /// the rest of the interval since its start, as before.
+    #[test]
+    fn a_long_cycle_is_followed_by_a_whole_pause() {
+        let started = Some(at(0));
+        let long = Some(Ended { at: at(3 * MINUTE), failed: 0 });
+        assert!(
+            due_by(at(3 * MINUTE + 1000), MINUTE, started, None),
+            "the start alone: the next cycle the tick after the end"
+        );
+        assert!(!due_by(at(3 * MINUTE + 1000), MINUTE, started, long), "the tick after the end");
+        assert!(!due_by(at(4 * MINUTE - 1), MINUTE, started, long));
+        assert!(due_by(at(4 * MINUTE), MINUTE, started, long), "an interval after the end");
+
+        let short = Some(Ended { at: at(2000), failed: 0 });
+        assert!(!due_by(at(MINUTE - 1), MINUTE, started, short), "an interval from the start");
+        assert!(!due_by(at(MINUTE + 1999), MINUTE, started, short), "and from the end");
+        assert!(due_by(at(MINUTE + 2000), MINUTE, started, short));
+        assert!(due_by(at(0), MINUTE, None, None), "nothing known: at once");
+    }
+
+    /// Failures in a row stretch the pause after the end: the interval ×
+    /// 1, 2, 4, 8, 8, ten minutes at the most. A success brings it back, and so does a cycle the
+    /// scheduler did not start (an edit, the person, the app moving):
+    /// failing as well, it is followed by one interval.
+    #[test]
+    fn failures_in_a_row_stretch_the_pause() {
+        let pace = Pace::default();
+        let mut pauses = Vec::new();
+        for n in 0..5 {
+            pace.started(SCHEDULER);
+            pace.ended(at(n * 100 * MINUTE), false);
+            let ended = pace.last().unwrap();
+            let after = |ms: i64| due_by(at(n * 100 * MINUTE + ms), MINUTE, Some(at(n * 100 * MINUTE - 1000)), Some(ended));
+            let pause = pause_after(MINUTE, ended.failed);
+            assert!(!after(pause - 1) && after(pause), "failure {}", ended.failed);
+            pauses.push(pause / MINUTE);
+        }
+        assert_eq!(pauses, [1, 2, 4, 8, 8]);
+        // Never stretched past ten minutes: nothing tells the scheduler that
+        // the link is back. A longer interval is not stretched at all.
+        assert_eq!(pause_after(5 * MINUTE, 4), 10 * MINUTE);
+        assert_eq!(pause_after(60 * MINUTE, 4), 60 * MINUTE);
+        assert_eq!(pause_after(60 * MINUTE, 0), 60 * MINUTE);
+
+        pace.ended(at(0), true);
+        assert_eq!(pace.last().unwrap().failed, 0, "a success");
+        for source in ["edit", "app-shown", "app-hidden", "manual", "trigger", "messenger archive"] {
+            for _ in 0..3 {
+                pace.ended(at(0), false);
+            }
+            pace.started(SCHEDULER);
+            assert_eq!(pace.last().unwrap().failed, 3, "the scheduler's own cycle keeps them");
+            pace.started(source);
+            assert_eq!(pace.last().unwrap().failed, 0, "{source}");
+            pace.ended(at(0), false);
+            assert_eq!(pause_after(MINUTE, pace.last().unwrap().failed), MINUTE, "{source}");
+            pace.ended(at(0), true);
+        }
+    }
+
+    /// The pause holds the scheduler alone: a cycle of an edit or of the
+    /// person starts at once however long it is (`begin`, the first step
+    /// of `run_cycle`, asks nothing of it), and a held cycle goes the tick
+    /// the wait is over.
+    #[tokio::test]
+    async fn the_pause_holds_the_scheduler_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = veydan_core::db::open(&dir.path().join("app.db"), &[veydan_core::SCHEMA])
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("sync_enabled", "1"),
+            ("sync_vault_id", "v1"),
+            ("sync_vault_key", "a2V5"),
+            ("sync_backend", "folder"),
+            ("sync_interval_sec", "300"),
+        ] {
+            settings::set(&db, key, value).await.unwrap();
+        }
+        let hour_ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        settings::set(&db, "sync_last_started", &hour_ago).await.unwrap();
+        let sync = SyncManager::new(Registry::new());
+        assert!(due(&db, &sync).await, "an hour since the start, no end known");
+        for _ in 0..4 {
+            sync.pace.ended(Utc::now(), false);
+        }
+        assert!(!due(&db, &sync).await, "four failures: eight intervals from the end");
+
+        let Begin::Go { guard, .. } = begin(&db, &sync).await.unwrap() else {
+            panic!("a cycle asked for waited for the pause of the scheduler");
+        };
+        drop(guard);
+
+        settings::set(&db, "sync_last_started", &hour_ago).await.unwrap();
+        sync.note_waiting(Some("the messenger is starting"));
+        assert!(due(&db, &sync).await, "a held cycle does not wait for the pause");
+        sync.release_held();
+        assert!(!due(&db, &sync).await);
+
+        sync.pace.ended(Utc::now() - chrono::Duration::seconds(301), true);
+        assert!(due(&db, &sync).await, "a success an interval ago");
         db.close().await;
     }
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 mod catchup_silent_relay;
 mod closed_error_resubscribe;
+mod flapping_link;
 mod heal_journal_latch;
 mod lost_op_requested;
 mod relations_empty_snapshot;
@@ -26,5 +27,6 @@ pub fn all() -> Vec<Arc<dyn Probe>> {
         Arc::new(closed_error_resubscribe::ClosedErrorResubscribe),
         Arc::new(heal_journal_latch::HealJournalLatch),
         Arc::new(lost_op_requested::LostOpRequested),
+        Arc::new(flapping_link::FlappingLink),
     ]
 }

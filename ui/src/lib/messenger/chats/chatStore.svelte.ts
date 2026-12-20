@@ -18,17 +18,71 @@ import {
   type TextFormat,
 } from '../api';
 import { usageStore } from '../shared/emoji/usageStore.svelte';
+import { coalesce, type Coalesced } from '../shared/coalesce';
+import { keepUnchanged, same } from '../shared/keep';
 import { chatAddress } from './address';
+import type { PhotoQuality } from '../media/photoQuality';
 import { chatKind } from './sections';
+import { SENDING_PREFIX, forgetViewKeys, isSending, keepViewKey, quoteOf, sendingSig, sigOf, viewKey } from './sending';
 
 const PAGE = 50;
+/** Bursts of events fold into one read of the list, of the open window. */
+const CHATS_DELAY_MS = 200;
+const WINDOW_DELAY_MS = 150;
+/** What comes in the open chat is marked read at most once a second, the last of it always. */
+const MARK_GAP_MS = 1000;
 
 /** The order of a window: by time, then by id. */
 function byTime(a: MessengerMessage, b: MessengerMessage): number {
   return a.created_at - b.created_at || a.id.localeCompare(b.id);
 }
+
+/**
+ * `list` with `m` put where a sort by `byTime` puts it (a sort is stable: `m`
+ * goes after what compares equal to it). A list already in that order takes
+ * it by one search, at its end most often; any other is sorted as a whole,
+ * as before, so the result is always the sort's.
+ */
+export function insertByTime(list: MessengerMessage[], m: MessengerMessage): MessengerMessage[] {
+  const n = list.length;
+  if (n === 0 || byTime(list[n - 1], m) <= 0) {
+    if (inOrder(list)) return [...list, m];
+  } else if (inOrder(list)) {
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (byTime(list[mid], m) <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return [...list.slice(0, lo), m, ...list.slice(lo)];
+  }
+  return [...list, m].sort(byTime);
+}
+
+function inOrder(list: MessengerMessage[]): boolean {
+  for (let i = 1; i < list.length; i++) if (byTime(list[i - 1], list[i]) > 0) return false;
+  return true;
+}
 /** How many of the newest messages are read to find the card a chat ends with (system lines stand among them). */
 const TAIL_PAGE = 8;
+/** A stored text is the one sent here only when it was made no earlier than this before the send (the same words of long ago are another). */
+const SENT_SLACK_SECS = 5;
+/** How many stored messages of sends that settled are kept from being taken for another send (`_settled`). */
+const SETTLED_KEPT = 64;
+
+/**
+ * A text of mine on its way (chats/sending.ts): `local` is what the page
+ * shows under `key` until the runtime gave the stored message; `real` is
+ * the stored message that took its place, when an event or a read brought
+ * it before the command answered.
+ */
+interface Sending {
+  key: string;
+  local: MessengerMessage;
+  sig: string;
+  real: MessengerMessage | null;
+}
 
 /** The card of the bot a chat ends with, and when it was written. */
 export interface TailCard {
@@ -103,8 +157,20 @@ class ChatStore {
   tailCards = $state<Record<string, TailCard>>({});
   /** The newest message of a chat without a preview, as last looked at: asked once per message. */
   private _tailsSeen = new Map<string, number>();
-  private _refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private _reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The list and the open window, each read by one run at a time (shared/coalesce). */
+  private _chatsRefresh = coalesce(() => this.loadChats(), { delay: CHATS_DELAY_MS });
+  private _windowReload = coalesce(() => this.reloadWindow(), { delay: WINDOW_DELAY_MS });
+  /**
+   * The reads of the list and of the window are numbered; an answer is taken
+   * only when no read asked after it was taken already: a direct read and a
+   * scheduled one may still run at once, and the older answer may come last.
+   */
+  private _chatsSeq = 0;
+  private _chatsTaken = 0;
+  private _windowSeq = 0;
+  private _windowTaken = 0;
+  /** What came in each chat while it was open and seen, to be marked read (`markSeen`), by chat. */
+  private _marks = new Map<string, Coalesced>();
   /**
    * What events brought to the open chat while a page of it was read: the
    * page was read before they were stored, and laid over the window it
@@ -113,6 +179,20 @@ class ChatStore {
    */
   private _arrived = new Map<string, MessengerMessage>();
   private _reading = 0;
+  /**
+   * The texts of mine on their way, by chat, in the order they were sent:
+   * shown at once, kept here so a read of the window (which does not know
+   * them) and a chat left and opened again do not lose them.
+   */
+  private _sending = new Map<string, Sending[]>();
+  private _sendSeq = 0;
+  /**
+   * The stored messages of the sends of this run that settled, the newest
+   * last: each is the message of its own send and never fills the bubble of
+   * another send of the same words (sent again within `SENT_SLACK_SECS`).
+   * Only the newest are kept: an older one is out of that reach.
+   */
+  private _settled = new Set<string>();
 
   get active(): MessengerChat | null {
     return this.chats.find((c) => c.id === this.activeId) ?? null;
@@ -130,8 +210,18 @@ class ChatStore {
     return this.chats.reduce((n, c) => n + (c.archived || c.is_muted || c.mode === 'request_received' || (kind && chatKind(c) !== kind) ? 0 : c.unread), 0);
   }
 
+  /**
+   * The list read. The chats that did not change keep their objects, so
+   * their rows are not drawn again. An answer older than one taken is
+   * dropped: the list shown then is newer than this call.
+   */
   async loadChats() {
-    this.chats = await messengerApi.chats.list(true);
+    const seq = ++this._chatsSeq;
+    const list = await messengerApi.chats.list(true);
+    if (seq <= this._chatsTaken) return;
+    this._chatsTaken = seq;
+    const kept = keepUnchanged(this.chats, list);
+    if (kept !== this.chats) this.chats = kept;
     this.loaded = true;
     this.readTails().catch(() => {});
   }
@@ -193,34 +283,74 @@ class ChatStore {
     this.tailCards = tail ? { ...rest, [chatId]: tail } : rest;
   }
 
-  /** Coalesce bursts (history sync delivers hundreds of events). */
+  /**
+   * Coalesce bursts (history sync delivers hundreds of events): one read of
+   * the list at a time, and one more after it for whatever came meanwhile.
+   */
   scheduleChatsRefresh() {
-    if (this._refreshTimer) return;
-    this._refreshTimer = setTimeout(() => {
-      this._refreshTimer = null;
-      this.loadChats().catch(() => {});
-    }, 200);
+    this._chatsRefresh.schedule();
   }
 
   private scheduleWindowReload() {
-    if (this._reloadTimer) return;
-    this._reloadTimer = setTimeout(() => {
-      this._reloadTimer = null;
-      this.reloadWindow().catch(() => {});
-    }, 150);
+    this._windowReload.schedule();
+  }
+
+  /**
+   * A message came in the open chat while it is seen: the chat is marked
+   * read at once, then at most once a second while more come, the last of
+   * them always (one command per message was a write and two events of the
+   * runtime each, hundreds after a reconnect). Each chat has its own: a
+   * mark waiting for a chat goes to that chat, never to the next one.
+   */
+  private markSeen(chatId: string) {
+    let mark = this._marks.get(chatId);
+    if (!mark) {
+      mark = coalesce(
+        () => {
+          // Behind the lock the command refuses it; what comes after the lock is not seen.
+          if (lockSight.locked) return;
+          return messengerApi.chats.markRead(chatId);
+        },
+        { delay: 0, gap: MARK_GAP_MS },
+      );
+      this._marks.set(chatId, mark);
+    }
+    mark.schedule();
+  }
+
+  /**
+   * The mark waiting for a chat that leaves the screen is sent now, while
+   * it covers only what was seen: a message that comes later must not be
+   * marked read by a mark that waited. The page hidden is the same: what
+   * comes after it is not seen.
+   */
+  flushMarks() {
+    for (const mark of this._marks.values()) mark.flush();
   }
 
   /** `askProfile: false` when the runtime asked already (`openPeer`). */
   async open(chatId: string, opts: { askProfile?: boolean } = {}) {
     if (opts.askProfile !== false) askProfile(chatId);
+    if (this.activeId !== chatId) {
+      this.flushMarks();
+      forgetViewKeys();
+    }
     this.activeId = chatId;
     this.messages = [];
     this.hasMore = false;
     this.loading = true;
+    // A read of the window asked before this opening answers of another moment: none of them is taken.
+    this._windowTaken = this._windowSeq;
+    const seq = ++this._windowSeq;
     try {
       const page = await this.readPage(chatId, PAGE);
       if (this.activeId !== chatId) return;
-      this.messages = this.withArrived(chatId, page);
+      // A read of the window asked after this one may have been taken already: it is the newer.
+      const arrived = this.withArrived(chatId, page);
+      if (seq > this._windowTaken) {
+        this._windowTaken = seq;
+        this.messages = this.withSending(chatId, arrived);
+      }
       this.hasMore = page.length === PAGE;
       this.tailTick++;
       await this.markRead(chatId);
@@ -239,6 +369,7 @@ class ChatStore {
   }
 
   close() {
+    this.flushMarks();
     this.activeId = null;
     this.messages = [];
   }
@@ -294,16 +425,27 @@ class ChatStore {
     return this.activeId === id;
   }
 
-  /** Re-read the loaded window (statuses, edits, deletes). */
+  /**
+   * Re-read the loaded window (statuses, edits, deletes). The messages that
+   * did not change keep their objects, so their bubbles are not drawn again;
+   * an answer older than one taken is dropped.
+   */
   async reloadWindow() {
     const id = this.activeId;
     if (!id) return;
+    const seq = ++this._windowSeq;
     const size = Math.max(PAGE, this.messages.length);
     const read = await this.readPage(id, size);
     if (this.activeId !== id) return;
-    const page = this.withArrived(id, read);
-    const grew = page.length > 0 && page[page.length - 1].id !== this.messages[this.messages.length - 1]?.id;
-    this.messages = page;
+    const arrived = this.withArrived(id, read);
+    if (seq <= this._windowTaken) return;
+    this._windowTaken = seq;
+    const page = this.withSending(id, arrived);
+    // A stored text that took the place of its bubble at the tail is not a new message there.
+    const tail = this.messages[this.messages.length - 1];
+    const grew = page.length > 0 && viewKey(page[page.length - 1].id) !== (tail ? viewKey(tail.id) : undefined);
+    const kept = keepUnchanged(this.messages, page);
+    if (kept !== this.messages) this.messages = kept;
     if (grew) this.tailTick++;
   }
 
@@ -327,14 +469,51 @@ class ChatStore {
     return [...page, ...extra].sort(byTime);
   }
 
+  /**
+   * `page` with the texts of mine still on their way in `chatId`: the
+   * runtime does not know them yet. A stored text this read brought that no
+   * event told of takes the place of its own bubble here.
+   */
+  private withSending(chatId: string, page: MessengerMessage[]): MessengerMessage[] {
+    const list = this._sending.get(chatId);
+    if (!list?.length) return page;
+    const ids = new Set(page.map((m) => m.id));
+    const owned = new Set([...this._settled, ...list.flatMap((e) => (e.real ? [e.real.id] : []))]);
+    let out = page;
+    for (const e of list) {
+      if (!e.real) {
+        const stored = page.find((m) => !owned.has(m.id) && this.isSendOf(e, m));
+        if (stored) {
+          e.real = stored;
+          owned.add(stored.id);
+          keepViewKey(stored.id, e.key);
+        } else if (!ids.has(e.key)) {
+          out = insertByTime(out, e.local);
+        }
+      } else if (!ids.has(e.real.id)) {
+        // Read before it was stored: the message the runtime gave stays.
+        out = insertByTime(out, e.real);
+      }
+    }
+    return out;
+  }
+
+  /** Whether `m`, given by the runtime, may be the stored message of the send `e`: mine, a text, the same words and answer, not older than it. */
+  private isSendOf(e: Sending, m: MessengerMessage): boolean {
+    return m.direction === 'out' && m.content_type === 'text' && m.chat_id === e.local.chat_id
+      && m.created_at >= e.local.created_at - SENT_SLACK_SECS && sigOf(m) === e.sig;
+  }
+
   private upsert(m: MessengerMessage) {
     if (this._reading > 0) this._arrived.set(m.id, m);
     const i = this.messages.findIndex((x) => x.id === m.id);
     if (i >= 0) {
+      // The same message again (a relay sends what the window has): its bubble stays as it is.
+      if (same(this.messages[i], m)) return;
       this.messages = this.messages.map((x) => (x.id === m.id ? m : x));
       return;
     }
-    const next = [...this.messages, m].sort(byTime);
+    const next = insertByTime(this.messages, m);
     const atTail = next[next.length - 1].id === m.id;
     this.messages = next;
     if (atTail) this.tailTick++;
@@ -347,25 +526,172 @@ class ChatStore {
     return to;
   }
 
-  /** `fmt`: `md` when the text is written in Markdown. */
+  /**
+   * `fmt`: `md` when the text is written in Markdown. The text is shown at
+   * once (`sending`) and takes the stored message's place when the command
+   * answers; a refused one is taken away and the refusal thrown.
+   */
   async send(text: string, replyTo?: string, fmt: TextFormat | null = null) {
     const chat = this.active;
     const to = this.target(chat);
     if (!chat) throw new Error("no chat");
-    const m = await messengerApi.dm.sendText(to, text, replyTo, fmt);
-    if (this.activeId === chat.id) this.upsert(m);
+    const m = await this.sending(chat.id, text, replyTo ?? null, fmt, () => messengerApi.dm.sendText(to, text, replyTo, fmt));
     this.scheduleChatsRefresh();
     if (chat.kind === 'dm' && !chat.is_contact) refreshContacts();
     return m;
   }
 
-  /** A message into a chat that need not be the open one. */
+  /** A message into a chat that need not be the open one; shown at once as `send` shows it. */
   async sendTo(chat: MessengerChat, text: string) {
-    const m = await messengerApi.dm.sendText(this.target(chat), text);
-    if (this.activeId === chat.id) this.upsert(m);
+    const to = this.target(chat);
+    const m = await this.sending(chat.id, text, null, null, () => messengerApi.dm.sendText(to, text));
     this.scheduleChatsRefresh();
     if (chat.kind === 'dm' && !chat.is_contact) refreshContacts();
     return m;
+  }
+
+  /** A text of mine shown in `chatId` while `run` sends it; the bubble is the stored message's once it answers. */
+  private async sending(chatId: string, text: string, replyTo: string | null, fmt: TextFormat | null, run: () => Promise<MessengerMessage>) {
+    const e = this.showSending(chatId, text, replyTo, fmt);
+    let m: MessengerMessage;
+    try {
+      m = await run();
+    } catch (err) {
+      this.settle(e, null);
+      throw err;
+    }
+    // Emptied meanwhile (a lock, another account): the open chat takes it as it did before.
+    if (!this.settle(e, m) && this.activeId === chatId) this.upsert(m);
+    return m;
+  }
+
+  /** The bubble of a text on its way, as the runtime will store it: queued, my words, my quote. */
+  private showSending(chatId: string, text: string, replyTo: string | null, fmt: TextFormat | null): Sending {
+    const shown = this.activeId === chatId;
+    const list = this._sending.get(chatId) ?? [];
+    const now = Math.floor(Date.now() / 1000);
+    const key = `${SENDING_PREFIX}${++this._sendSeq}`;
+    // My key, as my last message here carries it: the store knows nothing of identity (a run of mine joins it all the same).
+    const mine = (shown ? this.messages : []).findLast((m) => m.direction === 'out' && m.content_type !== 'system' && !isSending(m)) ?? list[list.length - 1]?.local;
+    const local: MessengerMessage = {
+      id: key,
+      chat_id: chatId,
+      direction: 'out',
+      status: 'queued',
+      content_type: 'text',
+      text,
+      sender_pubkey: mine?.sender_pubkey ?? '',
+      reply_to: replyTo ? quoteOf(replyTo, shown ? this.messages.find((m) => m.id === replyTo) : undefined) : null,
+      created_at: now,
+      queued_at: now,
+      edited_at: null,
+      deleted: false,
+      failure_reason: null,
+      media: null,
+      delivered_at: null,
+      read_at: null,
+      seen_by: [],
+      reactions: [],
+      ...(fmt ? { fmt } : {}),
+    };
+    const e: Sending = { key, local, sig: sendingSig(text, replyTo), real: null };
+    list.push(e);
+    this._sending.set(chatId, list);
+    if (shown) {
+      // Never into `_arrived`: a read under way must not bring it back once it is gone.
+      const next = insertByTime(this.messages, local);
+      const atTail = next[next.length - 1].id === key;
+      this.messages = next;
+      if (atTail) this.tailTick++;
+    }
+    return e;
+  }
+
+  /**
+   * The command of the send `e` answered: `m` the stored message, `null` a
+   * refusal. Whether `e` was still waiting (a reset drops them all).
+   *
+   * The sends of one chat with the same words and answer look alike, so
+   * which bubble a stored one fills does not show: an event fills the
+   * oldest waiting one, and here what is left is set right, so that every
+   * stored message is shown once and every send still waiting has a bubble.
+   */
+  private settle(e: Sending, m: MessengerMessage | null): boolean {
+    const chatId = e.local.chat_id;
+    const list = this._sending.get(chatId);
+    const at = list ? list.indexOf(e) : -1;
+    if (!list || at < 0) return false;
+    list.splice(at, 1);
+    if (list.length === 0) this._sending.delete(chatId);
+    if (m) this.keepSettled(m.id);
+    const shown = this.activeId === chatId;
+    if (m && e.real?.id === m.id) {
+      if (shown) this.upsert(m);
+      return true;
+    }
+    // This one's message filled the bubble of another send of the same words: that one waits in this one's place now.
+    const other = m ? list.find((x) => x.real?.id === m.id) : undefined;
+    if (other) {
+      other.real = e.real;
+      other.key = e.key;
+      other.local = e.local;
+      if (shown) this.upsert(m!);
+      return true;
+    }
+    // Another send's message fills this one's bubble: that send's own bubble goes, its message is here.
+    if (e.real) {
+      const owner = list.find((x) => !x.real && x.sig === e.sig);
+      if (owner) {
+        owner.real = e.real;
+        if (shown) this.drop(owner.key);
+      }
+    }
+    if (!shown) return true;
+    if (!m) {
+      if (!e.real) this.drop(e.key);
+    } else if (e.real) {
+      this.upsert(m);
+    } else {
+      this.swapIn(e.key, m);
+    }
+    return true;
+  }
+
+  /** `id` is the stored message of a send that settled: no other send takes it. */
+  private keepSettled(id: string) {
+    this._settled.delete(id);
+    this._settled.add(id);
+    if (this._settled.size > SETTLED_KEPT) this._settled.delete(this._settled.values().next().value!);
+  }
+
+  /** An event brought a stored text of mine: it fills the bubble of the oldest send of the same words still waiting. */
+  private claim(m: MessengerMessage): boolean {
+    const list = this._sending.get(m.chat_id);
+    if (!list || this._settled.has(m.id) || list.some((x) => x.real?.id === m.id)) return false;
+    const shown = this.activeId === m.chat_id;
+    if (shown && this.messages.some((x) => x.id === m.id)) return false;
+    const e = list.find((x) => !x.real && this.isSendOf(x, m));
+    if (!e) return false;
+    e.real = m;
+    if (shown) this.swapIn(e.key, m);
+    return true;
+  }
+
+  /** `m` in the place of the bubble `key`, drawn under that key: no second scroll, no second rise. */
+  private swapIn(key: string, m: MessengerMessage) {
+    if (this._reading > 0) this._arrived.set(m.id, m);
+    const i = this.messages.findIndex((x) => x.id === key);
+    if (i < 0 || this.messages.some((x) => x.id === m.id)) {
+      if (i >= 0) this.drop(key);
+      this.upsert(m);
+      return;
+    }
+    keepViewKey(m.id, key);
+    this.messages = this.messages.map((x, j) => (j === i ? m : x));
+  }
+
+  private drop(id: string) {
+    if (this.messages.some((x) => x.id === id)) this.messages = this.messages.filter((x) => x.id !== id);
   }
 
   /**
@@ -402,13 +728,13 @@ class ChatStore {
 
   /**
    * Attach a local file; the placeholder appears at once. Files of one `batch` are shown together.
-   * `original`: a picture goes as it is, not compressed.
+   * `quality`: the level a photo goes at (`sd` by default, `hd`, `full` as it is).
    */
-  async sendFile(path: string, caption?: string, batch?: MessengerBatch, original = false, poster: MessengerPoster | null = null, captionFmt: TextFormat | null = null) {
+  async sendFile(path: string, caption?: string, batch?: MessengerBatch, quality: PhotoQuality = 'sd', poster: MessengerPoster | null = null, captionFmt: TextFormat | null = null) {
     const chat = this.active;
     const to = this.target(chat);
     if (!chat) throw new Error("no chat");
-    const m = await messengerApi.media.sendFile(to, path, caption, batch, original, poster, captionFmt);
+    const m = await messengerApi.media.sendFile(to, path, caption, batch, quality, poster, captionFmt);
     if (this.activeId === chat.id) this.upsert(m);
     this.scheduleChatsRefresh();
     return m;
@@ -425,6 +751,8 @@ class ChatStore {
   }
 
   async edit(messageId: string, text: string, fmt: TextFormat | null = null) {
+    // A text on its way has no id the runtime knows (the menu offers nothing of the kind for it).
+    if (isSending(messageId)) return;
     const m = await messengerApi.dm.edit(messageId, text, fmt);
     this.upsert(m);
     this.scheduleChatsRefresh();
@@ -435,7 +763,8 @@ class ChatStore {
    * A refusal (`reaction_limit`, `reaction_invalid`, a relationship code)
    * is thrown for the window to explain, as a refused send is.
    */
-  async react(messageId: string, emoji: string) {
+  async react(messageId: string, emoji: string): Promise<MessengerMessage | null> {
+    if (isSending(messageId)) return null;
     const m = await messengerApi.dm.react(messageId, emoji);
     if (m.chat_id === this.activeId) this.upsert(m);
     // A reaction put counts in the runtime and is the newest: first at once, then the order is read.
@@ -444,6 +773,7 @@ class ChatStore {
   }
 
   async remove(messageId: string, forEveryone: boolean) {
+    if (isSending(messageId)) return;
     await messengerApi.dm.delete(messageId, forEveryone);
     await this.reloadWindow();
     this.scheduleChatsRefresh();
@@ -452,7 +782,7 @@ class ChatStore {
   /** Several messages deleted for me at once (the mode of choosing): the window is read again once. */
   async removeMany(ids: string[]) {
     try {
-      for (const id of ids) await messengerApi.dm.delete(id, false);
+      for (const id of ids) if (!isSending(id)) await messengerApi.dm.delete(id, false);
     } finally {
       await this.reloadWindow();
       this.scheduleChatsRefresh();
@@ -460,6 +790,7 @@ class ChatStore {
   }
 
   async retry(messageId: string) {
+    if (isSending(messageId)) return;
     await messengerApi.dm.retry(messageId);
     await this.reloadWindow();
   }
@@ -506,11 +837,14 @@ class ChatStore {
         const m = p.message as MessengerMessage | undefined;
         // Before the notice of the same message: a card is worded by its type there.
         if (m) this.noteTail(m);
+        // A text of mine on its way, now stored: it fills its bubble, never one beside it.
+        if (m && this.claim(m)) {
+          this.scheduleChatsRefresh();
+          break;
+        }
         if (m && m.chat_id === this.activeId) {
           this.upsert(m);
-          if (m.direction === 'in' && inSight()) {
-            messengerApi.chats.markRead(m.chat_id).catch(() => {});
-          }
+          if (m.direction === 'in' && inSight()) this.markSeen(m.chat_id);
         }
         this.scheduleChatsRefresh();
         break;
@@ -551,6 +885,17 @@ class ChatStore {
   }
 
   reset() {
+    this._chatsRefresh.cancel();
+    this._windowReload.cancel();
+    for (const mark of this._marks.values()) mark.cancel();
+    this._marks.clear();
+    // What a read asked before the reset answers is of the account that was: it is not taken.
+    this._chatsTaken = this._chatsSeq;
+    this._windowTaken = this._windowSeq;
+    // The texts on their way were of the account that was: their answers are not shown.
+    this._sending.clear();
+    this._settled.clear();
+    forgetViewKeys();
     this.chats = [];
     this.loaded = false;
     this.tailCards = {};

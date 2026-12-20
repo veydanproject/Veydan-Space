@@ -19,7 +19,10 @@ rustls.workspace = true
 # The key exchange of every handshake: the hybrid post-quantum one first.
 client-tls.workspace = true
 webpki-roots.workspace = true
-tokio = { workspace = true, features = ["sync", "macros", "net"] }
+tokio = { workspace = true, features = ["sync", "macros", "net", "time"] }
+# A body watched piece by piece as it goes (`idle`).
+bytes.workspace = true
+futures-util.workspace = true
 # NIP-98: how a request to a server of the user proves who is asking.
 nostr.workspace = true
 serde_json.workspace = true

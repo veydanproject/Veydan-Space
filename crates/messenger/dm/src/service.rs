@@ -4370,6 +4370,7 @@ mod tests {
             .with("local_path", "/home/bob/.ssh/id_ed25519")
             .with("transfer_id", "t1")
             .with("original", true)
+            .with("quality", "full")
             // Would keep Bob's app from fetching the file by itself.
             .with("gone", true);
         let p = alice.dm.media_finish(&alice.keys, &ph.id, envelope, media_fields("cat.png")).await.unwrap();

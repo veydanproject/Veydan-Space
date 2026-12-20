@@ -562,16 +562,14 @@ async fn offer_manifest_in_use<R: tauri::Runtime>(app: &tauri::AppHandle<R>, rel
 /// and uploads that fail are signs that the direct way is restricted, and
 /// the runtime then finds out whether a bridge would help. What is to be
 /// done about it is the runtime's to decide; this only wakes it up. A beat
-/// every two seconds lets the runtime notice that the device slept.
+/// every two seconds lets the runtime notice that the device slept: by how
+/// long the sleep between two beats took by the wall clock
+/// (`net_beating`), not by the time between them, which holds the beat's
+/// own as well.
 fn spawn_net_watcher(rt: Arc<MessengerRuntime>) -> [Task; 3] {
     const BEAT: Duration = Duration::from_secs(2);
     let beating = rt.clone();
-    let beat = tauri::async_runtime::spawn(async move {
-        loop {
-            beating.net_beat(BEAT).await;
-            tokio::time::sleep(BEAT).await;
-        }
-    });
+    let beat = tauri::async_runtime::spawn(async move { beating.net_beating(BEAT).await });
     let watched = rt.clone();
     let watch = tauri::async_runtime::spawn(async move {
         let mut ticks: u32 = 0;
@@ -2025,7 +2023,8 @@ pub async fn messenger_media_server_check(id: String, messenger: tauri::State<'_
 }
 
 /// Attach a local file; returns the placeholder message immediately. A
-/// photo is made smaller first unless `original` (left out: made smaller).
+/// photo is made smaller first to `quality`: `sd` (left out or unknown),
+/// `hd`, or `full`, the file as it is (`messenger_runtime::PhotoQuality`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn messenger_dm_send_file(
@@ -2038,7 +2037,7 @@ pub async fn messenger_dm_send_file(
     batch: Option<String>,
     // The place of the file among those of `batch`, from 0.
     pos: Option<u32>,
-    original: Option<bool>,
+    quality: Option<String>,
     // A frame the UI took from a video, shown before the file is fetched.
     poster: Option<messenger_runtime::Poster>,
     app: tauri::AppHandle,
@@ -2060,7 +2059,7 @@ pub async fn messenger_dm_send_file(
             caption.as_deref(),
             TextFormat::from_name(caption_fmt.as_deref()),
             batch.as_deref().map(|b| (b, pos)),
-            original.unwrap_or(false),
+            messenger_runtime::PhotoQuality::of_name(quality.as_deref()),
             poster,
         )
             .await
@@ -2362,18 +2361,40 @@ async fn copy_picked(source: veydan_shell::FileSource, data_dir: &Path, limit: u
     Ok(dest)
 }
 
-/// Path of the attachment once it is on this device; `null` when an
-/// automatic download decided not to start.
+/// What `messenger_media_download` answers: `path` when the file is on
+/// this device, `started` when a transfer of it runs or waits for its turn
+/// (its row tells the rest); neither when an automatic download decided
+/// not to start.
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+pub struct MediaDownloadView {
+    pub path: Option<String>,
+    pub started: bool,
+}
+
+impl From<messenger_runtime::media::DownloadStart> for MediaDownloadView {
+    fn from(s: messenger_runtime::media::DownloadStart) -> Self {
+        use messenger_runtime::media::DownloadStart as S;
+        match s {
+            S::Here(p) => Self { path: Some(p.to_string_lossy().into_owned()), started: false },
+            S::NotStarted => Self { path: None, started: false },
+            S::Started => Self { path: None, started: true },
+        }
+    }
+}
+
+/// Fetch the attachment of a message. Answers at once: the transfer runs
+/// on in the runtime and is followed by its `transfer.progress` events; no
+/// command of the page is held for the length of a download.
 #[tauri::command]
 pub async fn messenger_media_download(
     message_id: String,
     manual: bool,
     messenger: tauri::State<'_, MessengerState>,
-) -> CmdResult<Option<String>> {
+) -> CmdResult<MediaDownloadView> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
-        let p = messenger.runtime_unlocked().await?.media_download(&message_id, manual).await.map_err(map_err)?;
-        Ok(p.map(|p| p.to_string_lossy().into_owned()))
+        let s = messenger.runtime_unlocked().await?.media_download_start(&message_id, manual).await.map_err(map_err)?;
+        Ok(MediaDownloadView::from(s))
     })
     .await
 }

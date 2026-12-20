@@ -342,3 +342,55 @@ async fn an_old_wrap_held_alone_does_not_hide_the_gap_above_it() {
     assert_eq!(texts(&rt, &alice_chat).await, vec!["a3", "a2", "a1"], "the gap came: {asks:?}");
     rt.shutdown().await;
 }
+
+/// A wrap the ingress keeps, as it keeps one: its id in `msg_events_raw`.
+async fn kept(store: &Store, id: &str) {
+    let raw = messenger_core::RawEvent {
+        id: messenger_core::EventId::parse(id).unwrap(),
+        kind: 1059,
+        pubkey: messenger_core::PubKey::parse(&"ab".repeat(32)).unwrap(),
+        created_at: Timestamp(1),
+        json: serde_json::json!({}),
+        source: messenger_core::EventSource::Archive,
+    };
+    events_raw::insert_if_new(store, &raw).await.unwrap();
+}
+
+/// The wait of a page for the ingress looks with one statement per 500
+/// wraps, not one per wrap: a page of 1 234 already kept is one look of
+/// three statements; an id that is no id is not waited for.
+#[tokio::test]
+async fn settle_asks_the_store_once_per_chunk_not_once_per_wrap() {
+    let store = Store::open_in_memory().await.unwrap();
+    let mut ids: Vec<String> = (0..1_234u64).map(|n| format!("{n:064x}")).collect();
+    for id in &ids {
+        kept(&store, id).await;
+    }
+    ids.push("not an id".into());
+    ids.push(ids[0].clone());
+    let settled = settle(&store, &ids).await;
+    assert_eq!((settled.looks, settled.statements, settled.left), (1, 3, 0), "{settled:?}");
+    let settled = settle(&store, &[]).await;
+    assert_eq!((settled.looks, settled.statements), (0, 0));
+}
+
+/// The ingress keeps the page while the wait looks: the wait ends with
+/// every wrap kept (not by giving up), its looks a pause apart, each of a
+/// statement or three, never one per wrap.
+#[tokio::test]
+async fn settle_ends_when_the_ingress_has_kept_the_page() {
+    let store = Store::open_in_memory().await.unwrap();
+    let ids: Vec<String> = (0..1_200u64).map(|n| format!("{:064x}", n + 1)).collect();
+    let writer = tokio::spawn({
+        let (store, ids) = (store.clone(), ids.clone());
+        async move {
+            for id in &ids {
+                kept(&store, id).await;
+            }
+        }
+    });
+    let settled = settle(&store, &ids).await;
+    writer.await.unwrap();
+    assert_eq!(settled.left, 0, "every wrap kept, not given up: {settled:?}");
+    assert!(settled.looks >= 1 && settled.statements <= settled.looks * 3, "{settled:?}");
+}

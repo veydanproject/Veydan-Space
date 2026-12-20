@@ -13,19 +13,48 @@ use messenger_core::{PubKey, Timestamp};
 
 /// Gift wraps carry a `created_at` tweaked randomly up to two days into the
 /// past (NIP-59, `nostr` uses the full 0..2d range), so a live subscription
-/// must start two days before "now" or it misses wraps created moments ago.
-/// Replays are harmless: `msg_events_raw` dedups them.
+/// must start two days before "now" or it misses wraps created moments ago,
+/// and a catch-up must reach as far back behind its cursor.
 pub const DM_LIVE_MARGIN_SECS: i64 = 2 * 24 * 3600 + 600;
+
+/// How late a sender may deliver an event and still have it found. The
+/// outbox of a sender publishes the same signed event again until a relay
+/// takes it, so an event delivered late keeps the `created_at` of its
+/// first try: a written message is tried for an hour
+/// ([`crate::outbox::MESSAGE_TTL_SECS`]), the person may send it
+/// again by hand the next day, a receipt or a reaction is tried until it
+/// leaves. A relay matches a live event against the `since` of a
+/// subscription, and a catch-up asks from a `since`, so both reach this far
+/// behind the margin they reason with ([`dm_inbox`], [`group_live`], the
+/// catch-ups of the runtime). An event delivered later than this, while
+/// this device was between two sockets, is found by no catch-up.
+pub const LATE_SECS: i64 = 24 * 3600;
 
 pub const SUB_DM_LIVE: &str = "dm-live";
 
-/// Live inbox: every gift wrap addressed to me since `since`, and the
+/// Live inbox: every gift wrap addressed to me as it comes whose
+/// `created_at` is no older than `since` less [`LATE_SECS`], and the
 /// ephemeral wraps of a «typing» (kind 21059), which only come live.
+/// `limit: 0`: the relay sends none of the wraps it holds, only its EOSE
+/// and then what comes. nostr-sdk sends this REQ again on every new
+/// connection, and without the limit each relay sent every wrap of the
+/// two days again each time (up to its limit of an answer), which the
+/// ingress then dropped as seen: on a link that keeps dropping, the same
+/// hundreds of wraps over and over. What a relay holds is the catch-up's
+/// (`Outbound::Sync` with [`dm_history`]), at the start of a session and
+/// after every new connection, always after this REQ went out on it. The
+/// `since` stays, and decides only which live wraps match: a wrap's
+/// `created_at` lies up to two days before its signing (the callers give
+/// `since` with `DM_LIVE_MARGIN_SECS` for it), and its sender may deliver
+/// it up to `LATE_SECS` after that; so the filter reaches that much
+/// further back. A `since` gone stale on a long socket only lets older
+/// wraps match, never fewer.
 pub fn dm_inbox(me: &PubKey, since: Timestamp) -> Filter {
     Filter(serde_json::json!({
         "kinds": [1059, 21059],
         "#p": [me.as_hex()],
-        "since": since.secs(),
+        "since": (since.secs() - LATE_SECS).max(0),
+        "limit": 0,
     }))
 }
 
@@ -163,12 +192,34 @@ pub const GROUP_LIVE_MARGIN_SECS: i64 = 600;
 /// twins (a «typing», kind 20009), which only come live, and the words of
 /// their journals (kind 1009, `KIND_GROUP_JOURNAL`), which a relay keeps
 /// for ever.
+/// What a catch-up of the groups asks (`Outbound::Sync`): everything since
+/// `since`, or all of it.
 pub fn group_events(group_ids: &[String], since: Option<Timestamp>) -> Filter {
     let mut f = serde_json::json!({ "kinds": [9, 20009, 1009], "#h": group_ids });
     if let Some(s) = since {
         f["since"] = serde_json::json!(s.secs());
     }
     Filter(f)
+}
+
+/// The live subscription of the groups: the kinds of [`group_events`] as
+/// they come, and nothing the relay holds (`limit: 0`: its EOSE at once,
+/// then what comes). nostr-sdk sends this REQ again on every new
+/// connection; without the limit each relay sent its stored events since
+/// `since` again each time. What a relay holds is the history's
+/// (`GroupsDriver::history_run` in the runtime, with [`group_events`]),
+/// after every REQ of this subscription went out. `since` decides only
+/// which live events match: the caller gives it with
+/// `GROUP_LIVE_MARGIN_SECS` for the clocks, and the filter reaches
+/// [`LATE_SECS`] further back for an event its sender delivers late. A
+/// `since` gone stale on a long socket only lets older events match.
+pub fn group_live(group_ids: &[String], since: Timestamp) -> Filter {
+    Filter(serde_json::json!({
+        "kinds": [9, 20009, 1009],
+        "#h": group_ids,
+        "since": (since.secs() - LATE_SECS).max(0),
+        "limit": 0,
+    }))
 }
 
 /// One window of a group's past: its events up to `until`, the newest
@@ -236,10 +287,12 @@ mod tests {
     #[test]
     fn dm_filters_target_gift_wraps_for_me() {
         let me = PubKey::parse(&"ab".repeat(32)).unwrap();
-        let f = dm_inbox(&me, Timestamp(100));
+        let f = dm_inbox(&me, Timestamp(1_000_000));
         assert_eq!(f.0["kinds"], serde_json::json!([1059, 21059]), "gift wraps, and the ephemeral wraps of a typing");
         assert_eq!(f.0["#p"][0], me.as_hex());
-        assert_eq!(f.0["since"], 100);
+        assert_eq!(f.0["since"], 1_000_000 - LATE_SECS, "a wrap its sender delivers a day late still matches");
+        assert_eq!(dm_inbox(&me, Timestamp(100)).0["since"], 0);
+        assert_eq!(f.0["limit"], 0, "the live inbox asks for nothing stored: that is the catch-up's");
         let w = dm_inbox_window(&me, Timestamp(1), Timestamp(2), 50);
         assert_eq!(w.0["until"], 2);
         assert_eq!(w.0["limit"], 50);
@@ -265,10 +318,22 @@ mod tests {
     #[test]
     fn a_window_of_group_history_is_bounded_above() {
         let ids = vec!["a".repeat(64)];
-        let live = group_events(&ids, Some(Timestamp(100)));
-        assert_eq!(live.0, serde_json::json!({ "kinds": [9, 20009, 1009], "#h": ids, "since": 100 }));
+        let since = group_events(&ids, Some(Timestamp(100)));
+        assert_eq!(since.0, serde_json::json!({ "kinds": [9, 20009, 1009], "#h": ids, "since": 100 }));
         let past = group_events_until(&ids, Timestamp(500), 200);
         assert_eq!(past.0, serde_json::json!({ "kinds": [9], "#h": ids, "until": 500, "limit": 200 }));
+    }
+
+    /// The live subscription of the groups asks for nothing stored, and
+    /// matches an event its sender delivered up to a day late; the
+    /// catch-up's filter has no limit.
+    #[test]
+    fn the_live_subscription_of_the_groups_asks_nothing_stored() {
+        let ids = vec!["a".repeat(64)];
+        let live = group_live(&ids, Timestamp(1_000_000));
+        assert_eq!(live.0, serde_json::json!({ "kinds": [9, 20009, 1009], "#h": ids, "since": 1_000_000 - LATE_SECS, "limit": 0 }));
+        assert_eq!(group_live(&ids, Timestamp(100)).0["since"], 0);
+        assert!(group_events(&ids, Some(Timestamp(100))).0.get("limit").is_none(), "a catch-up asks what is stored");
     }
 }
 

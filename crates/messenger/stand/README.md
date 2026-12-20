@@ -63,7 +63,7 @@ each device's proxy at the end.
   connection of the device gets its own connection to the relay.
 - `Device` (src/device.rs): a runtime in a folder of its own whose one relay
   is its proxy, on a tokio runtime of its own, with the beat of the host
-  (`net_beat` every 2 s, as the app does).
+  (`net_beating` every 2 s, as the app does).
 
 ### Device
 
@@ -106,9 +106,10 @@ act on the open connections and the later ones.
 | `clear_rules()` | forget every drop rule |
 | `inject_to_client(text)` | a frame to the device as if from the relay (`["CLOSED","<sub>","error: …"]`); returns the connections reached |
 | `inject_to_relay(text)` | a frame to the relay as if from the device (`["CLOSE","<sub>"]`: the relay really stops it) |
-| `close_all(code)` | close every connection with that code towards the device (1013 …) |
+| `close_all(code)` | close every connection with that code towards the device (1013 …): the relay's word |
+| `cut_all()` | drop the TCP connections of every connection, both sides, with no close frame: a link that dropped (the device reads an error or the end of its stream) |
 | `subscriptions()` | the REQs seen: `conn`, `id`, `filters` (JSON array), `at_ms`, `closed`; `asks_kind(k)` |
-| `counters()` | connections, frames each way, REQs, EVENTs relay→device, dropped, muted, injected |
+| `counters()` | connections, frames each way, REQs, EVENTs relay→device and their bytes, dropped, muted, injected |
 | `open_connections()` | connections open now |
 
 `proxy::event_of(text)` reads the event out of an `EVENT` frame, for
@@ -119,7 +120,8 @@ predicates of your own. `Direction::ToRelay` is device→relay,
 
 A probe is one file in `src/probes/`, a `mod` line and an entry of `all()`
 in `src/probes/mod.rs`. Each runs on a fresh stand, with a time limit of
-five minutes; a panic is its failure, not the end of the run.
+five minutes (a probe that needs longer says so in `time_limit`); a panic
+is its failure, not the end of the run.
 
 ```rust
 use crate::probe::{ensure, Log, Outcome, Probe};

@@ -212,7 +212,7 @@ pub async fn send(messenger: &MessengerRuntime, chat_id: &str, text: Option<&str
                     if last { text } else { None },
                     TextFormat::Plain,
                     batch.as_deref().map(|b| (b, Some(i as u32))),
-                    false,
+                    messenger_runtime::PhotoQuality::Sd,
                     None,
                 )
                 .await

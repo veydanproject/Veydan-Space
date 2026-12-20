@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ImportedFile } from './api';
 import { isPhoneFile, kindUnknown, Picked, pickedIcon } from './picked.svelte';
+import editorSource from './PostEditor.svelte?raw';
 
 /** A preview that answers when told to. */
 function deferred() {
@@ -139,13 +140,17 @@ describe('a phone\'s file added to the tray', () => {
     const picked = new Picked(async () => null, undefined, importOf);
     picked.add([heic], { asFile: true });
     expect(importOf).toHaveBeenCalledWith(heic, true);
+    // The mark is the file's: the level of the sending stays, and a lone photo of «Файл» shows no choice of it.
+    expect(picked.quality).toBe('sd');
+    expect(picked.pictures).toBe(false);
     const go = vi.fn(async () => {});
     const sent = picked.send(go);
     await settle();
     expect(go).not.toHaveBeenCalled();
     done({ path: '/outgoing/3-IMG_1.heic', name: 'IMG_1.heic' });
     await sent;
-    expect(go.mock.calls).toEqual([['/outgoing/3-IMG_1.heic', { caption: undefined, fmt: undefined, batch: undefined, asFile: true }]]);
+    // As it is in every way: a photo given by «Файл» is not made smaller either.
+    expect(go.mock.calls).toEqual([['/outgoing/3-IMG_1.heic', { caption: undefined, fmt: undefined, batch: undefined, quality: 'full', asFile: true }]]);
   });
 
   it('taken out while it is copied stays out; one that could not be copied waits as picked', async () => {
@@ -204,5 +209,66 @@ describe('the files a phone hands over', () => {
     expect(isPhoneFile('/home/u/attach-picked/a.jpg')).toBe(false);
     // An item of the grid names no kind: it goes the way a video may.
     expect(kindUnknown('ph://ED7AC36B/L0/001', '001')).toBe(true);
+  });
+});
+
+describe('«Файл» among the files of a sending', () => {
+  type Opts = { quality?: string; asFile?: boolean };
+  const sent = (go: ReturnType<typeof vi.fn>) => go.mock.calls.map((c) => {
+    const [path, o] = c as unknown as [string, Opts];
+    return [path, o.quality ?? 'sd', !!o.asFile];
+  });
+
+  it('goes as it is, and the photos of the gallery picked after it at SD go at SD', async () => {
+    const picked = new Picked(async () => null);
+    picked.add(['/doc.pdf'], { asFile: true });
+    picked.add(['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg', '/e.jpg'], { quality: 'sd' });
+    expect(picked.quality).toBe('sd');
+    expect(picked.pictures).toBe(true);
+    const go = vi.fn(async () => {});
+    await picked.send(go, 'six');
+    expect(sent(go)).toEqual([
+      ['/doc.pdf', 'full', true],
+      ...['/a.jpg', '/b.jpg', '/c.jpg', '/d.jpg', '/e.jpg'].map((p) => [p, 'sd', false]),
+    ]);
+  });
+
+  it('picked after photos at HD leaves them at HD; its own photo goes as it is', async () => {
+    const picked = new Picked(async () => null);
+    picked.add(['/a.jpg', '/b.jpg'], { quality: 'hd' });
+    picked.add(['/c.jpg'], { asFile: true });
+    expect(picked.quality).toBe('hd');
+    const go = vi.fn(async () => {});
+    await picked.send(go);
+    expect(sent(go)).toEqual([['/a.jpg', 'hd', false], ['/b.jpg', 'hd', false], ['/c.jpg', 'full', true]]);
+  });
+
+  it('a sending that failed gives the files back with their marks', async () => {
+    const picked = new Picked(async () => null);
+    picked.add(['/a.jpg'], { quality: 'hd' });
+    picked.add(['/b.jpg'], { asFile: true });
+    let i = 0;
+    await expect(picked.send(async () => { if (++i === 1) throw new Error('no host'); })).rejects.toThrow('no host');
+    expect(picked.files.map((f) => [f.path, !!f.asFile])).toEqual([['/a.jpg', false], ['/b.jpg', true]]);
+    expect(picked.quality).toBe('hd');
+    const go = vi.fn(async () => {});
+    await picked.send(go);
+    expect(sent(go)).toEqual([['/a.jpg', 'hd', false], ['/b.jpg', 'full', true]]);
+  });
+
+  it('pasted, dropped or shared files carry no mark', () => {
+    const picked = new Picked(async () => null);
+    picked.add(['/a.jpg']);
+    expect(picked.files[0].asFile).toBeUndefined();
+    expect(picked.pictures).toBe(true);
+  });
+});
+
+describe('the extended editor of a post', () => {
+  it('shows the level of the tray at the end of its files, while a photo waits, as the tray does', () => {
+    const files = editorSource.slice(editorSource.indexOf('<div class="tray-row">'), editorSource.indexOf('<PickedNotes {picked} />'));
+    expect(files).toMatch(/\{#each files as f \(f\.key\)\}/);
+    // After the strip of files (and its button to add), in the row with it.
+    expect(files).toMatch(/<\/div>\s*\{#if picked\.pictures\}<PhotoQualityPicker value=\{picked\.quality\} onpick=\{\(q\) => picked && \(picked\.quality = q\)\} keepFocus \/>\{\/if\}\s*<\/div>\s*$/);
   });
 });

@@ -4,9 +4,11 @@
 
 <!-- Pick one or more local files. Shared by every composer. On a phone the button opens the sheet of what can be attached (attach/AttachSheet, the items from seams/attach). -->
 <script lang="ts" module>
-  /** How the files of the sheet go: `original` without compression, `asFile` as they are (the item «Файл»). */
+  import type { PhotoQuality } from './photoQuality';
+
+  /** How the files of the sheet go: `quality` the level their photos go at (chosen in the gallery), `asFile` as they are (the item «Файл»). */
   export interface AttachOptions {
-    original?: boolean;
+    quality?: PhotoQuality;
     asFile?: boolean;
   }
 </script>
@@ -61,7 +63,7 @@
   function result(r: AttachResult) {
     if (r.type !== 'files') return;
     const f = r as Extract<AttachResult, { type: 'files' }>;
-    onfiles(f.paths, { original: f.original, asFile: f.asFile });
+    onfiles(f.paths, { quality: f.quality, asFile: f.asFile });
   }
 </script>
 

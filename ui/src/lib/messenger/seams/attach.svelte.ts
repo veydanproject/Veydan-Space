@@ -13,6 +13,9 @@
 
 import type { Component, Snippet } from 'svelte';
 import type { TranslationKey } from '$lib/core/i18n';
+import type { PhotoQuality } from '../media/photoQuality';
+
+export type { PhotoQuality } from '../media/photoQuality';
 
 /** What an item hands to the composer: `files` today; `location`, `contact`, `poll`… when a composer takes them. */
 export type AttachResultType = 'files' | (string & {});
@@ -31,10 +34,11 @@ export interface AttachContext {
 
 export type AttachResult =
   /**
-   * Paths or `content://` addresses for `messengerApi.media.importPicked`; `original`: without
-   * compression; `asFile`: they go as files, as they are (the item «Файл»: a HEIC is not made a JPEG).
+   * Paths or `content://` addresses for `messengerApi.media.importPicked`; `quality`: the level its
+   * photos go at, as the panel chose it (`sd` unless the user chose another); `asFile`: they go as
+   * files, as they are (the item «Файл»: a HEIC is not made a JPEG).
    */
-  | { type: 'files'; paths: string[]; original: boolean; asFile?: boolean }
+  | { type: 'files'; paths: string[]; quality: PhotoQuality; asFile?: boolean }
   | { type: string; data: unknown };
 
 /** What the panel of a tab is given. */

@@ -388,9 +388,18 @@ describe('the sources of media', () => {
     expect(await noGrid.capture()).toBeNull();
   });
 
-  it('give «Файл» as files, as they are, and the gallery with its «без сжатия»', () => {
+  it('give «Файл» as files, as they are, and the gallery with the level of its photos', () => {
     expect(builtinSource).toContain("asFile: true");
-    expect(panelSource).toMatch(/done\(\{ type: 'files', paths: model\.paths\(\), original: false \}\)/);
+    // The panel hands on the level chosen in its bar, SD at every opening.
+    expect(panelSource).toMatch(/let quality = \$state<PhotoQuality>\(DEFAULT_PHOTO_QUALITY\)/);
+    expect(panelSource).toMatch(/done\(\{ type: 'files', paths: model\.paths\(\), quality \}\)/);
+    expect(panelSource).toMatch(/done\(\{ type: 'files', paths: \[\.\.\.model\.paths\(\), \.\.\.paths\], quality \}\)/);
+    expect(panelSource).not.toMatch(/original/);
+    // «SD · HD · Full» stands in the bar beside «Добавить (N)» while a picture is chosen.
+    expect(panelSource).toMatch(/const pictures = \$derived\(model\.chosen\.some\(\(c\) => c\.kind === 'image'\)\)/);
+    const bar = panelSource.slice(panelSource.indexOf('{#snippet addBar()}'), panelSource.indexOf('{/snippet}', panelSource.indexOf('{#snippet addBar()}')));
+    expect(bar).toMatch(/\{#if pictures\}<PhotoQualityPicker value=\{quality\} onpick=\{\(q\) => \(quality = q\)\} \/>\{\/if\}/);
+    expect(bar.indexOf('PhotoQualityPicker')).toBeLessThan(bar.indexOf('msg_attach_add'));
   });
 });
 

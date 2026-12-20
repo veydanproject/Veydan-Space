@@ -215,6 +215,9 @@ pub struct SyncManager {
     /// The person asked for the status of sync: the next list of devices
     /// reads the names and cards again on a storage that tells no times.
     devices_asked: AtomicBool,
+    /// How the last cycle ended, for the pause of the scheduler
+    /// (`cycle::due_by`).
+    pace: cycle::Pace,
     registry: Registry,
 }
 
@@ -233,6 +236,7 @@ impl SyncManager {
             stilled: tokio::sync::Notify::new(),
             pq: std::sync::RwLock::new(None),
             devices_asked: AtomicBool::new(false),
+            pace: cycle::Pace::default(),
             registry,
         }
     }

@@ -250,8 +250,8 @@ pub struct KeeperStatus {
 /// - `keepers`, `locks`, `logs`, `fetches` are tokio mutexes held only to
 ///   look something up. `statuses`, `troubles`, `walls`, `uploading`,
 ///   `rotate_asked`, `keeper_pks`, `lost_keepers`, `keeper_troubles`, `transfers`, `foreign_wraps`, `admits_joined`,
-///   `notes_caught`, `pages_asked`, `page_seen`, `failed_once`, `missing_asked`, `uncreated` are leaves: std mutexes, never held
-///   across an await.
+///   `notes_caught`, `pages_asked`, `page_seen`, `failed_once`, `missing_asked`, `uncreated`, `heard_wraps`, `note_windows`
+///   are leaves: std mutexes, never held across an await, never two at once.
 /// - `flushing` (the outbox worker) is taken by nobody who holds a
 ///   channel's lock or a keeper.
 /// - `Env::fetches` (what the member's side wants of the hosts) and
@@ -347,8 +347,26 @@ pub struct ChannelService {
     /// a catch-up) sends no second join.
     pub(crate) admits_joined: Arc<std::sync::Mutex<ForeignWraps>>,
     /// The notes to a key on a set of relays, when a round of this run
-    /// last paged them (`catch_up_round`).
+    /// last paged them (`catch_up_round`): marked only once that round owed
+    /// nothing more (`transport::close_note_round`).
     pub(crate) notes_caught: Arc<std::sync::Mutex<NotesCaught>>,
+    /// The gift wraps of this run a relay need never hand again, by the key
+    /// they are to and their date: those of `foreign_wraps`, and those a
+    /// keeper kept here took (`db::keeper::take_wrap`). What a round of the
+    /// notes names to the relays as held (`transport::notes_page`), so that
+    /// a relay connected anew sends only what it holds beyond them, not two
+    /// days of every wrap to the key again. Kept for the run, as `foreign_wraps`: never forgotten with
+    /// the connections.
+    pub(crate) heard_wraps: Arc<std::sync::Mutex<crate::transport::HeardWraps>>,
+    /// The windows of the round of the notes to each key that names what
+    /// it holds (`transport::NoteRound`): what a wrap a window brought
+    /// counts toward, and whether the relay may have cut it.
+    pub(crate) note_windows: Arc<std::sync::Mutex<HashMap<String, crate::transport::NoteRound>>>,
+    /// How many senders of the asks of the notes' windows are under way
+    /// (`ChannelService::notes_sending`): the span of a window found cut is
+    /// asked again only when none is, as only then is the whole answer that
+    /// cut it in the stream.
+    pub(crate) notes_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// One `flush_outbox` at a time: two senders would interleave the
     /// rows of a channel.
     pub(crate) flushing: Arc<Mutex<()>>,
@@ -469,6 +487,9 @@ impl ChannelService {
             foreign_wraps: Arc::default(),
             admits_joined: Arc::default(),
             notes_caught: Arc::default(),
+            heard_wraps: Arc::default(),
+            note_windows: Arc::default(),
+            notes_in_flight: Arc::default(),
             flushing: Arc::default(),
             turn_asked: Arc::default(),
             pages_asked: Arc::default(),
@@ -1170,27 +1191,54 @@ impl ChannelService {
     /// Sends requests taken by `take_asks`, one after the other (a `Sync`
     /// is awaited to its end); what they bring comes as events. One that
     /// does not go out is left: the next round of listening asks again.
-    /// How many went.
+    /// Then the spans of the windows of the notes found cut, once the
+    /// stream read what came before them (`note_cut_asks`), until none is:
+    /// a task off the loop. How many went.
     pub async fn send_asks(&self, asks: Vec<Outbound>) -> usize {
-        let n = asks.len();
-        for ask in asks {
-            if let Err(e) = self.env.net.send(ask).await {
-                tracing::debug!(error = %e, "a request the events wanted did not go out");
+        self.send_all(asks, true).await
+    }
+
+    async fn send_all(&self, mut asks: Vec<Outbound>, settle: bool) -> usize {
+        let mut n = 0;
+        loop {
+            n += asks.len();
+            {
+                let _sending = self.notes_sending();
+                for ask in asks {
+                    if let Err(e) = self.env.net.send(ask).await {
+                        tracing::debug!(error = %e, "a request the events wanted did not go out");
+                    }
+                }
+            }
+            asks = self.note_cut_asks(settle).await;
+            if asks.is_empty() {
+                return n;
             }
         }
-        n
     }
 
     /// `send_asks` of every request wanted, until none is (the testkit and
-    /// the tools, inline); how many went.
+    /// the tools, inline: what came before was read, nothing is waited
+    /// for); how many went.
+    ///
+    /// A span found cut that cannot be asked now, while another sender of
+    /// asks is under way (`notes_sending`), is left to that sender: every
+    /// holder of `notes_sending` asks for the spans found cut once it let go
+    /// (`send_all`, and the hosts that hold it over a catch-up), so the last
+    /// to let go takes it. Waiting here for it went round without a pause
+    /// while the other held it, and on a runtime of one thread for good.
     pub async fn run_asks(&self) -> usize {
         let mut sent = 0;
         loop {
             let asks = self.take_asks();
-            if asks.is_empty() {
+            if asks.is_empty() && !self.note_cuts_pending() {
                 return sent;
             }
-            sent += self.send_asks(asks).await;
+            let went = self.send_all(asks, false).await;
+            sent += went;
+            if went == 0 {
+                return sent;
+            }
         }
     }
 

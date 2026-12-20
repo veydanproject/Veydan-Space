@@ -772,6 +772,23 @@ pub async fn round_heard(db: &Db, community_id: &str, part: &str, at: i64, page:
     }
 }
 
+/// The round of `part` owes more than came (a window of the notes found
+/// cut): it counts as cut, as a full page does (`page_count` at `limit`), so
+/// that the next round does not close it and move the cursor past what is
+/// still owed; `round_done` or the next `round_start` clears it. A round of
+/// pages never sees it: it is set only in a round of windows, whose events
+/// count toward no page.
+pub async fn round_owes(db: &Db, community_id: &str, part: &str, limit: i64) -> Result<()> {
+    sqlx::query("UPDATE cm_sync SET page_count = MAX(page_count, ?) WHERE community_id = ? AND part = ? AND round_since IS NOT NULL")
+        .bind(limit)
+        .bind(community_id)
+        .bind(part)
+        .execute(db.pool())
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 /// The signed operations of a channel as `(id, created_at)`: what this
 /// device holds of the journal, for a reconciliation.
 pub async fn op_items(db: &Db, community_id: &str) -> Result<Vec<(String, i64)>> {

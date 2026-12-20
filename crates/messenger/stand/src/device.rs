@@ -275,12 +275,7 @@ impl Device {
         // kill ends them with it.
         handle.spawn({
             let rt = rt.clone();
-            async move {
-                loop {
-                    rt.net_beat(BEAT).await;
-                    tokio::time::sleep(BEAT).await;
-                }
-            }
+            async move { rt.net_beating(BEAT).await }
         });
         handle.spawn({
             let (mut rx, log) = (rt.ui_events(), self.ui_log.clone());

@@ -12,6 +12,8 @@
   import { mediaLibrary } from './library';
   import { cameraAllowed, openPreview } from '../media/capture';
   import { editPicture, editable } from '../media/edit';
+  import PhotoQualityPicker from '../media/PhotoQualityPicker.svelte';
+  import { DEFAULT_PHOTO_QUALITY, type PhotoQuality } from '../media/photoQuality';
   import { CAMERA_DENIED, type Album, type MediaAccess, type MediaItem } from './MediaLibrary';
   import { CAPTURE_ID, CameraPreview, GalleryModel, ThumbQueue, Viewer, durationLabel, reread, rowWindow } from './gallery.svelte';
 
@@ -165,8 +167,13 @@
     if (!model.toggle({ id: item.id, path: item.path, kind: item.kind })) note = $t('msg_attach_too_many', { n: String(model.max) });
   }
 
+  /** The level the chosen photos go at: SD at every opening of the panel; the composer keeps it for this sending. */
+  let quality = $state<PhotoQuality>(DEFAULT_PHOTO_QUALITY);
+  /** The level applies to a picture: shown while one is chosen. */
+  const pictures = $derived(model.chosen.some((c) => c.kind === 'image'));
+
   function add() {
-    if (model.chosen.length) done({ type: 'files', paths: model.paths(), original: false });
+    if (model.chosen.length) done({ type: 'files', paths: model.paths(), quality });
   }
 
   $effect(() => {
@@ -196,7 +203,7 @@
 
   async function pickSystem() {
     const paths = await library.pickSystem({ multiple: true, kind: 'media' });
-    if (paths.length) done({ type: 'files', paths: [...model.paths(), ...paths], original: false });
+    if (paths.length) done({ type: 'files', paths: [...model.paths(), ...paths], quality });
   }
 
   // ─── The viewer and the albums ───
@@ -273,6 +280,7 @@
 
 {#snippet addBar()}
   <div class="add-bar">
+    {#if pictures}<PhotoQualityPicker value={quality} onpick={(q) => (quality = q)} />{/if}
     <button type="button" class="m-btn-grad add" onclick={add}>{$t('msg_attach_add', { n: String(model.chosen.length) })}</button>
   </div>
 {/snippet}
@@ -467,6 +475,6 @@
   .albums { position: absolute; inset: var(--control-h) 0 0; z-index: var(--z-panel); overflow-y: auto; background: var(--m-sheet); border-radius: var(--radius-md); }
   .none { padding: var(--sp-6) 0; }
 
-  .add-bar { display: flex; align-items: center; width: 100%; min-width: 0; }
+  .add-bar { display: flex; align-items: center; gap: var(--sp-3); width: 100%; min-width: 0; }
   .add { flex: 1 0 auto; width: auto; min-height: var(--control-h-lg); padding: 0 var(--sp-4); }
 </style>

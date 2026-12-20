@@ -32,7 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The longest a probe may run before it is failed.
+/// The longest a probe may run before it is failed, unless it says
+/// otherwise (`Probe::time_limit`).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The proxies of a stand by the name of their device, kept apart so that
@@ -163,7 +164,8 @@ async fn run_one(probe: Arc<dyn Probe>, keep_data: bool) -> ProbeReport {
         }
     });
     let abort = task.abort_handle();
-    let outcome = match tokio::time::timeout(PROBE_TIMEOUT, task).await {
+    let limit = probe.time_limit();
+    let outcome = match tokio::time::timeout(limit, task).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) if e.is_panic() => {
             Outcome::Failed(format!("panicked: {}", panic_text(e.into_panic())))
@@ -171,7 +173,7 @@ async fn run_one(probe: Arc<dyn Probe>, keep_data: bool) -> ProbeReport {
         Ok(Err(e)) => Outcome::Failed(format!("the task ended: {e}")),
         Err(_) => {
             abort.abort();
-            Outcome::Failed(format!("timed out after {} s", PROBE_TIMEOUT.as_secs()))
+            Outcome::Failed(format!("timed out after {} s", limit.as_secs()))
         }
     };
     let (steps, notes, last_step) = kept_log.finish();

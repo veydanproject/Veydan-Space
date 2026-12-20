@@ -2555,9 +2555,13 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
     std::fs::write(&video, vec![9u8; 50_000]).unwrap_or_else(|e| panic!("{e}"));
     let frame = messenger_avatar::photo_jpeg(&decoded, 480, 80);
     let poster = crate::media::Poster { jpeg: B64.encode(&frame), width: 1920, height: 1080 };
+    use crate::media::PhotoQuality;
+    // HD keeps a photo of 2000 at its size; it writes it again only when
+    // its file is over HD's largest one.
+    let hd_prepares = photo.len() as u64 > messenger_media::prepare::PHOTO_HD_MAX_BYTES;
     let mut sent = Vec::new();
-    for (path, original, poster) in [(&picked, false, None), (&picked, true, None), (&video, false, Some(poster))] {
-        let file = crate::media::NewFile { original, poster, ..crate::media::NewFile::at(path) };
+    for (path, quality, poster) in [(&picked, PhotoQuality::Sd, None), (&picked, PhotoQuality::Full, None), (&video, PhotoQuality::Sd, Some(poster)), (&picked, PhotoQuality::Hd, None)] {
+        let file = crate::media::NewFile { quality, poster, ..crate::media::NewFile::at(path) };
         let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
         let stages = std::sync::Mutex::new(Vec::new());
         let (id, _) = owner
@@ -2566,10 +2570,11 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
             .await
             .unwrap_or_else(|e| panic!("send: {e}"));
         let prepared = lock(&stages).contains(&messenger_media::TransferStage::Preparing);
-        assert_eq!(prepared, path == &picked && !original, "only a photo made smaller is prepared");
+        let made_smaller = path == &picked && (quality == PhotoQuality::Sd || (quality == PhotoQuality::Hd && hd_prepares));
+        assert_eq!(prepared, made_smaller, "only a photo made smaller is prepared ({quality:?})");
         sent.push(id);
     }
-    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 1, "the smaller copy stays: my post shows it");
+    assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 1 + usize::from(hd_prepares), "the smaller copies stay: my posts show them");
     assert!(picked.exists(), "the user's own file stays");
     w.pump(&all).await;
     let page = history(&reader, &cid, 10, None).await;
@@ -2587,6 +2592,9 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
     let clip = d(&sent[2]);
     assert_eq!((clip.kind, clip.dim), (messenger_media::MediaKind::Video, Some((1920, 1080))));
     assert!(clip.thumb.as_deref().is_some_and(messenger_media::descriptor::valid_thumb), "the frame as a preview");
+    let hd = d(&sent[3]);
+    assert_eq!(hd.dim, Some((pw, ph)), "HD: within its side, never made smaller in its sides");
+    assert_eq!(hd.size == photo.len() as u64, !hd_prepares, "HD: as it is within its file");
 }
 
 /// A voice message and a video circle recorded in the app go as a chat's

@@ -52,6 +52,7 @@ import { groupCallStore } from "./calls/groupCallStore.svelte";
 import { callLog } from "./calls/callLog.svelte";
 import { readUntil, sessionCameUp, unlockedIn } from './session';
 import { clearOwed, isOwed, markOwed } from './identity/backupOwed';
+import { coalesce } from './shared/coalesce';
 
 export interface FeedEntry extends MessengerUiEvent {
   at: number;
@@ -63,6 +64,9 @@ const PRESENCE_LEASE_MS = 45_000;
 /** After an unlock the status is read until it says the store of secrets is open: so many times, so far apart. */
 const UNLOCK_READS = 10;
 const UNLOCK_GAP_MS = 300;
+/** Bursts of events fold into one read of the status, of the book and my profile. */
+const STATUS_DELAY_MS = 1000;
+const CONTACTS_DELAY_MS = 200;
 
 const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
@@ -242,8 +246,10 @@ class MessengerStore {
   stop() {
     for (const unlisten of this._unlisten) unlisten();
     this._unlisten = [];
-    if (this._statusTimer) clearTimeout(this._statusTimer);
-    this._statusTimer = null;
+    this._statusRefresh.cancel();
+    this._contactsRefresh.cancel();
+    // A read of the book under way answers of the module that was: it is not taken.
+    this._contactsTaken = this._ownTaken = this._contactsSeq;
     this.status = null;
     this.identity = null;
     this.owedFor = null;
@@ -350,7 +356,7 @@ class MessengerStore {
         // `contacts.updated`: the book changed without this page asking
         // (another device of mine approved someone, a request from a chat).
         if (e.payload.name === 'profile.updated' || e.payload.name === 'follows.updated' || e.payload.name === 'contacts.updated') {
-          this.refreshContacts().catch(() => {});
+          this.scheduleContactsRefresh();
         }
       }),
     );
@@ -426,7 +432,11 @@ class MessengerStore {
    * Behind the lock the page is not seen (`inSight`). Returns what undoes it.
    */
   private leaseForeground(): () => void {
-    const onChange = () => sayForeground(inSight());
+    const onChange = () => {
+      // The page hidden: the mark that waited goes now, for what was seen (`chatStore.flushMarks`).
+      if (document.visibilityState === 'hidden') chatStore.flushMarks();
+      sayForeground(inSight());
+    };
     document.addEventListener('visibilitychange', onChange);
     sayForeground(inSight());
     const timer = setInterval(() => { if (inSight()) sayForeground(true); }, PRESENCE_LEASE_MS);
@@ -436,22 +446,39 @@ class MessengerStore {
     };
   }
 
-  private _statusTimer: ReturnType<typeof setTimeout> | null = null;
+  /** One read of the status at a time, one more after it (shared/coalesce): the command is not cheap. */
+  private _statusRefresh = coalesce(
+    () => messengerApi.status().then((s) => this.takeStatus(s)),
+    { delay: STATUS_DELAY_MS },
+  );
+  private _contactsRefresh = coalesce(() => this.refreshContacts(), { delay: CONTACTS_DELAY_MS });
+  /** The reads of `refreshContacts` are numbered: an older answer never lays over a newer one taken. */
+  private _contactsSeq = 0;
+  private _contactsTaken = 0;
+  private _ownTaken = 0;
 
   /** Status for the header dot and diagnostics; bursts collapse into one call. */
   scheduleStatusRefresh() {
-    if (this._statusTimer) return;
-    this._statusTimer = setTimeout(() => {
-      this._statusTimer = null;
-      messengerApi.status().then((s) => this.takeStatus(s)).catch(() => {});
-    }, 1000);
+    this._statusRefresh.schedule();
+  }
+
+  /** The book and my profile read again after events, a burst of them once. */
+  scheduleContactsRefresh() {
+    this._contactsRefresh.schedule();
   }
 
   /** The book and my own profile, each kept as soon as it is read: one that fails does not hold back the other (F15). */
   async refreshContacts() {
+    const seq = ++this._contactsSeq;
     const [contacts, ownProfile] = await Promise.allSettled([messengerApi.contacts.list(), messengerApi.profiles.ownGet()]);
-    if (contacts.status === 'fulfilled') this.contacts = contacts.value;
-    if (ownProfile.status === 'fulfilled') this.ownProfile = ownProfile.value;
+    if (contacts.status === 'fulfilled' && seq > this._contactsTaken) {
+      this._contactsTaken = seq;
+      this.contacts = contacts.value;
+    }
+    if (ownProfile.status === 'fulfilled' && seq > this._ownTaken) {
+      this._ownTaken = seq;
+      this.ownProfile = ownProfile.value;
+    }
     if (contacts.status === 'rejected') throw contacts.reason;
     if (ownProfile.status === 'rejected') throw ownProfile.reason;
   }

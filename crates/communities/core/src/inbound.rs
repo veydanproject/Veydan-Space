@@ -938,9 +938,14 @@ impl ChannelService {
                 let now = self.now();
                 let before = now - wire::NOTE_MAX_AGE_SECS - crate::transport::WRAP_MARGIN_SECS;
                 if !db::keeper::take_wrap(&self.env.db, &cid, id, now, before).await? {
+                    self.wrap_held(wrap, false);
                     return Ok(Some(Outcome::default()));
                 }
-                return self.on_note_heard(keys, &opened, Some(&cid), live).await.map(Some);
+                let out = self.on_note_heard(keys, &opened, Some(&cid), live).await?;
+                // Taken once and for good: the same wrap again is the
+                // `take_wrap` above, which does nothing with it.
+                self.wrap_held(wrap, false);
+                return Ok(Some(out));
             }
         }
         self.mark(Some(format!("a gift wrap to {}: opened by my key", to.get(..8).unwrap_or(&to))));
@@ -959,6 +964,7 @@ impl ChannelService {
                     if let Ok(mut f) = self.foreign_wraps.lock() {
                         f.insert(&wrap_id);
                     }
+                    self.wrap_held(wrap, true);
                 }
                 self.on_note_heard(keys, &opened, None, live).await.map(Some)
             }
@@ -977,6 +983,7 @@ impl ChannelService {
                 if let Ok(mut f) = self.foreign_wraps.lock() {
                     f.insert(&wrap_id);
                 }
+                self.wrap_held(wrap, true);
                 // A note that waited and now opens with nothing: it never will.
                 if e != notes::Unopened::Sealed {
                     db::sealed::forget(&self.env.db, &wrap_id).await?;

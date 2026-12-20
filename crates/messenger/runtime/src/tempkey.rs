@@ -285,7 +285,9 @@ pub async fn publish_everywhere(relays: &[RelayConfig], signer: Option<Keys>, ev
     let mut refused = Vec::new();
     for round in 1..=EVERYWHERE_ROUNDS {
         let mut sent = 0usize;
-        match pool.send(Outbound::PublishOwn { event: event.clone() }).await {
+        // Every answer is waited for: the rounds below go by which relay
+        // took it, and the pool is shut right after the last.
+        match pool.publish_all(&messenger_core::Scope::Own, &event).await {
             Ok(ack) => {
                 sent = ack.accepted_by.len() + ack.rejected_by.len();
                 took.extend(ack.accepted_by.iter().map(|url| url.as_str().trim_end_matches('/').to_string()));

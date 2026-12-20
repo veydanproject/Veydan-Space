@@ -2323,7 +2323,9 @@ name = "messenger-http"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "client-tls",
+ "futures-util",
  "getrandom 0.3.4",
  "hex",
  "http",

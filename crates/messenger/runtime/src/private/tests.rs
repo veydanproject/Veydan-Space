@@ -698,7 +698,7 @@ async fn a_group_of_a_private_server_never_reaches_the_home_relay() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("notes.txt");
     tokio::fs::write(&file, b"of the group").await.unwrap();
-    b.dm_send_file(&chat, &file, None, None, true).await.unwrap();
+    b.dm_send_file(&chat, &file, None, None, crate::PhotoQuality::Full).await.unwrap();
     until!("the file is on S1's blob server", !blobs.received_requests().await.unwrap_or_default().is_empty());
 
     // S1 holds the group; H not one event of it, not one wrap for B or C.

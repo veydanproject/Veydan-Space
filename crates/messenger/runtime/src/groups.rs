@@ -191,6 +191,14 @@ const WORDS_AGAIN_MAX: Duration = if cfg!(test) { Duration::from_millis(600) } e
 /// After the history was asked for: time for it to be read before the
 /// keys are looked after.
 const SETTLE_AFTER_SYNC: Duration = Duration::from_secs(4);
+/// How long the groups of a run of the history that a connected relay
+/// asked did not answer wait before they are asked again, by the tries in
+/// a row that went so (the backoff of the DM catch-up's loop).
+const PARTIAL_AGAIN: [Duration; 4] = if cfg!(test) {
+    [Duration::from_millis(200), Duration::from_millis(200), Duration::from_millis(400), Duration::from_millis(400)]
+} else {
+    [Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(60)]
+};
 /// How often the store is asked whether the events of a window of the
 /// past have all arrived, and for how long at most: a window that brings
 /// nothing answers in half a second, a full one when its events are in.
@@ -283,19 +291,40 @@ async fn note_window(store: &Store, group_id: &str, before: i64, received: u32) 
     let _ = settings::set(store, &oldest_fetched_key(group_id), &format!("{} {misses}", before.min(bound))).await;
 }
 
+/// From where the history of a group held up to its server's cursor is
+/// asked (`GroupsDriver::plan`): the cursor less the margin of the clocks
+/// and the allowance for a late delivery.
+pub(crate) fn group_since(cursor: i64) -> i64 {
+    (cursor - filters::GROUP_LIVE_MARGIN_SECS - filters::LATE_SECS).max(0)
+}
+
+/// How the relays answered a request of the groups' history
+/// (`request_since`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// A relay answered and no connected relay asked failed to.
+    Whole,
+    /// A relay answered, and a connected relay asked did not (the pool
+    /// names it in `rejected_by`): what only it holds may be missing.
+    Partial,
+    /// No relay answered: nothing was fetched.
+    No,
+}
+
 /// Ask the relays of `scope` (the server the groups live on) for
 /// everything of `ids` since `since` that this device lacks: every local
 /// id of the window goes along, so that Negentropy sends back only what is
-/// missing. Whether any relay answered: a request no relay answered (a
-/// link dead under a «connected» status) fetched nothing, and the cursor
-/// stays where it was (audit §0.1, §4.1).
+/// missing. How the relays answered: a request no relay answered (a link
+/// dead under a «connected» status) fetched nothing, and the cursor stays
+/// where it was (audit §0.1, §4.1); one a relay asked did not answer is
+/// asked again before the cursor moves (`GroupsDriver::history_run`).
 pub(crate) async fn request_since(
     store: &Store,
     transport: &dyn Transport,
     scope: Scope,
     ids: &[String],
     since: Option<i64>,
-) -> Result<bool> {
+) -> Result<Answered> {
     // A server hears of the ids of its own groups alone: what this device
     // holds of the groups of other servers is none of its business. A
     // private server's are those of `ids`; the home set's all but those of
@@ -338,7 +367,11 @@ pub(crate) async fn request_since(
     .collect();
     let filter = filters::group_events(ids, since.map(Timestamp));
     let ack = transport.send(Outbound::Sync { scope, filter, local }).await?;
-    Ok(!ack.accepted_by.is_empty())
+    Ok(match (ack.accepted_by.is_empty(), ack.rejected_by.is_empty()) {
+        (true, _) => Answered::No,
+        (false, true) => Answered::Whole,
+        (false, false) => Answered::Partial,
+    })
 }
 
 /// Ask the relays of `scope` for the journal of `group_id` under
@@ -457,6 +490,49 @@ async fn settle_window(store: &Store, group_id: &str, before: i64, known: usize)
     last.saturating_sub(known) as u32
 }
 
+/// The plan of one run of the history (`GroupsDriver::plan`): for each
+/// server and `since`, the groups asked together.
+type HistoryPlan = Vec<(Option<String>, Option<i64>, Vec<String>)>;
+
+/// The catch-ups of the groups' history (`GroupsDriver::want_history`):
+/// the groups asked for since the run under way took its own, and whether
+/// a run is under way. One run at a time: a link that drops every few
+/// seconds asked the whole history of every group on top of the run
+/// before.
+#[derive(Default)]
+struct Histories {
+    wanted: HashSet<String>,
+    running: bool,
+    /// The runs in a row, by group, that some relays answered and a
+    /// connected one asked did not (`history_run`): up to
+    /// `session::PARTIAL_TRIES`. A whole answer clears a group's count, a
+    /// new call (`resync`, the start of a session) all of them.
+    partial: HashMap<String, usize>,
+    /// What each run asked, in order, and how many ran at once at most.
+    #[cfg(test)]
+    runs: Vec<HistoryPlan>,
+    #[cfg(test)]
+    inside: usize,
+    #[cfg(test)]
+    peak: usize,
+}
+
+/// Clears `Histories::running` when the runner ends in any way but its
+/// own (a panic, the runtime dropping the task); the runner's own end
+/// clears it under the lock that found nothing wanted.
+struct Runner {
+    histories: Arc<std::sync::Mutex<Histories>>,
+    done: bool,
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if !self.done {
+            self.histories.lock().unwrap_or_else(|p| p.into_inner()).running = false;
+        }
+    }
+}
+
 /// Everything the groups need from the runtime, cloneable into tasks.
 #[derive(Clone)]
 pub struct GroupsDriver {
@@ -465,8 +541,20 @@ pub struct GroupsDriver {
     pub(crate) relays: Arc<RelayService>,
     pub(crate) outbox: Outbox,
     pub(crate) ui: broadcast::Sender<UiEvent>,
-    /// Groups whose history was asked for in this session.
+    /// Groups whose history was asked for in this session (queued, under
+    /// way or answered): `resubscribe` asks for the others.
     synced: Arc<Mutex<HashSet<String>>>,
+    /// Groups whose past this session holds up to their server's cursor:
+    /// those with a log at the start of the session (`catch_up`), and each
+    /// whose history the relays answered since (every connected relay
+    /// asked, or the last of the tries of a partial answer,
+    /// `history_run`). Their history is asked from the cursor (`plan`); a
+    /// group not in it (joined in this session, its first run not answered
+    /// yet, listened to again) gets all of it.
+    covered: Arc<Mutex<HashSet<String>>>,
+    /// The catch-ups of the groups' history, one run at a time
+    /// (`want_history`).
+    histories: Arc<std::sync::Mutex<Histories>>,
     /// The private servers whose groups are listened to now, each under a
     /// subscription of its own (the home set's is `SUB_GROUPS`).
     listened: Arc<Mutex<HashSet<String>>>,
@@ -525,6 +613,8 @@ impl GroupsDriver {
             outbox,
             ui,
             synced: Arc::default(),
+            covered: Arc::default(),
+            histories: Arc::default(),
             listened: Arc::default(),
             servers_known: Arc::default(),
             archive,
@@ -609,7 +699,8 @@ impl GroupsDriver {
             for (server, part) in self.by_server(&ids).await {
                 if server.as_ref().is_some_and(|s| came.contains(s)) {
                     // Asked anew, of their server: what the home set gave
-                    // them is not what it holds.
+                    // them is not what it holds. `resubscribe` below asks,
+                    // once their subscription is out.
                     {
                         let mut synced = self.synced.lock().await;
                         for g in &part {
@@ -805,32 +896,190 @@ impl GroupsDriver {
         if ids.is_empty() {
             return;
         }
-        let since = Timestamp(SystemClock.now().secs() - filters::GROUP_LIVE_MARGIN_SECS);
+        // Live only (`filters::group_live`, `limit: 0`): what a relay holds
+        // is the history's, asked below after these went out.
+        let at = SystemClock.now().secs();
+        let since = Timestamp(at - filters::GROUP_LIVE_MARGIN_SECS);
+        let mut sent = Vec::new();
         for (server, part) in &parts {
-            if let Err(e) = pool
+            match pool
                 .send(Outbound::Subscribe {
                     id: SubId(scopes::sub_id(filters::SUB_GROUPS, server.as_deref())),
-                    filter: filters::group_events(part, Some(since)),
+                    filter: filters::group_live(part, since),
                     scope: scopes::of_server(server.as_deref()),
                 })
                 .await
             {
-                eprintln!("messenger groups: subscription failed: {e}");
+                Ok(_) => sent.push(server.clone()),
+                Err(e) => eprintln!("messenger groups: subscription failed: {e}"),
             }
         }
         self.follow_members().await;
 
-        let fresh: Vec<String> = {
+        // A group I stopped listening to has missed things: when I listen
+        // again (a lifted ban, a second join), all its history is asked anew.
+        self.covered.lock().await.retain(|g| ids.contains(g));
+        let (fresh, listened): (Vec<String>, Vec<String>) = {
             let mut synced = self.synced.lock().await;
-            // A group I stopped listening to has missed things: when I listen
-            // again (a lifted ban, a second join), its history is asked anew.
             synced.retain(|g| ids.contains(g));
-            ids.into_iter().filter(|g| synced.insert(g.clone())).collect()
+            ids.into_iter().partition(|g| synced.insert(g.clone()))
         };
-        if !fresh.is_empty() {
-            let this = self.clone();
-            tokio::spawn(async move { this.history(fresh, None).await });
+        // After the subscriptions above went out, so that what a relay
+        // takes between the two is either stored when the history reads or
+        // comes live.
+        self.want_history(fresh);
+        // The groups whose history is not asked now were listened to
+        // before: their subscription was closed and sent anew above, and
+        // what a relay took between the two came on neither, nor is it
+        // replayed. The few minutes around are asked of each server whose
+        // subscription went out.
+        let listened: HashSet<String> = listened.into_iter().collect();
+        for (server, part) in parts {
+            let part: Vec<String> = part.into_iter().filter(|g| listened.contains(g)).collect();
+            if part.is_empty() || !sent.contains(&server) {
+                continue;
+            }
+            let (store, pool) = (self.store.clone(), pool.clone());
+            tokio::spawn(async move {
+                let scope = scopes::of_server(server.as_deref());
+                match request_since(&store, pool.as_ref(), scope, &part, Some(at - filters::GROUP_LIVE_MARGIN_SECS)).await {
+                    Ok(Answered::Whole) => {}
+                    Ok(_) => eprintln!("messenger groups: the moment of a subscription sent anew was not asked of every relay; the next catch-up asks it"),
+                    Err(e) => eprintln!("messenger groups: the moment of a subscription sent anew was not asked: {e}"),
+                }
+            });
         }
+    }
+
+    /// Ask for the history of `ids` (how far back: `plan`): at once when no
+    /// run is under way, else in the one run after it, which takes every
+    /// group asked for meanwhile.
+    fn want_history(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let start = {
+            let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+            h.wanted.extend(ids);
+            !std::mem::replace(&mut h.running, true)
+        };
+        if start {
+            let this = self.clone();
+            tokio::spawn(async move { this.run_histories().await });
+        }
+    }
+
+    /// The one runner of the history: what is wanted, run after run, until
+    /// nothing is. The end is decided under the lock that `want_history`
+    /// adds under, so an ask is either taken by this runner or starts the
+    /// next one.
+    async fn run_histories(&self) {
+        let mut runner = Runner { histories: self.histories.clone(), done: false };
+        loop {
+            let ids: Vec<String> = {
+                let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+                if h.wanted.is_empty() {
+                    h.running = false;
+                    runner.done = true;
+                    return;
+                }
+                let mut ids: Vec<String> = std::mem::take(&mut h.wanted).into_iter().collect();
+                ids.sort();
+                ids
+            };
+            self.history(ids).await;
+        }
+    }
+
+    /// How far back the history of each of `ids` is asked, by the server
+    /// each lives on, the groups of one server and one `since` together:
+    /// - a server with a cursor: a group whose past this session holds up
+    ///   to it (`covered`) and that has a log, from the cursor less
+    ///   `GROUP_LIVE_MARGIN_SECS` (group events carry their real time) and
+    ///   less `LATE_SECS` (a sender's outbox delivers an event late under
+    ///   its first time: one that reached a relay while this device was
+    ///   between two sockets is inside the window; by Negentropy the wider
+    ///   window costs the ids it holds, not the events); any other group,
+    ///   all of it (`None`);
+    /// - a server without one (its first catch-up ever): each group from
+    ///   the archive's mark of it once the archive restored its newest
+    ///   months, or from the beginning (`crate::archive`, plan §4.4
+    ///   step 3) — a `since` all the same, so that the cursor starts with
+    ///   the first answer.
+    async fn plan(&self, ids: &[String]) -> HistoryPlan {
+        let covered = self.covered.lock().await.clone();
+        let mut runs = Vec::new();
+        for (server, part) in self.by_server(ids).await {
+            let key = cursors::of_server(server.as_deref());
+            let cursor = cursors::get(&self.store, filters::CURSOR_GROUPS, key).await.ok().flatten();
+            let mut by_since: BTreeMap<Option<i64>, Vec<String>> = BTreeMap::new();
+            match cursor {
+                Some(cursor) => {
+                    for g in part {
+                        let held = covered.contains(&g) && self.has_log(&g).await;
+                        let since = held.then_some(group_since(cursor));
+                        by_since.entry(since).or_default().push(g);
+                    }
+                }
+                None => {
+                    self.archive.wait_restored().await;
+                    for g in part {
+                        let since = self
+                            .archive
+                            .since_without_cursor(&ArchiveScope::Group { id: g.clone() }, filters::GROUP_LIVE_MARGIN_SECS, SystemClock.now())
+                            .await;
+                        by_since.entry(Some(since)).or_default().push(g);
+                    }
+                }
+            }
+            runs.extend(by_since.into_iter().map(|(since, part)| (server.clone(), since, part)));
+        }
+        runs
+    }
+
+    /// One more run in a row of `part` that a relay asked did not answer:
+    /// the tries so far, or `None` when this was the last of
+    /// `session::PARTIAL_TRIES` (the count then starts again).
+    fn partial_once_more(&self, part: &[String]) -> Option<usize> {
+        let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+        let mut tries = 0;
+        for g in part {
+            let n = h.partial.entry(g.clone()).or_insert(0);
+            *n += 1;
+            tries = tries.max(*n);
+        }
+        if tries < crate::session::PARTIAL_TRIES {
+            return Some(tries);
+        }
+        for g in part {
+            h.partial.remove(g);
+        }
+        None
+    }
+
+    fn partial_ended(&self, part: &[String]) {
+        let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+        for g in part {
+            h.partial.remove(g);
+        }
+    }
+
+    /// `ids` asked again after `pause` (`want_history`, so in a run after
+    /// the one under way, never beside it), while a session runs.
+    fn history_again(&self, ids: Vec<String>, pause: Duration) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(pause).await;
+            if this.groups.signer().is_some() {
+                this.want_history(ids);
+            }
+        });
+    }
+
+    /// Whether the group has a log here: an existence, not every operation
+    /// read (it runs for every group on every run of the history).
+    async fn has_log(&self, group_id: &str) -> bool {
+        repo::has_ops(&self.store, group_id).await.unwrap_or(false)
     }
 
     /// Profiles of the people in my groups, so that they have names: those
@@ -1107,9 +1356,24 @@ impl GroupsDriver {
         }
     }
 
-    /// Fetch what the relays hold for these groups, then look after the
+    /// One run of the history (`run_histories`): fetch what the relays
+    /// hold for these groups since where `plan` says, then look after the
     /// keys of the groups I manage.
-    async fn history(&self, ids: Vec<String>, since: Option<i64>) {
+    async fn history(&self, ids: Vec<String>) {
+        #[cfg(test)]
+        {
+            let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+            h.inside += 1;
+            h.peak = h.peak.max(h.inside);
+        }
+        self.history_run(ids).await;
+        #[cfg(test)]
+        {
+            self.histories.lock().unwrap_or_else(|p| p.into_inner()).inside -= 1;
+        }
+    }
+
+    async fn history_run(&self, ids: Vec<String>) {
         if !self.wait_for_relay().await {
             // Not asked: the next session (or reconnect) tries again.
             let mut synced = self.synced.lock().await;
@@ -1120,32 +1384,61 @@ impl GroupsDriver {
         }
         let started = SystemClock.now().secs();
         let pool = self.relays.pool().await;
+        let plan = self.plan(&ids).await;
+        #[cfg(test)]
+        self.histories.lock().unwrap_or_else(|p| p.into_inner()).runs.push(plan.clone());
         // Each server for its own groups, with a cursor of its own.
         let mut asked = Vec::new();
-        for (server, part) in self.by_server(&ids).await {
+        for (server, since, part) in plan {
             let asked_of = request_since(&self.store, pool.as_ref(), scopes::of_server(server.as_deref()), &part, since).await;
-            match asked_of {
-                Ok(true) => {
-                    if since.is_some() {
-                        let key = cursors::of_server(server.as_deref());
-                        let _ = cursors::advance(&self.store, filters::CURSOR_GROUPS, key, started).await;
-                    }
-                    asked.extend(part);
+            let answered = match asked_of {
+                Ok(Answered::Whole) => {
+                    self.partial_ended(&part);
+                    true
                 }
+                // A relay asked did not answer: what only it holds may be
+                // missing. While tries remain, the cursor stays, the groups
+                // are not taken as held up to it, and they are asked again
+                // after a pause, in a run of their own; the last try is
+                // taken as done.
+                Ok(Answered::Partial) => match self.partial_once_more(&part) {
+                    Some(tries) => {
+                        eprintln!("messenger groups: a relay did not answer the history (try {tries} of {}); asked again", crate::session::PARTIAL_TRIES);
+                        self.history_again(part.clone(), PARTIAL_AGAIN[(tries - 1).min(PARTIAL_AGAIN.len() - 1)]);
+                        asked.extend(part);
+                        continue;
+                    }
+                    None => {
+                        eprintln!("messenger groups: a relay did not answer the history {} times in a row; taken as done", crate::session::PARTIAL_TRIES);
+                        true
+                    }
+                },
+                // The pool's catch-up again, on its backoff: the beat calls
+                // `resync` when it is due.
+                Ok(Answered::No) => {
+                    pool.want_resync("groups: no relay answered");
+                    false
+                }
+                Err(e) => {
+                    eprintln!("messenger groups: history not fetched: {e}");
+                    false
+                }
+            };
+            if answered {
+                if since.is_some() {
+                    let key = cursors::of_server(server.as_deref());
+                    let _ = cursors::advance(&self.store, filters::CURSOR_GROUPS, key, started).await;
+                }
+                self.covered.lock().await.extend(part.iter().cloned());
+                asked.extend(part);
+            } else {
                 // No relay answered: nothing came, the cursor stays, and
                 // the groups are asked again by the pool's resync (or when
-                // the session listens anew).
-                result => {
-                    match result {
-                        Err(e) => eprintln!("messenger groups: history not fetched: {e}"),
-                        // The pool's catch-up again, on its backoff: the
-                        // beat calls `resync` when it is due.
-                        _ => pool.want_resync("groups: no relay answered"),
-                    }
-                    let mut synced = self.synced.lock().await;
-                    for g in &part {
-                        synced.remove(g);
-                    }
+                // the session listens anew), from the same place: a group
+                // held up to the cursor stays held up to it.
+                let mut synced = self.synced.lock().await;
+                for g in &part {
+                    synced.remove(g);
                 }
             }
         }
@@ -1431,15 +1724,26 @@ impl GroupsDriver {
     }
 
     /// The pool's catch-up again (`RelayPool::resync_due`, by the beat):
-    /// every group of mine listened to anew and its history asked again.
+    /// every group of mine listened to anew and its history asked again,
+    /// from its server's cursor as at the start of the session (`plan`),
+    /// in the one run after the run under way, if one is. A new call: the
+    /// tries of a partial answer are counted afresh.
     pub(crate) async fn resync(&self) {
         self.synced.lock().await.clear();
+        self.histories.lock().unwrap_or_else(|p| p.into_inner()).partial.clear();
         self.resubscribe().await;
     }
 
     /// A session began: listen, and catch up on what was missed.
     pub(crate) async fn session_started(&self) {
         self.synced.lock().await.clear();
+        self.covered.lock().await.clear();
+        // Asks of a session before are asked again below, for this one.
+        {
+            let mut h = self.histories.lock().unwrap_or_else(|p| p.into_inner());
+            h.wanted.clear();
+            h.partial.clear();
+        }
         self.healed.lock().await.clear();
         // The keys of groups a removal took while the secrets were locked.
         if let Err(e) = self.groups.forget_gone().await {
@@ -1458,58 +1762,33 @@ impl GroupsDriver {
         self.resubscribe().await;
     }
 
-    /// The catch-up of the groups `ids` of one server at the start of a
-    /// session, by that server's cursor.
+    /// The groups `ids` of one server are to be caught up by that server's
+    /// cursor (the start of a session, a server that came or let this
+    /// device in): with a cursor, those with a log are taken as held up to
+    /// it, so `plan` asks them only what is newer, and the others, which
+    /// joined since, get all of their history; without one, every group is
+    /// asked from the archive's mark (`plan`). A server with neither a
+    /// cursor nor a group starts its cursor now. The history itself is
+    /// asked by `resubscribe`, after the subscriptions went out.
     async fn catch_up(&self, server: Option<String>, ids: Vec<String>) {
         let key = cursors::of_server(server.as_deref());
         let cursor = cursors::get(&self.store, filters::CURSOR_GROUPS, key).await.ok().flatten();
-        if let (Some(cursor), false) = (cursor, ids.is_empty()) {
-            // Known groups: only what is newer than the last catch-up.
-            // Groups that joined since have no history here and get all of it.
-            let mut known = Vec::new();
-            for g in &ids {
-                let has_log = !repo::ops(&self.store, g).await.unwrap_or_default().is_empty();
-                if has_log {
-                    known.push(g.clone());
+        match cursor {
+            Some(_) => {
+                for g in &ids {
+                    let held = self.has_log(g).await;
+                    let mut covered = self.covered.lock().await;
+                    if held {
+                        covered.insert(g.clone());
+                    } else {
+                        covered.remove(g);
+                    }
                 }
             }
-            {
-                let mut synced = self.synced.lock().await;
-                synced.extend(known.iter().cloned());
+            None if ids.is_empty() => {
+                let _ = cursors::advance(&self.store, filters::CURSOR_GROUPS, key, SystemClock.now().secs()).await;
             }
-            if !known.is_empty() {
-                let this = self.clone();
-                let since = (cursor - filters::GROUP_LIVE_MARGIN_SECS).max(0);
-                tokio::spawn(async move { this.history(known, Some(since)).await });
-            }
-        } else if !ids.is_empty() {
-            // First catch-up ever: everything, and the cursor starts here;
-            // or, with an archive of the conversation, everything after
-            // the archive's high-water mark of each group, once the archive
-            // has restored its newest months (`crate::archive`, plan §4.4
-            // step 3). Groups with one mark go in one request.
-            {
-                let mut synced = self.synced.lock().await;
-                synced.extend(ids.iter().cloned());
-            }
-            let this = self.clone();
-            tokio::spawn(async move {
-                this.archive.wait_restored().await;
-                let mut by_since: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-                for g in ids {
-                    let since = this
-                        .archive
-                        .since_without_cursor(&ArchiveScope::Group { id: g.clone() }, filters::GROUP_LIVE_MARGIN_SECS, SystemClock.now())
-                        .await;
-                    by_since.entry(since).or_default().push(g);
-                }
-                for (since, part) in by_since {
-                    let that = this.clone();
-                    tokio::spawn(async move { that.history(part, Some(since)).await });
-                }
-            });
-        } else {
-            let _ = cursors::advance(&self.store, filters::CURSOR_GROUPS, key, SystemClock.now().secs()).await;
+            None => {}
         }
     }
 
@@ -1966,6 +2245,7 @@ impl MessengerRuntime {
         let _guard = lock.lock().await;
         let outcome = self.groups().forget(group_id).await?;
         self.group_driver.synced.lock().await.remove(group_id);
+        self.group_driver.covered.lock().await.remove(group_id);
         forget_past(&self.store, group_id).await;
         let _ = self.ui.send(UiEvent { name: "chats.updated".into(), payload: serde_json::json!({}) });
         self.group_driver.apply(outcome).await
@@ -2110,6 +2390,10 @@ impl MessengerRuntime {
 /// The post-quantum care of a private group through the runtime.
 #[cfg(test)]
 mod pq_tests;
+
+/// The history of the groups after a reconnect, through the runtime.
+#[cfg(test)]
+mod reconnect_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2265,6 +2549,9 @@ mod tests {
         let t = FakeTransport::new();
         request_since(&store, &t, Scope::Own, &[g], Some(21_000)).await.unwrap();
         assert_eq!(sync_of(&t.sent()[0]).1.len(), 10_000, "by the cursor: what is newer than it");
+        let t = FakeTransport::new();
+        request_since(&store, &t, Scope::Server { id: "s".into() }, &["c".repeat(64)], Some(21_000)).await.unwrap();
+        assert_eq!(sync_of(&t.sent()[0]).1.len(), 10_000, "of a server's group too");
     }
 
     /// One window of the past: bounded above, limited, of this group alone,

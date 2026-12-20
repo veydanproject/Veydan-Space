@@ -476,13 +476,26 @@ impl ServersRead {
     }
 }
 
-/// The requests of `/vault/`: the timeouts of the client of sync
-/// (spec/vstore.md §14) and an answer up to the largest object, 64 MiB.
+/// The requests of `/vault/` (services/cloud/spec/vstore.md §14): connect
+/// in 15 s, then cut when nothing moved either way for 90 s, not after 90 s
+/// in all (an object of 8 MiB needs 0.7 Mbit/s to go in 90 s; on a slower
+/// link it was cut and sent again from its first byte, forever); an answer up to the largest
+/// object, 64 MiB. A request that moves is bounded only by the slowest
+/// average of [`VAULT_MIN_RATE`] over what it may carry ([`Limits::ceiling`]).
 const VAULT_LIMITS: Limits = Limits {
     connect: Duration::from_secs(15),
     total: Duration::from_secs(90),
+    idle: Some(Duration::from_secs(90)),
+    min_rate: VAULT_MIN_RATE,
     max_answer: (64 << 20) + (64 << 10),
 };
+
+/// The slowest average a request of the vault may keep, in bytes per
+/// second: 2 KiB/s, 16 kbit/s. Below what a phone's link gives once its
+/// operator slowed it down (64 kbit/s and less): an object that keeps
+/// moving on such a link must arrive, since one cut at the ceiling is sent
+/// again from its first byte.
+const VAULT_MIN_RATE: u64 = 2 << 10;
 
 /// The host of a request to one of the vault `hosts` (`https://…/vault`),
 /// for the choice of the way; `no_host` for any other URL.
@@ -861,6 +874,8 @@ pub async fn send_request(request: &HttpRequest, host: &str) -> Result<HttpRespo
     let limits = Limits {
         connect: HTTP_CONNECT,
         total: HTTP_TOTAL,
+        idle: None,
+        min_rate: 0,
         max_answer: MAX_ANSWER,
     };
     send_limited(request, host, limits).await
@@ -871,11 +886,49 @@ pub async fn send_request(request: &HttpRequest, host: &str) -> Result<HttpRespo
 pub struct Limits {
     /// The connect timeout.
     pub connect: Duration,
-    /// The timeout of the whole request.
+    /// The timeout of the whole request; with `idle`, the base of its
+    /// [`Limits::ceiling`].
     pub total: Duration,
+    /// `Some`: the request is cut when nothing moved either way for so
+    /// long ([`messenger_http::idle`]), not by `total`. A request that
+    /// carries little moves only when its answer comes: for it this is the
+    /// time to the answer.
+    pub idle: Option<Duration>,
+    /// With `idle`: the slowest average, in bytes per second, a request
+    /// that keeps moving may have over what it may carry.
+    pub min_rate: u64,
     /// The longest body read.
     pub max_answer: usize,
 }
+
+impl Limits {
+    /// The whole time a request may take that sends `sent` bytes and may
+    /// read `answer` bytes: `total` without `idle`; with it, `total` and the
+    /// time to carry both at `min_rate`, a bound for a peer that trickles a
+    /// byte now and then and so never stalls.
+    pub fn ceiling(&self, sent: usize, answer: usize) -> Duration {
+        match self.idle {
+            None => self.total,
+            Some(_) => {
+                let carried = sent as u64 + answer.min(self.max_answer) as u64;
+                self.total + Duration::from_secs(carried.div_ceil(self.min_rate.max(1)))
+            }
+        }
+    }
+}
+
+/// The answer a request of `method` may bring, for its [`Limits::ceiling`]:
+/// an object for a `GET`, a few words of the server otherwise.
+fn answer_bound(method: &str, limits: &Limits) -> usize {
+    match method {
+        "GET" => limits.max_answer,
+        _ => SHORT_ANSWER.min(limits.max_answer),
+    }
+}
+
+/// The answer of a `PUT`, `HEAD` or `DELETE` of the vault: a status and an
+/// error of a few hundred bytes (vstore.md §11).
+const SHORT_ANSWER: usize = 64 << 10;
 
 /// Whose a request is, for the client it goes by: the key that signed its
 /// NIP-98 `Authorization`, empty when nobody signed it; `None` for an
@@ -902,6 +955,13 @@ fn whose(request: &HttpRequest) -> Option<String> {
 /// handshake for each (pq-plan §11, row 236); the way, the TLS and the
 /// timeouts are those of every client of the messenger. A request whose
 /// signer does not read goes by a client of its own, kept for nothing.
+///
+/// With [`Limits::idle`] the request is given up when nothing moved for
+/// that long: a body of [`messenger_http::idle::WATCHED_FROM`] bytes or
+/// more goes out in watched pieces under its own `Content-Length` (the same
+/// bytes on the wire), the head and every piece of the answer move it too,
+/// and its whole time is [`Limits::ceiling`], set on the request: the
+/// client stays the one kept for `limits.total`, whatever the size.
 pub async fn send_limited(
     request: &HttpRequest,
     host: &str,
@@ -909,56 +969,91 @@ pub async fn send_limited(
 ) -> Result<HttpResponse, CloudError> {
     let whose = whose(request);
     let attempt = || async {
-        // Asked at every attempt: one made again because the way to the
-        // host changed takes a client of the new way.
-        let client = match &whose {
-            Some(whose) => {
-                messenger_http::Kept::global().client(host, limits.connect, limits.total, whose)
-            }
-            None => messenger_http::client(limits.connect, limits.total),
+        let progress = messenger_http::idle::Progress::new();
+        let exchange = exchange(request, host, whose.as_deref(), limits, &progress);
+        match limits.idle {
+            Some(idle) => messenger_http::idle::unless_stalled(&progress, idle, exchange)
+                .await
+                .map_err(transport)?,
+            None => exchange.await,
         }
-        .map_err(transport)?;
-        let builder = match request.method.as_str() {
-            "GET" => client.get(&request.url),
-            "POST" => client.post(&request.url),
-            "PUT" => client.put(&request.url),
-            "DELETE" => client.delete(&request.url),
-            "HEAD" => client.head(&request.url),
-            other => return Err(bad_request(format!("the method {other:?} is not sent"))),
-        };
-        let mut builder = builder;
-        for (name, value) in &request.headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        if !request.body.is_empty() {
-            builder = builder.body(request.body.clone());
-        }
-        let mut response = builder.send().await.map_err(transport)?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                let value = value.to_str().ok()?;
-                Some((name.as_str().to_ascii_lowercase(), value.to_string()))
-            })
-            .collect();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if body.len() + chunk.len() > limits.max_answer {
-                return Err(transport("the answer of the server is too large"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
     };
     messenger_http::following_route(host, attempt)
         .await
         .map_err(transport)?
+}
+
+/// One attempt of [`send_limited`]: `progress` moves with every piece of the
+/// body taken and every piece of the answer read.
+async fn exchange(
+    request: &HttpRequest,
+    host: &str,
+    whose: Option<&str>,
+    limits: Limits,
+    progress: &messenger_http::idle::Progress,
+) -> Result<HttpResponse, CloudError> {
+    // Asked at every attempt: one made again because the way to the
+    // host changed takes a client of the new way.
+    let client = match whose {
+        Some(whose) => {
+            messenger_http::Kept::global().client(host, limits.connect, limits.total, whose)
+        }
+        None => messenger_http::client(limits.connect, limits.total),
+    }
+    .map_err(transport)?;
+    let builder = match request.method.as_str() {
+        "GET" => client.get(&request.url),
+        "POST" => client.post(&request.url),
+        "PUT" => client.put(&request.url),
+        "DELETE" => client.delete(&request.url),
+        "HEAD" => client.head(&request.url),
+        other => return Err(bad_request(format!("the method {other:?} is not sent"))),
+    };
+    let mut builder = builder;
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if limits.idle.is_some() {
+        let answer = answer_bound(&request.method, &limits);
+        builder = builder.timeout(limits.ceiling(request.body.len(), answer));
+    }
+    let watched = limits.idle.is_some()
+        && request.body.len() >= messenger_http::idle::WATCHED_FROM
+        && !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    if watched {
+        builder = builder
+            .header("content-length", request.body.len().to_string())
+            .body(messenger_http::idle::watched_body(request.body.clone(), progress));
+    } else if !request.body.is_empty() {
+        builder = builder.body(request.body.clone());
+    }
+    let mut response = builder.send().await.map_err(transport)?;
+    progress.moved();
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            let value = value.to_str().ok()?;
+            Some((name.as_str().to_ascii_lowercase(), value.to_string()))
+        })
+        .collect();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        progress.moved();
+        if body.len() + chunk.len() > limits.max_answer {
+            return Err(transport("the answer of the server is too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// [`Http`] over the messenger: the project's hosts come from the manifest
@@ -1724,6 +1819,300 @@ mod tests {
             one + 1,
             "another account: a connection of its own"
         );
+    }
+
+    /// Limits of the vault's kind in the time of a test: cut after `idle`
+    /// without a move; `total` alone would cut far sooner.
+    fn idle_limits(idle: Duration) -> Limits {
+        Limits {
+            connect: Duration::from_secs(5),
+            total: Duration::from_millis(300),
+            idle: Some(idle),
+            min_rate: 64 << 10,
+            max_answer: 1 << 20,
+        }
+    }
+
+    /// The limits of the cloud API's kind: `total` alone.
+    fn total_limits(total: Duration) -> Limits {
+        Limits {
+            connect: Duration::from_secs(5),
+            total,
+            idle: None,
+            min_rate: 0,
+            max_answer: 1 << 20,
+        }
+    }
+
+    /// A server on loopback that hands every connection to `serve` once the
+    /// head of its request is read (what came after the head with it too).
+    async fn raw_server<F, Fut>(serve: F) -> String
+    where
+        F: Fn(tokio::net::TcpStream, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+        // A small receive buffer, for every connection it takes: what the
+        // client hands over then waits for the server to read it, as on a
+        // slow link, and is not held whole by the loopback (megabytes of
+        // it in Linux).
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(16 << 10).expect("buffer");
+        socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+        let listener = socket.listen(64).expect("listen");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head = loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(end + 4);
+                    }
+                };
+                if let Some(end) = head {
+                    let rest = seen.split_off(end);
+                    tokio::spawn(serve(socket, rest));
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Answers a body of `pieces` × `piece` bytes, one piece every `every`.
+    async fn answer_slowly(mut socket: tokio::net::TcpStream, pieces: usize, piece: usize, every: Duration) {
+        use tokio::io::AsyncWriteExt;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", pieces * piece);
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        for n in 0..pieces {
+            tokio::time::sleep(every).await;
+            if socket.write_all(&vec![n as u8; piece]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn put(url: String, body: Vec<u8>) -> HttpRequest {
+        HttpRequest {
+            method: "PUT".into(),
+            url,
+            headers: vec![("content-type".into(), "application/octet-stream".into())],
+            body,
+        }
+    }
+
+    /// A failure of the transport because nothing moved ([`messenger_http::idle::Stalled`]).
+    fn stalled(e: &CloudError) -> bool {
+        e.code == code::TRANSPORT && e.message.contains("nothing moved")
+    }
+
+    /// An answer that keeps coming, slowly, is read to its end long past the
+    /// `total` that alone used to cut it, which still cuts the same answer
+    /// under the limits of the cloud API.
+    #[tokio::test]
+    async fn an_answer_that_moves_slowly_is_not_cut() {
+        const PIECES: usize = 20;
+        const PIECE: usize = 4 << 10;
+        let every = Duration::from_millis(100);
+        let base = raw_server(move |socket, _| answer_slowly(socket, PIECES, PIECE, every)).await;
+        let started = tokio::time::Instant::now();
+        let answer = send_limited(&get(format!("{base}/vault/v1/o/a"), None), "127.0.0.1", idle_limits(Duration::from_secs(1)))
+            .await
+            .expect("an answer that moves");
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body.len(), PIECES * PIECE);
+        assert!(answer.body.ends_with(&[(PIECES - 1) as u8; PIECE]));
+        assert!(started.elapsed() >= every * PIECES as u32, "it took longer than the total of 300 ms");
+
+        let cut = send_limited(&get(format!("{base}/vault/v1/o/a"), None), "127.0.0.1", total_limits(Duration::from_millis(300)))
+            .await
+            .expect_err("a total of 300 ms cuts it");
+        assert_eq!(cut.code, code::TRANSPORT);
+    }
+
+    /// Half an answer, then nothing: given up the idle time after the last
+    /// piece, as a failure of the transport (the retries of sync apply).
+    #[tokio::test]
+    async fn an_answer_that_stalls_is_cut_after_the_idle_time() {
+        use tokio::io::AsyncWriteExt;
+        let base = raw_server(|mut socket, _| async move {
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n";
+            if socket.write_all(head.as_bytes()).await.is_ok() && socket.write_all(&[7u8; 50_000]).await.is_ok() {
+                // Held open, silent, until the client goes.
+                let mut buf = [0u8; 16];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            }
+        })
+        .await;
+        let idle = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let request = get(format!("{base}/vault/v1/o/b"), None);
+        let sent = send_limited(&request, "127.0.0.1", idle_limits(idle));
+        let err = tokio::time::timeout(Duration::from_secs(60), sent)
+            .await
+            .expect("cut, not waited for")
+            .expect_err("half an answer");
+        assert!(stalled(&err), "{err}");
+        assert!(started.elapsed() >= idle);
+    }
+
+    /// A server that stops reading an upload halfway: the pieces of the body
+    /// stop going, and the request is given up the idle time after.
+    #[tokio::test]
+    async fn an_upload_the_server_stops_reading_is_cut_after_the_idle_time() {
+        use tokio::io::AsyncReadExt;
+        let base = raw_server(|mut socket, _| async move {
+            let mut buf = vec![0u8; 1 << 20];
+            let _ = socket.read(&mut buf).await;
+            // Neither reads nor answers any more, and holds the connection.
+            std::future::pending::<()>().await;
+            drop(socket);
+        })
+        .await;
+        let idle = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let body = vec![5u8; 64 << 20];
+        let request = put(format!("{base}/vault/v1/o/c"), body);
+        let sent = send_limited(&request, "127.0.0.1", idle_limits(idle));
+        let err = tokio::time::timeout(Duration::from_secs(60), sent)
+            .await
+            .expect("cut, not waited for")
+            .expect_err("an upload nobody reads");
+        assert!(stalled(&err), "{err}");
+        assert!(started.elapsed() >= idle);
+    }
+
+    /// An upload the server reads slowly but steadily goes whole, long past
+    /// the total, as the same bytes under the same `Content-Length`.
+    #[tokio::test]
+    async fn an_upload_that_moves_slowly_goes_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const LEN: usize = 4 << 20;
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let base = raw_server(move |mut socket, first| {
+            let tx = tx.clone();
+            async move {
+                let mut seen = first;
+                let mut buf = vec![0u8; 256 << 10];
+                // A pause after every 256 KiB read: sixteen of them, more
+                // than the total together, and the whole upload well
+                // inside the idle limit even when the loopback took all of
+                // it at once (what moves then is not seen by the client
+                // until the answer).
+                let mut since_pause = 0;
+                while seen.len() < LEN {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            seen.extend_from_slice(&buf[..n]);
+                            since_pause += n;
+                        }
+                    }
+                    if since_pause >= 256 << 10 {
+                        since_pause = 0;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                let _ = socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n").await;
+                if let Some(tx) = guard(&tx).take() {
+                    let _ = tx.send(seen);
+                }
+            }
+        })
+        .await;
+        let body: Vec<u8> = (0..LEN).map(|i| (i % 253) as u8).collect();
+        let started = tokio::time::Instant::now();
+        let answer = send_limited(&put(format!("{base}/vault/v1/o/d"), body.clone()), "127.0.0.1", idle_limits(Duration::from_secs(1)))
+            .await
+            .expect("an upload that moves");
+        assert_eq!(answer.status, 201);
+        assert!(started.elapsed() >= Duration::from_millis(300), "it took longer than the total");
+        assert_eq!(rx.await.expect("what the server read"), body);
+    }
+
+    /// A large body of the vault goes on the wire as it went whole: its
+    /// `Content-Length`, no chunked encoding, the same bytes.
+    #[tokio::test]
+    async fn a_watched_body_goes_as_the_same_bytes() {
+        let body: Vec<u8> = (0..(200 << 10)).map(|i| (i % 249) as u8).collect();
+        let (base, server) = one_answer(
+            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        let answer = send_limited(&put(format!("{base}/vault/v1/o/e"), body.clone()), "127.0.0.1", VAULT_LIMITS)
+            .await
+            .expect("answer");
+        assert_eq!(answer.status, 201);
+        let seen = server.await.expect("server");
+        let end = seen.windows(4).position(|w| w == b"\r\n\r\n").expect("head");
+        let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+        assert!(head.starts_with("put /vault/v1/o/e http/1.1\r\n"), "{head}");
+        assert!(head.contains(&format!("content-length: {}\r\n", body.len())), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
+        assert_eq!(&seen[end + 4..], body.as_slice());
+    }
+
+    /// A request that carries nothing and gets no answer ends at its short
+    /// total under the limits of the cloud API, and at the idle time under
+    /// those of the vault, as its total was before.
+    #[tokio::test]
+    async fn a_small_request_without_an_answer_ends_at_its_short_limit() {
+        let base = raw_server(|socket, _| async move {
+            std::future::pending::<()>().await;
+            drop(socket);
+        })
+        .await;
+        let total = Duration::from_millis(500);
+        let started = tokio::time::Instant::now();
+        let request = get(format!("{base}/cloud/v1/account"), None);
+        let sent = send_limited(&request, "127.0.0.1", total_limits(total));
+        let err = tokio::time::timeout(Duration::from_secs(60), sent)
+            .await
+            .expect("cut, not waited for")
+            .expect_err("no answer");
+        assert_eq!(err.code, code::TRANSPORT);
+        assert!(!stalled(&err), "the total cut it: {err}");
+        assert!(started.elapsed() >= total);
+
+        let idle = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let request = get(format!("{base}/vault/v1/o?prefix=x"), None);
+        let sent = send_limited(&request, "127.0.0.1", idle_limits(idle));
+        let err = tokio::time::timeout(Duration::from_secs(60), sent)
+            .await
+            .expect("cut, not waited for")
+            .expect_err("no answer");
+        assert!(stalled(&err), "{err}");
+        assert!(started.elapsed() >= idle);
+    }
+
+    /// The whole time of a request of the vault: 90 s and what it may carry
+    /// at 2 KiB/s; the cloud API keeps its total.
+    #[test]
+    fn the_ceiling_of_a_request_grows_with_what_it_may_carry() {
+        let object = answer_bound("GET", &VAULT_LIMITS);
+        assert_eq!(object, VAULT_LIMITS.max_answer);
+        assert_eq!(
+            VAULT_LIMITS.ceiling(0, object),
+            Duration::from_secs(90 + (object as u64).div_ceil(2 << 10)),
+            "a GET of the largest object: 90 s and 64 MiB at 2 KiB/s"
+        );
+        let short = answer_bound("PUT", &VAULT_LIMITS);
+        assert_eq!(short, 64 << 10);
+        assert_eq!(
+            VAULT_LIMITS.ceiling(8 << 20, short),
+            Duration::from_secs(90 + 4096 + 32),
+            "a PUT of a chunk of 8 MiB: 90 s and 8 MiB + 64 KiB at 2 KiB/s"
+        );
+        let api = total_limits(HTTP_TOTAL);
+        assert_eq!(api.ceiling(8 << 20, MAX_ANSWER), HTTP_TOTAL);
     }
 
     /// The hosts are read once while the servers stay as they were, and

@@ -348,6 +348,17 @@ pub async fn insert_op(store: &Store, group_id: &str, op_id: &str, op_json: &str
     Ok(res.rows_affected() == 1)
 }
 
+/// Whether the group holds at least one operation: one entry of the index
+/// `msg_group_ops_group` read, not every operation's JSON.
+pub async fn has_ops(store: &Store, group_id: &str) -> Result<bool> {
+    sqlx::query_scalar::<_, i64>("SELECT 1 FROM msg_group_ops WHERE group_id = ? LIMIT 1")
+        .bind(group_id)
+        .fetch_optional(store.pool())
+        .await
+        .map(|found| found.is_some())
+        .map_err(storage)
+}
+
 pub async fn ops(store: &Store, group_id: &str) -> Result<Vec<String>> {
     sqlx::query_scalar::<_, String>("SELECT op_json FROM msg_group_ops WHERE group_id = ? ORDER BY received_at, op_id")
         .bind(group_id)
@@ -761,10 +772,16 @@ mod tests {
         assert_eq!(list(&s).await.unwrap().len(), 1);
         assert!(crate::chats::get(&s, "group:g1").await.unwrap().is_some(), "the chat row comes with the group");
 
+        assert!(!has_ops(&s, "g1").await.unwrap(), "no log yet");
         assert!(insert_op(&s, "g1", "op1", "{}").await.unwrap());
+        assert!(has_ops(&s, "g1").await.unwrap());
+        assert!(!has_ops(&s, "g2").await.unwrap(), "another group's log is not its");
         assert!(!insert_op(&s, "g1", "op1", "{}").await.unwrap());
         insert_op(&s, "g1", "op2", "{\"a\":1}").await.unwrap();
         assert_eq!(ops(&s, "g1").await.unwrap().len(), 2);
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("EXPLAIN QUERY PLAN SELECT 1 FROM msg_group_ops WHERE group_id = ? LIMIT 1").bind("g1").fetch_all(s.pool()).await.unwrap();
+        assert!(plan[0].3.contains("USING COVERING INDEX msg_group_ops_group (group_id=?)"), "{plan:?}");
 
         assert!(add_key(&s, "g1", "k1").await.unwrap());
         assert!(!add_key(&s, "g1", "k1").await.unwrap());

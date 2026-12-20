@@ -37,6 +37,8 @@ export { default as AttachButton } from '../media/AttachButton.svelte';
 export { default as MediaViewer } from '../media/MediaViewer.svelte';
 /** Where the transfer of a file is and what can be done with it, as a chat shows it (`act`: the module's own actions). */
 export { default as TransferStatus } from '../media/TransferStatus.svelte';
+export { default as PhotoQualityPicker } from '../media/PhotoQualityPicker.svelte';
+export { DEFAULT_PHOTO_QUALITY, levelOf, qualityApplies, type PhotoQuality } from '../media/photoQuality';
 export type { TransferAction } from '../media/transferLabel';
 export type { MessengerTransferProgress as TransferProgress } from '../api';
 /** A frame of a video the composer sends, as a chat's composer takes it. */

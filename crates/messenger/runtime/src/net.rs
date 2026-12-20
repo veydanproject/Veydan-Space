@@ -103,8 +103,9 @@ const CHECK_EVERY_SECS: i64 = 10 * 60;
 const CHECK_QUIET_SECS: i64 = 24 * 60 * 60;
 /// No relay connected for this long, with a session running, is trouble.
 const RELAYS_PATIENCE: Duration = Duration::from_secs(20);
-/// The clock moved this much more than the beat between two beats: the
-/// device slept, or the system froze the app.
+/// A sleep of the beat took this much longer by the wall clock: the device
+/// slept, or the system froze the app. The time a beat itself takes is not
+/// counted (`beating`): a slow beat on a busy app is no sleep.
 const WAKE_GAP: Duration = Duration::from_secs(10);
 /// How long a connection that slept has to answer a ping.
 const REVIVE_PATIENCE: Duration = Duration::from_secs(4);
@@ -326,9 +327,6 @@ pub struct NetService {
     net: Net,
     /// Since when no relay has been connected, while one should be.
     relays_down_since: std::sync::Mutex<Option<Instant>>,
-    /// The wall clock at the last beat. The wall clock goes on while the
-    /// device sleeps; the clock of the timers does not.
-    last_beat: std::sync::Mutex<Option<std::time::SystemTime>>,
     /// How many times a registry or a bridge was asked. Kept for the tests
     /// that say nothing is asked with the user's own servers.
     asked: std::sync::atomic::AtomicUsize,
@@ -354,7 +352,6 @@ impl NetService {
             store,
             net,
             relays_down_since: std::sync::Mutex::new(None),
-            last_beat: std::sync::Mutex::new(None),
             asked: std::sync::atomic::AtomicUsize::new(0),
             resync_seen: std::sync::Mutex::new(None),
         })
@@ -811,13 +808,11 @@ impl NetService {
             .is_none_or(|at| now() - at >= every))
     }
 
-    /// Told every couple of seconds that the app runs. Returns how long it
-    /// did not run, when that was long enough to have slept.
-    pub fn beat(&self, beat: Duration) -> Option<Duration> {
-        let now = std::time::SystemTime::now();
-        let last = self.last_beat.lock().expect("last_beat").replace(now)?;
-        let gap = now.duration_since(last).ok()?;
-        (gap >= beat + WAKE_GAP).then_some(gap)
+    /// Told every couple of seconds that the app runs, with how long the
+    /// sleep of `beat` before it took by the wall clock (`beating`). Returns
+    /// that, when it was long enough to have slept.
+    pub fn beat(&self, beat: Duration, slept: Duration) -> Option<Duration> {
+        (slept >= beat + WAKE_GAP).then_some(slept)
     }
 
     /// The device woke: relays down meanwhile were not trouble of the way,
@@ -838,6 +833,28 @@ impl NetService {
     pub async fn dismiss_offer(&self) -> Result<()> {
         settings::delete(&self.store, KEY_OFFER).await?;
         settings::set(&self.store, KEY_OFFER_DISMISSED, &now().to_string()).await
+    }
+}
+
+/// Calls `on_beat` with how long the sleep before it took by `wall`
+/// (nothing before the first), then sleeps `beat`, for ever: what
+/// `MessengerRuntime::net_beating` runs, with the clock and the sleep of
+/// the tests here.
+async fn beating<W, S, SF, B, BF>(beat: Duration, wall: W, mut sleep: S, mut on_beat: B)
+where
+    W: Fn() -> std::time::SystemTime,
+    S: FnMut(Duration) -> SF,
+    SF: std::future::Future<Output = ()>,
+    B: FnMut(Duration) -> BF,
+    BF: std::future::Future<Output = ()>,
+{
+    let mut slept = Duration::ZERO;
+    loop {
+        on_beat(slept).await;
+        let before = wall();
+        sleep(beat).await;
+        // A clock set back gives no wake.
+        slept = wall().duration_since(before).unwrap_or_default();
     }
 }
 
@@ -949,7 +966,21 @@ impl MessengerRuntime {
         Ok(())
     }
 
-    /// Called every `beat` while the app runs.
+    /// Beats for as long as it runs: `net_beat`, then a sleep of `beat`,
+    /// over and over. What tells a wake is how long that sleep took by the
+    /// wall clock, which goes on while the device sleeps (the clock of the
+    /// timers does not) — never the time between two beats, which holds
+    /// the beat's own time as well: on a busy app or a slow link a beat
+    /// that waits seconds for the pool and the store looked like a sleep,
+    /// and a wake closes every connection that does not answer at once.
+    /// The host runs it on a task of its own.
+    pub async fn net_beating(&self, beat: Duration) {
+        beating(beat, std::time::SystemTime::now, tokio::time::sleep, |slept| self.net_beat(beat, slept)).await
+    }
+
+    /// Called every `beat` while the app runs (`net_beating`), with how long
+    /// the sleep before it took by the wall clock (`Duration::ZERO` for the
+    /// first, or for a host that runs no such sleep).
     ///
     /// After a sleep, connections that look open may carry nothing: each is
     /// asked for a sign of life and the silent ones are made anew at once,
@@ -961,10 +992,10 @@ impl MessengerRuntime {
     /// outbox goes at once instead of after its backoff, and so does a
     /// transfer that waits for its next attempt. What a push brought and
     /// the phone showed is taken in on the beat (`take_pushed`).
-    pub async fn net_beat(&self, beat: Duration) {
+    pub async fn net_beat(&self, beat: Duration, slept: Duration) {
         self.take_pushed().await;
         let pool = self.relays.pool().await;
-        if let Some(gap) = self.net.beat(beat) {
+        if let Some(gap) = self.net.beat(beat, slept) {
             self.net.woke();
             self.presence.woke();
             self.link.reset();
@@ -992,6 +1023,11 @@ impl MessengerRuntime {
             });
         }
         if seen.came_up {
+            // What failed for want of a link goes now, not after its
+            // backoff (up to two minutes); what a relay refused waits.
+            if let Err(e) = self.outbox.link_back().await {
+                eprintln!("messenger net: the outbox was not made due: {e}");
+            }
             self.outbox.kick();
             self.media_network_back().await;
         }
@@ -1162,7 +1198,6 @@ mod tests {
             store: Store::open_in_memory().await.unwrap(),
             net: Net::new(),
             relays_down_since: std::sync::Mutex::new(None),
-            last_beat: std::sync::Mutex::new(None),
             asked: std::sync::atomic::AtomicUsize::new(0),
             resync_seen: std::sync::Mutex::new(None),
         }
@@ -1416,5 +1451,60 @@ mod tests {
         for verdict in [Verdict::Direct, Verdict::Restricted, Verdict::Offline] {
             assert_eq!(step(NetMode::On, verdict, 1, None, None), Step::Nothing);
         }
+    }
+
+    /// A wake is told by how long the sleep between two beats took by the
+    /// wall clock, not by the time between them: a beat that itself took
+    /// 15 s, followed by a sleep of 2 s, is no wake (the time between the
+    /// two beats was 17 s); a sleep that took 15 s is one.
+    #[tokio::test]
+    async fn a_wake_is_told_by_the_sleep_alone() {
+        use std::sync::{Arc, Mutex};
+        const BEAT: Duration = Duration::from_secs(2);
+        let clock = Arc::new(Mutex::new(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
+        let advance = |clock: &Mutex<std::time::SystemTime>, by: Duration| *clock.lock().unwrap() += by;
+        let (seen, done) = (Arc::new(Mutex::new(Vec::new())), Arc::new(tokio::sync::Notify::new()));
+        let mut sleeps = 0;
+        let beats = beating(
+            BEAT,
+            { let clock = clock.clone(); move || *clock.lock().unwrap() },
+            |beat| {
+                sleeps += 1;
+                // The third sleep is the device's: a quarter of a minute.
+                advance(&clock, if sleeps == 3 { Duration::from_secs(15) } else { beat });
+                std::future::ready(())
+            },
+            |slept| {
+                let (clock, seen, done) = (clock.clone(), seen.clone(), done.clone());
+                async move {
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(slept);
+                        seen.len()
+                    };
+                    match n {
+                        // A slow beat: the pool, the store, a resync.
+                        2 => advance(&clock, Duration::from_secs(15)),
+                        4 => {
+                            done.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        );
+        tokio::select! {
+            _ = beats => unreachable!("beats for ever"),
+            _ = done.notified() => {}
+        }
+        let seen = seen.lock().unwrap().clone();
+        let secs = |s: u64| Duration::from_secs(s);
+        assert_eq!(seen, [secs(0), secs(2), secs(2), secs(15)], "what each beat is told");
+        let net = service().await;
+        let woke: Vec<_> = seen.iter().map(|slept| net.beat(BEAT, *slept)).collect();
+        assert_eq!(woke, [None, None, None, Some(secs(15))], "the slow beat is no wake, the long sleep is");
+        assert_eq!(net.beat(BEAT, BEAT + WAKE_GAP - Duration::from_millis(1)), None);
+        assert_eq!(net.beat(BEAT, BEAT + WAKE_GAP), Some(BEAT + WAKE_GAP));
     }
 }

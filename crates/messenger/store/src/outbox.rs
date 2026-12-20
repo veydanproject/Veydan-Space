@@ -93,6 +93,11 @@ pub async fn enqueue_all(store: &Store, rows: &[(String, &Outbound)], now: i64, 
     tx.commit().await.map_err(storage)
 }
 
+/// How `last_error` starts when a relay refused the row outright on its
+/// last try (`messenger_ingress::Outbox`): such a row keeps its backoff
+/// when the link comes back ([`due_now_unrefused`]).
+pub const REFUSED_PREFIX: &str = "rejected by ";
+
 /// Rows that should be (re)tried now: queued or failed with a due retry
 /// time, plus `publishing` rows older than `stale_after` (crashed mid-send).
 /// Oldest first, and those of one second in the order they were queued:
@@ -146,6 +151,25 @@ pub async fn due_now(store: &Store, now: i64) -> Result<u64> {
     Ok(done.rows_affected())
 }
 
+/// Every row waiting for its next try (`failed`) whose last try no relay
+/// refused (no relay was connected, none answered in time, the link fell)
+/// is due now: the link came back. One a relay refused outright on its
+/// last try ([`REFUSED_PREFIX`]) keeps its backoff. Its tries and
+/// refusals so far stay. How many.
+pub async fn due_now_unrefused(store: &Store, now: i64) -> Result<u64> {
+    let done = sqlx::query(
+        "UPDATE msg_outbox SET next_retry_at = ?1
+         WHERE state = 'failed' AND next_retry_at > ?1 AND substr(COALESCE(last_error, ''), 1, ?2) <> ?3",
+    )
+    .bind(now)
+    .bind(REFUSED_PREFIX.len() as i64)
+    .bind(REFUSED_PREFIX)
+    .execute(store.pool())
+    .await
+    .map_err(storage)?;
+    Ok(done.rows_affected())
+}
+
 /// Given up on: not tried again unless the user asks.
 pub async fn mark_abandoned(store: &Store, local_id: &str, error: &str) -> Result<()> {
     set_state(store, local_id, STATE_ABANDONED, Some(error), None, false).await
@@ -192,22 +216,100 @@ pub async fn get(store: &Store, local_id: &str) -> Result<Option<OutboxRow>> {
         .map_err(storage)
 }
 
-/// What is still on its way: neither out nor given up.
+/// What is still on its way: neither out nor given up. Named by the states
+/// that are (the index of states reads them alone), not by those that are
+/// not, which read every row.
 pub async fn count_pending(store: &Store) -> Result<i64> {
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM msg_outbox WHERE state NOT IN ('published', 'abandoned')")
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM msg_outbox WHERE state IN ('queued', 'publishing', 'failed')")
         .fetch_one(store.pool())
         .await
         .map_err(storage)
 }
 
-/// Drop published rows older than `older_than` seconds.
-pub async fn prune_published(store: &Store, older_than: i64) -> Result<u64> {
-    let res = sqlx::query("DELETE FROM msg_outbox WHERE state = 'published' AND updated_at < ?")
-        .bind(crate::now() - older_than)
-        .execute(store.pool())
-        .await
-        .map_err(storage)?;
-    Ok(res.rows_affected())
+/// How long a row that went out is kept: its message's status is written
+/// from it after the batch that sent it (`messages::sync_outbox_status`),
+/// seconds later; a day leaves room for a pass that failed, a device that
+/// slept, a clock that moved.
+pub const KEEP_PUBLISHED_SECS: i64 = 24 * 60 * 60;
+/// How long a row given up that nothing names any more is kept. A message
+/// shown as not sent names its row (`outbox_local_id`, its own copy's
+/// `outbox_self_id`) and keeps it as long as it is there: «Повторить»
+/// sends that row again. A setting may name one too (`… | <local id>`:
+/// the copies of the post-quantum key record, tried again when given
+/// up): kept while named.
+pub const KEEP_ABANDONED_SECS: i64 = 7 * 24 * 60 * 60;
+/// Rows deleted by one statement: a long backlog goes in short writes, so
+/// the ingress and the page wait for none of them long.
+const PRUNE_CHUNK: i64 = 2_000;
+/// Statements one call of [`prune`] runs of each kind at the most: the
+/// pump waits for the call, so a device that never pruned (every event it
+/// ever sent has a row) is cleaned over several calls, a short while each,
+/// with a pass of the pump between them ([`Pruned::cut_short`]).
+const PRUNE_CHUNKS_A_CALL: u64 = 5;
+
+/// What [`prune`] deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub published: u64,
+    pub abandoned: u64,
+}
+
+impl Pruned {
+    /// The call stopped at its bound of one kind: more may be left, and the
+    /// next call is due soon, not after the usual pause.
+    pub fn cut_short(&self) -> bool {
+        let most = PRUNE_CHUNKS_A_CALL * PRUNE_CHUNK as u64;
+        self.published >= most || self.abandoned >= most
+    }
+}
+
+/// The rows nothing needs any more, so that the table and every read of it
+/// stay the size of what is on its way. Nothing deleted them before: every event ever sent kept its
+/// row. Deleted:
+/// - a row that went out ([`STATE_PUBLISHED`]) more than
+///   [`KEEP_PUBLISHED_SECS`] ago (`updated_at`, when it went), whatever it
+///   sent: its message's status says `sent` for good by then, and a row
+///   that went out is read by nothing else (a receipt, a reaction, presence,
+///   typing, a group's operation, a copy of mine: none is looked at again);
+/// - a row given up ([`STATE_ABANDONED`]) more than [`KEEP_ABANDONED_SECS`]
+///   ago that no message names and no setting names: a receipt, a reaction
+///   or a press too late to matter, and what a message that is gone sent.
+///
+/// Rows queued, being sent or waiting for a try are never touched. At most
+/// [`PRUNE_CHUNKS_A_CALL`] statements of each kind a call.
+pub async fn prune(store: &Store, now: i64) -> Result<Pruned> {
+    let published = delete_in_chunks(
+        store,
+        "DELETE FROM msg_outbox WHERE rowid IN (
+             SELECT rowid FROM msg_outbox WHERE state = 'published' AND updated_at < ?1 LIMIT ?2)",
+        now - KEEP_PUBLISHED_SECS,
+    )
+    .await?;
+    let abandoned = delete_in_chunks(
+        store,
+        "DELETE FROM msg_outbox WHERE rowid IN (
+             SELECT o.rowid FROM msg_outbox o
+              WHERE o.state = 'abandoned' AND o.updated_at < ?1
+                AND NOT EXISTS (SELECT 1 FROM msg_messages m WHERE m.outbox_local_id = o.local_id)
+                AND NOT EXISTS (SELECT 1 FROM msg_messages m WHERE m.outbox_self_id = o.local_id)
+                AND NOT EXISTS (SELECT 1 FROM msg_settings s WHERE substr(s.value, -length(o.local_id) - 1) = '|' || o.local_id)
+              LIMIT ?2)",
+        now - KEEP_ABANDONED_SECS,
+    )
+    .await?;
+    Ok(Pruned { published, abandoned })
+}
+
+async fn delete_in_chunks(store: &Store, sql: &'static str, before: i64) -> Result<u64> {
+    let mut total = 0;
+    for _ in 0..PRUNE_CHUNKS_A_CALL {
+        let done = sqlx::query(sql).bind(before).bind(PRUNE_CHUNK).execute(store.pool()).await.map_err(storage)?.rows_affected();
+        total += done;
+        if done < PRUNE_CHUNK as u64 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 async fn set_state(
@@ -235,6 +337,9 @@ async fn set_state(
         .map_err(storage)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod prune_tests;
 
 #[cfg(test)]
 mod tests {
@@ -285,7 +390,8 @@ mod tests {
 
         mark_published(&s, "a").await.unwrap();
         assert_eq!(count_pending(&s).await.unwrap(), 1);
-        assert_eq!(prune_published(&s, -1).await.unwrap(), 1);
+        let pruned = prune(&s, crate::now() + KEEP_PUBLISHED_SECS + 1).await.unwrap();
+        assert_eq!(pruned, Pruned { published: 1, abandoned: 0 });
         assert!(get(&s, "a").await.unwrap().is_none());
     }
 
@@ -303,5 +409,28 @@ mod tests {
         let d = due(&s, now, 60).await.unwrap();
         assert_eq!(d.iter().map(|r| r.local_id.as_str()).collect::<Vec<_>>(), vec!["a"]);
         assert_eq!(d[0].rejections, 1, "its count stays");
+    }
+
+    /// The link came back: what failed for want of it is due now, what a
+    /// relay refused keeps its backoff, the rest is left as it is.
+    #[tokio::test]
+    async fn the_link_back_makes_due_what_no_relay_refused() {
+        let s = Store::open_in_memory().await.unwrap();
+        let out = Outbound::Unsubscribe { id: SubId("x".into()) };
+        let now = crate::now();
+        for id in ["offline", "silent", "refused", "given_up", "waiting"] {
+            enqueue(&s, id, &out, now, None).await.unwrap();
+        }
+        let later = now + 120;
+        mark_failed(&s, "offline", "transport error: no relay connected", later, false).await.unwrap();
+        mark_failed(&s, "silent", "no relay accepted (2 failed)", later, false).await.unwrap();
+        mark_failed(&s, "refused", &format!("{REFUSED_PREFIX}wss://r.example: blocked: no"), later, true).await.unwrap();
+        mark_abandoned(&s, "given_up", "expired: offline").await.unwrap();
+        mark_publishing(&s, "waiting").await.unwrap();
+        assert_eq!(due_now_unrefused(&s, now).await.unwrap(), 2);
+        let mut d: Vec<String> = due(&s, now, 60).await.unwrap().into_iter().map(|r| r.local_id).collect();
+        d.sort();
+        assert_eq!(d, vec!["offline", "silent"]);
+        assert_eq!(get(&s, "refused").await.unwrap().unwrap().next_retry_at, later, "a refusal keeps its backoff");
     }
 }

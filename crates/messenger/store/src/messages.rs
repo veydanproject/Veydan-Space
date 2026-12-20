@@ -841,30 +841,63 @@ pub async fn pending_for_target(store: &Store, target_id: &str) -> Result<Vec<Me
 /// `(now sent, now failed)`. Out is sent, whatever was shown before; given
 /// up (past its deadline, or refused) is failed. A row that is only being
 /// retried leaves the message waiting.
+///
+/// Read from the messages that wait (`queued` or `failed`, naming a row of
+/// the outbox: the partial index `msg_messages_waiting`, migration 059),
+/// each with its row by the row's key: a few, however long the history
+/// and the outbox. It ran after every pass, and runs after every batch of
+/// the pump now (`messenger_runtime` `pump_pass`); it used to be read
+/// through every published row of the outbox, one look-up of the messages
+/// each. `CROSS JOIN` keeps the messages the outer loop (SQLite takes the
+/// order as written), and `INDEXED BY` that index: without them the
+/// planner starts from the outbox's index of states. The same messages
+/// as before, and the same statuses written; the order within each list
+/// is that of the index (no caller reads an order).
 pub async fn sync_outbox_status(store: &Store) -> Result<(Vec<String>, Vec<String>)> {
-    let sent = sqlx::query_scalar::<_, String>(
-        "SELECT m.id FROM msg_messages m JOIN msg_outbox o ON o.local_id = m.outbox_local_id
-         WHERE m.status IN ('queued', 'failed') AND o.state = 'published'",
+    let rows = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT m.id, m.status, o.state, o.last_error
+           FROM msg_messages m INDEXED BY msg_messages_waiting
+           CROSS JOIN msg_outbox o ON o.local_id = m.outbox_local_id
+          WHERE m.status IN ('queued', 'failed') AND m.outbox_local_id IS NOT NULL
+            AND o.state IN ('published', 'abandoned')",
     )
     .fetch_all(store.pool())
     .await
     .map_err(storage)?;
+    let mut sent = Vec::new();
+    let mut failed = Vec::new();
+    for (id, status, state, last_error) in rows {
+        if state == crate::outbox::STATE_PUBLISHED {
+            sent.push(id);
+        } else if status == STATUS_QUEUED {
+            // Given up while it waited; one shown as failed already stays.
+            failed.push((id, last_error));
+        }
+    }
+    if sent.is_empty() && failed.is_empty() {
+        return Ok((sent, vec![]));
+    }
+    // One transaction for the lot: one commit, not one per message.
+    let mut tx = store.pool().begin().await.map_err(storage)?;
     for id in &sent {
-        set_status(store, id, STATUS_SENT, None).await?;
+        sqlx::query("UPDATE msg_messages SET status = ?, failure_reason = NULL WHERE id = ?")
+            .bind(STATUS_SENT)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
     }
-    let failed = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT m.id, o.last_error FROM msg_messages m JOIN msg_outbox o ON o.local_id = m.outbox_local_id
-         WHERE m.status = 'queued' AND o.state = 'abandoned'",
-    )
-    .fetch_all(store.pool())
-    .await
-    .map_err(storage)?;
-    let mut failed_ids = Vec::with_capacity(failed.len());
-    for (id, err) in failed {
-        set_status(store, &id, STATUS_FAILED, err.as_deref()).await?;
-        failed_ids.push(id);
+    for (id, err) in &failed {
+        sqlx::query("UPDATE msg_messages SET status = ?, failure_reason = ? WHERE id = ?")
+            .bind(STATUS_FAILED)
+            .bind(err.as_deref())
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
     }
-    Ok((sent, failed_ids))
+    tx.commit().await.map_err(storage)?;
+    Ok((sent, failed.into_iter().map(|(id, _)| id).collect()))
 }
 
 /// Wire ids and application times of the messages we hold, for history
@@ -975,6 +1008,9 @@ pub async fn pause_uploading_except(store: &Store, ids: &[String]) -> Result<u64
     }
     Ok(q.execute(store.pool()).await.map_err(storage)?.rows_affected())
 }
+
+#[cfg(test)]
+mod status_tests;
 
 #[cfg(test)]
 mod tests {
