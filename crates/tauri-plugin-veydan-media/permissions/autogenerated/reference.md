@@ -326,6 +326,32 @@ Denies the request command without any pre-configured scope.
 <tr>
 <td>
 
+`veydan-media:allow-save-media`
+
+</td>
+<td>
+
+Enables the save_media command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`veydan-media:deny-save-media`
+
+</td>
+<td>
+
+Denies the save_media command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `veydan-media:allow-save-picture`
 
 </td>

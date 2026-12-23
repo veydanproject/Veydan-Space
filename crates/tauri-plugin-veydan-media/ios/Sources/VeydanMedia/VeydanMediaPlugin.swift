@@ -73,6 +73,14 @@ struct SavePictureArgs: Decodable {
   let name: String?
 }
 
+struct SaveMediaArgs: Decodable {
+  /** The file, in one of the app's own folders. */
+  let path: String?
+  let name: String?
+  /** What it is: `image/…` or `video/…`. */
+  let mime: String?
+}
+
 struct VideoProbeArgs: Decodable {
   let src: String?
 }
@@ -493,6 +501,20 @@ class VeydanMediaPlugin: Plugin {
       return
     }
     Pictures.save(png: png, name: name) { error in
+      if let error = error { invoke.reject(error.message) } else { invoke.resolve(NOTHING) }
+    }
+  }
+
+  /** A photo or a video of a message («В галерею») into the photo library; `storage_denied` when the user says no. */
+  @objc func saveMedia(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(SaveMediaArgs.self)
+    guard let path = args.path, !path.isEmpty, let name = args.name, !name.isEmpty,
+      let mime = args.mime, mime.hasPrefix("image/") || mime.hasPrefix("video/")
+    else {
+      invoke.reject("no file")
+      return
+    }
+    Pictures.save(file: URL(fileURLWithPath: path), video: mime.hasPrefix("video/"), name: name) { error in
       if let error = error { invoke.reject(error.message) } else { invoke.resolve(NOTHING) }
     }
   }

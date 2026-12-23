@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "convert",
     "share_text",
     "save_picture",
+    "save_media",
     "frame",
     // A video written anew at the level of a sending (both phones).
     "video_probe",

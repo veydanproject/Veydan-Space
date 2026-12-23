@@ -94,6 +94,7 @@ channel_video_plan communities all
 channel_photo_plan communities all
 channel_photo_forget communities all
 channel_media_save_as communities all
+channel_media_save_gallery communities all
 channels_list communities all
 clipboard_file_paths notes desktop
 chrome_bars shell all
@@ -338,6 +339,7 @@ messenger_media_pause messenger all
 messenger_media_resume messenger all
 messenger_media_retry_failed messenger all
 messenger_media_save_as messenger all
+messenger_media_save_gallery messenger all
 messenger_media_server_check messenger all
 messenger_media_server_put messenger all
 messenger_media_server_remove messenger all

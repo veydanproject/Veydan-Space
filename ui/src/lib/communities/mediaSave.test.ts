@@ -16,8 +16,13 @@ describe('a channel\'s post in the viewer', () => {
   });
 
   it('gives its saver for a picture and for a video', () => {
-    expect(channelMediaSource).toMatch(/viewer\.open\(\{ messageId: item\.id, kind: 'image', src, name: m\.name, size: m\.size, save: saver\(item\) \}\)/);
-    expect(channelMediaSource).toMatch(/viewer\.open\(\{ messageId: item\.id, kind: 'video', src: playSrc, name: m\.name, size: m\.size, save: saver\(item\) \}\)/);
+    expect(channelMediaSource).toMatch(/viewer\.open\(\{ messageId: item\.id, kind: 'image', src, name: m\.name, size: m\.size, save: saver\(item\), toGallery: gallery\(item\) \}\)/);
+    expect(channelMediaSource).toMatch(/viewer\.open\(\{ messageId: item\.id, kind: 'video', src: playSrc, name: m\.name, size: m\.size, save: saver\(item\), toGallery: gallery\(item\) \}\)/);
     expect(channelMediaSource.match(/viewer\.open\(/g)).toHaveLength(2);
+  });
+
+  it('is put into the gallery by the channels\' command too', () => {
+    expect(channelsApiSource).toMatch(/mediaToGallery: \(communityId: string, messageId: string, name: string\) => call<void>\('channel_media_save_gallery', \{ communityId, messageId, name \}\)/);
+    expect(channelMediaSource).toMatch(/channelsApi\.mediaToGallery\(it\.community_id, it\.id, name\)/);
   });
 });

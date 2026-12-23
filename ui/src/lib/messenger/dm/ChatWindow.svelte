@@ -1135,6 +1135,22 @@
   }
 
   /**
+   * The picture a tile of the tray shows: what the import handed over (a small picture, the frame of a video), else
+   * the preview the runtime reads as it makes the photo ready at the level it goes at. Never the file itself: an
+   * album of camera photos drawn whole in tiles a finger wide stalled the app.
+   */
+  function pickShown(p: { file: MessengerPicked | null; asFile?: boolean }): string | null {
+    if (!p.file) return null;
+    if (p.file.preview) return p.file.preview;
+    if (p.file.kind !== 'image' || p.file.note) return null;
+    const level = levelOf(p, quality.value);
+    const thumb = photoPlans.thumbOf(p.file.path, level);
+    if (thumb) return thumb;
+    // Read, and nothing decodes there (a format only the webview draws): the file, from its own address.
+    return photoPlans.of(p.file.path, level) ? p.file.url ?? null : null;
+  }
+
+  /**
    * Picked files that left the tray unsent (taken out, replaced by their drawn version, the tray left with the chat):
    * the runtime stops making the photos among them it was making ahead, but one another tile still holds.
    */
@@ -1295,9 +1311,13 @@
 
   /** A picture of the tray, drawn on: the result takes the place of that entry once it is imported; until then the old one stays. */
   async function editPicked(key: number) {
-    const file = picked.find((x) => x.key === key)?.file;
-    if (!file?.preview || file.note || !editable(file.name, file.mime)) return;
-    const out = await editPicture({ src: file.preview, name: file.name, mime: file.mime });
+    const entry = picked.find((x) => x.key === key);
+    const file = entry?.file;
+    if (!file || file.kind !== 'image' || file.note || !editable(file.name, file.mime)) return;
+    // The picture itself, asked for now: the tray holds only its preview.
+    const whole = await messengerApi.media.importPicked(file.path, !!entry?.asFile, true).catch(() => null);
+    if (!whole?.preview) { error = $t('imged_failed_open'); return; }
+    const out = await editPicture({ src: whole.preview, name: file.name, mime: file.mime });
     if (!out) return;
     try {
       const next = await messengerApi.media.importBytes(out.blob, out.name);
@@ -1576,11 +1596,12 @@
   <div class="tray">
     {#each picked as p (p.key)}
       {@const vid = videoLine(p) ?? photoLine(p)}
-      <div class="pick" class:picture={!!p.file?.preview}
+      {@const shown = pickShown(p)}
+      <div class="pick" class:picture={!!shown}
         title={p.file ? [p.file.name, vid?.line || bytes(p.file.size, localeTag($locale)), vid?.note ? $t('msg_video_not_compressed_hint') : ''].filter(Boolean).join(' · ') : undefined}>
-        {#if p.file?.preview && !p.file.note && editable(p.file.name, p.file.mime)}
-          <button class="pick-edit" onclick={() => editPicked(p.key)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><img src={p.file.preview} alt={p.file.name} /></button>
-        {:else if p.file?.preview}<img src={p.file.preview} alt={p.file.name} />
+        {#if shown && p.file && p.file.kind === 'image' && !p.file.note && editable(p.file.name, p.file.mime)}
+          <button class="pick-edit" onclick={() => editPicked(p.key)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><img src={shown} alt={p.file.name} decoding="async" /></button>
+        {:else if shown && p.file}<img src={shown} alt={p.file.name} decoding="async" />
         {:else if p.file}<Icon name={p.file.kind === "video" ? "video" : p.file.kind === "image" ? "image" : "file"} size={20} /><span class="pick-name">{p.file.name}</span>
         {:else}<Icon name="loader" size={18} />{/if}
         {#if vid}

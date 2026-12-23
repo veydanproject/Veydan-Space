@@ -86,12 +86,34 @@ enum Pictures {
    * as Android 9 says it.
    */
   static func save(png: Data, name: String, done: @escaping (MediaError?) -> Void) {
+    add(done: done) {
+      let options = PHAssetResourceCreationOptions()
+      options.originalFilename = name
+      PHAssetCreationRequest.forAsset().addResource(with: .photo, data: png, options: options)
+    }
+  }
+
+  /**
+   * A photo or a video of a message («В галерею»: `file`, one of the
+   * app's own folders, copied by the library) into the photo library,
+   * under `name`, dated now: the library sorts by the date of an asset,
+   * and a saved one is the newest. Asked for as `save(png:)` asks.
+   */
+  static func save(file: URL, video: Bool, name: String, done: @escaping (MediaError?) -> Void) {
+    add(done: done) {
+      let options = PHAssetResourceCreationOptions()
+      options.originalFilename = name
+      options.shouldMoveFile = false
+      let request = PHAssetCreationRequest.forAsset()
+      request.creationDate = Date()
+      request.addResource(with: video ? .video : .photo, fileURL: file, options: options)
+    }
+  }
+
+  /** `change` made in the photo library, once the user lets the app add to it (`.addOnly`). */
+  private static func add(done: @escaping (MediaError?) -> Void, change: @escaping () -> Void) {
     let write = {
-      PHPhotoLibrary.shared().performChanges({
-        let options = PHAssetResourceCreationOptions()
-        options.originalFilename = name
-        PHAssetCreationRequest.forAsset().addResource(with: .photo, data: png, options: options)
-      }) { ok, error in
+      PHPhotoLibrary.shared().performChanges(change) { ok, error in
         if ok {
           done(nil)
         } else {

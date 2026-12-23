@@ -685,24 +685,195 @@ pub fn copy_to_new(src: &std::path::Path, dest: &std::path::Path) -> std::io::Re
     copied
 }
 
+/// The largest picture whose metadata is taken out as it is saved: it is
+/// read whole. A larger one is saved as it is.
+const MAX_SAVED_CLEAN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What is saved of the picture at `src`: its bytes without what the file
+/// tells of the shot (`strip::clean`), the pixels untouched. `None` for
+/// what is saved as the file is: no picture of a format known there (told
+/// by its first bytes, so a long video is never read for it), one with
+/// nothing to take out, one over `MAX_SAVED_CLEAN_BYTES`.
+fn saved_clean(src: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(src).ok()?;
+    if file.metadata().ok()?.len() > MAX_SAVED_CLEAN_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(12).read_to_end(&mut bytes).ok()?;
+    let picture = bytes.starts_with(&[0xFF, 0xD8]) || bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"GIF8") || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()));
+    if !picture {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    match crate::strip::clean(&bytes) {
+        crate::strip::Cleaned::Stripped(clean) => Some(clean),
+        _ => None,
+    }
+}
+
+/// The file at `src` written into `out` as it is saved out of the app: a
+/// picture without its metadata (`saved_clean`), anything else as it is.
+/// A photo saved this way tells nothing of where and when it was taken,
+/// and a gallery that sorts by the date in the file finds none: the photo
+/// is as new as its saving. It reads and writes: called off the runtime's
+/// threads.
+pub fn write_saved(src: &std::path::Path, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    match saved_clean(src) {
+        Some(clean) => out.write_all(&clean),
+        None => std::io::copy(&mut std::fs::File::open(src)?, out).map(|_| ()),
+    }
+}
+
+/// `write_saved` of `src` into `dest`, a new file when `new` (then
+/// `AlreadyExists` when one is there), else written over; a saving that
+/// fails half way leaves no new file.
+fn save_into(src: &std::path::Path, dest: &std::path::Path, new: bool) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let mut to = opts.open(dest)?;
+    let saved = write_saved(src, &mut to).and_then(|_| to.sync_all());
+    if saved.is_err() && new {
+        drop(to);
+        let _ = std::fs::remove_file(dest);
+    }
+    saved
+}
+
 /// A file of this device saved where the save dialog said, the same for a
 /// chat and a channel: a name the dialog gave without an extension takes
 /// the one of `src`, unless a file of that name is there already (the
 /// dialog asked only about `dest`), and then `dest` itself, as chosen, is
-/// written.
+/// written. The file is written anew, never cloned: it is as old as its
+/// saving, whatever the times of the file it was saved from; a picture is
+/// saved without its metadata (`write_saved`).
 pub async fn save_copy(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
-    let target = with_source_extension(dest, src);
-    if target != dest {
-        let (from, to) = (src.to_path_buf(), target);
-        let made = tokio::task::spawn_blocking(move || copy_to_new(&from, &to)).await.map_err(std::io::Error::other)?;
-        match made {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+    let (src, dest) = (src.to_path_buf(), dest.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let target = with_source_extension(&dest, &src);
+        if target != dest {
+            match save_into(&src, &target, true) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        save_into(&src, &dest, false)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// A file of the app as a phone's gallery takes it (`for_gallery`).
+#[derive(Debug)]
+pub struct ForGallery {
+    /// The file the gallery copies: the source itself, or its clean copy.
+    pub file: std::path::PathBuf,
+    /// Its name there, with the extension of what the file is.
+    pub name: String,
+    /// What the file is, by its bytes.
+    pub mime: &'static str,
+    /// The folder made for the clean copy: the caller removes it once the
+    /// gallery has the file.
+    pub made: Option<std::path::PathBuf>,
+}
+
+/// The answer to a file a gallery takes none of: no photo or video of a
+/// format both phones keep among their pictures.
+pub const GALLERY_UNSUPPORTED: &str = "gallery_unsupported";
+
+/// A clean copy left by a saving that never ended goes after this long.
+const GALLERY_COPY_KEPT: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What the photo libraries of both phones take, told by the first bytes
+/// of a file, never by its name: its type and the extensions it goes
+/// under (the first one when the name has another). A JPEG, PNG, GIF,
+/// WebP or HEIC picture; an MP4 or QuickTime video. Sound in an MP4, an
+/// AVIF, a WebM and anything else: `None`.
+fn gallery_type(head: &[u8]) -> Option<(&'static str, &'static [&'static str])> {
+    if head.starts_with(&[0xFF, 0xD8]) {
+        return Some(("image/jpeg", &["jpg", "jpeg"]));
+    }
+    if head.starts_with(b"\x89PNG") {
+        return Some(("image/png", &["png"]));
+    }
+    if head.starts_with(b"GIF8") {
+        return Some(("image/gif", &["gif"]));
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()) {
+        return Some(("image/webp", &["webp"]));
+    }
+    if head.get(4..8) != Some(b"ftyp".as_slice()) {
+        return None;
+    }
+    match head.get(8..12)? {
+        b"heic" | b"heix" | b"mif1" | b"msf1" | b"heif" => Some(("image/heic", &["heic", "heif"])),
+        b"avif" | b"avis" | b"M4A " | b"M4B " | b"M4P " | b"F4A " | b"F4B " => None,
+        b"qt  " => Some(("video/quicktime", &["mov"])),
+        _ => Some(("video/mp4", &["mp4", "m4v"])),
+    }
+}
+
+/// `name` (what the page offers: the name of the message, a camera's day
+/// in it replaced) as a file name with an extension of `takes`; `fallback`
+/// when nothing of it is left.
+fn gallery_name(name: &str, fallback: &str, takes: &[&str]) -> String {
+    let name = crate::descriptor::safe_name(name);
+    let name = if name.trim_matches(['.', ' ', '_']).is_empty() { crate::descriptor::safe_name(fallback) } else { name };
+    let path = std::path::Path::new(&name);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    if ext.as_deref().is_some_and(|e| takes.contains(&e)) {
+        return name;
+    }
+    let stem = match ext {
+        // Another extension is a wrong one for these bytes: it goes.
+        Some(_) => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        None => name.clone(),
+    };
+    let stem = stem.trim_end_matches('.');
+    format!("{}.{}", if stem.is_empty() { "file" } else { stem }, takes[0])
+}
+
+/// The file at `src` as a phone's gallery takes it, under `name` (the
+/// file's own without one): refused with `GALLERY_UNSUPPORTED` when it is
+/// no photo or video a gallery keeps (`gallery_type`). A picture whose
+/// file tells of its shot goes as a clean copy (`saved_clean`), written
+/// into a folder of its own in `room` that the caller removes; anything
+/// else goes as the file it is, which the gallery only reads. So a saved
+/// photo carries no date of its own, and the gallery puts it last: it is
+/// as new as its saving. Copies of savings that never ended (the app was
+/// closed) go from `room` here, an hour old. It reads and writes: called
+/// off the runtime's threads.
+pub fn for_gallery(src: &std::path::Path, name: Option<&str>, room: &std::path::Path) -> std::io::Result<ForGallery> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(src)?.take(12).read_to_end(&mut head)?;
+    let (mime, takes) = gallery_type(&head).ok_or_else(|| std::io::Error::other(GALLERY_UNSUPPORTED))?;
+    let own = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = gallery_name(name.filter(|n| !n.trim().is_empty()).unwrap_or(&own), &own, takes);
+    for old in std::fs::read_dir(room).into_iter().flatten().flatten() {
+        let stale = old.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > GALLERY_COPY_KEPT));
+        if stale {
+            let _ = std::fs::remove_dir_all(old.path());
         }
     }
-    tokio::fs::copy(src, dest).await?;
-    Ok(())
+    let Some(clean) = saved_clean(src) else { return Ok(ForGallery { file: src.to_path_buf(), name, mime, made: None }) };
+    let mut salt = [0u8; 8];
+    getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let dir = room.join(hex::encode(salt));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(&name);
+    if let Err(e) = std::fs::write(&file, clean) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(ForGallery { file, name, mime, made: Some(dir) })
 }
 
 #[cfg(test)]
@@ -835,5 +1006,131 @@ mod tests {
         std::fs::create_dir_all(&lone).unwrap();
         std::fs::write(lone.join(".copying-1-2"), b"0123456789").unwrap();
         assert_eq!(under_another_name(&lone.join("a.png"), 10), None, "a copy under way is no source");
+    }
+
+    /// A photo saved out of the app tells nothing of its shot and is as
+    /// new as its saving, whatever the age of the file it is saved from;
+    /// the file in the app stays as it was. Anything that is no picture
+    /// is saved byte for byte, new as well.
+    #[tokio::test]
+    async fn a_saved_photo_is_new_and_tells_nothing_of_its_shot() {
+        const SHOT: &[u8] = b"N 48 51 30 E 2 17 40 2021:03:01 10:00:00 VeydanCam";
+        let holds = |bytes: &[u8]| bytes.windows(SHOT.len()).any(|w| w == SHOT);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 24 * 3600);
+        let dir = tempfile::tempdir().unwrap();
+        let rgba: Vec<u8> = (0..64u32 * 48).flat_map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i % 13) as u8 * 19, 255]).collect();
+        let png = messenger_avatar::png_of_rgba(64, 48, &rgba).unwrap();
+        let jpeg = messenger_avatar::photo_jpeg(&messenger_avatar::decode(&png).unwrap(), 64, 90);
+        let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0".to_vec();
+        tiff.extend(SHOT);
+        let mut photo = jpeg[..2].to_vec();
+        photo.extend([0xFF, 0xE1]);
+        photo.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        photo.extend(b"Exif\0\0");
+        photo.extend(tiff);
+        photo.extend(&jpeg[2..]);
+        // A video that says the same words: never read as a picture.
+        let mut clip = b"\0\0\0\x18ftypmp42".to_vec();
+        clip.extend(SHOT);
+
+        for (name, bytes, picture) in [("IMG_20210301_101500.jpg", &photo, true), ("clip.mp4", &clip, false)] {
+            let src = dir.path().join(name);
+            std::fs::write(&src, bytes).unwrap();
+            std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+            // The dialog gave a name without an extension, then one over a file that is there.
+            let named = dir.path().join(format!("saved-{picture}"));
+            let over = dir.path().join(format!("over-{name}"));
+            std::fs::write(&over, b"what was there").unwrap();
+            let before = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+            save_copy(&src, &named).await.unwrap();
+            save_copy(&src, &over).await.unwrap();
+            for saved in [with_source_extension(&named, &src), over] {
+                let got = std::fs::read(&saved).unwrap();
+                assert_eq!(holds(&got), !picture, "{saved:?}");
+                assert_eq!(got == *bytes, !picture, "{saved:?}: a file that is no picture is saved as it is");
+                assert!(std::fs::metadata(&saved).unwrap().modified().unwrap() >= before, "{saved:?}: as new as its saving");
+                if picture {
+                    assert_eq!(messenger_avatar::upright_size(&got), Some((64, 48)), "the same picture");
+                    assert!(matches!(crate::strip::clean(&got), crate::strip::Cleaned::Clean));
+                }
+            }
+            assert_eq!(std::fs::read(&src).unwrap(), *bytes, "the file of the app is as it was");
+            assert!(std::fs::metadata(&src).unwrap().modified().unwrap() < before);
+        }
+        // What `write_saved` gives a writer of the platform (a picker's file on Android).
+        let mut out = Vec::new();
+        write_saved(&dir.path().join("IMG_20210301_101500.jpg"), &mut out).unwrap();
+        assert!(!out.is_empty() && !holds(&out));
+        assert!(write_saved(&dir.path().join("none.jpg"), &mut out).is_err());
+    }
+
+    /// What goes into a phone's gallery: a photo or a video told by its
+    /// bytes, under a name with the extension of what it is; a photo whose
+    /// file tells of its shot as a clean copy in a folder of its own, a
+    /// clean one and a video as the file itself. Anything else is refused.
+    #[test]
+    fn a_photo_goes_to_the_gallery_clean_and_under_the_name_of_what_it_is() {
+        const SHOT: &[u8] = b"N 48 51 30 E 2 17 40 2021:03:01 10:00:00 VeydanCam";
+        let holds = |bytes: &[u8]| bytes.windows(SHOT.len()).any(|w| w == SHOT);
+        let dir = tempfile::tempdir().unwrap();
+        let room = dir.path().join("gallery");
+        let rgba: Vec<u8> = (0..64u32 * 48).flat_map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i % 13) as u8 * 19, 255]).collect();
+        let png = messenger_avatar::png_of_rgba(64, 48, &rgba).unwrap();
+        let jpeg = messenger_avatar::photo_jpeg(&messenger_avatar::decode(&png).unwrap(), 64, 90);
+        let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0".to_vec();
+        tiff.extend(SHOT);
+        let mut photo = jpeg[..2].to_vec();
+        photo.extend([0xFF, 0xE1]);
+        photo.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        photo.extend(b"Exif\0\0");
+        photo.extend(tiff);
+        photo.extend(&jpeg[2..]);
+
+        // A camera's photo kept under a name that says nothing of its type.
+        let src = dir.path().join("IMG_20210301_101500");
+        std::fs::write(&src, &photo).unwrap();
+        let got = for_gallery(&src, Some("IMG_20261224_120000.png"), &room).unwrap();
+        assert_eq!((got.name.as_str(), got.mime), ("IMG_20261224_120000.jpg", "image/jpeg"), "the extension of the bytes");
+        let made = got.made.clone().expect("a clean copy in a folder of its own");
+        assert!(got.file.starts_with(&made) && made.starts_with(&room));
+        assert!(!holds(&std::fs::read(&got.file).unwrap()));
+        assert_eq!(std::fs::read(&src).unwrap(), photo, "the file of the app is as it was");
+        // Without a name from the page: the file's own, with its extension.
+        let own = for_gallery(&src, None, &room).unwrap();
+        assert_eq!(own.name, "IMG_20210301_101500.jpg");
+        assert_ne!(own.made, got.made, "each saving has its folder");
+
+        // Nothing to take out: the file itself, nothing written.
+        let clean = dir.path().join("clean.jpeg");
+        std::fs::write(&clean, &jpeg).unwrap();
+        let got = for_gallery(&clean, Some("  "), &room).unwrap();
+        assert_eq!((got.file.as_path(), got.name.as_str(), got.made.is_none()), (clean.as_path(), "clean.jpeg", true));
+
+        // Videos, by their boxes; never read whole, never copied.
+        for (brand, name, want, mime) in [(b"isom", "clip.mp4", "clip.mp4", "video/mp4"), (b"qt  ", "clip.mp4", "clip.mov", "video/quicktime"), (b"mp42", "VID", "VID.mp4", "video/mp4")] {
+            let file = dir.path().join("video");
+            let mut bytes = b"\0\0\0\x18ftyp".to_vec();
+            bytes.extend(brand);
+            bytes.extend(SHOT);
+            std::fs::write(&file, &bytes).unwrap();
+            let got = for_gallery(&file, Some(name), &room).unwrap();
+            assert_eq!((got.file.as_path(), got.name.as_str(), got.mime, got.made.is_none()), (file.as_path(), want, mime, true));
+        }
+
+        // No photo and no video of a gallery: sound in an MP4, an AVIF, a text.
+        for bytes in [b"\0\0\0\x18ftypM4A \0\0".as_slice(), b"\0\0\0\x18ftypavif\0\0", b"plain text", b""] {
+            let file = dir.path().join("other.mp4");
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(for_gallery(&file, None, &room).unwrap_err().to_string(), GALLERY_UNSUPPORTED);
+        }
+        assert!(for_gallery(&dir.path().join("none.jpg"), None, &room).is_err());
+
+        // A copy left by a saving that never ended goes with the next one.
+        let left = room.join("left");
+        std::fs::create_dir_all(&left).unwrap();
+        let old = std::time::SystemTime::now() - GALLERY_COPY_KEPT - std::time::Duration::from_secs(60);
+        std::fs::File::open(&left).unwrap().set_modified(old).unwrap();
+        for_gallery(&clean, None, &room).unwrap();
+        assert!(!left.exists() && made.exists(), "only what is an hour old");
     }
 }

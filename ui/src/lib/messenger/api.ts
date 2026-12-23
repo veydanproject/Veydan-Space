@@ -650,9 +650,13 @@ export interface MessengerPicked {
   /** The type it is sent as, by its name. */
   mime?: string;
   size: number;
-  /** A picture as a `data:` url; `null` for anything else. */
+  /**
+   * A small picture as a `data:` url (an SVG whatever its size); `null` for anything else, and for a
+   * larger picture: its tile shows the preview its plan brings (`photoPlans.thumbOf`), and its editor asks
+   * for the picture itself (`importPicked(…, whole)`). A picked photo never crosses the bridge whole unasked.
+   */
   preview: string | null;
-  /** A video: where the webview reads it, for a frame of it. */
+  /** A video or a picture: where the webview reads the file (a frame of the video). */
   url?: string | null;
   /** `unsupported_format`: a photo the phone could not bring to a common format; it goes as a file. */
   note?: 'unsupported_format';
@@ -2063,6 +2067,7 @@ const devMocks: Record<string, (args?: Record<string, unknown>) => unknown> = {
     if (t.direction === 'up' && t.message_id) mockMessageUpdate(t.message_id, () => null);
   },
   messenger_media_save_as: () => undefined,
+  messenger_media_save_gallery: () => undefined,
   messenger_media_data_url: (a) => {
     const md = mockFind(String(a?.messageId))?.media;
     // A picture of the demo that is "here" gets one drawn for it.
@@ -3295,9 +3300,10 @@ export const messengerApi = {
      * A picked file as the composer holds it (Android copies `content://` in first).
      * A file over `MAX_SEND_BYTES` is refused with `err.file_too_large`. On a phone a HEIC photo
      * becomes a JPEG (`note: 'unsupported_format'` when it could not, and goes as a file);
-     * `asFile` (the item «Файл»): it goes as it is.
+     * `asFile` (the item «Файл»): it goes as it is. `whole` (the editor opens the picture): `preview` is
+     * the picture itself whatever its size (up to 24 MB), not only a small one.
      */
-    importPicked: (path: string, asFile = false) => invoke<MessengerPicked>('messenger_media_import', { path, asFile }),
+    importPicked: (path: string, asFile = false, whole = false) => invoke<MessengerPicked>('messenger_media_import', { path, asFile, whole }),
     /**
      * A file pasted into a chat that the webview handed over as bytes, picked like `importPicked`.
      * Up to `MAX_PASTE_BYTES` (`err.file_too_large`); a picture is named by what its bytes are.
@@ -3336,10 +3342,20 @@ export const messengerApi = {
     resume: (transferId: string) => invoke<void>('messenger_media_resume', { transferId }),
     cancel: (transferId: string) => invoke<void>('messenger_media_cancel', { transferId }),
     saveAs: (messageId: string, dest: string) => invoke<void>('messenger_media_save_as', { messageId, dest }),
+    /**
+     * «В галерею»: the photo or the video of a message that is on this phone, into its gallery as `name`, a picture
+     * without its metadata, dated now. Refused with `storage_denied` (the user does not let the app add to the
+     * gallery), `gallery_unsupported` (no photo or video a gallery keeps), `err.not_downloaded`; a computer has none.
+     */
+    toGallery: (messageId: string, name: string) => invoke<void>('messenger_media_save_gallery', { messageId, name }),
     dataUrl: (messageId: string) => invoke<string | null>('messenger_media_data_url', { messageId }),
     localPath: (messageId: string) => invoke<string | null>('messenger_media_local_path', { messageId }),
-    /** Where the webview reads the attachment on this device by itself (the app's server on the loopback); `null` when it is not here or not a picture, video or sound. */
-    url: (messageId: string) => invoke<string | null>('messenger_media_url', { messageId }),
+    /**
+     * Where the webview reads the attachment on this device by itself (the app's server on the loopback); `null`
+     * when it is not here or not a picture, video or sound. `display`: what a conversation shows of it, a large
+     * picture as a copy made for showing (it answers once the copy is made); the viewer reads the file itself.
+     */
+    url: (messageId: string, display = false) => invoke<string | null>('messenger_media_url', { messageId, display }),
     /** Opens with the default application; runnable files are only revealed in their folder. */
     open: (messageId: string) => invoke<void>('messenger_media_open', { messageId }),
     /** A frame of a video on this device by the phone's own decoders (Android), as a `data:` url; `null` elsewhere or when none can be drawn. */

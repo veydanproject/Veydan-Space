@@ -306,6 +306,63 @@ pub async fn messenger_gallery_save_picture(png: String, name: String, app: taur
     }
 }
 
+/// The file at `src` (one of the app's own, on this device) into the
+/// phone's gallery, as `name` when the page offers one
+/// (`messenger_media::download::for_gallery`: a photo or a video the
+/// gallery keeps, a picture without its metadata — its clean copy is made
+/// in `room` and goes once the gallery has it). `gallery_unsupported`: no
+/// photo or video of a gallery; `storage_denied`: the user does not let
+/// the app add to it. A computer has no gallery and says so.
+pub async fn to_gallery(app: &tauri::AppHandle, src: std::path::PathBuf, name: Option<String>, room: std::path::PathBuf) -> CmdResult<()> {
+    #[cfg(mobile)]
+    {
+        let ready = tokio::task::spawn_blocking(move || messenger_media::download::for_gallery(&src, name.as_deref(), &room))
+            .await
+            .map_err(AppError::io)?
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        let saved = app.veydan_media().save_media(&ready.file, &ready.name, ready.mime).await;
+        if let Some(dir) = ready.made {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+        saved.map_err(|e| {
+            let e = e.to_string();
+            AppError::Other(if e.contains("storage_denied") { "storage_denied".into() } else { e })
+        })
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = (app, src, name, room);
+        Err(AppError::Other(NO_GALLERY.into()))
+    }
+}
+
+/// «В галерею» of a photo or a video of a message that is on this device:
+/// into the phone's gallery (Android: Pictures/Veydan, a video
+/// Movies/Veydan; iOS: the photo library), a picture without its
+/// metadata, dated now, so it is the newest there. `name`: what the page
+/// offers (a camera's day in it replaced by now). `err.not_downloaded`
+/// while the file is not here; the rest as `to_gallery` says.
+#[tauri::command]
+pub async fn messenger_media_save_gallery(
+    message_id: String,
+    name: Option<String>,
+    app: tauri::AppHandle,
+    messenger: tauri::State<'_, crate::MessengerState>,
+) -> CmdResult<()> {
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        let rt = messenger.runtime_unlocked().await?;
+        let src = rt
+            .media_local_path(&message_id)
+            .await
+            .map_err(crate::commands::map_err)?
+            .ok_or_else(|| AppError::Other("err.not_downloaded".into()))?;
+        let room = rt.config().data_dir().join("gallery");
+        to_gallery(&app, src, name, room).await
+    })
+    .await
+}
+
 /// The longer side of a frame `messenger_media_frame` makes, as poster.ts takes one.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const FRAME_SIDE: u32 = 480;

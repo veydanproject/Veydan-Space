@@ -39,6 +39,9 @@ const MEDIA_DIR: &str = "media";
 /// The covers of channels, kept by the hash of the picture, and the photos
 /// of sections (`scope-<hash>.jpg`).
 pub(crate) const COVER_DIR: &str = "covers";
+/// Where the clean copy of a picture stands while the gallery takes it.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+const GALLERY_DIR: &str = "gallery";
 
 pub(crate) fn bad(code: &str, what: impl std::fmt::Display) -> AppError {
     AppError::Other(format!("{code}: {what}"))
@@ -1113,7 +1116,8 @@ pub async fn channel_media_save_as(community_id: String, message_id: String, des
             // Android: the destination is a document the system opens for us.
             return tokio::task::spawn_blocking(move || -> CmdResult<()> {
                 let mut out = app.state::<Shell>().save_document(&dest)?;
-                std::io::copy(&mut std::fs::File::open(&src).map_err(AppError::io)?, &mut out).map_err(AppError::io)?;
+                // A picture is saved without its metadata, as on a computer.
+                messenger_media::download::write_saved(&src, &mut out).map_err(AppError::io)?;
                 Ok(())
             })
             .await
@@ -1123,6 +1127,49 @@ pub async fn channel_media_save_as(community_id: String, message_id: String, des
             return Err(AppError::Other("the place to save was not picked".into()));
         }
         d.service.media_save_as(&community_id, &message_id, &dir, std::path::Path::new(&dest)).await.map_err(map_err)
+    })
+    .await
+}
+
+/// «В галерею» of a photo or a video of a post or a comment that is on
+/// this device, as the messenger's `messenger_media_save_gallery` saves a
+/// chat's: into the phone's gallery (Android: Pictures/Veydan, a video
+/// Movies/Veydan; iOS: the photo library), a picture without its metadata
+/// (`messenger_media::download::for_gallery`), dated now. `name`: what
+/// the page offers. `err.not_downloaded` while the file is not here,
+/// `gallery_unsupported` for what a gallery keeps none of,
+/// `storage_denied` when the user does not let the app add to it. A
+/// computer has no gallery and says so.
+#[tauri::command]
+pub async fn channel_media_save_gallery(community_id: String, message_id: String, name: Option<String>, app: tauri::AppHandle, state: tauri::State<'_, CommunitiesState>) -> CmdResult<()> {
+    let _timed = crate::log::Timed::start("channel_media_save_gallery");
+    // Boxed: the bridge thread of Android carries only the box (`command_futures`).
+    Box::pin(async move {
+        let d = state.driver()?;
+        let src = d.service.media_file(&community_id, &message_id, &d.files.join(MEDIA_DIR)).await.map_err(map_err)?.ok_or_else(|| AppError::Other("err.not_downloaded".into()))?;
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            use tauri_plugin_veydan_media::VeydanMediaExt;
+            let room = d.files.join(GALLERY_DIR);
+            let ready = tokio::task::spawn_blocking(move || messenger_media::download::for_gallery(&src, name.as_deref(), &room))
+                .await
+                .map_err(AppError::io)?
+                .map_err(|e| AppError::Other(e.to_string()))?;
+            let saved = app.veydan_media().save_media(&ready.file, &ready.name, ready.mime).await;
+            // The clean copy made for the gallery goes once it has the file.
+            if let Some(dir) = ready.made {
+                let _ = tokio::fs::remove_dir_all(dir).await;
+            }
+            saved.map_err(|e| {
+                let e = e.to_string();
+                AppError::Other(if e.contains("storage_denied") { "storage_denied".into() } else { e })
+            })
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let _ = (src, name, app);
+            Err(AppError::Other("the gallery of the phone is not here".into()))
+        }
     })
     .await
 }
@@ -1197,8 +1244,15 @@ pub async fn channel_media_import(src: String, as_file: Option<bool>, app: tauri
     Ok(ImportedFile { path: path.to_string_lossy().into_owned(), name, url, preview, note: note.map(str::to_string) })
 }
 
-/// The tray's picture of a file of the device (`picked_preview`), off the runtime's threads.
+/// The pictures of the tray decoded at once: files picked together wait
+/// for their turn (a camera's photo decoded takes hundreds of megabytes,
+/// and an album was decoded all at once).
+static PREVIEW_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(messenger_media::prepare::PHOTO_SLOTS);
+
+/// The tray's picture of a file of the device (`picked_preview`), off the
+/// runtime's threads, in its turn (`PREVIEW_SLOTS`).
 async fn preview_of(path: std::path::PathBuf) -> Option<String> {
+    let _slot = PREVIEW_SLOTS.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || picked_preview(std::fs::File::open(path).ok()?).ok().flatten()).await.ok().flatten()
 }
 
@@ -1222,6 +1276,7 @@ pub async fn channel_cover(community_id: String, state: tauri::State<'_, Communi
 #[tauri::command]
 pub async fn channel_picked_preview(src: String, app: tauri::AppHandle) -> CmdResult<Option<String>> {
     let _timed = crate::log::Timed::start("channel_picked_preview");
+    let _slot = PREVIEW_SLOTS.acquire().await.map_err(|e| AppError::Other(e.to_string()))?;
     tokio::task::spawn_blocking(move || {
         use tauri::Manager;
         let source = app.state::<Shell>().open_source(&src)?;
@@ -1766,6 +1821,7 @@ mod command_futures {
         v.push(("channel_photo_plan", r4::<String, Option<String>, tauri::AppHandle, S, _>(channel_photo_plan)));
         v.push(("channel_photo_forget", r3::<String, tauri::AppHandle, S, _>(channel_photo_forget)));
         v.push(("channel_media_save_as", r5::<String, String, String, tauri::AppHandle, S, _>(channel_media_save_as)));
+        v.push(("channel_media_save_gallery", r5::<String, String, Option<String>, tauri::AppHandle, S, _>(channel_media_save_gallery)));
         v.push(("channel_media_fetch_cancel", r2::<String, S, _>(channel_media_fetch_cancel)));
         v.push(("channel_uploads", r2::<String, S, _>(channel_uploads)));
         v.push(("channel_scopes", r2::<String, S, _>(levels::channel_scopes)));

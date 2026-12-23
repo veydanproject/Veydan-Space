@@ -542,6 +542,12 @@ impl MessengerRuntime {
                 }
             }
         });
+        tokio::spawn({
+            let display = rt.config.data_dir().join("display");
+            async move {
+                media::sweep_display(&display, std::time::SystemTime::now()).await;
+            }
+        });
         if let (Some(keys), true) = (signer, rt.servers_chosen().await?) {
             rt.start_session(keys).await?;
         }

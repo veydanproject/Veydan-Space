@@ -137,6 +137,16 @@ class SavePictureArgs {
   var name: String? = null
 }
 
+@InvokeArg
+class SaveMediaArgs {
+  /** The file, in one of the app's own folders. */
+  var path: String? = null
+  /** Its file name in the gallery. */
+  var name: String? = null
+  /** What it is: `image/…` or `video/…`. */
+  var mime: String? = null
+}
+
 private const val TAG = "VeydanMedia"
 private const val PREFS = "veydan-media"
 private const val ASKED = "asked"
@@ -609,14 +619,38 @@ class VeydanMediaPlugin(private val activity: Activity) : Plugin(activity) {
    * this tap only, and is refused with `storage_denied` when the user says no.
    */
   @Command
-  fun savePicture(invoke: Invoke) {
+  fun savePicture(invoke: Invoke) = whenMayWritePictures(invoke) { writePicture(invoke) }
+
+  /**
+   * A photo or a video of a message («В галерею») into the gallery:
+   * Pictures/Veydan or Movies/Veydan. Asks as `savePicture` does.
+   */
+  @Command
+  fun saveMedia(invoke: Invoke) = whenMayWritePictures(invoke) { writeMedia(invoke) }
+
+  private fun whenMayWritePictures(invoke: Invoke, write: () -> Unit) {
     if (mayWritePictures()) {
-      writePicture(invoke)
+      write()
       return
     }
-    // Android 9 and older only (maxSdkVersion 28 in the products): the public Pictures of «Сохранить».
+    // Android 9 and older only (maxSdkVersion 28 in the products): the public folders of the gallery.
     permissions.ask(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)) { granted ->
-      if (granted) writePicture(invoke) else invoke.reject("storage_denied")
+      if (granted) write() else invoke.reject("storage_denied")
+    }
+  }
+
+  private fun writeMedia(invoke: Invoke) {
+    val args = invoke.parseArgs(SaveMediaArgs::class.java)
+    val path = args.path
+    val name = args.name
+    val mime = args.mime
+    if (path.isNullOrEmpty() || name.isNullOrEmpty() || mime.isNullOrEmpty() || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
+      invoke.reject("no file")
+      return
+    }
+    background(invoke) {
+      Pictures.saveFileToGallery(activity, File(path), name, mime)
+      JSObject()
     }
   }
 

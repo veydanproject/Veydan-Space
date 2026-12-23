@@ -183,7 +183,7 @@
     cannotPlay = false;
     await tick();
     // A cell of an album is too small to watch in: the viewer shows it.
-    if (tile && playSrc) viewer.open({ messageId: item.id, kind: 'video', src: playSrc, name: m.name, size: m.size, save: saver(item) });
+    if (tile && playSrc) viewer.open({ messageId: item.id, kind: 'video', src: playSrc, name: m.name, size: m.size, save: saver(item), toGallery: gallery(item) });
     else playing = true;
   }
 
@@ -210,9 +210,14 @@
     return (dest: string) => channelsApi.mediaSaveAs(it.community_id, it.id, dest);
   }
 
+  /** «В галерею» of the viewer, through the channels as well. */
+  function gallery(it: FeedItemView) {
+    return (name: string) => channelsApi.mediaToGallery(it.community_id, it.id, name);
+  }
+
   function open() {
     if (!m) return;
-    if (picture && src && !unshown) viewer.open({ messageId: item.id, kind: 'image', src, name: m.name, size: m.size, save: saver(item) });
+    if (picture && src && !unshown) viewer.open({ messageId: item.id, kind: 'image', src, name: m.name, size: m.size, save: saver(item), toGallery: gallery(item) });
     else void fetchIt();
   }
 

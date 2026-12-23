@@ -2569,9 +2569,10 @@ async fn a_photo_is_made_smaller_and_files_carry_their_previews() {
             .media_send(&owner.keys, &row.id, Some(&outgoing), &crate::media::Sink(|p: crate::media::Progress| lock(&stages).push(p.stage)))
             .await
             .unwrap_or_else(|e| panic!("send: {e}"));
+        // A photo is read at every level: made smaller, or looked through
+        // for what its file tells of the shot; a video is not.
         let prepared = lock(&stages).contains(&messenger_media::TransferStage::Preparing);
-        let made_smaller = path == &picked && (quality == PhotoQuality::Sd || (quality == PhotoQuality::Hd && hd_prepares));
-        assert_eq!(prepared, made_smaller, "only a photo made smaller is prepared ({quality:?})");
+        assert_eq!(prepared, path == &picked, "a photo is prepared, a video is not ({quality:?})");
         sent.push(id);
     }
     assert_eq!(std::fs::read_dir(&outgoing).map(|d| d.count()).unwrap_or(0), 1 + usize::from(hd_prepares), "the smaller copies stay: my posts show them");
@@ -2794,6 +2795,59 @@ async fn a_photo_posted_while_it_is_being_made_takes_it_when_made() {
     let d = descriptor_of(&reader, &cid, &id).await;
     assert_eq!((d.name.as_str(), d.size), ("photo.jpeg", photo.len() as u64));
     assert!(picked.exists(), "the user's own file stays");
+}
+
+/// A photo posted as it is (Full), and one within its level, go without
+/// what the file tells of the shot: the same picture written beside,
+/// under its own name; the user's file is never touched. The one made as
+/// it was picked is what goes, and the row is born with its preview.
+#[tokio::test]
+async fn a_photo_posted_as_it_is_goes_without_its_metadata() {
+    const SHOT: &[u8] = b"N 48 51 30 E 2 17 40 2021:03:01 10:00:00 VeydanCam";
+    let holds = |bytes: &[u8]| bytes.windows(SHOT.len()).any(|w| w == SHOT);
+    let w = World::new();
+    let owner = w.node().await;
+    let reader = w.node().await;
+    let all = [&owner, &reader];
+    let cid = create(&w, &owner, JoinMode::Open, History::Open, &[H1]).await;
+    join_by_link(&w, &owner, &reader, &cid, &all).await;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let outgoing = dir.path().join("outgoing");
+    // A camera's file: an EXIF block right after the start of the JPEG.
+    let jpeg = camera_photo();
+    let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0".to_vec();
+    tiff.extend(SHOT);
+    let mut photo = jpeg[..2].to_vec();
+    photo.extend([0xFF, 0xE1]);
+    photo.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+    photo.extend(b"Exif\0\0");
+    photo.extend(tiff);
+    photo.extend(&jpeg[2..]);
+    assert!(holds(&photo));
+    use crate::media::PhotoQuality;
+
+    for (name, planned) in [("IMG_20210301_101500.jpeg", false), ("picked.jpeg", true)] {
+        let picked = dir.path().join(name);
+        std::fs::write(&picked, &photo).unwrap_or_else(|e| panic!("{e}"));
+        if planned {
+            let plan = owner.svc.photo_plan(&picked, PhotoQuality::Full, &outgoing).await;
+            assert!(plan.as_is && plan.expected < plan.size, "as it is, the size of the file that goes: {plan:?}");
+        }
+        let file = crate::media::NewFile { quality: PhotoQuality::Full, copies: Some(&outgoing), ..crate::media::NewFile::at(&picked) };
+        let (row, _) = owner.svc.media_placeholder_file(&owner.keys, &cid, file).await.unwrap_or_else(|e| panic!("placeholder: {e}"));
+        assert_eq!(std::path::Path::new(&row.path).starts_with(&outgoing), planned, "the one made at the pick is the row's at once");
+        let carried: serde_json::Value = serde_json::from_str(&row.meta_json).unwrap_or_default();
+        assert_eq!(carried["thumb"].is_string(), planned, "and its preview");
+        let (id, _) = owner.svc.media_send(&owner.keys, &row.id, Some(&outgoing), &crate::media::Sink(|_| {})).await.unwrap_or_else(|e| panic!("send: {e}"));
+        w.pump(&all).await;
+        let d = descriptor_of(&reader, &cid, &id).await;
+        assert_eq!((d.name.as_str(), d.mime.as_str(), d.dim), (name, "image/jpeg", Some((2000, 1500))));
+        assert!(d.size < photo.len() as u64 && d.thumb.is_some());
+        let went: Vec<_> = std::fs::read_dir(&outgoing).unwrap_or_else(|e| panic!("{e}")).flatten().map(|e| e.path()).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == d.size)).collect();
+        let bytes = std::fs::read(went.first().unwrap_or_else(|| panic!("the file that went stays for my post"))).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!holds(&bytes), "{name}: nothing of the shot");
+        assert_eq!(std::fs::read(&picked).unwrap_or_else(|e| panic!("{e}")), photo, "{name}: the user's file is as it was");
+    }
 }
 
 /// A transcoder of the tests: the order of things, not the codecs.

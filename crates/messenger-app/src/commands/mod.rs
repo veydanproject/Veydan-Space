@@ -2089,11 +2089,14 @@ pub async fn messenger_dm_send_file(
 /// (the item «Файл»): the file goes as it is, whatever it is. A shot of
 /// the camera is deleted from the cache once the import is through, never
 /// before: a copy that failed (no room, a read that broke off) leaves it
-/// where it was.
+/// where it was. `whole` (the editor of a picked picture opens it): the
+/// answer's `preview` is the picture itself as a `data:` url, which
+/// otherwise only a small picture is (`MessengerRuntime::picked`).
 #[tauri::command]
 pub async fn messenger_media_import(
     path: String,
     as_file: Option<bool>,
+    whole: Option<bool>,
     app: tauri::AppHandle,
     messenger: tauri::State<'_, MessengerState>,
 ) -> CmdResult<Picked> {
@@ -2116,6 +2119,9 @@ pub async fn messenger_media_import(
             };
             let mut view = picked_view(&app, &rt, &local).await?;
             view.note = note;
+            if whole == Some(true) && view.picked.preview.is_none() {
+                view.picked.preview = rt.picked_whole(&local).await.map_err(map_err)?;
+            }
             Ok(view)
         };
         then_forget(imported.await, gallery::forget_capture(&app, &path)).await
@@ -2180,19 +2186,35 @@ pub async fn messenger_photo_plan(
     quality: Option<String>,
     app: tauri::AppHandle,
     messenger: tauri::State<'_, MessengerState>,
-) -> CmdResult<messenger_runtime::PhotoPlan> {
+) -> CmdResult<PhotoPlanView> {
     use messenger_runtime::PhotoPlan;
     let path = std::path::PathBuf::from(veydan_shell::picked_path(&path).into_owned());
     let quality = messenger_runtime::PhotoQuality::of_name(quality.as_deref());
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
-        let Ok(rt) = messenger.runtime_unlocked().await else { return Ok(PhotoPlan::unread()) };
+        let unread = || PhotoPlanView { plan: PhotoPlan::unread(), thumb: None };
+        let Ok(rt) = messenger.runtime_unlocked().await else { return Ok(unread()) };
         if path.as_os_str().is_empty() || !was_picked(&app, &path, rt.config().data_dir()) {
-            return Ok(PhotoPlan::unread());
+            return Ok(unread());
         }
-        Ok(rt.photo_plan(&path, quality).await)
+        let plan = rt.photo_plan(&path, quality).await;
+        // Read with the photo: nothing is decoded for it again.
+        let thumb = rt.photo_thumb(&path, quality).await;
+        Ok(PhotoPlanView { plan, thumb })
     })
     .await
+}
+
+/// The answer of `messenger_photo_plan`: the plan, and the preview of the
+/// photo for its tile in the composer (a small JPEG as a `data:` url, the
+/// one its message will carry), when it decodes. A picked photo is never
+/// handed to the page whole.
+#[derive(serde::Serialize)]
+pub struct PhotoPlanView {
+    #[serde(flatten)]
+    plan: messenger_runtime::PhotoPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumb: Option<String>,
 }
 
 /// The user no longer wants the picked photo at `path` (a tile removed
@@ -2257,9 +2279,10 @@ async fn then_forget<T>(imported: CmdResult<T>, forget: impl std::future::Future
 /// A file in the composer as `messenger_media_import` gives it.
 async fn picked_view(app: &tauri::AppHandle, rt: &MessengerRuntime, local: &Path) -> CmdResult<Picked> {
     let picked = rt.picked(local).await.map_err(map_err)?;
-    // The webview reads a picked video by itself, for a frame of it.
+    // The webview reads a picked video by itself, for a frame of it, and a
+    // picked picture when its editor opens it: neither crosses the bridge.
     let url = match picked.kind.as_str() {
-        "video" if messenger_runtime::passive(&picked.mime) => app.state::<MediaServer>().url(local, &picked.mime).await,
+        "video" | "image" if messenger_runtime::passive(&picked.mime) => app.state::<MediaServer>().url(local, &picked.mime).await,
         _ => None,
     };
     Ok(Picked { picked, url, note: None })
@@ -2589,7 +2612,8 @@ pub async fn messenger_media_save_as(
                 let mut opts = OpenOptions::new();
                 opts.write(true).truncate(true);
                 let mut out = app.fs().open(FilePath::Url(url), opts).map_err(AppError::io)?;
-                std::io::copy(&mut std::fs::File::open(&src).map_err(AppError::io)?, &mut out).map_err(AppError::io)?;
+                // A picture is saved without its metadata, as on a computer.
+                messenger_media::download::write_saved(&src, &mut out).map_err(AppError::io)?;
                 Ok(())
             })
             .await
@@ -2631,8 +2655,9 @@ pub async fn messenger_media_local_path(
     .await
 }
 
-/// A picked file as `messenger_media_import` gives it: a video also with
-/// the address the webview reads it at (`MediaServer`), for a frame of it.
+/// A picked file as `messenger_media_import` gives it: a video and a
+/// picture also with the address the webview reads the file at
+/// (`MediaServer`), for a frame of the video and for the picture's editor.
 #[derive(serde::Serialize)]
 pub struct Picked {
     #[serde(flatten)]
@@ -2647,16 +2672,21 @@ pub struct Picked {
 /// is on this device and of a type a webview shows passively: a video
 /// plays and seeks from the file however large it is, a picture shows
 /// without a copy in memory. Only that file is given a name
-/// (`MediaServer`).
+/// (`MediaServer`). `display`: what a conversation shows of it, a large
+/// picture as the copy made for showing (`media_display`: the answer
+/// comes once it is made); the viewer asks for the file itself.
 #[tauri::command]
 pub async fn messenger_media_url(
     message_id: String,
+    display: Option<bool>,
     server: tauri::State<'_, MediaServer>,
     messenger: tauri::State<'_, MessengerState>,
 ) -> CmdResult<Option<String>> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
-        let Some((path, mime)) = messenger.runtime_unlocked().await?.media_playable(&message_id).await.map_err(map_err)? else { return Ok(None) };
+        let rt = messenger.runtime_unlocked().await?;
+        let shown = if display == Some(true) { rt.media_display(&message_id).await } else { rt.media_playable(&message_id).await };
+        let Some((path, mime)) = shown.map_err(map_err)? else { return Ok(None) };
         Ok(server.url(&path, &mime).await)
     })
     .await

@@ -221,7 +221,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_media_server_set_enabled", r3(crate::commands::messenger_media_server_set_enabled)));
     v.push(("messenger_media_server_check", r2(crate::commands::messenger_media_server_check)));
     v.push(("messenger_dm_send_file", r10(crate::commands::messenger_dm_send_file)));
-    v.push(("messenger_media_import", r4(crate::commands::messenger_media_import)));
+    v.push(("messenger_media_import", r5(crate::commands::messenger_media_import)));
     v.push(("messenger_video_plan", r4(crate::commands::messenger_video_plan)));
     v.push(("messenger_photo_plan", r4(crate::commands::messenger_photo_plan)));
     v.push(("messenger_photo_forget", r3(crate::commands::messenger_photo_forget)));
@@ -237,6 +237,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_gallery_capture", r2(crate::commands::gallery::messenger_gallery_capture)));
     v.push(("messenger_gallery_pick", r3(crate::commands::gallery::messenger_gallery_pick)));
     v.push(("messenger_gallery_save_picture", r3(crate::commands::gallery::messenger_gallery_save_picture)));
+    v.push(("messenger_media_save_gallery", r4(crate::commands::gallery::messenger_media_save_gallery)));
     v.push(("messenger_share_out", r4(crate::commands::share_out::messenger_share_out)));
     v.push(("messenger_media_import_bytes", r4(crate::commands::messenger_media_import_bytes)));
     v.push(("messenger_clipboard_paste", r1(crate::commands::messenger_clipboard_paste)));
@@ -251,7 +252,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_media_save_as", r4(crate::commands::messenger_media_save_as)));
     v.push(("messenger_media_data_url", r2(crate::commands::messenger_media_data_url)));
     v.push(("messenger_media_local_path", r2(crate::commands::messenger_media_local_path)));
-    v.push(("messenger_media_url", r3(crate::commands::messenger_media_url)));
+    v.push(("messenger_media_url", r4(crate::commands::messenger_media_url)));
     v.push(("messenger_open_url", r2(crate::commands::messenger_open_url)));
     v.push(("messenger_links_inspect", r2(crate::commands::messenger_links_inspect)));
     v.push(("messenger_link_incoming", r2(crate::commands::messenger_link_incoming)));

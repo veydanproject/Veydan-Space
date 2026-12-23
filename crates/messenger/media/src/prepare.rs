@@ -7,7 +7,10 @@
 //! (`PhotoQuality`: SD by default, HD, or the file as it is), the size a
 //! picture is shown at, the small preview the message carries (`thumb`),
 //! and the frame of a video the UI took (`Poster`). Only pixels go:
-//! nothing of the source survives in what is made here.
+//! nothing of the source survives in what is made here. A photo that is
+//! not made smaller (Full, one within its level, one seen through) goes
+//! without what its file tells of the shot all the same: the same picture,
+//! its metadata taken out (`strip`), written beside as a file of the app.
 
 use crate::descriptor::MAX_THUMB_BYTES;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -139,12 +142,7 @@ impl Poster {
 /// small JPEG: base64 within `MAX_THUMB_BYTES`; `None` when it cannot be
 /// read.
 pub fn thumb_of(bytes: &[u8]) -> Option<String> {
-    let img = messenger_avatar::decode(bytes).ok()?;
-    THUMB_SIDES
-        .into_iter()
-        .map(|side| messenger_avatar::preview_jpeg(&img, side))
-        .find(|j| j.len() <= MAX_THUMB_BYTES)
-        .map(|j| B64.encode(j))
+    thumb_of_decoded(&messenger_avatar::decode(bytes).ok()?)
 }
 
 /// `thumb_of` the picture at `path`, within the avatar crate's limits.
@@ -182,6 +180,30 @@ pub async fn picture_size(path: &Path) -> Option<(u32, u32)> {
     .flatten()
 }
 
+/// The largest picture whose metadata is taken out when it goes as it is:
+/// it is read whole. A larger one goes untouched.
+pub const MAX_CLEAN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What goes in place of a photo's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Goes {
+    pub bytes: Vec<u8>,
+    /// The size of the picture, upright, when its bytes tell it.
+    pub dim: Option<(u32, u32)>,
+    /// A JPEG made smaller; else the file itself without its metadata, in
+    /// its own format.
+    pub smaller: bool,
+}
+
+/// A photo read once for its sending (`for_sending`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForSending {
+    /// What goes in place of the file; `None`: the file goes as it is.
+    pub goes: Option<Goes>,
+    /// The preview its message carries (`thumb_of`), when it decodes.
+    pub thumb: Option<String>,
+}
+
 /// The photo at `path` made smaller to `quality`, when that is worth it:
 /// a still JPEG, PNG or WebP with no pixel that can be seen through (an
 /// alpha channel whose every pixel is opaque does not count) whose longer side is over the level's side
@@ -191,23 +213,63 @@ pub async fn picture_size(path: &Path) -> Option<(u32, u32)> {
 /// as it is (always for `full`; also when it cannot be decoded). It
 /// decodes: called off the runtime's threads.
 pub fn smaller_photo(path: &Path, quality: PhotoQuality) -> Option<(Vec<u8>, (u32, u32))> {
-    let (side, jpeg_quality, max_bytes) = quality.bounds()?;
     let len = std::fs::metadata(path).ok()?.len();
     if len > messenger_avatar::MAX_INPUT_BYTES as u64 {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    if !messenger_avatar::still_photo(&bytes) {
+    smaller_of(&bytes, quality).map(|(jpeg, dim, _)| (jpeg, dim))
+}
+
+/// `smaller_photo` of the bytes of a file, with the picture it decoded.
+fn smaller_of(bytes: &[u8], quality: PhotoQuality) -> Option<(Vec<u8>, (u32, u32), messenger_avatar::Decoded)> {
+    let (side, jpeg_quality, max_bytes) = quality.bounds()?;
+    let len = bytes.len() as u64;
+    if len > messenger_avatar::MAX_INPUT_BYTES as u64 || !messenger_avatar::still_photo(bytes) {
         return None;
     }
-    let (w, h) = messenger_avatar::upright_size(&bytes)?;
+    let (w, h) = messenger_avatar::upright_size(bytes)?;
     if w.max(h) <= side && len <= max_bytes {
         return None;
     }
-    let img = messenger_avatar::decode_opaque(&bytes).ok()??;
+    let img = messenger_avatar::decode_opaque(bytes).ok()??;
     let jpeg = messenger_avatar::photo_jpeg(&img, side, jpeg_quality);
     let size = messenger_avatar::upright_size(&jpeg)?;
-    ((jpeg.len() as u64) < len).then_some((jpeg, size))
+    ((jpeg.len() as u64) < len).then_some((jpeg, size, img))
+}
+
+/// `thumb_of` a picture decoded already.
+fn thumb_of_decoded(img: &messenger_avatar::Decoded) -> Option<String> {
+    THUMB_SIDES
+        .into_iter()
+        .map(|side| messenger_avatar::preview_jpeg(img, side))
+        .find(|j| j.len() <= MAX_THUMB_BYTES)
+        .map(|j| B64.encode(j))
+}
+
+/// Everything the sending of the photo at `path` at `quality` needs, from
+/// one reading of the file and at most one decoding of it: what goes in
+/// its place, and the preview of its message. Made smaller as
+/// `smaller_photo` says; else the same picture without its metadata
+/// (`strip::clean`: a JPEG, PNG, WebP or GIF, whatever its level, up to
+/// `MAX_CLEAN_BYTES`); else, clean already or of a format not known here,
+/// the file as it is. It reads and decodes: called off the runtime's
+/// threads, a few at a time (`PHOTO_SLOTS`).
+pub fn for_sending(path: &Path, quality: PhotoQuality) -> ForSending {
+    let Some(len) = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()) else { return ForSending::default() };
+    if len == 0 || len > MAX_CLEAN_BYTES {
+        return ForSending::default();
+    }
+    let Ok(bytes) = std::fs::read(path) else { return ForSending::default() };
+    if let Some((jpeg, dim, img)) = smaller_of(&bytes, quality) {
+        return ForSending { thumb: thumb_of_decoded(&img), goes: Some(Goes { bytes: jpeg, dim: Some(dim), smaller: true }) };
+    }
+    let thumb = if len <= messenger_avatar::MAX_INPUT_BYTES as u64 { thumb_of(&bytes) } else { None };
+    let goes = match crate::strip::clean(&bytes) {
+        crate::strip::Cleaned::Stripped(clean) => Some(Goes { dim: messenger_avatar::upright_size(&clean), bytes: clean, smaller: false }),
+        _ => None,
+    };
+    ForSending { goes, thumb }
 }
 
 /// What the page is told of a picked photo before it is sent, at a level
@@ -237,6 +299,9 @@ impl PhotoPlan {
 pub const AHEAD_KEPT: usize = 32;
 /// How many files `Ahead` remembers it handed over (`Ahead::made_here`).
 const HANDED_KEPT: usize = 256;
+/// How many previews `Ahead` keeps of the files it read (`Ahead::thumb_of`);
+/// each is at most `MAX_THUMB_BYTES` of JPEG.
+const THUMBS_KEPT: usize = 256;
 
 /// Where a module keeps the files it sends from, and how it names them:
 /// a folder of its own for each file, `<dir>/<stamp>/<name>` (a chat's
@@ -264,18 +329,23 @@ impl MadeIn {
         }
     }
 
-    /// A new file named `<stem>.jpg` for a photo made of `source`, never
-    /// one there is already. The stem is the source's (`photo` when it has
-    /// none); a copy of a channel loses the time it was made at.
-    async fn new_jpeg(&self, source: &Path, jpeg: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    /// A new file for what goes in place of `source`, never one there is
+    /// already: named `<stem>.jpg` for a photo made smaller (`jpeg`), as
+    /// the source for the same picture without its metadata. The stem is
+    /// the source's (`photo` when it has none); a copy of a channel loses
+    /// the time it was made at.
+    async fn new_file(&self, source: &Path, jpeg: bool, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
         use tokio::io::AsyncWriteExt;
-        let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let stem = match (self, stem.split_once('-')) {
+        let own = |name: String| match (self, name.split_once('-')) {
             (Self::Files(_), Some((n, rest))) if !rest.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest.to_string(),
-            _ => stem,
+            _ => name,
         };
+        let stem = own(source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
         let stem = Some(stem).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "photo".into());
-        let name = crate::descriptor::safe_name(&format!("{stem}.jpg"));
+        let name = match source.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| !jpeg && !e.is_empty()) {
+            Some(ext) => crate::descriptor::safe_name(&format!("{stem}.{ext}")),
+            None => crate::descriptor::safe_name(&format!("{stem}.jpg")),
+        };
         tokio::fs::create_dir_all(self.dir()).await?;
         let mut stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         loop {
@@ -301,7 +371,7 @@ impl MadeIn {
                 other => other?,
             };
             let written = async {
-                file.write_all(jpeg).await?;
+                file.write_all(bytes).await?;
                 file.flush().await
             };
             if let Err(e) = written.await {
@@ -332,21 +402,26 @@ impl MadeIn {
     }
 }
 
-/// A photo `Ahead` made smaller: its file, its bytes and its size.
+/// What `Ahead` made to go in place of a photo: its file, its bytes and
+/// the size of its picture, when the file tells it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
     pub file: std::path::PathBuf,
     pub bytes: u64,
-    pub dim: (u32, u32),
+    pub dim: Option<(u32, u32)>,
+    /// A JPEG made smaller (`<stem>.jpg`); else the photo itself without
+    /// its metadata, under its own name.
+    pub smaller: bool,
 }
 
 /// What `Ahead::take` hands the sending of a photo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Taken {
-    /// The photo made smaller: the file is the sending's from now on.
+    /// The photo made smaller, or without its metadata: the file is the
+    /// sending's from now on.
     Made(Made),
-    /// It was found to go as it is at this level (`smaller_photo` is
-    /// `None`): nothing is to be made.
+    /// It was found to go as it is at this level (`for_sending` makes
+    /// nothing of it): nothing is to be made.
     AsIs,
     /// Nothing was made of it: the sending makes it smaller itself.
     Unknown,
@@ -365,6 +440,9 @@ enum Ended {
 /// A photo by the file picked (its path, its length, the time it last
 /// changed), the level, and the place the file made of it is written.
 type AheadKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>, PhotoQuality, MadeIn);
+
+/// A file as it is now: its path, its length, the time it last changed.
+type FileKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
 
 type Done = tokio::sync::watch::Receiver<Option<Ended>>;
 
@@ -389,6 +467,9 @@ struct AheadState {
     kept: std::collections::VecDeque<AheadEntry>,
     /// The files handed over to a sending (`take`, `take_ready`).
     handed: std::collections::VecDeque<std::path::PathBuf>,
+    /// The previews of files read here, by the file as it was then (a
+    /// source, and what was made of it), the newest last.
+    thumbs: std::collections::VecDeque<(FileKey, std::sync::Arc<str>)>,
     next: u64,
     /// How many photos were decoded (tests).
     decoded: usize,
@@ -397,9 +478,13 @@ struct AheadState {
     order: Vec<std::path::PathBuf>,
 }
 
-/// Photos made smaller as soon as they are picked, at the level the
-/// composer shows, so that the page tells the exact size that goes and the
-/// sending takes that very file instead of making it again. The same for
+/// Photos made ready as soon as they are picked, at the level the
+/// composer shows (made smaller, or their metadata taken out when they go
+/// as they are: `for_sending`), so that the page tells the exact size that
+/// goes and the sending takes that very file instead of making it again.
+/// The one decoding of a photo also gives the preview its message carries
+/// and its tile shows (`thumb`, `thumb_of`), kept for the file read and
+/// for the file made, so that nothing decodes the photo again. The same for
 /// chats and channels (`shared`); the place of the files is the caller's
 /// (`MadeIn`), and so are the slots a photo is decoded in (`PHOTO_SLOTS`):
 /// a photo made ahead waits for its turn with those being sent. One photo
@@ -438,8 +523,10 @@ impl Ahead {
 
     /// `PhotoPlan` of the photo at `source` at `quality`, made smaller now
     /// into `made_in` (in one of `slots`, off the runtime's threads) unless
-    /// it was already or is being made: then that one is waited for. Full,
-    /// and a file `smaller_photo` leaves as it is, go as they are. Never
+    /// it was already or is being made: then that one is waited for. A
+    /// file `for_sending` makes nothing of goes as it is; one that only
+    /// lost its metadata (Full, a photo within its level) is told with the
+    /// size of the file that goes, as one made smaller is. Never
     /// fails: a file that cannot be read, and one dropped while it was
     /// being made (`forget`), are told as nothing read (`unread`, its size
     /// 0). One whose task ended without a word (its runtime went) is made
@@ -447,7 +534,7 @@ impl Ahead {
     pub async fn plan(&self, source: &Path, quality: PhotoQuality, made_in: &MadeIn, slots: &std::sync::Arc<tokio::sync::Semaphore>) -> PhotoPlan {
         let Some((key, size)) = Self::key_of(source, quality, made_in).await else { return PhotoPlan::unread() };
         let mut ended = None;
-        if quality != PhotoQuality::Full && size > 0 {
+        if size > 0 {
             for _ in 0..2 {
                 let (id, mut done) = self.entry(key.clone(), slots).await;
                 let told = done.wait_for(Option::is_some).await.map(|v| v.clone());
@@ -464,7 +551,9 @@ impl Ahead {
             }
         }
         match ended {
-            Some(Ended::Made(m)) => PhotoPlan { as_is: false, size, expected: m.bytes, dim: Some(m.dim) },
+            Some(Ended::Made(m)) if m.smaller => PhotoPlan { as_is: false, size, expected: m.bytes, dim: m.dim },
+            // The same picture, lighter by its metadata alone.
+            Some(Ended::Made(m)) => PhotoPlan { as_is: true, size, expected: m.bytes, dim: m.dim },
             Some(Ended::Gone) => PhotoPlan::unread(),
             _ => PhotoPlan { as_is: true, size, expected: size, dim: picture_size(source).await },
         }
@@ -533,11 +622,9 @@ impl Ahead {
                 #[cfg(test)]
                 state.order.push(source.clone());
             }
-            let from = source.clone();
-            let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from, quality)).await.ok().flatten() else { return Ended::AsIs };
-            match made_in.new_jpeg(&source, &jpeg).await {
-                Ok(file) => Ended::Made(Made { file, bytes: jpeg.len() as u64, dim }),
-                Err(_) => Ended::AsIs,
+            match self.read(&source, quality, &made_in).await {
+                Some(made) => Ended::Made(made),
+                None => Ended::AsIs,
             }
         }
         .await;
@@ -565,6 +652,90 @@ impl Ahead {
         if let (false, Ended::Made(m)) = (kept, &ended) {
             made_in.remove(&m.file).await;
         }
+    }
+
+    /// `for_sending` of `source`, off the runtime's threads: what goes in
+    /// its place written into `made_in` (`None`: it goes as it is, also
+    /// when the file could not be written), and its preview kept for the
+    /// source and for the file made. The caller holds a slot.
+    async fn read(&self, source: &Path, quality: PhotoQuality, made_in: &MadeIn) -> Option<Made> {
+        let from = source.to_path_buf();
+        let before = Self::file_key(source).await;
+        let read = tokio::task::spawn_blocking(move || for_sending(&from, quality)).await.unwrap_or_default();
+        let thumb: Option<std::sync::Arc<str>> = read.thumb.map(Into::into);
+        if let (Some(key), Some(thumb)) = (before, &thumb) {
+            self.keep_thumb(key, thumb.clone());
+        }
+        let goes = read.goes?;
+        let file = made_in.new_file(source, goes.smaller, &goes.bytes).await.ok()?;
+        if let (Some(key), Some(thumb)) = (Self::file_key(&file).await, thumb) {
+            self.keep_thumb(key, thumb);
+        }
+        Some(Made { file, bytes: goes.bytes.len() as u64, dim: goes.dim, smaller: goes.smaller })
+    }
+
+    /// What goes in place of `source` at `quality`, made now into
+    /// `made_in` for a sending that found nothing made ahead (`take` said
+    /// `Unknown`): the file is the sending's (`made_here`). `None`: the
+    /// source goes as it is. The caller holds a slot.
+    pub async fn make_now(&self, source: &Path, quality: PhotoQuality, made_in: &MadeIn) -> Option<Made> {
+        self.state().decoded += 1;
+        let made = self.read(source, quality, made_in).await?;
+        self.handed(&made.file);
+        Some(made)
+    }
+
+    async fn file_key(file: &Path) -> Option<FileKey> {
+        let meta = tokio::fs::metadata(file).await.ok().filter(|m| m.is_file())?;
+        Some((file.to_path_buf(), meta.len(), meta.modified().ok()))
+    }
+
+    fn keep_thumb(&self, key: FileKey, thumb: std::sync::Arc<str>) {
+        let mut state = self.state();
+        state.thumbs.retain(|(k, _)| k.0 != key.0);
+        if state.thumbs.len() >= THUMBS_KEPT {
+            state.thumbs.pop_front();
+        }
+        state.thumbs.push_back((key, thumb));
+    }
+
+    /// The preview of `file` as it is now, when it was read here (a photo
+    /// picked, or what was made of one): nothing is decoded.
+    pub async fn thumb_of(&self, file: &Path) -> Option<String> {
+        let key = Self::file_key(file).await?;
+        self.state().thumbs.iter().find(|(k, _)| *k == key).map(|(_, t)| t.to_string())
+    }
+
+    /// The preview of `file` for its message: the one kept (`thumb_of`),
+    /// else made now from the file (`thumb_of_file`) in one of `slots`,
+    /// off the runtime's threads, and kept. A burst of pictures is
+    /// decoded a few at a time, never all at once.
+    pub async fn thumb_for(&self, file: &Path, slots: &std::sync::Arc<tokio::sync::Semaphore>) -> Option<String> {
+        if let Some(thumb) = self.thumb_of(file).await {
+            return Some(thumb);
+        }
+        let _slot = slots.clone().acquire_owned().await.ok()?;
+        // Made while this one waited for its slot.
+        if let Some(thumb) = self.thumb_of(file).await {
+            return Some(thumb);
+        }
+        let key = Self::file_key(file).await?;
+        let from = file.to_path_buf();
+        let thumb = tokio::task::spawn_blocking(move || thumb_of_file(&from)).await.ok().flatten()?;
+        self.keep_thumb(key, thumb.as_str().into());
+        Some(thumb)
+    }
+
+    /// The preview of the picked photo at `source`, for its tile: the
+    /// photo is made ready at `quality` first (`plan`: once, in its turn),
+    /// which reads the preview with it; then the one kept. `None` for what
+    /// does not decode.
+    pub async fn thumb(&self, source: &Path, quality: PhotoQuality, made_in: &MadeIn, slots: &std::sync::Arc<tokio::sync::Semaphore>) -> Option<String> {
+        if let Some(thumb) = self.thumb_of(source).await {
+            return Some(thumb);
+        }
+        self.plan(source, quality, made_in, slots).await;
+        self.thumb_of(source).await
     }
 
     /// The entries `gone` says, out of `state`: the files of those made;
@@ -645,16 +816,24 @@ impl Ahead {
     }
 
     /// `take` of a photo made already, never waited for: `None` while it
-    /// is being made, when it goes as it is, or when nothing was made of it
-    /// (the entries stay for `take`).
+    /// is being made or when it goes as it is (the entries stay for
+    /// `take`), and when nothing was made of it at this level: then what
+    /// was made of it at another one goes at once, as the photo is about
+    /// to go at this one.
     pub async fn take_ready(&self, source: &Path, quality: PhotoQuality, made_in: &MadeIn) -> Option<Made> {
         let (key, _) = Self::key_of(source, quality, made_in).await?;
-        let made = {
+        let found = {
             let state = self.state();
-            let e = state.kept.iter().find(|e| e.key == key)?;
-            let Some(Ended::Made(m)) = &*e.done.borrow() else { return None };
-            m.clone()
+            state.kept.iter().find(|e| e.key == key).map(|e| match &*e.done.borrow() {
+                Some(Ended::Made(m)) => Some(m.clone()),
+                _ => None,
+            })
         };
+        let Some(ready) = found else {
+            self.forget(source, made_in).await;
+            return None;
+        };
+        let made = ready?;
         if !tokio::fs::metadata(&made.file).await.is_ok_and(|f| f.is_file()) {
             return None;
         }
@@ -873,6 +1052,121 @@ mod tests {
         std::sync::Arc::new(tokio::sync::Semaphore::new(PHOTO_SLOTS))
     }
 
+    /// What a camera writes into its file besides the picture: where and
+    /// when it was taken, with what.
+    const SHOT: &[u8] = b"N 48 51 30 E 2 17 40 2021:03:01 10:00:00 VeydanCam QA-48";
+
+    /// `jpeg` as a camera's file: an EXIF block (`SHOT` among its bytes)
+    /// that says `orientation`, right after the start of the file.
+    fn shot(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        let mut tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01".to_vec();
+        tiff.extend(orientation.to_be_bytes());
+        tiff.extend([0, 0, 0, 0, 0, 0]);
+        tiff.extend(SHOT);
+        let mut out = jpeg[..2].to_vec();
+        out.extend([0xFF, 0xE1]);
+        out.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        out.extend(b"Exif\0\0");
+        out.extend(tiff);
+        out.extend(&jpeg[2..]);
+        out
+    }
+
+    fn holds(bytes: &[u8], what: &[u8]) -> bool {
+        bytes.windows(what.len()).any(|w| w == what)
+    }
+
+    /// A photo that goes as it is goes without what its file tells of the
+    /// shot: at Full, and within its level, the same picture is written
+    /// beside under its own name, turned as the camera held it, and that
+    /// file goes; the user's file is never touched. Made smaller, nothing
+    /// of the source survives either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_photo_goes_without_its_metadata_at_every_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = MadeIn::Folders(dir.path().join("outgoing"));
+        let ahead = Ahead::default();
+        let source = shot(&camera_jpeg(2700, 1800, true), 6);
+        assert!(holds(&source, SHOT));
+        let big = written(&dir, "IMG_0001.jpg", &source);
+        let size = source.len() as u64;
+        let upright = messenger_avatar::decode(&source).unwrap();
+
+        let plan = ahead.plan(&big, PhotoQuality::Full, &out, &slots()).await;
+        assert!(plan.as_is, "Full: the same picture");
+        assert_eq!((plan.size, plan.dim), (size, Some((1800, 2700))));
+        assert!(plan.expected < size, "lighter by its metadata: {} of {size}", plan.expected);
+        let Taken::Made(made) = ahead.take(&big, PhotoQuality::Full, &out).await else { panic!("Full: the cleaned file is made") };
+        assert!(!made.smaller);
+        assert_eq!(made.file.file_name().unwrap(), "IMG_0001.jpg", "under its own name");
+        assert_ne!(made.file, big);
+        let clean = std::fs::read(&made.file).unwrap();
+        assert_eq!(clean.len() as u64, plan.expected);
+        assert!(!holds(&clean, SHOT), "nothing of the shot");
+        let shown = messenger_avatar::decode(&clean).unwrap();
+        assert_eq!((shown.width(), shown.height()), (upright.width(), upright.height()), "turned as the camera held it");
+        assert_eq!(std::fs::read(&big).unwrap(), source, "the user's file is as it was");
+
+        // Within its level: not made smaller, cleaned all the same.
+        let small = written(&dir, "small.jpg", &shot(&camera_jpeg(800, 600, false), 1));
+        let Taken::Made(made) = ({
+            ahead.plan(&small, PhotoQuality::Sd, &out, &slots()).await;
+            ahead.take(&small, PhotoQuality::Sd, &out).await
+        }) else {
+            panic!("within the level: the cleaned file is made")
+        };
+        assert!(!made.smaller && !holds(&std::fs::read(&made.file).unwrap(), SHOT));
+        assert_eq!(made.dim, Some((800, 600)));
+
+        // Made smaller: from the pixels alone.
+        let sd = for_sending(&big, PhotoQuality::Sd).goes.unwrap();
+        assert!(sd.smaller && !holds(&sd.bytes, SHOT));
+        assert_eq!(sd.dim, Some((853, 1280)), "upright");
+
+        // What is clean already, and what is no picture, go as they are.
+        let cleaned = written(&dir, "clean.jpg", &clean);
+        assert_eq!(for_sending(&cleaned, PhotoQuality::Full).goes, None);
+        let notes = written(&dir, "notes.jpg", &[7u8; 3000]);
+        assert_eq!(for_sending(&notes, PhotoQuality::Full), ForSending::default());
+    }
+
+    /// The one reading of a photo gives the preview of its message too:
+    /// kept for the file picked and for the file made of it, so the tile
+    /// of the composer and the sending decode nothing again; a file never
+    /// read here is decoded once, in a slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_preview_comes_with_the_photo_and_is_never_decoded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = MadeIn::Folders(dir.path().join("outgoing"));
+        let ahead = Ahead::default();
+        let big = written(&dir, "big.jpg", &camera_jpeg(2700, 1800, true));
+        assert_eq!(ahead.thumb_of(&big).await, None, "nothing read yet");
+
+        let thumb = ahead.thumb(&big, PhotoQuality::Sd, &out, &slots()).await.expect("a preview");
+        assert!(B64.decode(&thumb).unwrap().len() <= MAX_THUMB_BYTES);
+        assert_eq!(ahead.decoded(), 1);
+        assert_eq!(ahead.thumb(&big, PhotoQuality::Sd, &out, &slots()).await, Some(thumb.clone()));
+        let Taken::Made(made) = ahead.take(&big, PhotoQuality::Sd, &out).await else { panic!("made") };
+        // The file that goes has it: its sending decodes nothing. No slot is free here.
+        let none = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        assert_eq!(ahead.thumb_for(&made.file, &none).await, Some(thumb.clone()));
+        assert_eq!(ahead.decoded(), 1);
+
+        // Full: no file is made of a clean photo, its preview is read all the same.
+        let other = written(&dir, "other.jpg", &camera_jpeg(1500, 1000, false));
+        assert!(ahead.thumb(&other, PhotoQuality::Full, &out, &slots()).await.is_some());
+        assert_eq!(ahead.take(&other, PhotoQuality::Full, &out).await, Taken::AsIs);
+        assert!(ahead.thumb_for(&other, &none).await.is_some(), "kept for the file that goes: the source itself");
+
+        // A file never read here: once, in a slot; a changed file is another file.
+        let late = written(&dir, "late.jpg", &camera_jpeg(900, 600, false));
+        let first = ahead.thumb_for(&late, &slots()).await.expect("decoded in a slot");
+        assert_eq!(ahead.thumb_for(&late, &none).await, Some(first));
+        std::fs::write(&late, camera_jpeg(600, 900, true)).unwrap();
+        assert_eq!(ahead.thumb_of(&late).await, None, "the file changed");
+        assert_eq!(ahead.thumb_for(&dir.path().join("notes.txt"), &slots()).await, None);
+    }
+
     /// Lets the keeper's tasks run until `ready` holds.
     async fn until(ready: impl Fn() -> bool) {
         while !ready() {
@@ -903,8 +1197,9 @@ mod tests {
     }
 
     /// Full, a photo within the level, a picture with alpha and a file
-    /// that is no picture go as they are: their own size; what cannot be
-    /// read is told as nothing read. `take` of one found as it is says so.
+    /// that is no picture go as they are when their files tell nothing of
+    /// the shot: their own size; what cannot be read is told as nothing
+    /// read. `take` of one found as it is says so, at Full too.
     #[tokio::test(flavor = "multi_thread")]
     async fn what_goes_as_it_is_is_told_by_its_own_size() {
         let dir = tempfile::tempdir().unwrap();
@@ -925,7 +1220,7 @@ mod tests {
             assert_eq!(plan, PhotoPlan { as_is: true, size, expected: size, dim }, "{file:?}");
         }
         assert_eq!(ahead.take(&small, PhotoQuality::Sd, &out).await, Taken::AsIs);
-        assert_eq!(ahead.take(&big, PhotoQuality::Full, &out).await, Taken::Unknown, "Full is never made");
+        assert_eq!(ahead.take(&big, PhotoQuality::Full, &out).await, Taken::AsIs, "Full: a clean file goes as it is");
         assert_eq!(ahead.plan(&dir.path().join("none.jpg"), PhotoQuality::Sd, &out, &slots()).await, PhotoPlan::unread());
         assert_eq!(ahead.plan(Path::new(""), PhotoQuality::Sd, &out, &slots()).await, PhotoPlan::unread());
         assert!(!dir.path().join("outgoing").exists() || std::fs::read_dir(dir.path().join("outgoing")).unwrap().count() == 0);

@@ -225,7 +225,8 @@
     try {
       let copy;
       try {
-        copy = await messengerApi.media.importPicked(item.path);
+        // The picture itself, for the editor: an import hands over only a small one otherwise.
+        copy = await messengerApi.media.importPicked(item.path, false, true);
       } catch {
         note = $t('imged_failed_open');
         return;
@@ -239,7 +240,9 @@
       if (!out || gone) return;
       const result = await messengerApi.media.importBytes(out.blob, out.name);
       if (gone) return;
-      if (!result.preview || !model.draw({ id: item.id, path: item.path, kind: item.kind }, { path: result.path, preview: result.preview })) {
+      // The drawn picture stands in the choice from the bytes the page holds already.
+      const drawn = result.preview ?? URL.createObjectURL(out.blob);
+      if (!model.draw({ id: item.id, path: item.path, kind: item.kind }, { path: result.path, preview: drawn })) {
         note = $t('msg_attach_too_many', { n: String(model.max) });
       }
     } catch (e) {

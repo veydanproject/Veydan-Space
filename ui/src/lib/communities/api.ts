@@ -292,6 +292,8 @@ export const channelsApi = {
   mediaUrl: (communityId: string, messageId: string) => call<string | null>('channel_media_url', { communityId, messageId }),
   /** The fetched file of a post written to `dest` («Save as» of the viewer); `err.not_downloaded` when it is not on this device. */
   mediaSaveAs: (communityId: string, messageId: string, dest: string) => call<void>('channel_media_save_as', { communityId, messageId, dest }),
+  /** The fetched photo or video of a post into the phone's gallery as `name` («В галерею» of the viewer), as a chat's goes (`messenger_media_save_gallery`). */
+  mediaToGallery: (communityId: string, messageId: string, name: string) => call<void>('channel_media_save_gallery', { communityId, messageId, name }),
   /** The cover of a channel as a `data:` URL, read from the hosts of the channel; `null` without one. */
   cover: (communityId: string) => call<string | null>('channel_cover', { communityId }),
   /** A picked file as the tray shows it: a picture as a small square `data:` URL; `null` for anything else. */

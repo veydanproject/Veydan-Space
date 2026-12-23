@@ -19,6 +19,9 @@
   import { bytes, saveFilters } from '../shared/format';
   import { viewer, type ViewerItem } from './viewer.svelte';
   import { saveViewed } from './saveViewed';
+  import { galleryTakes, saveToGallery } from './toGallery';
+  import { onPhone } from '../phone';
+  import { saveName } from './saveName';
   import { mediaErrorText } from './errors';
   import { anchored, FIT, percent, stepped, ZOOM_MAX, ZOOM_STEPS, type View } from '$lib/core/ui/zoom';
   import { NO_POSTER } from './blob-url';
@@ -225,8 +228,25 @@
     const it = viewer.item;
     if (!it || !isTauriHost) return;
     // Written by whoever opened it (a channel's post by the channels); a failure is told.
-    await saveViewed(it, saveToPlace, { defaultPath: it.name, filters: saveFilters(it.name, $t('msg_media_all_files')) },
+    // A camera's name tells the day of the shot: the name offered is of now (saveName.ts).
+    const name = saveName(it.name, it.kind);
+    await saveViewed(it, saveToPlace, { defaultPath: name, filters: saveFilters(name, $t('msg_media_all_files')) },
       (e) => toast.error(mediaErrorText(e, (key) => $t(key)), { action: false }));
+  }
+
+  /** A saving into the gallery is under way: a long video is copied for seconds, and a second tap would add it twice. */
+  let toGalleryBusy = $state(false);
+
+  /** «В галерею» on a phone: the photo or the video shown goes into its gallery, the newest one there. */
+  async function toGallery() {
+    const it = viewer.item;
+    if (!it || !isTauriHost || toGalleryBusy) return;
+    toGalleryBusy = true;
+    try {
+      if (await saveToGallery(it, (key) => toast.error($t(key), { action: false }))) toast.success($t('msg_media_saved_gallery'));
+    } finally {
+      toGalleryBusy = false;
+    }
   }
 </script>
 
@@ -265,6 +285,9 @@
       {/if}
       {#if onedit && canEditViewed(viewer.item, true)}
         <button onclick={() => viewer.item && onedit(viewer.item)} aria-label={$t('imged_edit')} title={$t('imged_edit')}><Icon name="brush" size={18} /></button>
+      {/if}
+      {#if onPhone && isTauriHost && galleryTakes(viewer.item.name, viewer.item.kind)}
+        <button onclick={toGallery} disabled={toGalleryBusy} aria-label={$t('msg_media_to_gallery')} title={$t('msg_media_to_gallery')}><Icon name="image-down" size={18} /></button>
       {/if}
       <button onclick={saveAs} aria-label={$t('msg_media_save_as')} title={$t('msg_media_save_as')}><Icon name="download" size={18} /></button>
       <button onclick={() => viewer.dismiss()} aria-label={$t('common_back')} title={$t('common_back')}><Icon name="x" size={20} /></button>

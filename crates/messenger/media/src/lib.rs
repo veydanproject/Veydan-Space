@@ -17,6 +17,9 @@
 //! - `upload` / `download`: several chunks at once, with resume.
 //! - `prepare`: a photo made smaller, its size, the preview the message
 //!   carries, the frame of a video.
+//! - `strip`: a picture without what its file tells of the shot (where,
+//!   when, with what), its pixels untouched: for a photo that goes as it
+//!   is, and for a picture saved out of the app.
 //! - `common`: a picked photo of a format not every client shows (HEIC)
 //!   written anew as a JPEG by the platform's decoder.
 //! - `control`: pause, cancel and "retry now" of a running transfer.
@@ -42,6 +45,7 @@ pub mod reuse;
 pub mod runs;
 pub mod service;
 pub mod sigv4;
+pub mod strip;
 pub mod upload;
 pub mod video;
 pub mod webm;

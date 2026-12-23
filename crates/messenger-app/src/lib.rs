@@ -256,6 +256,7 @@ pub fn module() -> Module {
                 commands::gallery::messenger_gallery_capture,
                 commands::gallery::messenger_gallery_pick,
                 commands::gallery::messenger_gallery_save_picture,
+                commands::gallery::messenger_media_save_gallery,
                 commands::share_out::messenger_share_out,
                 commands::messenger_media_import_bytes,
                 commands::messenger_clipboard_paste,

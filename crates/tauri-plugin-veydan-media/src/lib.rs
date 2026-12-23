@@ -405,6 +405,17 @@ impl<R: Runtime> VeydanMedia<R> {
         let args = serde_json::json!({ "data": base64, "name": name });
         self.call::<serde_json::Value>("savePicture", args).await.map(|_| ())
     }
+
+    /// The photo or the video at `path` (a file of the app's own folders,
+    /// only read) into the gallery as `name`: Android keeps a picture in
+    /// Pictures/Veydan and a video in Movies/Veydan, iOS adds it to the
+    /// photo library, dated now. `mime` is what the file is (`image/…`,
+    /// `video/…`). Refused with `storage_denied` when the user does not
+    /// let the app add to the gallery (iOS; Android 9 and older).
+    pub async fn save_media(&self, path: &std::path::Path, name: &str, mime: &str) -> Result<()> {
+        let args = serde_json::json!({ "path": path.to_string_lossy(), "name": name, "mime": mime });
+        self.call::<serde_json::Value>("saveMedia", args).await.map(|_| ())
+    }
 }
 
 /// `app.veydan_media()`.

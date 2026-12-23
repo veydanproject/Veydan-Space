@@ -9,7 +9,7 @@
 // the smaller file is made.
 
 import { describe, expect, it, vi } from 'vitest';
-import { asPhotoPlan, pathsToForget, photoAskedAt, photoLabel, photoMadeAhead, type PhotoPlan } from './photoPlan';
+import { asPhotoPlan, pathsToForget, photoAskedAt, photoLabel, photoMadeAhead, photoReadAhead, type PhotoPlan } from './photoPlan';
 import { PhotoPlans } from './photoPlans.svelte';
 import { RETRY_AFTER, type AskPlan } from './videoPlan';
 import apiSource from '../api.ts?raw';
@@ -201,12 +201,37 @@ describe('what is let go of', () => {
     expect(photoMadeAhead({ name: 'v.mp4' })).toBe(false);
   });
 
+  it('a picture the runtime reads ahead, whatever way it goes', () => {
+    expect(photoReadAhead({ name: 'a.jpg' })).toBe(true);
+    // One «Файл» gave goes without its metadata too, and its tile shows its preview.
+    expect(photoReadAhead({ name: 'a.jpg', asFile: true } as { name: string })).toBe(true);
+    expect(photoReadAhead({ name: 'c.gif', kind: 'image' })).toBe(true);
+    expect(photoReadAhead({ name: 'c.gif' })).toBe(false);
+    expect(photoReadAhead({ name: 'a.heic', note: 'unsupported_format' })).toBe(false);
+    expect(photoReadAhead({ name: 'v.mp4', kind: 'video' })).toBe(false);
+  });
+
   it('each path once, never one another tile still holds', () => {
     const a = { path: '/a.jpg', name: 'a.jpg' };
     expect(pathsToForget([a, a, { path: '/b.png', name: 'b.png' }], [])).toEqual(['/a.jpg', '/b.png']);
     expect(pathsToForget([a], [a])).toEqual([]);
     expect(pathsToForget([a], [{ path: '/b.png', name: 'b.png' }])).toEqual(['/a.jpg']);
-    expect(pathsToForget([{ ...a, asFile: true }, { path: '/c.gif', name: 'c.gif' }, { path: '', name: 'x.jpg' }], [])).toEqual([]);
+    // One «Файл» gave is read ahead too; a file that is no picture, and one with no path, are not.
+    expect(pathsToForget([{ ...a, asFile: true }, { path: '/c.gif', name: 'c.gif', kind: 'image' }, { path: '/d.pdf', name: 'd.pdf', kind: 'file' }, { path: '', name: 'x.jpg' }], [])).toEqual(['/a.jpg', '/c.gif']);
+  });
+
+  it('the preview of a picked photo comes with its plan and stays through the levels', async () => {
+    const asked: string[] = [];
+    const book = new PhotoPlans(async (path, quality) => { asked.push(`${quality} ${path}`); return { as_is: false, size: 9000, expected: 300, dim: [1280, 960], thumb: 'data:image/jpeg;base64,AAAA' }; }, async () => undefined);
+    expect(book.thumbOf('/a.jpg', 'sd')).toBeUndefined();
+    await settle();
+    expect(book.thumbOf('/a.jpg', 'sd')).toBe('data:image/jpeg;base64,AAAA');
+    // Another level: asked for its plan, the picture shown meanwhile is the same.
+    expect(book.thumbOf('/a.jpg', 'full')).toBe('data:image/jpeg;base64,AAAA');
+    expect(asked).toEqual(['sd /a.jpg', 'full /a.jpg']);
+    book.forget('/a.jpg');
+    expect(book.thumbOf('/b.jpg', 'sd')).toBeUndefined();
+    expect(asPhotoPlan({ as_is: true, size: 1, expected: 1, dim: null, thumb: 'file:///etc/passwd' })?.thumb).toBeUndefined();
   });
 });
 
@@ -360,7 +385,8 @@ describe('the strip of a chat lets go', () => {
     c.pick('/c.jpg', true);
     await settle();
     c.leave();
-    expect(c.forget.mock.calls).toEqual([['/a.jpg'], ['/b.jpg']]);
+    // The one «Файл» gave is told too: the runtime read it ahead for its tile and made its clean copy.
+    expect(c.forget.mock.calls).toEqual([['/a.jpg'], ['/b.jpg'], ['/c.jpg']]);
   });
 
   it('sent: nothing told, what was learnt goes, the same photo picked again is asked again', async () => {

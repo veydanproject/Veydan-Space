@@ -23,6 +23,8 @@ export interface ViewerItem {
   poster?: string | null;
   /** Writes its file to `dest` for «Save as»: a module whose files the messenger does not keep gives its own; none, the messenger's. */
   save?: (dest: string) => Promise<unknown>;
+  /** Puts its file into the phone's gallery as `name` for «В галерею»: as `save`, a module's own; none, the messenger's. */
+  toGallery?: (name: string) => Promise<unknown>;
 }
 
 class Viewer {

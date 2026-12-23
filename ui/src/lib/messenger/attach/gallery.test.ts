@@ -225,7 +225,8 @@ describe('a photo drawn on', () => {
     const script = panelSource.split('</script>')[0];
     expect(panelSource).toMatch(/\{#if item\.kind === 'image'\}\s+<button type="button" class="m-ibtn brush"/);
     expect(panelSource).toContain("aria-label={$t('imged_edit')}");
-    expect(script).toMatch(/importPicked\(item\.path\)[\s\S]*editPicture\([\s\S]*importBytes\(out\.blob, out\.name\)/);
+    // The editor asks for the picture itself (`whole`): an import hands over only a small one otherwise.
+    expect(script).toMatch(/importPicked\(item\.path, false, true\)[\s\S]*editPicture\([\s\S]*importBytes\(out\.blob, out\.name\)/);
     expect(script).toContain('if (drawing || item.kind');
   });
 });

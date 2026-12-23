@@ -42,7 +42,7 @@ use messenger_core::{MessengerError, PubKey, Result, TextFormat};
 use messenger_media::control::{workers_for, Control, TransferCtx, CANCEL, PAUSE, RUN};
 use messenger_media::descriptor::{chunk_size_for, mime_for, safe_name, valid_batch, valid_thumb, MediaDescriptor, MediaKind, MAX_SEND_BYTES};
 use messenger_media::download::{self, DownloadOutcome};
-use messenger_media::prepare::{of_poster, picture_size, smaller_photo, thumb_of_file, Ahead, MadeIn, Taken};
+use messenger_media::prepare::{of_poster, picture_size, Ahead, MadeIn, Taken};
 use messenger_media::video::{self, Cancel, TranscodeError, VideoInfo, VideoPlan};
 /// The platform's codecs a host gives (`CommunityService::set_video_transcoder`).
 pub use messenger_media::video::VideoTranscoder;
@@ -518,23 +518,22 @@ impl ChannelService {
         // (`photo_plan`): when that file is made already, it is what goes,
         // and the row is born with it (its name, size and picture); one
         // still being made is taken while the file is prepared (`smaller`),
-        // and sending never waits. One sent as it is leaves what was made.
+        // and sending never waits. One that goes as it is (Full, a photo
+        // within its level) is the same picture without its metadata,
+        // under its own name.
         let source = path;
         let made = match copies.map(|dir| MadeIn::Files(dir.to_path_buf())) {
-            Some(made_in) if recorded.is_none() && MediaKind::from_mime(mime_for(&name)) == MediaKind::Image => match quality {
-                PhotoQuality::Full => {
-                    Ahead::shared().forget(path, &made_in).await;
-                    None
-                }
-                _ => Ahead::shared().take_ready(path, quality, &made_in).await.map(|m| (m, made_in)),
-            },
+            Some(made_in) if recorded.is_none() && MediaKind::from_mime(mime_for(&name)) == MediaKind::Image => {
+                Ahead::shared().take_ready(path, quality, &made_in).await.map(|m| (m, made_in))
+            }
             _ => None,
         };
         let (path, name, len) = match &made {
-            Some((m, _)) => {
+            Some((m, _)) if m.smaller => {
                 let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 (m.file.as_path(), safe_name(&format!("{stem}.jpg")), m.bytes)
             }
+            Some((m, _)) => (m.file.as_path(), name, m.bytes),
             None => (path, name, meta.len()),
         };
         let markdown = fmt == TextFormat::Markdown && caption.is_some_and(|c| !c.trim().is_empty());
@@ -548,9 +547,13 @@ impl ChannelService {
         match MediaKind::from_mime(mime_for(&name)) {
             // A picture keeps its place on the other side before it is there.
             MediaKind::Image => {
-                carried.dim = match &made {
-                    Some((m, _)) => Some(m.dim),
+                carried.dim = match made.as_ref().and_then(|(m, _)| m.dim) {
+                    Some(dim) => Some(dim),
                     None => picture_size(path).await,
+                };
+                // Read already as the photo was picked: the row is born with its preview.
+                if carried.thumb.is_none() {
+                    carried.thumb = Ahead::shared().thumb_of(path).await;
                 }
             }
             // A video shows the frame the page took, and keeps its place.
@@ -814,9 +817,11 @@ impl ChannelService {
         None
     }
 
-    /// A photo made smaller before its first chunk to its level
-    /// (`prepare::smaller_photo`), unless it goes as it is (Full): written into
-    /// `dir` as `<n>-<name>.jpg`, the row and what it carries follow it,
+    /// A photo made smaller before its first chunk to its level, or
+    /// written without its metadata when it goes as it is (Full, a photo
+    /// within its level: `prepare::for_sending`): written into
+    /// `dir` as `<n>-<name>.jpg` (its own name when only its metadata
+    /// went), the row and what it carries follow it,
     /// and a copy the app made of the first one (in `dir` too) goes. The
     /// page hears the preparing stage meanwhile; a few photos at once
     /// (`PHOTO_SLOTS`). The photo made as it was picked (`photo_plan`) is
@@ -825,7 +830,7 @@ impl ChannelService {
     /// file goes as it is.
     async fn smaller(&self, mut row: UploadRow, carried: &mut UploadMeta, dir: &Path, sink: &dyn ProgressSink, control: &Control) -> Result<UploadRow> {
         let name = carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path)));
-        if carried.quality == PhotoQuality::Full || row.done > 0 || parse_state(&row.state_json).is_some() || MediaKind::from_mime(mime_for(&name)) != MediaKind::Image {
+        if row.done > 0 || parse_state(&row.state_json).is_some() || MediaKind::from_mime(mime_for(&name)) != MediaKind::Image {
             return Ok(row);
         }
         let first = PathBuf::from(&row.path);
@@ -850,7 +855,7 @@ impl ChannelService {
                 return Ok(row);
             }
         };
-        let (path, len, dim) = match taken {
+        let (path, len, dim, smaller) = match taken {
             Taken::AsIs => return Ok(row),
             Taken::Made(m) => {
                 // Paused or cancelled as it was handed over.
@@ -862,21 +867,21 @@ impl ChannelService {
                     }
                     return Ok(row);
                 }
-                (m.file, m.bytes, m.dim)
+                (m.file, m.bytes, m.dim, m.smaller)
             }
             Taken::Unknown => {
                 let Ok(_slot) = self.photo_slots.acquire().await else { return Ok(row) };
-                let from = first.clone();
-                let Some((jpeg, dim)) = tokio::task::spawn_blocking(move || smaller_photo(&from, quality)).await.ok().flatten() else { return Ok(row) };
-                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-                let path = dir.join(format!("{nanos}-{made}"));
-                if tokio::fs::create_dir_all(dir).await.is_err() || tokio::fs::write(&path, &jpeg).await.is_err() {
-                    return Ok(row);
-                }
-                (path, jpeg.len() as u64, dim)
+                let Some(m) = Ahead::shared().make_now(&first, quality, &made_in).await else { return Ok(row) };
+                (m.file, m.bytes, m.dim, m.smaller)
             }
         };
-        (carried.name, carried.dim) = (Some(made), Some(dim));
+        // Made smaller it is a JPEG; without its metadata alone it keeps its name.
+        if smaller {
+            carried.name = Some(made);
+        }
+        if dim.is_some() {
+            carried.dim = dim;
+        }
         row.path = path.to_string_lossy().into_owned();
         row.total = i64::try_from(len).unwrap_or(i64::MAX);
         row.meta_json = carried.to_json();
@@ -1098,10 +1103,12 @@ impl ChannelService {
         };
         let name = safe_name(&carried.name.clone().unwrap_or_else(|| file_name(Path::new(&row.path))));
         let kind = recorded.unwrap_or_else(|| MediaKind::from_mime(mime_for(&name)));
-        // A picture's preview is made from the file that goes, beside it.
+        // A picture's preview is the one read as the file was made ready,
+        // else made from the file that goes, beside it, in a photo slot:
+        // the files of a post are never decoded all at once.
         let thumb = (kind == MediaKind::Image && carried.thumb.is_none()).then(|| {
-            let path = PathBuf::from(&row.path);
-            tokio::task::spawn_blocking(move || thumb_of_file(&path))
+            let (path, slots) = (PathBuf::from(&row.path), self.photo_slots.clone());
+            tokio::spawn(async move { Ahead::shared().thumb_for(&path, &slots).await })
         });
         let base = base_progress(&row.id, &row.community_id, "up", &name, u64::try_from(row.done).unwrap_or(0), u64::try_from(row.total).unwrap_or(0));
         let meter = ProgressMeter::new(sink, Arc::new(Live::default()), base);

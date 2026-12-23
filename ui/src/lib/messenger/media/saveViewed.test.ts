@@ -52,7 +52,7 @@ describe('«Save as» of the viewer', () => {
   });
 
   it('the viewer tells a failure as the messenger tells a failure of a file, in a toast', () => {
-    expect(viewerSource).toMatch(/await saveViewed\(it, saveToPlace, \{ defaultPath: it\.name, filters: saveFilters\(it\.name, \$t\('msg_media_all_files'\)\) \},\s*\(e\) => toast\.error\(mediaErrorText\(e, \(key\) => \$t\(key\)\), \{ action: false \}\)\);/);
+    expect(viewerSource).toMatch(/const name = saveName\(it\.name, it\.kind\);\s*await saveViewed\(it, saveToPlace, \{ defaultPath: name, filters: saveFilters\(name, \$t\('msg_media_all_files'\)\) \},\s*\(e\) => toast\.error\(mediaErrorText\(e, \(key\) => \$t\(key\)\), \{ action: false \}\)\);/);
     expect(viewerSource).not.toMatch(/\.catch\(\(\) => \{\}\)/);
   });
 });

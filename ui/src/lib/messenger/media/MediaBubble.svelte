@@ -26,6 +26,7 @@
   import { playback } from './playback.svelte';
   import { NO_POSTER, playableUrl, showFirstFrame } from './blob-url';
   import { phoneFrame, phoneFrames } from './phoneFrame';
+  import { saveName } from './saveName';
 
   interface Props {
     message: MessengerMessage;
@@ -46,6 +47,8 @@
   const out = $derived(m.direction === 'out');
   const live = $derived(transferStore.get(m.id));
   let src = $state<string | null>(null);
+  /** A picture's own file, for the viewer: the tile shows a copy made for showing when the picture is large. */
+  let fullSrc = $state<string | null>(null);
   let local = $state<string | null>(null);
   /** A call to fetch the file has not answered yet. It answers at once; the transfer it starts is followed by its row. */
   let asking = $state(false);
@@ -153,7 +156,7 @@
 
   /** What the viewer shows of this message, once it is here. */
   const viewable = $derived(media && src && phase === 'here' && (media.kind === 'image' || media.kind === 'video')
-    ? { messageId: m.id, kind: media.kind, src, name: media.name, size: media.size, poster: media.kind === 'video' ? posterSrc : null } : null);
+    ? { messageId: m.id, kind: media.kind, src: (media.kind === 'image' ? fullSrc : null) ?? src, name: media.name, size: media.size, poster: media.kind === 'video' ? posterSrc : null } : null);
   // The viewer pages to this part of the album while it is here.
   $effect(() => {
     const it = viewable;
@@ -185,10 +188,15 @@
   async function loadPreview() {
     if (src || !media) return;
     // A picture or a video is read from the file by the webview itself:
-    // however large it is, it shows at once and a video seeks.
+    // a video seeks however large it is. A large picture is shown from a
+    // copy made for showing (the runtime makes it once, a few at a time):
+    // an album of camera photos drawn from its files was decoded whole,
+    // every one, for its tiles. The viewer opens the file itself.
     if (isTauriHost && !fileFailed && (media.kind === 'image' || media.kind === 'video')) {
+      const picture = media.kind === 'image';
       try {
-        const url = await messengerApi.media.url(m.id);
+        if (picture) void messengerApi.media.url(m.id).then((url) => { fullSrc = url; }, () => {});
+        const url = await messengerApi.media.url(m.id, picture);
         if (url) { fromFile = true; src = url; return; }
       } catch { /* the copy in memory below */ }
     }
@@ -207,7 +215,7 @@
       fromFile = false; src = null;
       if (!fileAskedAgain) {
         fileAskedAgain = true;
-        void messengerApi.media.url(m.id).catch(() => null).then((url) => {
+        void messengerApi.media.url(m.id, media?.kind === 'image').catch(() => null).then((url) => {
           if (url && url !== failedUrl) { fromFile = true; src = url; return; }
           fileFailed = true; loadPreview();
         });
@@ -251,7 +259,8 @@
   async function saveAs() {
     if (!isTauriHost || !media) return;
     await act(async () => {
-      await saveToPlace({ defaultPath: media.name, filters: saveFilters(media.name, $t('msg_media_all_files')) },
+      const name = saveName(media.name, media.kind);
+      await saveToPlace({ defaultPath: name, filters: saveFilters(name, $t('msg_media_all_files')) },
         (dest) => messengerApi.media.saveAs(m.id, dest));
     });
   }
@@ -315,7 +324,7 @@
   <div class="tile kind-{media.kind}" class:natural={fit === 'natural'} class:sized={!!media.dim} class:shown={(phase === 'here' || uploading) && !!src} style="--h:{hue}; --ar:{ratio}">
     <!-- The file on this device shows while it goes up too, as it will once sent. -->
     {#if (phase === 'here' || uploading) && src && media.kind === 'image'}
-      <img {src} alt={media.name} onerror={previewBroken} />
+      <img {src} alt={media.name} decoding="async" onerror={previewBroken} />
     {:else if (phase === 'here' || uploading) && src && media.kind === 'video'}
       <!-- svelte-ignore a11y_media_has_caption -->
       <!-- A frame a little after the start stands for the video; the preview the message carries until then (Android draws none by itself). -->
@@ -371,7 +380,7 @@
       </div>
     {:else if phase === "here" && src && media.kind === "image"}
       <button class="thumb" onclick={view} title={$t("msg_media_open")}>
-        <img {src} alt={media.name} onerror={previewBroken} />
+        <img {src} alt={media.name} decoding="async" onerror={previewBroken} />
       </button>
     {:else if phase === 'here' && src && media.kind === 'video'}
       <!-- svelte-ignore a11y_media_has_caption -->

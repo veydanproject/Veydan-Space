@@ -29,6 +29,8 @@ export class PhotoPlans {
   /** Moves when an answer came, a question failed, or a file was let go: what read a plan reads it again. */
   private tick = $state(0);
   private known = new Map<string, PhotoPlan>();
+  /** The preview of a file, whatever level brought it: the same picture at every level. */
+  private thumbs = new Map<string, string>();
   /** The questions on their way, each with what tells its answer from that of a question asked before the file was let go. */
   private asking = new Map<string, object>();
   /** When the last question of a file and a level failed (`Date.now()`). */
@@ -68,6 +70,10 @@ export class PhotoPlans {
         this.failed.delete(k);
         this.known.set(k, plan);
         trim(this.known);
+        if (plan.thumb) {
+          this.thumbs.set(path, plan.thumb);
+          trim(this.thumbs);
+        }
       } else {
         this.failed.set(k, Date.now());
         trim(this.failed);
@@ -75,6 +81,16 @@ export class PhotoPlans {
       this.tick++;
     });
     return at === undefined ? undefined : null;
+  }
+
+  /**
+   * The preview of a picked picture for its tile, a small JPEG the runtime reads as it makes the photo ready at
+   * `quality` (asked here when it was not yet): `undefined` until it comes, and for what does not decode. A
+   * picked photo is never handed to the page whole: the page drew every file of an album at its full size.
+   */
+  thumbOf(path: string, quality: PhotoQuality): string | undefined {
+    void this.of(path, quality);
+    return this.thumbs.get(path);
   }
 
   /**
@@ -104,7 +120,7 @@ export class PhotoPlans {
   /** Lets go of what is known or asked of a path, at every level; whether there was any. */
   private drop(path: string): boolean {
     if (!path) return false;
-    let had = false;
+    let had = this.thumbs.delete(path);
     for (const q of PHOTO_QUALITIES) {
       const k = key(path, q);
       if (this.known.delete(k)) had = true;
