@@ -1681,7 +1681,7 @@
   {#if !isGroup}<RelationBanner {chat} busy={acting} onaction={act} />{/if}
   {#if banner}{@render banner()}{/if}
 
-  <div class="scroll" class:phone class:glassfloat={!phone} bind:this={scroller} {onscroll} use:dismissKeyboard>
+  <div class="scroll" class:phone class:glassfloat={!phone} bind:this={scroller} {onscroll} use:dismissKeyboard data-near-root>
     <div class="content" bind:this={content}>
     {#if filtering}
       {#if found?.partial}<div class="history-start" role="status">{$t('msg_search_indexing')}</div>{/if}

@@ -252,7 +252,7 @@ fn every_command_leaves_a_small_future_on_the_calling_thread() {
     v.push(("messenger_media_save_as", r4(crate::commands::messenger_media_save_as)));
     v.push(("messenger_media_data_url", r2(crate::commands::messenger_media_data_url)));
     v.push(("messenger_media_local_path", r2(crate::commands::messenger_media_local_path)));
-    v.push(("messenger_media_url", r4(crate::commands::messenger_media_url)));
+    v.push(("messenger_media_url", r5(crate::commands::messenger_media_url)));
     v.push(("messenger_open_url", r2(crate::commands::messenger_open_url)));
     v.push(("messenger_links_inspect", r2(crate::commands::messenger_links_inspect)));
     v.push(("messenger_link_incoming", r2(crate::commands::messenger_link_incoming)));

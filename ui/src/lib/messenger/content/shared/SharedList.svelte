@@ -98,7 +98,7 @@
         <div class="month">{mo.title}</div>
         {#if section === 'visual'}
           <div class="grid">
-            {#each mo.items as m (m.id)}<div class="cell"><MediaBubble message={m} variant="tile" /></div>{/each}
+            {#each mo.items as m (m.id)}<div class="cell"><MediaBubble message={m} variant="tile" small /></div>{/each}
           </div>
         {:else}
           <ul class="list">

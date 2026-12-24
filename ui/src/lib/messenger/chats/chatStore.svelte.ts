@@ -23,6 +23,7 @@ import { keepUnchanged, same } from '../shared/keep';
 import { chatAddress } from './address';
 import type { PhotoQuality } from '../media/photoQuality';
 import { chatKind } from './sections';
+import { tileUrls } from '../media/tileUrls';
 import { SENDING_PREFIX, forgetViewKeys, isSending, keepViewKey, quoteOf, sendingSig, sigOf, viewKey } from './sending';
 
 const PAGE = 50;
@@ -896,6 +897,7 @@ class ChatStore {
     this._sending.clear();
     this._settled.clear();
     forgetViewKeys();
+    tileUrls.clear();
     this.chats = [];
     this.loaded = false;
     this.tailCards = {};

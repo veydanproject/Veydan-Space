@@ -3353,9 +3353,10 @@ export const messengerApi = {
     /**
      * Where the webview reads the attachment on this device by itself (the app's server on the loopback); `null`
      * when it is not here or not a picture, video or sound. `display`: what a conversation shows of it, a large
-     * picture as a copy made for showing (it answers once the copy is made); the viewer reads the file itself.
+     * picture as a copy made for showing (it answers once the copy is made), and with `tile` the smaller copy of
+     * a picture that stands beside others; the viewer reads the file itself.
      */
-    url: (messageId: string, display = false) => invoke<string | null>('messenger_media_url', { messageId, display }),
+    url: (messageId: string, display = false, tile = false) => invoke<string | null>('messenger_media_url', { messageId, display, tile }),
     /** Opens with the default application; runnable files are only revealed in their folder. */
     open: (messageId: string) => invoke<void>('messenger_media_open', { messageId }),
     /** A frame of a video on this device by the phone's own decoders (Android), as a `data:` url; `null` elsewhere or when none can be drawn. */

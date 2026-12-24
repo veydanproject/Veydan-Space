@@ -2674,18 +2674,20 @@ pub struct Picked {
 /// without a copy in memory. Only that file is given a name
 /// (`MediaServer`). `display`: what a conversation shows of it, a large
 /// picture as the copy made for showing (`media_display`: the answer
-/// comes once it is made); the viewer asks for the file itself.
+/// comes once it is made), and with `tile` the smaller copy a tile of an
+/// album shows; the viewer asks for the file itself.
 #[tauri::command]
 pub async fn messenger_media_url(
     message_id: String,
     display: Option<bool>,
+    tile: Option<bool>,
     server: tauri::State<'_, MediaServer>,
     messenger: tauri::State<'_, MessengerState>,
 ) -> CmdResult<Option<String>> {
     // Boxed: the bridge thread of Android carries only the box (`command_futures`).
     Box::pin(async move {
         let rt = messenger.runtime_unlocked().await?;
-        let shown = if display == Some(true) { rt.media_display(&message_id).await } else { rt.media_playable(&message_id).await };
+        let shown = if display == Some(true) { rt.media_display(&message_id, tile == Some(true)).await } else { rt.media_playable(&message_id).await };
         let Some((path, mime)) = shown.map_err(map_err)? else { return Ok(None) };
         Ok(server.url(&path, &mime).await)
     })

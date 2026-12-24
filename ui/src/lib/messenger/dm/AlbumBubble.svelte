@@ -136,7 +136,7 @@
           <div class="row" style={h ? `height:${h}px` : ''}>
             {#each row as m (m.id)}
               <div class="cell" data-mid={m.id}>
-                <MediaBubble message={m} variant="tile" fit={h ? 'cover' : 'natural'} album={pictureIds} />
+                <MediaBubble message={m} variant="tile" fit={h ? 'cover' : 'natural'} album={pictureIds} small={row.length > 1} />
               </div>
             {/each}
           </div>

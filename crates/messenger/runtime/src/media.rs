@@ -68,6 +68,14 @@ const DISPLAY_QUALITY: u8 = 80;
 /// A picture whose longer side is within this is shown from its own file:
 /// every photo sent in SD is.
 const DISPLAY_AS_IS_SIDE: u32 = 1600;
+/// The longer side of the copy a picture is shown from in a tile of an
+/// album, where it stands beside others: a row of two on a phone is 640
+/// pixels of the screen a tile. A conversation of albums drawn from
+/// copies of `DISPLAY_SIDE` decoded four times the pixels its tiles show.
+pub const TILE_SIDE: u32 = 640;
+/// A picture whose longer side is within this is shown in a tile from its
+/// own file.
+const TILE_AS_IS_SIDE: u32 = 800;
 /// How long a copy made for showing is kept (`sweep_display`); it is made
 /// again when its picture is next shown.
 const DISPLAY_KEEP: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
@@ -91,15 +99,15 @@ pub async fn sweep_display(dir: &Path, now: std::time::SystemTime) -> usize {
 }
 
 /// The copy of the picture `bytes` for showing: a JPEG whose longer side
-/// is at most `DISPLAY_SIDE`, from the pixels alone. `None` for what is
+/// is at most `side`, from the pixels alone. `None` for what is
 /// shown from its own file: a picture that moves, one seen through, one
 /// that does not decode. It decodes: called off the runtime's threads.
-fn display_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+fn display_jpeg(bytes: &[u8], side: u32) -> Option<Vec<u8>> {
     if !messenger_avatar::still_photo(bytes) {
         return None;
     }
     let img = messenger_avatar::decode_opaque(bytes).ok()??;
-    Some(messenger_avatar::photo_jpeg(&img, DISPLAY_SIDE, DISPLAY_QUALITY))
+    Some(messenger_avatar::photo_jpeg(&img, side, DISPLAY_QUALITY))
 }
 
 /// A photo made smaller, its size, the preview the message carries, the
@@ -2035,23 +2043,28 @@ impl MessengerRuntime {
 
     /// What a conversation shows of the attachment of a message that is
     /// on this device (`media_playable`): a large still picture as a copy
-    /// made for showing (`DISPLAY_SIDE`, a JPEG in `display/` of the data
-    /// folder, made once for the file as it is now, a few at a time:
-    /// `PHOTO_SLOTS`), anything else as its own file. A webview that draws
+    /// made for showing (a JPEG in `display/` of the data folder, made
+    /// once for the file as it is now, a few at a time: `PHOTO_SLOTS`),
+    /// anything else as its own file. `tile`: the picture stands in a
+    /// tile of an album beside others, and its copy is `TILE_SIDE` on the
+    /// longer side; alone it is `DISPLAY_SIDE`. A webview that draws
     /// the files of an album of camera photos decodes every one of them
     /// whole, hundreds of megabytes of pixels for tiles; the viewer alone
     /// opens the file itself. Whatever fails, the file itself.
-    pub async fn media_display(&self, message_id: &str) -> Result<Option<(PathBuf, String)>> {
+    pub async fn media_display(&self, message_id: &str, tile: bool) -> Result<Option<(PathBuf, String)>> {
         let Some((path, mime)) = self.media_playable(message_id).await? else { return Ok(None) };
         if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
             return Ok(Some((path, mime)));
         }
         let Ok(meta) = tokio::fs::metadata(&path).await else { return Ok(Some((path, mime))) };
-        let small = picture_size(&path).await.is_none_or(|(w, h)| w.max(h) <= DISPLAY_AS_IS_SIDE);
+        let (side, as_is) = if tile { (TILE_SIDE, TILE_AS_IS_SIDE) } else { (DISPLAY_SIDE, DISPLAY_AS_IS_SIDE) };
+        let small = picture_size(&path).await.is_none_or(|(w, h)| w.max(h) <= as_is);
         if small || meta.len() > messenger_avatar::MAX_INPUT_BYTES as u64 {
             return Ok(Some((path, mime)));
         }
-        let version = format!("{}\n{}\n{:?}", path.to_string_lossy(), meta.len(), meta.modified().ok());
+        // The copy of `DISPLAY_SIDE` keeps the name it had before tiles had their own.
+        let of = if tile { format!("\n{side}") } else { String::new() };
+        let version = format!("{}\n{}\n{:?}{of}", path.to_string_lossy(), meta.len(), meta.modified().ok());
         let dir = self.config.data_dir().join("display");
         let copy = dir.join(format!("{}.jpg", messenger_avatar::sha256_hex(version.as_bytes())));
         let there = async |file: &Path| tokio::fs::metadata(file).await.is_ok_and(|m| m.is_file() && m.len() > 0);
@@ -2064,7 +2077,7 @@ impl MessengerRuntime {
             return Ok(Some((copy, "image/jpeg".into())));
         }
         let from = path.clone();
-        let jpeg = tokio::task::spawn_blocking(move || display_jpeg(&std::fs::read(from).ok()?)).await.ok().flatten();
+        let jpeg = tokio::task::spawn_blocking(move || display_jpeg(&std::fs::read(from).ok()?, side)).await.ok().flatten();
         let Some(jpeg) = jpeg else { return Ok(Some((path, mime))) };
         // Under another name first: a copy half written is never shown.
         let part = dir.join(format!("{}.part", messenger_avatar::sha256_hex(format!("{version}\n{message_id}").as_bytes())));
@@ -3029,8 +3042,9 @@ mod tests {
     /// A conversation shows a large picture from a copy made for showing
     /// (`DISPLAY_SIDE`), made once for the file as it is; a picture within
     /// `DISPLAY_AS_IS_SIDE` (every photo sent in SD) from its own file.
-    /// The viewer's address is always the file itself. An old copy goes
-    /// with the sweep.
+    /// In a tile of an album the copy is smaller (`TILE_SIDE`), and a
+    /// photo sent in SD has one too. The viewer's address is always the
+    /// file itself. An old copy goes with the sweep.
     #[tokio::test]
     async fn a_large_picture_is_shown_from_a_copy_made_for_showing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3049,15 +3063,21 @@ mod tests {
         until(async || status_of(&rt, &t).await == "done").await;
         let id = rt.media.transfer(&t).await.unwrap().unwrap().message_id.unwrap();
         let (file, _) = rt.media_playable(&id).await.unwrap().unwrap();
-        let (shown, mime) = rt.media_display(&id).await.unwrap().unwrap();
+        let (shown, mime) = rt.media_display(&id, false).await.unwrap().unwrap();
         assert!(shown.starts_with(&display) && mime == "image/jpeg", "{shown:?}");
         assert_ne!(shown, file);
         assert_eq!(messenger_avatar::upright_size(&std::fs::read(&shown).unwrap()), Some((DISPLAY_SIDE, 853)));
         // Asked again: the same copy, not made again.
         let made_at = std::fs::metadata(&shown).unwrap().modified().unwrap();
-        assert_eq!(rt.media_display(&id).await.unwrap().unwrap().0, shown);
+        assert_eq!(rt.media_display(&id, false).await.unwrap().unwrap().0, shown);
         assert_eq!(std::fs::metadata(&shown).unwrap().modified().unwrap(), made_at);
         assert_eq!(std::fs::read_dir(&display).unwrap().count(), 1);
+        // In a tile of an album: a smaller copy of its own, made once too.
+        let (tile, mime) = rt.media_display(&id, true).await.unwrap().unwrap();
+        assert!(tile.starts_with(&display) && tile != shown && mime == "image/jpeg", "{tile:?}");
+        assert_eq!(messenger_avatar::upright_size(&std::fs::read(&tile).unwrap()), Some((TILE_SIDE, 427)));
+        assert_eq!(rt.media_display(&id, true).await.unwrap().unwrap().0, tile);
+        assert_eq!(std::fs::read_dir(&display).unwrap().count(), 2);
 
         // SD: the file that went is within the bound, and is shown itself.
         let ph = rt.dm_send_file(&peer, &big, None, None, PhotoQuality::Sd).await.unwrap();
@@ -3065,11 +3085,25 @@ mod tests {
         until(async || status_of(&rt, &t).await == "done").await;
         let id = rt.media.transfer(&t).await.unwrap().unwrap().message_id.unwrap();
         let (file, _) = rt.media_playable(&id).await.unwrap().unwrap();
-        assert_eq!(rt.media_display(&id).await.unwrap().unwrap().0, file);
+        assert_eq!(rt.media_display(&id, false).await.unwrap().unwrap().0, file);
+        // …and in a tile from a copy: a tile shows a quarter of its pixels.
+        let (tile, _) = rt.media_display(&id, true).await.unwrap().unwrap();
+        assert!(tile.starts_with(&display), "{tile:?}");
+        assert_eq!(messenger_avatar::upright_size(&std::fs::read(&tile).unwrap()), Some((TILE_SIDE, 427)));
+
+        // A picture within the bound of a tile is shown in one from its own file.
+        let little = dir.path().join("little.jpg");
+        std::fs::write(&little, shot_jpeg(800, 600)).unwrap();
+        let ph = rt.dm_send_file(&peer, &little, None, None, PhotoQuality::Full).await.unwrap();
+        let t = transfer_of(&ph);
+        until(async || status_of(&rt, &t).await == "done").await;
+        let id = rt.media.transfer(&t).await.unwrap().unwrap().message_id.unwrap();
+        let (file, _) = rt.media_playable(&id).await.unwrap().unwrap();
+        assert_eq!(rt.media_display(&id, true).await.unwrap().unwrap().0, file);
 
         let now = std::time::SystemTime::now();
         assert_eq!(sweep_display(&display, now).await, 0, "a fresh copy stays");
-        assert_eq!(sweep_display(&display, now + DISPLAY_KEEP + std::time::Duration::from_secs(60)).await, 1);
+        assert_eq!(sweep_display(&display, now + DISPLAY_KEEP + std::time::Duration::from_secs(60)).await, 3);
         assert_eq!(sweep_display(&dir.path().join("none"), now).await, 0);
         rt.shutdown().await;
     }

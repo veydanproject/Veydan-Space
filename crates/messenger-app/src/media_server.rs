@@ -58,7 +58,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufR
 use tokio::net::{TcpListener, TcpStream};
 
 /// Names kept at once for the files of chats; the oldest is forgotten first.
-const MAX_FILES: usize = 1024;
+/// A picture takes two (its file for the viewer, its copy for the
+/// conversation): a long conversation of albums scrolled through stays
+/// within the bound.
+const MAX_FILES: usize = 4096;
 /// Names kept at once for the thumbnails of the gallery: a few screens of
 /// a grid, scrolled back and forth. The page keeps fewer (`THUMB_URLS` = 384).
 #[cfg_attr(not(mobile), allow(dead_code))]

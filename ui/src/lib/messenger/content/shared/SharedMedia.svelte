@@ -55,7 +55,7 @@
     {#if strip.length}
       <div class="strip">
         {#each strip as m (m.id)}
-          <div class="cell"><MediaBubble message={m} variant="tile" /></div>
+          <div class="cell"><MediaBubble message={m} variant="tile" small /></div>
         {/each}
       </div>
     {/if}

@@ -27,6 +27,8 @@
   import { NO_POSTER, playableUrl, showFirstFrame } from './blob-url';
   import { phoneFrame, phoneFrames } from './phoneFrame';
   import { saveName } from './saveName';
+  import { whenNear } from './nearView';
+  import { tileUrls, urlKey } from './tileUrls';
 
   interface Props {
     message: MessengerMessage;
@@ -40,8 +42,10 @@
     fit?: 'cover' | 'natural';
     /** The ids of the album's pictures and videos, in order: the viewer pages through them. */
     album?: string[];
+    /** The picture stands beside others (a row of an album, a grid): it is shown from a smaller copy than a picture alone. */
+    small?: boolean;
   }
-  let { message: m, variant = 'bubble', fit = 'cover', album }: Props = $props();
+  let { message: m, variant = 'bubble', fit = 'cover', album, small = false }: Props = $props();
 
   const media = $derived(mediaOf(m));
   const out = $derived(m.direction === 'out');
@@ -76,6 +80,14 @@
   const posterSrc = $derived(thumbSrc ?? frame);
   /** A blob url made here, to give back when the bubble goes. */
   let owned: string | null = null;
+  /** What the bubble is drawn in: a picture or a video takes its file when this comes near what is seen (nearView.ts). */
+  let host = $state<HTMLElement | null>(null);
+  /** It came near: until then a picture or a video neither reads its file nor fetches it. */
+  let near = false;
+  /** `src` was taken from the addresses kept (tileUrls.ts), not asked of the core just now. */
+  let fromKept = false;
+  /** The picture of the tile is drawn: the preview the message carries stays under it until then. */
+  let painted = $state(false);
 
   /** One word for the whole component. */
   const phase = $derived(bubblePhase({ out, status: m.status, id: m.id }, !!(local || media?.local_path), live, !!media?.gone));
@@ -186,18 +198,27 @@
   const recordingFailure = $derived(failed && (media?.kind === 'voice' || circleShown) ? explain(shown?.failure_reason || 'err.unknown') : '');
 
   async function loadPreview() {
-    if (src || !media) return;
+    if (src || !media || !near) return;
     // A picture or a video is read from the file by the webview itself:
     // a video seeks however large it is. A large picture is shown from a
-    // copy made for showing (the runtime makes it once, a few at a time):
-    // an album of camera photos drawn from its files was decoded whole,
-    // every one, for its tiles. The viewer opens the file itself.
+    // copy made for showing (the runtime makes it once, a few at a time),
+    // smaller where it stands beside others: an album of camera photos
+    // drawn from its files was decoded whole, every one, for its tiles.
+    // The viewer opens the file itself. The addresses are kept: drawn
+    // again, the picture stands without asking.
     if (isTauriHost && !fileFailed && (media.kind === 'image' || media.kind === 'video')) {
       const picture = media.kind === 'image';
+      const key = urlKey(m.id, picture && small);
+      const known = tileUrls.get(key);
+      if (known) { fromFile = true; fromKept = true; fullSrc = known.full; src = known.src; return; }
       try {
-        if (picture) void messengerApi.media.url(m.id).then((url) => { fullSrc = url; }, () => {});
-        const url = await messengerApi.media.url(m.id, picture);
-        if (url) { fromFile = true; src = url; return; }
+        const full = picture ? messengerApi.media.url(m.id).catch(() => null) : null;
+        const url = await messengerApi.media.url(m.id, picture, picture && small);
+        if (url) {
+          fromFile = true; fromKept = false; src = url;
+          void Promise.resolve(full).then((f) => { if (picture) fullSrc = f; tileUrls.set(key, { src: url, full: f }); });
+          return;
+        }
       } catch { /* the copy in memory below */ }
     }
     if (!previewable) return;
@@ -212,10 +233,15 @@
   function previewBroken() {
     if (fromFile) {
       const failedUrl = src;
-      fromFile = false; src = null;
+      const picture = media?.kind === 'image';
+      const key = urlKey(m.id, picture && small);
+      tileUrls.drop(key);
+      fromFile = false; src = null; painted = false;
+      // An address kept from before answers no more (the app's server forgot the name): asked anew, as the first time.
+      if (fromKept) { fromKept = false; loadPreview(); return; }
       if (!fileAskedAgain) {
         fileAskedAgain = true;
-        void messengerApi.media.url(m.id, media?.kind === 'image').catch(() => null).then((url) => {
+        void messengerApi.media.url(m.id, picture, picture && small).catch(() => null).then((url) => {
           if (url && url !== failedUrl) { fromFile = true; src = url; return; }
           fileFailed = true; loadPreview();
         });
@@ -274,11 +300,18 @@
   });
 
   onMount(() => {
-    transferStore.hydrate(m.id).catch(() => {});
-    if (media?.local_path) { local = media.local_path; loadPreview(); }
-    // Mine from another device is fetched as what others send is.
-    else if (!m.id.startsWith('local:') && !media?.gone) download(false);
-    return () => { if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned); };
+    const start = () => {
+      near = true;
+      transferStore.hydrate(m.id).catch(() => {});
+      const here = local || media?.local_path;
+      if (here) { local = here; loadPreview(); }
+      // Mine from another device is fetched as what others send is.
+      else if (!m.id.startsWith('local:') && !media?.gone) download(false);
+    };
+    // A picture or a video waits until it is near what is seen; a file, a recording start at once.
+    const visual = media?.kind === 'image' || media?.kind === 'video';
+    const undo = visual ? whenNear(host, start) : (start(), () => {});
+    return () => { undo(); if (owned?.startsWith('blob:')) URL.revokeObjectURL(owned); };
   });
 </script>
 
@@ -314,17 +347,19 @@
 {/snippet}
 
 {#if media && variant === 'card'}
-  <div class="card-file" class:failed={failed || !!error}>
+  <div class="card-file" class:failed={failed || !!error} bind:this={host}>
     {#if phase === 'here'}<FileLine name={mediaTitle(media.kind, media.name, $t)} title={media.name} sub={bytes(media.size, localeTag($locale))} mark={openMark} right={isTauriHost ? saveBtn : undefined} />
     {:else if phase === 'gone'}{@render goneLine()}
     {:else}{@render status('line')}{@render foreignNote()}{/if}
     {#if error}<span class="card-fail" title={error}><Icon name="alert-triangle" size={11} />{error}</span>{/if}
   </div>
 {:else if media && variant === 'tile'}
-  <div class="tile kind-{media.kind}" class:natural={fit === 'natural'} class:sized={!!media.dim} class:shown={(phase === 'here' || uploading) && !!src} style="--h:{hue}; --ar:{ratio}">
+  <div class="tile kind-{media.kind}" class:natural={fit === 'natural'} class:sized={!!media.dim} class:shown={(phase === 'here' || uploading) && !!src} style="--h:{hue}; --ar:{ratio}" bind:this={host}>
     <!-- The file on this device shows while it goes up too, as it will once sent. -->
     {#if (phase === 'here' || uploading) && src && media.kind === 'image'}
-      <img {src} alt={media.name} decoding="async" onerror={previewBroken} />
+      <img {src} alt={media.name} decoding="async" onload={() => (painted = true)} onerror={previewBroken} />
+      <!-- Until the picture is drawn its preview stays over its place: no empty tile in between. -->
+      {#if thumbSrc && !painted}<img class="blur" src={thumbSrc} alt="" aria-hidden="true" />{/if}
     {:else if (phase === 'here' || uploading) && src && media.kind === 'video'}
       <!-- svelte-ignore a11y_media_has_caption -->
       <!-- A frame a little after the start stands for the video; the preview the message carries until then (Android draws none by itself). -->
@@ -356,7 +391,7 @@
     {#if error}<span class="bad" title={error}><Icon name="alert-triangle" size={12} /></span>{/if}
   </div>
 {:else if media}
-  <div class="media kind-{media.kind}" class:out>
+  <div class="media kind-{media.kind}" class:out bind:this={host}>
     {#if media.kind === "voice"}
       <div class="voice-row" class:with-status={!!shown}>
         {#if phase === 'gone'}
